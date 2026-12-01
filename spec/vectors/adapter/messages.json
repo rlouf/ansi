@@ -1,0 +1,188 @@
+{
+  "format": "adapter-v0",
+  "description": "Wire framing and schema vectors for adapter-v0 stdio NDJSON messages.",
+  "adapter_messages": {
+    "valid": [
+      {
+        "name": "publish with idempotency key",
+        "json": {
+          "op": "publish",
+          "req": "1",
+          "event_type": "github.push",
+          "idempotency_key": "gh:delivery-42",
+          "payload": {
+            "ref": "refs/heads/main"
+          }
+        }
+      },
+      {
+        "name": "publish without idempotency key",
+        "json": {
+          "op": "publish",
+          "req": "2",
+          "event_type": "inbox.file.created",
+          "payload": {
+            "path": "notes.md"
+          }
+        }
+      },
+      {
+        "name": "http response with utf8 body",
+        "json": {
+          "op": "http_response",
+          "req": "h-1",
+          "status": 202,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": "{\"ok\":true}"
+        }
+      },
+      {
+        "name": "http response with base64 body",
+        "json": {
+          "op": "http_response",
+          "req": "h-2",
+          "status": 200,
+          "body_b64": "aGVsbG8="
+        }
+      },
+      {
+        "name": "heartbeat",
+        "json": {
+          "op": "heartbeat",
+          "effect_key": "eff_123"
+        }
+      },
+      {
+        "name": "result completed",
+        "json": {
+          "op": "result",
+          "effect_key": "eff_123",
+          "status": "completed",
+          "result": {
+            "message_ts": "1700.1"
+          }
+        }
+      },
+      {
+        "name": "result failed",
+        "json": {
+          "op": "result",
+          "effect_key": "eff_123",
+          "status": "failed",
+          "error": "rate limited"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "unknown op",
+        "json": {
+          "op": "ping"
+        }
+      },
+      {
+        "name": "publish empty event_type",
+        "json": {
+          "op": "publish",
+          "req": "1",
+          "event_type": "",
+          "payload": {}
+        }
+      },
+      {
+        "name": "publish non-object payload",
+        "json": {
+          "op": "publish",
+          "req": "1",
+          "event_type": "github.push",
+          "payload": "not-an-object"
+        }
+      },
+      {
+        "name": "http response sets both body and body_b64",
+        "json": {
+          "op": "http_response",
+          "req": "h-1",
+          "status": 200,
+          "body": "hi",
+          "body_b64": "aGk="
+        }
+      },
+      {
+        "name": "http response invalid status",
+        "json": {
+          "op": "http_response",
+          "req": "h-1",
+          "status": 99
+        }
+      },
+      {
+        "name": "result failed missing error",
+        "json": {
+          "op": "result",
+          "effect_key": "eff_1",
+          "status": "failed"
+        }
+      }
+    ]
+  },
+  "host_messages": {
+    "valid": [
+      {
+        "name": "ack",
+        "json": {
+          "op": "ack",
+          "req": "1",
+          "event_id": "evt_1",
+          "inserted": true
+        }
+      },
+      {
+        "name": "error",
+        "json": {
+          "op": "error",
+          "req": "1",
+          "error": "unknown event type"
+        }
+      },
+      {
+        "name": "http",
+        "json": {
+          "op": "http",
+          "req": "h-1",
+          "method": "POST",
+          "path": "/events",
+          "query": "verify=1",
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body_b64": "e30="
+        }
+      },
+      {
+        "name": "deliver",
+        "json": {
+          "op": "deliver",
+          "effect_key": "eff_1",
+          "operation": "slack.reply",
+          "idempotency_key": "slack:evt_1",
+          "payload": {
+            "text": "done"
+          },
+          "options": {
+            "channel": "#ops"
+          },
+          "semantics": "idempotent_with_key"
+        }
+      },
+      {
+        "name": "shutdown",
+        "json": {
+          "op": "shutdown"
+        }
+      }
+    ]
+  }
+}

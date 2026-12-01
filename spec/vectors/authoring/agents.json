@@ -1,0 +1,707 @@
+{
+  "format": "ansi-authoring-v1",
+  "description": "Portable authored declarations, validation, normalization, and language-neutral manifest identities. Filesystem discovery and executable process metadata are excluded.",
+  "agents": {
+    "valid": [
+      {
+        "name": "minimal defaults",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Does work.\n---\nDo the work.\n",
+        "expected": {
+          "slug": "worker",
+          "name": "Worker",
+          "description": "Does work.",
+          "instructions": "Do the work.\n",
+          "source": "---\nname: Worker\ndescription: Does work.\n---\nDo the work.\n",
+          "content_address": "b3:37f517e40482fbcee122a2ba8024212e0cfef74ac49214887a7056776439ef13",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": null,
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "complete declaration",
+        "path": "agents/slack-qa.md",
+        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+        "expected": {
+          "accepts": [
+            "slack.message.received",
+            "agent.slack-qa.scheduled"
+          ],
+          "base_dir": "/srv/ansi",
+          "content_address": "b3:e02c58ef58a7f5f6ef27b378a2bf75824f901c8ab522eaeac0bcefd7824acf97",
+          "description": "Answers workspace questions.",
+          "egress": [
+            {
+              "event": "slack.message.post",
+              "idempotency_key": "post:{message_id}",
+              "options": {
+                "channel_ids": [
+                  "C123"
+                ]
+              }
+            }
+          ],
+          "enabled": true,
+          "executor": {
+            "config": {
+              "enabled": true,
+              "fallback": null,
+              "regions": [
+                "eu-west",
+                "us-east"
+              ],
+              "retries": 3,
+              "timeout": 1.5
+            },
+            "provider": "modal"
+          },
+          "extensions": {},
+          "ingress": [
+            {
+              "event": "slack.message.received",
+              "filter": {
+                "channel_ids": [
+                  "C123"
+                ]
+              },
+              "idempotency_key": "slack:{team_id}:{message_ts}"
+            }
+          ],
+          "instructions": "User asked: {{ event.payload.text }}\n",
+          "locks": [],
+          "model": "qwen3.6",
+          "name": "Slack Q&A",
+          "publishes": [
+            "slack.message.post"
+          ],
+          "retry": {
+            "backoff_seconds": 1.5,
+            "max_attempts": 3
+          },
+          "schedules": [
+            {
+              "catchup": "latest",
+              "cron": "0 18 * * 0",
+              "timezone": "Europe/Paris"
+            }
+          ],
+          "session": "shared",
+          "skills": [
+            "code-review"
+          ],
+          "skills_inherit": false,
+          "slug": "slack-qa",
+          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+          "writes": {
+            "paths": [
+              "docs/**.md"
+            ]
+          }
+        }
+      },
+      {
+        "name": "explicit empty capabilities",
+        "path": "agents/empty.md",
+        "source_utf8": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n",
+        "expected": {
+          "accepts": [],
+          "base_dir": null,
+          "content_address": "b3:a69dbc255732131ca1152fc867589976a11d3588bfaf1853ae601cb3d84c1433",
+          "description": "Selects no capabilities.",
+          "egress": [],
+          "enabled": true,
+          "executor": {
+            "config": {},
+            "provider": "local"
+          },
+          "extensions": {},
+          "ingress": [],
+          "instructions": "",
+          "locks": [],
+          "model": null,
+          "name": "Empty",
+          "publishes": [],
+          "retry": null,
+          "schedules": [],
+          "session": "per-event",
+          "skills": [],
+          "skills_inherit": false,
+          "slug": "empty",
+          "source": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n"
+        }
+      },
+      {
+        "name": "home-relative base directory",
+        "path": "agents/home.md",
+        "source_utf8": "---\nname: Home\ndescription: Uses an authored home path.\nbase_dir: ~/vaults/CEO\n---\nWork.\n",
+        "expected": {
+          "slug": "home",
+          "name": "Home",
+          "description": "Uses an authored home path.",
+          "instructions": "Work.\n",
+          "source": "---\nname: Home\ndescription: Uses an authored home path.\nbase_dir: ~/vaults/CEO\n---\nWork.\n",
+          "content_address": "b3:08ef9ae8ba4f3d2776933d61d2bded35d84acd95a407f7cc1145d0d82da96483",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": "~/vaults/CEO",
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "project-relative base directory",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nbase_dir: notes/vault\n---\n",
+        "expected": {
+          "slug": "worker",
+          "name": "Worker",
+          "description": "Works.",
+          "instructions": "",
+          "source": "---\nname: Worker\ndescription: Works.\nbase_dir: notes/vault\n---\n",
+          "content_address": "b3:6d5ffa93e28d49d07337cc354ce702ac95b8d9fff3e6457b838ca80f1e1940da",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": "notes/vault",
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "tilde-prefixed relative base directory",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nbase_dir: ~root/vault\n---\n",
+        "expected": {
+          "slug": "worker",
+          "name": "Worker",
+          "description": "Works.",
+          "instructions": "",
+          "source": "---\nname: Worker\ndescription: Works.\nbase_dir: ~root/vault\n---\n",
+          "content_address": "b3:d51668ea6e7b4f807f670eda78eed1e2bc20445c1e1913efe53b39ed355edfda",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": "~root/vault",
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "unicode and CRLF",
+        "path": "agents/unicode.md",
+        "source_utf8": "---\r\nname: R\u00e9sum\u00e9 \ud83e\udded\r\ndescription: R\u00e9pond en fran\u00e7ais.\r\nlabels:\r\n  caf\u00e9: \u6771\u4eac\r\n---\r\nR\u00e9ponds \u201coui\u201d.\r\n",
+        "expected": {
+          "slug": "unicode",
+          "name": "R\u00e9sum\u00e9 \ud83e\udded",
+          "description": "R\u00e9pond en fran\u00e7ais.",
+          "instructions": "R\u00e9ponds \u201coui\u201d.\r\n",
+          "source": "---\r\nname: R\u00e9sum\u00e9 \ud83e\udded\r\ndescription: R\u00e9pond en fran\u00e7ais.\r\nlabels:\r\n  caf\u00e9: \u6771\u4eac\r\n---\r\nR\u00e9ponds \u201coui\u201d.\r\n",
+          "content_address": "b3:6914f0c1c975a7b5d27d38b3a6bbd601d582b7e20d098c4058abe6c4c4def1e8",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": null,
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {
+            "labels": {
+              "caf\u00e9": "\u6771\u4eac"
+            }
+          }
+        }
+      },
+      {
+        "name": "portable YAML scalars",
+        "path": "agents/scalars.md",
+        "source_utf8": "---\nname: yes\ndescription: 2026-08-11\nretry:\n  max_attempts: 0o12\n  backoff_seconds: 1e3\nmetadata:\n  affirmative: yes\n  disabled: off\n  leading_zero: 012\n  sexagesimal: 1:20\n  separated: 1_000\n  date: 2026-08-11\n  binary: 0b101\n  hexadecimal: 0x2a\n  true_value: TRUE\n  false_value: False\n  null_value: ~\n  overflow: 1e400\n---\nWork.\n",
+        "expected": {
+          "slug": "scalars",
+          "name": "yes",
+          "description": "2026-08-11",
+          "instructions": "Work.\n",
+          "source": "---\nname: yes\ndescription: 2026-08-11\nretry:\n  max_attempts: 0o12\n  backoff_seconds: 1e3\nmetadata:\n  affirmative: yes\n  disabled: off\n  leading_zero: 012\n  sexagesimal: 1:20\n  separated: 1_000\n  date: 2026-08-11\n  binary: 0b101\n  hexadecimal: 0x2a\n  true_value: TRUE\n  false_value: False\n  null_value: ~\n  overflow: 1e400\n---\nWork.\n",
+          "content_address": "b3:daf9ea75b1df0d6ebf80b33f323039a4378c8c2013e38b20dbb04ff5ff5b8409",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": {
+            "max_attempts": 10,
+            "backoff_seconds": 1000.0
+          },
+          "base_dir": null,
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {
+            "metadata": {
+              "affirmative": "yes",
+              "disabled": "off",
+              "leading_zero": "012",
+              "sexagesimal": "1:20",
+              "separated": "1_000",
+              "date": "2026-08-11",
+              "binary": 5,
+              "hexadecimal": 42,
+              "true_value": true,
+              "false_value": false,
+              "null_value": null,
+              "overflow": "1e400"
+            }
+          }
+        }
+      },
+      {
+        "name": "scheduled accept deduplication",
+        "path": "agents/digest.md",
+        "source_utf8": "---\nname: Digest\ndescription: Summarizes updates.\naccepts: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
+        "expected": {
+          "slug": "digest",
+          "name": "Digest",
+          "description": "Summarizes updates.",
+          "instructions": "Summarize.\n",
+          "source": "---\nname: Digest\ndescription: Summarizes updates.\naccepts: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
+          "content_address": "b3:e885460f48289ecd46689d82ecf760f71ae997efca4bdaba9befd2ae912e58af",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [
+            "agent.digest.scheduled"
+          ],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [
+            {
+              "cron": "* * * * *",
+              "timezone": null,
+              "catchup": null
+            },
+            {
+              "cron": "0 18 * * 0",
+              "timezone": "UTC",
+              "catchup": "latest"
+            }
+          ],
+          "retry": null,
+          "base_dir": null,
+          "ingress": [],
+          "egress": [],
+          "locks": [],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "typed locks",
+        "path": "agents/locked.md",
+        "source_utf8": "---\nname: Locked\ndescription: Uses typed locks.\nlocks: [repo, network, repo]\n---\nWork.\n",
+        "expected": {
+          "slug": "locked",
+          "name": "Locked",
+          "description": "Uses typed locks.",
+          "instructions": "Work.\n",
+          "source": "---\nname: Locked\ndescription: Uses typed locks.\nlocks: [repo, network, repo]\n---\nWork.\n",
+          "content_address": "b3:6402266b97f448d1a835becd308b8d01f413cd2cbeac88455f7ff68c2323d475",
+          "enabled": true,
+          "session": "per-event",
+          "model": null,
+          "executor": {
+            "provider": "local",
+            "config": {}
+          },
+          "accepts": [],
+          "publishes": [],
+          "skills": [],
+          "skills_inherit": true,
+          "schedules": [],
+          "retry": null,
+          "base_dir": null,
+          "ingress": [],
+          "egress": [],
+          "locks": [
+            "repo",
+            "network"
+          ],
+          "extensions": {}
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "missing opening delimiter",
+        "path": "agents/worker.md",
+        "source_utf8": "name: Worker\ndescription: Works.\n"
+      },
+      {
+        "name": "missing closing delimiter",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\n"
+      },
+      {
+        "name": "invalid YAML",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: [\n---\n"
+      },
+      {
+        "name": "frontmatter root is not an object",
+        "path": "agents/worker.md",
+        "source_utf8": "---\n- Worker\n---\n"
+      },
+      {
+        "name": "invalid slug",
+        "path": "agents/Bad Name.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n"
+      },
+      {
+        "name": "empty name",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: ''\ndescription: Works.\n---\n"
+      },
+      {
+        "name": "boolean-like word is a string",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nenabled: yes\n---\n"
+      },
+      {
+        "name": "duplicate object key",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\nname: Other\ndescription: Works.\n---\n"
+      },
+      {
+        "name": "merge key",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\ndefaults: &defaults\n  value: one\nmetadata:\n  <<: *defaults\n---\n"
+      },
+      {
+        "name": "non-string nested key",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nmetadata:\n  1: value\n---\n"
+      },
+      {
+        "name": "non-finite number",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nmetadata:\n  score: .inf\n---\n"
+      },
+      {
+        "name": "integer outside i64-u64 union",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nmetadata:\n  number: 18446744073709551616\n---\n"
+      },
+      {
+        "name": "custom YAML tag",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nmetadata: !secret value\n---\n"
+      },
+      {
+        "name": "cyclic alias",
+        "path": "agents/worker.md",
+        "source_utf8": "---\nname: Worker\ndescription: Works.\nmetadata: &metadata\n  self: *metadata\n---\n"
+      }
+    ]
+  },
+  "event_schemas": [
+    {
+      "name": "sorted declarations",
+      "declarations": [
+        {
+          "event_type": "z.last",
+          "schema": null
+        },
+        {
+          "event_type": "a.first",
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "expected": [
+        [
+          "a.first",
+          {
+            "type": "object"
+          }
+        ],
+        [
+          "z.last",
+          null
+        ]
+      ]
+    },
+    {
+      "name": "equal declarations are idempotent",
+      "language_neutral_contract": true,
+      "declarations": [
+        {
+          "event_type": "work.ready",
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "event_type": "work.ready",
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "expected": [
+        [
+          "work.ready",
+          {
+            "type": "object"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "conflicting declarations",
+      "declarations": [
+        {
+          "event_type": "work.ready",
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "event_type": "work.ready",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "error": "conflicting_declaration"
+    },
+    {
+      "name": "invalid Draft 2020-12 schema",
+      "declarations": [
+        {
+          "event_type": "work.ready",
+          "schema": {
+            "type": "not-a-json-type"
+          }
+        }
+      ],
+      "error": "invalid_schema"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "Unicode without autoescaping",
+      "source_utf8": "---\nname: Worker\ndescription: Works.\n---\nR\u00e9ponse: {{ event.payload.text }}\n",
+      "event": {
+        "payload": {
+          "text": "<caf\u00e9 & \u6771\u4eac>"
+        }
+      },
+      "expected": "R\u00e9ponse: <caf\u00e9 & \u6771\u4eac>"
+    },
+    {
+      "name": "lenient terminal missing member",
+      "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n{{ event.payload.missing }}",
+      "event": {
+        "payload": {}
+      },
+      "expected": ""
+    },
+    {
+      "name": "unknown prompt root",
+      "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n{{ system.name }}",
+      "validation_error": "unknown_prompt_root"
+    },
+    {
+      "name": "invalid prompt syntax",
+      "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n{% if event.payload %}",
+      "validation_error": "invalid_prompt_syntax"
+    },
+    {
+      "name": "engine-specific global is rejected",
+      "source_utf8": "---\nname: Worker\ndescription: Works.\n---\n{{ debug() }}",
+      "validation_error": "unknown_prompt_root"
+    }
+  ],
+  "skills": {
+    "flat": [
+      {
+        "name": "review",
+        "body_utf8": "Review.\n",
+        "expected_object_id": "b3:a5379e3150bf0a4c3959e87101b01715d543a1f1a6b0b2c6bf7a3a91511faf3f"
+      }
+    ],
+    "skill_markdown": [
+      {
+        "fallback_name": "review",
+        "source_utf8": "---\nname: code-review\ndescription: Reviews changes.\ndisable-model-invocation: true\n---\nReview carefully.\n",
+        "expected": {
+          "name": "code-review",
+          "description": "Reviews changes.",
+          "body": "Review carefully.\n",
+          "disable_model_invocation": true
+        }
+      },
+      {
+        "fallback_name": "Bad Name",
+        "language_neutral_contract": true,
+        "source_utf8": "---\ndescription: Invalid.\n---\nBody.\n",
+        "error": "invalid_skill"
+      }
+    ]
+  },
+  "connectors": [
+    {
+      "name": "language-neutral mail connector",
+      "language_neutral_contract": true,
+      "implementation_utf8": "mail",
+      "describe": {
+        "id": "mail",
+        "protocol_versions": [
+          0
+        ],
+        "events": {
+          "mail.received": null,
+          "mail.send": null
+        },
+        "operations": [
+          {
+            "name": "mail.send",
+            "semantics": "idempotent_with_key"
+          }
+        ],
+        "settings": [
+          "TOKEN"
+        ],
+        "command": [
+          "python",
+          "-m",
+          "mail_connector"
+        ]
+      },
+      "expected": {
+        "id": "mail",
+        "protocol_versions": [
+          0
+        ],
+        "events": {
+          "mail.received": null,
+          "mail.send": null
+        },
+        "filters": {},
+        "operations": {
+          "mail.send": {
+            "name": "mail.send",
+            "semantics": "idempotent_with_key",
+            "options_schema": null
+          }
+        },
+        "settings": [
+          "TOKEN"
+        ],
+        "implementation": "b3:a5d56811b40efd3460119439d14d5228cfa45b30462a00e6ddbf33a1c98a1da9"
+      }
+    }
+  ],
+  "semantic_diagnostics": [
+    {
+      "fixture": "unknown_skill",
+      "error": "unknown_skill"
+    },
+    {
+      "fixture": "unknown_executor_provider",
+      "error": "unknown_executor_provider"
+    },
+    {
+      "fixture": "unknown_extension",
+      "error": "unknown_extension"
+    },
+    {
+      "fixture": "invalid_connector_binding",
+      "error": "invalid_binding"
+    }
+  ],
+  "projects": {
+    "language_neutral_contract": true,
+    "fixture": "portable_project",
+    "expected_project_id": "project:b3:a45e923da2cf6be22011182def7a1941095691482636838753e5cd3ec8c51709",
+    "expected_worker_execution_id": "execution_manifest:b3:71c117993d4c38e053d507a0ae16ef93176cc4024f433974781cf9d6ce68a9f3",
+    "excluded_fields": [
+      "command",
+      "callable",
+      "source_path"
+    ]
+  }
+}

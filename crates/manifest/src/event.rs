@@ -1,0 +1,229 @@
+//! Defines event declarations and schema behavior.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{ManifestError, ManifestErrorKind};
+
+/// Holds the validated event vocabulary for one authored project.
+///
+/// Entries iterate in event-name order. A known event may omit its payload
+/// schema, which remains distinct from an unknown event.
+///
+/// # Examples
+///
+/// ```
+/// let mut events = ansi_manifest::EventRegistry::new();
+/// events.register("work.requested", None)?;
+/// assert!(events.knows("work.requested"));
+/// # Ok::<(), ansi_manifest::ManifestError>(())
+/// ```
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct EventRegistry {
+    events: BTreeMap<String, Option<Map<String, Value>>>,
+}
+
+impl EventRegistry {
+    /// Creates an empty event vocabulary.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let events = ansi_manifest::EventRegistry::new();
+    /// assert_eq!(events.iter().count(), 0);
+    /// ```
+    pub fn new() -> Self {
+        EventRegistry {
+            events: BTreeMap::new(),
+        }
+    }
+
+    /// Registers one event and validates its optional Draft 2020-12 schema.
+    ///
+    /// Registering the same event with the same schema is idempotent. A
+    /// different declaration for an existing event is a conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] when the event is empty, its schema is
+    /// malformed, or it conflicts with an existing declaration.
+    ///
+    /// [`ManifestError`]: crate::ManifestError
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut events = ansi_manifest::EventRegistry::new();
+    /// events.register("work.requested", None)?;
+    /// events.register("work.requested", None)?;
+    /// assert_eq!(events.iter().count(), 1);
+    /// # Ok::<(), ansi_manifest::ManifestError>(())
+    /// ```
+    pub fn register(
+        &mut self,
+        event_type: &str,
+        schema: Option<Map<String, Value>>,
+    ) -> Result<(), ManifestError> {
+        if event_type.is_empty() {
+            return Err(ManifestError::new(
+                ManifestErrorKind::InvalidSchema,
+                Some(event_type),
+                None,
+                "event type must be non-empty",
+            ));
+        }
+        if let Some(schema) = &schema {
+            validate_schema(event_type, schema)?;
+        }
+        if let Some(existing) = self.events.get(event_type) {
+            if existing == &schema {
+                return Ok(());
+            }
+            return Err(ManifestError::new(
+                ManifestErrorKind::ConflictingDeclaration,
+                Some(event_type),
+                None,
+                "event is already registered with a different schema",
+            ));
+        }
+        self.events.insert(event_type.to_owned(), schema);
+        Ok(())
+    }
+
+    /// Registers the occurrence payload schema for one agent schedule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] if the synthetic event conflicts with an
+    /// existing event declaration.
+    ///
+    /// [`ManifestError`]: crate::ManifestError
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut events = ansi_manifest::EventRegistry::new();
+    /// events.register_scheduled("digest")?;
+    /// assert!(events.knows("agent.digest.scheduled"));
+    /// # Ok::<(), ansi_manifest::ManifestError>(())
+    /// ```
+    pub fn register_scheduled(&mut self, agent_slug: &str) -> Result<(), ManifestError> {
+        self.register(
+            &scheduled_event_type(agent_slug),
+            Some(scheduled_payload_schema()),
+        )
+    }
+
+    /// Returns whether an event is present in the vocabulary.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut events = ansi_manifest::EventRegistry::new();
+    /// events.register("work.requested", None)?;
+    /// assert!(events.knows("work.requested"));
+    /// # Ok::<(), ansi_manifest::ManifestError>(())
+    /// ```
+    pub fn knows(&self, event_type: &str) -> bool {
+        self.events.contains_key(event_type)
+    }
+
+    /// Returns a known event's optional schema.
+    ///
+    /// The outer [`Option<T>`] distinguishes an unknown event. The inner
+    /// [`Option<T>`] distinguishes a known schema-less event.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut events = ansi_manifest::EventRegistry::new();
+    /// events.register("work.requested", None)?;
+    /// assert_eq!(events.schema("work.requested"), Some(None));
+    /// assert_eq!(events.schema("missing"), None);
+    /// # Ok::<(), ansi_manifest::ManifestError>(())
+    /// ```
+    pub fn schema(&self, event_type: &str) -> Option<Option<&Map<String, Value>>> {
+        self.events.get(event_type).map(Option::as_ref)
+    }
+
+    /// Iterates over events in deterministic name order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut events = ansi_manifest::EventRegistry::new();
+    /// events.register("z.last", None)?;
+    /// events.register("a.first", None)?;
+    /// assert_eq!(events.iter().next().unwrap().0, "a.first");
+    /// # Ok::<(), ansi_manifest::ManifestError>(())
+    /// ```
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Option<Map<String, Value>>)> {
+        self.events.iter()
+    }
+}
+
+pub(crate) fn validate_schema(
+    event_type: &str,
+    schema: &Map<String, Value>,
+) -> Result<(), ManifestError> {
+    let schema = Value::Object(schema.clone());
+    if jsonschema::draft202012::meta::is_valid(&schema) {
+        return Ok(());
+    }
+    Err(ManifestError::new(
+        ManifestErrorKind::InvalidSchema,
+        Some(event_type),
+        None,
+        "event payload schema is not a valid Draft 2020-12 schema",
+    ))
+}
+
+fn scheduled_payload_schema() -> Map<String, Value> {
+    Map::from_iter([
+        ("type".to_owned(), Value::String("object".to_owned())),
+        (
+            "properties".to_owned(),
+            Value::Object(Map::from_iter([
+                (
+                    "date".to_owned(),
+                    Value::Object(Map::from_iter([(
+                        "type".to_owned(),
+                        Value::String("string".to_owned()),
+                    )])),
+                ),
+                (
+                    "timestamp".to_owned(),
+                    Value::Object(Map::from_iter([(
+                        "type".to_owned(),
+                        Value::String("string".to_owned()),
+                    )])),
+                ),
+            ])),
+        ),
+        (
+            "required".to_owned(),
+            Value::Array(vec![
+                Value::String("date".to_owned()),
+                Value::String("timestamp".to_owned()),
+            ]),
+        ),
+        ("additionalProperties".to_owned(), Value::Bool(false)),
+    ])
+}
+
+/// Returns the synthetic event type used by an agent schedule.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(
+///     ansi_manifest::scheduled_event_type("digest"),
+///     "agent.digest.scheduled"
+/// );
+/// ```
+pub fn scheduled_event_type(agent_slug: &str) -> String {
+    format!("agent.{agent_slug}.scheduled")
+}

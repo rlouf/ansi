@@ -1,0 +1,44 @@
+name: Dependencies
+
+# Advisories are published against code that has not changed, so the audit
+# runs weekly as well as when the dependency set or its policy changes.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, "**/Cargo.toml", deny.toml, .github/workflows/dependencies.yml]
+  pull_request:
+    paths: [Cargo.lock, "**/Cargo.toml", deny.toml, .github/workflows/dependencies.yml]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: dependencies-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install dependency checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+          fallback: none
+      # Vulnerabilities, unsound crates, and yanked crates fail the audit across
+      # the whole lockfile; unmaintained workspace dependencies are enforced by
+      # cargo-deny per deny.toml so transitive crates upstream has not replaced
+      # yet do not block CI.
+      - name: Audit RustSec advisories
+        run: cargo audit --deny unsound --deny yanked
+      - name: Check dependency policy
+        run: cargo deny check advisories bans sources

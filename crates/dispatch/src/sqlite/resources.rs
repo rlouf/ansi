@@ -1,0 +1,667 @@
+//! Creates, matches, times out, and cancels waits and deferred publications.
+//!
+//! Both are resources a session holds on the clock or on a future event, so
+//! due-time scanning and cancellation authority are decided in one place.
+
+mod events;
+mod index;
+mod load;
+
+use ansi_journal::Event;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use self::events::{
+    deferred_publication_cancelled_event, deferred_publication_event,
+    deferred_publication_published_event, wait_cancelled_event, wait_continuation_event,
+    wait_matched_event, wait_timed_out_event,
+};
+pub(super) use self::index::{index_deferred_publication, index_wait};
+pub(super) use self::load::load_waits;
+use self::load::{
+    DEFERRED_PUBLICATION_COLUMNS, StoredDeferredPublication, StoredWait, WAIT_COLUMNS,
+    load_deferred_publication, load_deferred_publications, load_wait,
+};
+use super::journal::{append_runtime_event, entry_by_field, validate_distinct_runtime_identities};
+use super::{Dispatch, DispatchError, corrupt_projection, database_error};
+use crate::dispatch::{
+    DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,
+    ResourceCancellationStatus, ResourceKind, RuntimeEventIdentity, Wait, WaitStatus,
+};
+use crate::identity::SessionId;
+
+impl Dispatch {
+    /// Returns durable waits in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection row cannot be read or
+    /// rehydrated as the public typed model.
+    pub fn list_waits(&self) -> Result<Vec<Wait>, DispatchError> {
+        load_waits(&self.connection)
+    }
+
+    /// Returns durable deferred publications in due-time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection row cannot be read or
+    /// rehydrated as the public typed model.
+    pub fn list_deferred_publications(&self) -> Result<Vec<DeferredPublication>, DispatchError> {
+        load_deferred_publications(&self.connection)
+    }
+
+    /// Returns the earliest future durable maintenance deadline.
+    ///
+    /// The result includes active wait deadlines, pending deferred
+    /// publications, future queue availability, and live queue-claim deadlines.
+    /// A caller must still scan durable state after it wakes because this value
+    /// is only a timer hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection row cannot be read.
+    pub fn next_deadline_ms(&self, now_ms: i64) -> Result<Option<i64>, DispatchError> {
+        let wait = next_future_wait_deadline(&self.connection, now_ms)?;
+        let publication = next_future_publication_deadline(&self.connection, now_ms)?;
+        let queue = next_future_queue_deadline(&self.connection, now_ms)?;
+        let claim = next_future_claim_deadline(&self.connection, now_ms)?;
+        Ok([wait, publication, queue, claim]
+            .into_iter()
+            .flatten()
+            .min())
+    }
+
+    /// Reports whether a wait or deferred publication needs immediate advance.
+    ///
+    /// A runtime uses this after a bounded [`Dispatch::advance_due`] call. It
+    /// prevents a large due set from waiting for a later external command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when durable due state cannot be read.
+    pub fn has_due_maintenance(&self, now_ms: i64) -> Result<bool, DispatchError> {
+        Ok(next_due_wait(&self.connection, now_ms)?.is_some()
+            || next_due_deferred_publication(&self.connection, now_ms)?.is_some())
+    }
+
+    /// Advances bounded due work with caller-supplied durable identities.
+    ///
+    /// The command consumes due waits and deferred publications in deadline
+    /// order. It makes no wall-clock assumptions beyond `now_ms`. The caller
+    /// must invoke it again when the return value reaches `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when identities, projected state, or a
+    /// durable transition cannot be created.
+    pub fn advance_due<F>(
+        &mut self,
+        now_ms: i64,
+        limit: usize,
+        mut next_identity: F,
+    ) -> Result<Vec<Event>, DispatchError>
+    where
+        F: FnMut() -> Result<RuntimeEventIdentity, DispatchError>,
+    {
+        let mut events = Vec::new();
+        for _ in 0..limit {
+            let wait = next_due_wait(&self.connection, now_ms)?;
+            let publication = next_due_deferred_publication(&self.connection, now_ms)?;
+            let Some(kind) = DueKind::next(wait.as_ref(), publication.as_ref()) else {
+                break;
+            };
+            let advanced = match kind {
+                DueKind::Wait => self
+                    .timeout_next_due_wait(now_ms, [next_identity()?, next_identity()?])?
+                    .expect("a due wait remained available to the dispatch owner"),
+                DueKind::Publication => {
+                    let publication = publication
+                        .as_ref()
+                        .expect("a due publication remained available to the dispatch owner");
+                    let probe = RuntimeEventIdentity::new("runtime_due_probe", now_ms).map_err(
+                        |error| DispatchError::InvalidCoordinationInput {
+                            field: error.resource(),
+                        },
+                    )?;
+                    let published = deferred_publication_event(&probe, publication);
+                    let wait_count = matching_waits(&self.connection, &published)?.len();
+                    let identity_count = 2 + wait_count * 2;
+                    let mut identities = Vec::with_capacity(identity_count);
+                    for _ in 0..identity_count {
+                        identities.push(next_identity()?);
+                    }
+                    self.publish_next_due_deferred_publication(now_ms, &identities)?
+                        .expect("a due publication remained available to the dispatch owner")
+                }
+            };
+            events.extend(advanced);
+        }
+        Ok(events)
+    }
+
+    /// Resumes every active wait matched by one retained external event.
+    ///
+    /// Matching compares the exact event type and every authored top-level
+    /// payload field. All matched facts and continuation queue items commit in
+    /// one transaction, so a retry observes no active work and returns empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the input event is missing, reserved,
+    /// the identity count is not twice the number of matches, or persistence
+    /// cannot commit the complete batch.
+    pub fn resume_waits_for_event(
+        &mut self,
+        event_id: &str,
+        identities: &[RuntimeEventIdentity],
+    ) -> Result<Vec<Event>, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin wait matching", database))?;
+        let input = entry_by_field(&transaction, "event_id", event_id)?
+            .ok_or_else(|| DispatchError::IngressEventNotFound {
+                event_id: event_id.to_owned(),
+            })?
+            .event;
+        let waits = if input.event_type.starts_with("runtime.") {
+            Vec::new()
+        } else {
+            matching_waits(&transaction, &input)?
+        };
+        let expected_identities = waits.len() * 2;
+        if identities.len() != expected_identities {
+            return Err(DispatchError::RuntimeEventIdentityCount {
+                expected: expected_identities,
+                actual: identities.len(),
+            });
+        }
+        validate_distinct_runtime_identities(identities)?;
+        let mut events = Vec::with_capacity(expected_identities);
+        for (wait, identities) in waits.iter().zip(identities.as_chunks::<2>().0) {
+            let matched = wait_matched_event(&identities[0], wait, &input);
+            let matched = append_runtime_event(&transaction, matched)?.event;
+            let continuation = wait_continuation_event(&identities[1], wait, &matched);
+            let continuation = append_runtime_event(&transaction, continuation)?.event;
+            events.extend([matched, continuation]);
+        }
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit wait matching", database))?;
+        Ok(events)
+    }
+
+    /// Resumes the oldest active wait whose deadline has passed.
+    ///
+    /// The timeout fact and continuation queue item share one immediate
+    /// transaction. `None` means no active wait is due at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the identities collide, a projected wait
+    /// is corrupt, or the complete transaction cannot be persisted.
+    pub fn timeout_next_due_wait(
+        &mut self,
+        now_ms: i64,
+        identities: [RuntimeEventIdentity; 2],
+    ) -> Result<Option<Vec<Event>>, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin wait timeout", database))?;
+        let Some(wait) = next_due_wait(&transaction, now_ms)? else {
+            transaction
+                .commit()
+                .map_err(|database| database_error("commit empty wait timeout", database))?;
+            return Ok(None);
+        };
+        validate_distinct_runtime_identities(&identities)?;
+        let timed_out = wait_timed_out_event(&identities[0], &wait)?;
+        let timed_out = append_runtime_event(&transaction, timed_out)?.event;
+        let continuation = wait_continuation_event(&identities[1], &wait, &timed_out);
+        let continuation = append_runtime_event(&transaction, continuation)?.event;
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit wait timeout", database))?;
+        Ok(Some(vec![timed_out, continuation]))
+    }
+
+    /// Cancels one active wait or pending one-shot publication by handle.
+    ///
+    /// Optional agent and session identities constrain the operation to the
+    /// resource's recorded owner. A terminal resource reports the fact that
+    /// won without appending another event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] for an invalid or unknown handle, an ownership
+    /// mismatch, an empty reason, corrupt projected state, or storage failure.
+    pub fn cancel_resource(
+        &mut self,
+        handle: &str,
+        reason: Option<&str>,
+        source_agent_id: Option<&str>,
+        source_session_id: Option<&str>,
+        identity: RuntimeEventIdentity,
+    ) -> Result<ResourceCancellationOutcome, DispatchError> {
+        if reason == Some("") {
+            return Err(DispatchError::InvalidCoordinationInput { field: "reason" });
+        }
+        let resource_kind = resource_kind_for_handle(handle)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin resource cancellation", database))?;
+        let outcome = cancel_resource_in_transaction(
+            &transaction,
+            handle,
+            reason,
+            source_agent_id,
+            source_session_id,
+            &identity,
+            resource_kind,
+        )?;
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit resource cancellation", database))?;
+        Ok(outcome)
+    }
+
+    /// Publishes the oldest pending deferred publication whose due time has passed.
+    ///
+    /// The published event, any wait resumptions it triggers, and the
+    /// publication terminal fact share one transaction. `None` means no
+    /// publication is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when explicit identities do not cover the
+    /// publication, every wait continuation, and the terminal fact, or when
+    /// the complete transaction cannot be persisted.
+    pub fn publish_next_due_deferred_publication(
+        &mut self,
+        now_ms: i64,
+        identities: &[RuntimeEventIdentity],
+    ) -> Result<Option<Vec<Event>>, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin deferred publication", database))?;
+        let Some(publication) = next_due_deferred_publication(&transaction, now_ms)? else {
+            if !identities.is_empty() {
+                return Err(DispatchError::RuntimeEventIdentityCount {
+                    expected: 0,
+                    actual: identities.len(),
+                });
+            }
+            transaction.commit().map_err(|database| {
+                database_error("commit empty deferred publication poll", database)
+            })?;
+            return Ok(None);
+        };
+        if identities.len() < 2 {
+            return Err(DispatchError::RuntimeEventIdentityCount {
+                expected: 2,
+                actual: identities.len(),
+            });
+        }
+        let published = deferred_publication_event(&identities[0], &publication);
+        let waits = matching_waits(&transaction, &published)?;
+        let expected_identities = 2 + waits.len() * 2;
+        if identities.len() != expected_identities {
+            return Err(DispatchError::RuntimeEventIdentityCount {
+                expected: expected_identities,
+                actual: identities.len(),
+            });
+        }
+        validate_distinct_runtime_identities(identities)?;
+        let published = append_runtime_event(&transaction, published)?.event;
+        let mut events = vec![published.clone()];
+        for (wait, identities) in waits
+            .iter()
+            .zip(identities[1..identities.len() - 1].as_chunks::<2>().0)
+        {
+            let matched = wait_matched_event(&identities[0], wait, &published);
+            let matched = append_runtime_event(&transaction, matched)?.event;
+            let continuation = wait_continuation_event(&identities[1], wait, &matched);
+            let continuation = append_runtime_event(&transaction, continuation)?.event;
+            events.extend([matched, continuation]);
+        }
+        let terminal = deferred_publication_published_event(
+            &identities[identities.len() - 1],
+            &publication,
+            &published,
+        );
+        events.push(append_runtime_event(&transaction, terminal)?.event);
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit deferred publication", database))?;
+        Ok(Some(events))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DueKind {
+    Wait,
+    Publication,
+}
+
+impl DueKind {
+    fn next(wait: Option<&Wait>, publication: Option<&DeferredPublication>) -> Option<Self> {
+        match (wait, publication) {
+            (None, None) => None,
+            (Some(_wait), None) => Some(Self::Wait),
+            (None, Some(_publication)) => Some(Self::Publication),
+            (Some(wait), Some(publication)) => {
+                if wait.deadline_ms().unwrap_or(i64::MAX) <= publication.publish_at_ms() {
+                    Some(Self::Wait)
+                } else {
+                    Some(Self::Publication)
+                }
+            }
+        }
+    }
+}
+
+fn next_future_wait_deadline(
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Option<i64>, DispatchError> {
+    connection
+        .query_row(
+            "SELECT MIN(deadline_ms) FROM waits
+             WHERE status = 'active' AND deadline_ms > ?1",
+            params![now_ms],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read next wait deadline", database))
+}
+
+fn next_future_publication_deadline(
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Option<i64>, DispatchError> {
+    connection
+        .query_row(
+            "SELECT MIN(publish_at_ms) FROM deferred_publications
+             WHERE status = 'pending' AND publish_at_ms > ?1",
+            params![now_ms],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read next publication deadline", database))
+}
+
+fn next_future_claim_deadline(
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Option<i64>, DispatchError> {
+    connection
+        .query_row(
+            "SELECT MIN(claimed_until) FROM queue_claims WHERE claimed_until > ?1",
+            params![now_ms],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read next claim deadline", database))
+}
+
+fn next_future_queue_deadline(
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Option<i64>, DispatchError> {
+    connection
+        .query_row(
+            "SELECT MIN(available_at) FROM queue_items
+             WHERE status = 'available' AND available_at > ?1",
+            params![now_ms],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read next queue deadline", database))
+}
+
+fn matching_waits(connection: &Connection, event: &Event) -> Result<Vec<Wait>, DispatchError> {
+    let sql = format!(
+        "SELECT {WAIT_COLUMNS}
+         FROM waits AS wait
+         JOIN journal_entries AS created
+           ON created.event_id = wait.created_event_id
+         WHERE wait.status = 'active' AND wait.event_type = ?1
+         ORDER BY created.cursor ASC, wait.handle ASC"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|database| database_error("prepare matching wait read", database))?;
+    let rows = statement
+        .query_map(params![&event.event_type], StoredWait::from_row)
+        .map_err(|database| database_error("read matching waits", database))?;
+    let mut waits = Vec::new();
+    for row in rows {
+        let stored = row.map_err(|database| database_error("read matching wait", database))?;
+        let wait = stored.into_model()?;
+        if wait
+            .fields
+            .iter()
+            .all(|(key, value)| event.payload.get(key) == Some(value))
+        {
+            waits.push(wait);
+        }
+    }
+    Ok(waits)
+}
+
+pub(super) fn active_wait_for_session(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<Wait>, DispatchError> {
+    let sql = format!(
+        "SELECT {WAIT_COLUMNS}
+         FROM waits AS wait
+         WHERE wait.session_id = ?1 AND wait.status = 'active'"
+    );
+    let stored = connection
+        .query_row(&sql, params![session_id.as_str()], StoredWait::from_row)
+        .optional()
+        .map_err(|database| database_error("read active session wait", database))?;
+    stored.map(StoredWait::into_model).transpose()
+}
+
+pub(super) fn resource_kind_for_handle(handle: &str) -> Result<ResourceKind, DispatchError> {
+    if handle.starts_with("wait_") {
+        return Ok(ResourceKind::Wait);
+    }
+    if handle.starts_with("pub_") {
+        return Ok(ResourceKind::DeferredPublication);
+    }
+    Err(DispatchError::InvalidCancellationHandle {
+        handle: handle.to_owned(),
+    })
+}
+
+pub(super) fn cancel_resource_in_transaction(
+    transaction: &Transaction<'_>,
+    handle: &str,
+    reason: Option<&str>,
+    source_agent_id: Option<&str>,
+    source_session_id: Option<&str>,
+    identity: &RuntimeEventIdentity,
+    resource_kind: ResourceKind,
+) -> Result<ResourceCancellationOutcome, DispatchError> {
+    match resource_kind {
+        ResourceKind::Wait => {
+            let Some(wait) = load_wait(transaction, handle)? else {
+                return Err(DispatchError::CancellationResourceNotFound {
+                    handle: handle.to_owned(),
+                });
+            };
+            authorize_resource_cancellation(
+                handle,
+                &wait.agent_id,
+                Some(wait.session_id.as_str()),
+                source_agent_id,
+                source_session_id,
+            )?;
+            match wait.status {
+                WaitStatus::Active => {
+                    let event = wait_cancelled_event(
+                        identity,
+                        &wait,
+                        reason,
+                        source_agent_id,
+                        source_session_id,
+                    );
+                    let event = append_runtime_event(transaction, event)?;
+                    if !event.inserted {
+                        return Err(corrupt_projection("waits", "status"));
+                    }
+                    Ok(ResourceCancellationOutcome {
+                        handle: handle.to_owned(),
+                        resource_kind,
+                        status: ResourceCancellationStatus::Cancelled,
+                        changed: true,
+                        event: Some(event.event),
+                    })
+                }
+                WaitStatus::Matched => Ok(terminal_resource_cancellation(
+                    handle,
+                    resource_kind,
+                    ResourceCancellationStatus::Matched,
+                )),
+                WaitStatus::TimedOut => Ok(terminal_resource_cancellation(
+                    handle,
+                    resource_kind,
+                    ResourceCancellationStatus::TimedOut,
+                )),
+                WaitStatus::Cancelled => Ok(terminal_resource_cancellation(
+                    handle,
+                    resource_kind,
+                    ResourceCancellationStatus::Cancelled,
+                )),
+            }
+        }
+        ResourceKind::DeferredPublication => {
+            let Some(publication) = load_deferred_publication(transaction, handle)? else {
+                return Err(DispatchError::CancellationResourceNotFound {
+                    handle: handle.to_owned(),
+                });
+            };
+            authorize_resource_cancellation(
+                handle,
+                &publication.source_agent_id,
+                publication
+                    .source_session_id
+                    .as_ref()
+                    .map(SessionId::as_str),
+                source_agent_id,
+                source_session_id,
+            )?;
+            match publication.status {
+                DeferredPublicationStatus::Pending => {
+                    let event = deferred_publication_cancelled_event(
+                        identity,
+                        &publication,
+                        reason,
+                        source_agent_id,
+                        source_session_id,
+                    );
+                    let event = append_runtime_event(transaction, event)?;
+                    if !event.inserted {
+                        return Err(corrupt_projection("deferred_publications", "status"));
+                    }
+                    Ok(ResourceCancellationOutcome {
+                        handle: handle.to_owned(),
+                        resource_kind,
+                        status: ResourceCancellationStatus::Cancelled,
+                        changed: true,
+                        event: Some(event.event),
+                    })
+                }
+                DeferredPublicationStatus::Published => Ok(terminal_resource_cancellation(
+                    handle,
+                    resource_kind,
+                    ResourceCancellationStatus::Published,
+                )),
+                DeferredPublicationStatus::Cancelled => Ok(terminal_resource_cancellation(
+                    handle,
+                    resource_kind,
+                    ResourceCancellationStatus::Cancelled,
+                )),
+                DeferredPublicationStatus::Claimed => {
+                    Err(corrupt_projection("deferred_publications", "status"))
+                }
+            }
+        }
+    }
+}
+
+fn authorize_resource_cancellation(
+    handle: &str,
+    creator_agent_id: &str,
+    creator_session_id: Option<&str>,
+    source_agent_id: Option<&str>,
+    source_session_id: Option<&str>,
+) -> Result<(), DispatchError> {
+    let agent_mismatch = source_agent_id.is_some_and(|source| source != creator_agent_id);
+    let session_mismatch =
+        source_session_id.is_some_and(|source| Some(source) != creator_session_id);
+    if agent_mismatch || session_mismatch {
+        return Err(DispatchError::CancellationAuthorityMismatch {
+            handle: handle.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn terminal_resource_cancellation(
+    handle: &str,
+    resource_kind: ResourceKind,
+    status: ResourceCancellationStatus,
+) -> ResourceCancellationOutcome {
+    ResourceCancellationOutcome {
+        handle: handle.to_owned(),
+        resource_kind,
+        status,
+        changed: false,
+        event: None,
+    }
+}
+
+fn next_due_wait(connection: &Connection, now_ms: i64) -> Result<Option<Wait>, DispatchError> {
+    let sql = format!(
+        "SELECT {WAIT_COLUMNS}
+         FROM waits AS wait
+         JOIN journal_entries AS created
+           ON created.event_id = wait.created_event_id
+         WHERE wait.status = 'active'
+           AND wait.deadline_ms IS NOT NULL
+           AND wait.deadline_ms <= ?1
+         ORDER BY wait.deadline_ms ASC, created.cursor ASC, wait.handle ASC
+         LIMIT 1"
+    );
+    let stored = connection
+        .query_row(&sql, params![now_ms], StoredWait::from_row)
+        .optional()
+        .map_err(|database| database_error("read next due wait", database))?;
+    stored.map(StoredWait::into_model).transpose()
+}
+
+fn next_due_deferred_publication(
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Option<DeferredPublication>, DispatchError> {
+    let sql = format!(
+        "SELECT {DEFERRED_PUBLICATION_COLUMNS}
+         FROM deferred_publications AS publication
+         JOIN journal_entries AS created
+           ON created.event_id = publication.created_event_id
+         WHERE publication.status = 'pending' AND publication.publish_at_ms <= ?1
+         ORDER BY publication.publish_at_ms ASC, created.cursor ASC,
+                  publication.handle ASC
+         LIMIT 1"
+    );
+    let stored = connection
+        .query_row(&sql, params![now_ms], StoredDeferredPublication::from_row)
+        .optional()
+        .map_err(|database| database_error("read next due deferred publication", database))?;
+    stored
+        .map(StoredDeferredPublication::into_model)
+        .transpose()
+}

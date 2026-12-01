@@ -1,0 +1,729 @@
+//! Compiles the schedules a project declares and records each tick in the
+//! journal, so a restarted runtime knows which occurrences already fired
+//! and which it missed. Where an occurrence falls on the calendar is in
+//! `calendar`.
+
+use std::fmt;
+
+use ansi_agent::IdSource;
+use ansi_dispatch::{Dispatch, DispatchError};
+use ansi_journal::{DraftEvent, Event, EventFilter};
+use ansi_manifest::{
+    AgentSpec, ProjectManifest, ScheduleEntry, scheduled_event_type, verify_project_manifest,
+};
+use croner::Cron;
+use jiff::fmt::temporal::DateTimePrinter;
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+mod calendar;
+use calendar::{
+    compile_cron, format_schedule_time, next_schedule_time, parse_timezone, previous_schedule_time,
+    scheduler_now,
+};
+
+const SCHEDULER_SOURCE: &str = "ansi:scheduler";
+const SCHEDULER_TICK_PREFIX: &str = "ansi.scheduler.tick.";
+
+/// Classifies a native scheduler failure.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(ansi_host::SchedulerErrorKind::InvalidCron.reason(), "invalid_cron");
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchedulerErrorKind {
+    /// A project manifest fails its canonical verification.
+    InvalidManifest,
+    /// A cron declaration is malformed or outside the five-field contract.
+    InvalidCron,
+    /// A schedule names an unknown IANA timezone.
+    UnknownTimezone,
+    /// A valid calendar declaration cannot produce an occurrence.
+    Calendar,
+    /// A host identity source cannot supply an event id.
+    Identity,
+    /// Dispatch cannot read or append scheduler state.
+    Persistence,
+}
+
+impl SchedulerErrorKind {
+    /// Returns a stable machine-readable reason.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(
+    ///     ansi_host::SchedulerErrorKind::UnknownTimezone.reason(),
+    ///     "unknown_timezone",
+    /// );
+    /// ```
+    pub fn reason(self) -> &'static str {
+        match self {
+            SchedulerErrorKind::InvalidManifest => "invalid_manifest",
+            SchedulerErrorKind::InvalidCron => "invalid_cron",
+            SchedulerErrorKind::UnknownTimezone => "unknown_timezone",
+            SchedulerErrorKind::Calendar => "calendar",
+            SchedulerErrorKind::Identity => "identity",
+            SchedulerErrorKind::Persistence => "persistence",
+        }
+    }
+}
+
+/// Reports why a native schedule cannot compile, tick, or project status.
+///
+/// # Examples
+///
+/// ```
+/// # fn inspect(error: &ansi_host::SchedulerError) {
+/// assert!(!error.detail().is_empty());
+/// let _kind = error.kind();
+/// # }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchedulerError {
+    kind: SchedulerErrorKind,
+    detail: String,
+}
+
+impl SchedulerError {
+    fn new(kind: SchedulerErrorKind, detail: impl Into<String>) -> Self {
+        SchedulerError {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// Returns the stable failure class.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn inspect(error: &ansi_host::SchedulerError) {
+    /// let _kind: ansi_host::SchedulerErrorKind = error.kind();
+    /// # }
+    /// ```
+    pub fn kind(&self) -> SchedulerErrorKind {
+        self.kind
+    }
+
+    /// Returns the stable machine-readable reason.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn inspect(error: &ansi_host::SchedulerError) {
+    /// assert_eq!(error.reason(), error.kind().reason());
+    /// # }
+    /// ```
+    pub fn reason(&self) -> &'static str {
+        self.kind.reason()
+    }
+
+    /// Returns the human-readable failure detail.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn inspect(error: &ansi_host::SchedulerError) {
+    /// assert!(!error.detail().is_empty());
+    /// # }
+    /// ```
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for SchedulerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.reason(), self.detail)
+    }
+}
+
+impl std::error::Error for SchedulerError {}
+
+/// Describes one authored schedule's journal-derived runtime status.
+///
+/// # Examples
+///
+/// ```
+/// # fn inspect(status: &ansi_host::ScheduleStatus) {
+/// assert!(!status.agent.is_empty());
+/// assert!(!status.next_at.is_empty());
+/// # }
+/// ```
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScheduleStatus {
+    /// Names the owning agent.
+    pub agent: String,
+    /// Preserves the authored five-field cron expression.
+    pub cron: String,
+    /// Preserves the authored timezone, or `None` for the UTC default.
+    pub timezone: Option<String>,
+    /// Reports `pending`, `published`, `skipped`, or `missed`.
+    pub status: String,
+    /// Carries the most recent published intended occurrence.
+    pub last_published_at: Option<String>,
+    /// Carries the next intended occurrence after the observation time.
+    pub next_at: String,
+    /// Explains the current status.
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledSchedule {
+    agent: String,
+    index: u64,
+    event_type: String,
+    declaration: ScheduleEntry,
+    cron: Cron,
+    timezone: TimeZone,
+}
+
+/// Evaluates one verified project's recurring schedules against durable Dispatch state.
+///
+/// Construction compiles every enabled calendar declaration before a tick can
+/// write any journal fact. Runtime state remains in Dispatch rather than this
+/// immutable host value.
+///
+/// # Examples
+///
+/// ```
+/// # fn compile(
+/// #     manifest: &ansi_manifest::ProjectManifest,
+/// # ) -> Result<(), ansi_host::SchedulerError> {
+/// let scheduler = ansi_host::Scheduler::from_project(manifest)?;
+/// let _ = scheduler;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Scheduler {
+    schedules: Vec<CompiledSchedule>,
+}
+
+impl Scheduler {
+    /// Compiles every enabled schedule in a verified project manifest.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn compile(
+    /// #     project: &ansi_manifest::ProjectManifest,
+    /// # ) -> Result<(), ansi_host::SchedulerError> {
+    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
+    /// let _ = scheduler;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when manifest verification fails, a cron is
+    /// not exactly five fields, a cron is invalid, or a timezone is unknown.
+    pub fn from_project(project: &ProjectManifest) -> Result<Self, SchedulerError> {
+        verify_project_manifest(project).map_err(|error| {
+            SchedulerError::new(SchedulerErrorKind::InvalidManifest, error.to_string())
+        })?;
+        Self::from_agents(project.agents.values())
+    }
+
+    /// Compiles direct agent declarations for the native Markdown host.
+    ///
+    /// The host retains these declarations in an immutable project revision.
+    /// It has no authored project manifest file.
+    pub(crate) fn from_agents<'a>(
+        agents: impl IntoIterator<Item = &'a AgentSpec>,
+    ) -> Result<Self, SchedulerError> {
+        let mut schedules = Vec::new();
+        for spec in agents {
+            if !spec.enabled {
+                continue;
+            }
+            for (index, declaration) in spec.schedules.iter().enumerate() {
+                let index = u64::try_from(index).map_err(|error| {
+                    SchedulerError::new(
+                        SchedulerErrorKind::InvalidManifest,
+                        format!(
+                            "schedule index for agent {:?} is too large: {error}",
+                            spec.slug
+                        ),
+                    )
+                })?;
+                let cron = compile_cron(&declaration.cron)?;
+                let timezone = parse_timezone(declaration.timezone.as_deref())?;
+                schedules.push(CompiledSchedule {
+                    agent: spec.slug.clone(),
+                    index,
+                    event_type: scheduled_event_type(&spec.slug),
+                    declaration: declaration.clone(),
+                    cron,
+                    timezone,
+                });
+            }
+        }
+        Ok(Scheduler { schedules })
+    }
+
+    /// Records every due occurrence and its scheduler audit facts.
+    ///
+    /// Only newly inserted ordinary occurrence events are returned. Retried
+    /// ticks resolve retained events and repair missing decision facts through
+    /// their stable idempotency keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn tick(
+    /// #     project: &ansi_manifest::ProjectManifest,
+    /// #     dispatch: &mut ansi_dispatch::Dispatch,
+    /// #     ids: &mut dyn ansi_agent::IdSource,
+    /// # ) -> Result<(), ansi_host::SchedulerError> {
+    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
+    /// let inserted = scheduler.tick(dispatch, 1_786_615_633_000, ids)?;
+    /// for event in inserted {
+    ///     assert_eq!(event.source, "ansi:scheduler");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when time is out of range, a calendar search
+    /// fails, the identity source fails, a retained scheduler fact is malformed,
+    /// or Dispatch cannot read or append durable state.
+    pub fn tick(
+        &self,
+        dispatch: &mut Dispatch,
+        now_ms: i64,
+        ids: &mut dyn IdSource,
+    ) -> Result<Vec<Event>, SchedulerError> {
+        let now = scheduler_now(now_ms)?;
+        let mut requested = Vec::new();
+        for schedule in &self.schedules {
+            let activated_at = if schedule.declaration.catchup.as_deref() == Some("latest") {
+                Some(activate_schedule(dispatch, schedule, now, now_ms, ids)?)
+            } else {
+                None
+            };
+            let previous = previous_schedule_time(schedule, now)?;
+            let current = now.to_zoned_datetime(schedule.timezone.clone());
+            let due = if previous.date() == current.date() {
+                true
+            } else {
+                match &activated_at {
+                    Some(activated_at) => previous.timestamp() >= activated_at.timestamp(),
+                    None => false,
+                }
+            };
+            if !due {
+                record_missed_schedule(dispatch, schedule, now, now_ms, &previous, ids)?;
+                continue;
+            }
+            let next = next_schedule_time(schedule, now)?;
+            let occurrence_id = next_scheduler_id(ids)?;
+            let occurrence = Event::from_draft(
+                &occurrence_id,
+                now_ms,
+                occurrence_draft(schedule, &previous),
+            );
+            let outcome = dispatch
+                .ingest_event(occurrence)
+                .map_err(scheduler_persistence_error)?;
+            let decisions = scheduler_events(dispatch)?;
+            let missing_decision =
+                !outcome.inserted && !schedule_tick_recorded(&decisions, schedule, &previous);
+            let published = outcome.inserted || missing_decision;
+            let status = if published { "published" } else { "skipped" };
+            let reason = if published {
+                schedule_tick_reason(&previous, &current)
+            } else {
+                "already published"
+            };
+            let observed_at = format_schedule_time(&current);
+            let decision_id = next_scheduler_id(ids)?;
+            let decision = Event::from_draft(
+                &decision_id,
+                now_ms,
+                decision_draft(
+                    schedule,
+                    &previous,
+                    &observed_at,
+                    &next,
+                    status,
+                    reason,
+                    Some(&outcome.event.id),
+                ),
+            );
+            dispatch
+                .append_trusted_event(decision)
+                .map_err(scheduler_persistence_error)?;
+            if outcome.inserted {
+                requested.push(outcome.event);
+            }
+        }
+        Ok(requested)
+    }
+
+    /// Derives current schedule status from cursor-ordered scheduler facts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn status(
+    /// #     project: &ansi_manifest::ProjectManifest,
+    /// #     dispatch: &ansi_dispatch::Dispatch,
+    /// # ) -> Result<(), ansi_host::SchedulerError> {
+    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
+    /// let rows = scheduler.status(dispatch, 1_786_615_633_000)?;
+    /// for row in rows {
+    ///     assert!(!row.next_at.is_empty());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when time is out of range, calendar
+    /// evaluation fails, or Dispatch cannot read the scheduler facts.
+    pub fn status(
+        &self,
+        dispatch: &Dispatch,
+        now_ms: i64,
+    ) -> Result<Vec<ScheduleStatus>, SchedulerError> {
+        let now = scheduler_now(now_ms)?;
+        let decisions = scheduler_events(dispatch)?;
+        let mut rows = Vec::new();
+        for schedule in &self.schedules {
+            let previous = previous_schedule_time(schedule, now)?;
+            let previous = format_schedule_time(&previous);
+            let next = format_schedule_time(&next_schedule_time(schedule, now)?);
+            let mut matching = Vec::new();
+            for event in &decisions {
+                if schedule_decision_matches(event, schedule) {
+                    matching.push(event);
+                }
+            }
+            let mut latest_decision = None;
+            let mut latest_published = None;
+            for event in matching.iter().rev() {
+                if latest_decision.is_none()
+                    && event.payload.get("scheduled_at").and_then(Value::as_str)
+                        == Some(previous.as_str())
+                {
+                    latest_decision = Some(*event);
+                }
+                if latest_published.is_none()
+                    && event.payload.get("status").and_then(Value::as_str) == Some("published")
+                {
+                    latest_published = Some(*event);
+                }
+            }
+            let (status, reason) = match latest_decision {
+                Some(event) => (
+                    required_scheduler_string(event, "status")?.to_owned(),
+                    required_scheduler_string(event, "reason")?.to_owned(),
+                ),
+                None => (
+                    "pending".to_owned(),
+                    "next tick is in the future".to_owned(),
+                ),
+            };
+            let last_published_at = match latest_published {
+                Some(event) => Some(required_scheduler_string(event, "scheduled_at")?.to_owned()),
+                None => None,
+            };
+            rows.push(ScheduleStatus {
+                agent: schedule.agent.clone(),
+                cron: schedule.declaration.cron.clone(),
+                timezone: schedule.declaration.timezone.clone(),
+                status,
+                last_published_at,
+                next_at: next,
+                reason,
+            });
+        }
+        Ok(rows)
+    }
+}
+
+fn next_scheduler_id(ids: &mut dyn IdSource) -> Result<String, SchedulerError> {
+    ids.next_id()
+        .map_err(|error| SchedulerError::new(SchedulerErrorKind::Identity, error.to_string()))
+}
+
+fn scheduler_persistence_error(error: DispatchError) -> SchedulerError {
+    SchedulerError::new(SchedulerErrorKind::Persistence, error.to_string())
+}
+
+fn scheduler_events(dispatch: &Dispatch) -> Result<Vec<Event>, SchedulerError> {
+    dispatch
+        .list_events(&EventFilter {
+            event_type_prefix: Some(SCHEDULER_TICK_PREFIX.to_owned()),
+            ..EventFilter::default()
+        })
+        .map_err(scheduler_persistence_error)
+}
+
+fn activate_schedule(
+    dispatch: &mut Dispatch,
+    schedule: &CompiledSchedule,
+    now: Timestamp,
+    now_ms: i64,
+    ids: &mut dyn IdSource,
+) -> Result<ZonedDateTime, SchedulerError> {
+    let current = now.to_zoned_datetime(schedule.timezone.clone());
+    let mut payload = scheduler_payload(schedule);
+    payload.insert(
+        "catchup".to_owned(),
+        optional_string_value(schedule.declaration.catchup.as_deref()),
+    );
+    payload.insert(
+        "observed_at".to_owned(),
+        Value::String(format_schedule_time(&current)),
+    );
+    payload.insert("status".to_owned(), Value::String("activated".to_owned()));
+    payload.insert(
+        "reason".to_owned(),
+        Value::String("schedule first observed".to_owned()),
+    );
+    let id = next_scheduler_id(ids)?;
+    let event = Event::from_draft(
+        &id,
+        now_ms,
+        DraftEvent {
+            event_type: format!("{SCHEDULER_TICK_PREFIX}activated"),
+            source: SCHEDULER_SOURCE.to_owned(),
+            payload,
+            idempotency_key: Some(activation_key(schedule)),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+        },
+    );
+    let outcome = dispatch
+        .append_trusted_event(event)
+        .map_err(scheduler_persistence_error)?;
+    let observed_at = required_scheduler_string(&outcome.event, "observed_at")?;
+    let observed_at = observed_at.parse::<Timestamp>().map_err(|error| {
+        SchedulerError::new(
+            SchedulerErrorKind::Persistence,
+            format!(
+                "scheduler event {:?} has invalid observed_at: {error}",
+                outcome.event.id
+            ),
+        )
+    })?;
+    Ok(observed_at.to_zoned_datetime(schedule.timezone.clone()))
+}
+
+fn record_missed_schedule(
+    dispatch: &mut Dispatch,
+    schedule: &CompiledSchedule,
+    now: Timestamp,
+    now_ms: i64,
+    previous: &ZonedDateTime,
+    ids: &mut dyn IdSource,
+) -> Result<(), SchedulerError> {
+    let current = now.to_zoned_datetime(schedule.timezone.clone());
+    if previous.date() == current.date() {
+        return Ok(());
+    }
+    let decisions = scheduler_events(dispatch)?;
+    if !schedule_has_prior_activity(&decisions, schedule)
+        || schedule_tick_recorded(&decisions, schedule, previous)
+    {
+        return Ok(());
+    }
+    let next = next_schedule_time(schedule, now)?;
+    let observed_at = DateTimePrinter::new()
+        .precision(Some(0))
+        .timestamp_with_offset_to_string(&now, Offset::UTC);
+    let id = next_scheduler_id(ids)?;
+    let event = Event::from_draft(
+        &id,
+        now_ms,
+        decision_draft(
+            schedule,
+            previous,
+            &observed_at,
+            &next,
+            "missed",
+            "previous-day tick not backfilled",
+            None,
+        ),
+    );
+    dispatch
+        .append_trusted_event(event)
+        .map_err(scheduler_persistence_error)?;
+    Ok(())
+}
+
+fn occurrence_draft(schedule: &CompiledSchedule, scheduled: &ZonedDateTime) -> DraftEvent {
+    let scheduled_at = format_schedule_time(scheduled);
+    let mut payload = Map::new();
+    payload.insert(
+        "date".to_owned(),
+        Value::String(scheduled.date().to_string()),
+    );
+    payload.insert("timestamp".to_owned(), Value::String(scheduled_at.clone()));
+    DraftEvent {
+        event_type: schedule.event_type.clone(),
+        source: SCHEDULER_SOURCE.to_owned(),
+        payload,
+        idempotency_key: Some(format!(
+            "schedule:{}:{}:{scheduled_at}",
+            schedule.agent, schedule.declaration.cron
+        )),
+        caused_by: None,
+        session_id: None,
+        run_id: None,
+        turn_id: None,
+    }
+}
+
+fn decision_draft(
+    schedule: &CompiledSchedule,
+    scheduled: &ZonedDateTime,
+    observed_at: &str,
+    next: &ZonedDateTime,
+    status: &str,
+    reason: &str,
+    published_event_id: Option<&str>,
+) -> DraftEvent {
+    let scheduled_at = format_schedule_time(scheduled);
+    let mut payload = scheduler_payload(schedule);
+    payload.insert(
+        "scheduled_at".to_owned(),
+        Value::String(scheduled_at.clone()),
+    );
+    payload.insert(
+        "observed_at".to_owned(),
+        Value::String(observed_at.to_owned()),
+    );
+    payload.insert(
+        "next_at".to_owned(),
+        Value::String(format_schedule_time(next)),
+    );
+    payload.insert("status".to_owned(), Value::String(status.to_owned()));
+    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    payload.insert(
+        "published_event_id".to_owned(),
+        optional_string_value(published_event_id),
+    );
+    let timezone = schedule.declaration.timezone.as_deref().unwrap_or("");
+    DraftEvent {
+        event_type: format!("{SCHEDULER_TICK_PREFIX}{status}"),
+        source: SCHEDULER_SOURCE.to_owned(),
+        payload,
+        idempotency_key: Some(format!(
+            "scheduler:{status}:{}:{}:{}:{timezone}:{scheduled_at}",
+            schedule.agent, schedule.index, schedule.declaration.cron
+        )),
+        caused_by: published_event_id.map(str::to_owned),
+        session_id: None,
+        run_id: None,
+        turn_id: None,
+    }
+}
+
+fn scheduler_payload(schedule: &CompiledSchedule) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("agent".to_owned(), Value::String(schedule.agent.clone()));
+    payload.insert("schedule_index".to_owned(), Value::from(schedule.index));
+    payload.insert(
+        "event_type".to_owned(),
+        Value::String(schedule.event_type.clone()),
+    );
+    payload.insert(
+        "cron".to_owned(),
+        Value::String(schedule.declaration.cron.clone()),
+    );
+    payload.insert(
+        "timezone".to_owned(),
+        optional_string_value(schedule.declaration.timezone.as_deref()),
+    );
+    payload
+}
+
+fn optional_string_value(value: Option<&str>) -> Value {
+    match value {
+        Some(value) => Value::String(value.to_owned()),
+        None => Value::Null,
+    }
+}
+
+fn activation_key(schedule: &CompiledSchedule) -> String {
+    let timezone = schedule.declaration.timezone.as_deref().unwrap_or("");
+    let catchup = schedule.declaration.catchup.as_deref().unwrap_or("");
+    format!(
+        "scheduler:activated:{}:{}:{}:{timezone}:{catchup}",
+        schedule.agent, schedule.index, schedule.declaration.cron
+    )
+}
+
+fn schedule_tick_reason(scheduled: &ZonedDateTime, observed: &ZonedDateTime) -> &'static str {
+    if scheduled.date() != observed.date() {
+        return "latest catch-up";
+    }
+    if scheduled.timestamp().as_second() / 60 == observed.timestamp().as_second() / 60 {
+        return "due now";
+    }
+    "same-day backfill"
+}
+
+fn schedule_decision_matches(event: &Event, schedule: &CompiledSchedule) -> bool {
+    event.payload.get("agent").and_then(Value::as_str) == Some(schedule.agent.as_str())
+        && event.payload.get("schedule_index").and_then(Value::as_u64) == Some(schedule.index)
+        && event.payload.get("cron").and_then(Value::as_str)
+            == Some(schedule.declaration.cron.as_str())
+        && event.payload.get("timezone")
+            == Some(&optional_string_value(
+                schedule.declaration.timezone.as_deref(),
+            ))
+}
+
+fn schedule_has_prior_activity(events: &[Event], schedule: &CompiledSchedule) -> bool {
+    for event in events {
+        if schedule_decision_matches(event, schedule) {
+            return true;
+        }
+    }
+    false
+}
+
+fn schedule_tick_recorded(
+    events: &[Event],
+    schedule: &CompiledSchedule,
+    scheduled: &ZonedDateTime,
+) -> bool {
+    let scheduled_at = format_schedule_time(scheduled);
+    for event in events {
+        if schedule_decision_matches(event, schedule)
+            && event.payload.get("scheduled_at").and_then(Value::as_str)
+                == Some(scheduled_at.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn required_scheduler_string<'a>(event: &'a Event, field: &str) -> Result<&'a str, SchedulerError> {
+    let Some(value) = event.payload.get(field).and_then(Value::as_str) else {
+        return Err(SchedulerError::new(
+            SchedulerErrorKind::Persistence,
+            format!(
+                "scheduler event {:?} requires string field {field:?}",
+                event.id
+            ),
+        ));
+    };
+    Ok(value)
+}

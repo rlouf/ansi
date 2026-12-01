@@ -1,0 +1,25 @@
+[package]
+name = "ansi-adapter"
+description = "Language-agnostic adapter-v0 stdio protocol, process supervision, and optional webhook HTTP routing for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-journal = { path = "../journal" }
+ansi-manifest = { path = "../manifest" }
+ansi-substrate = { path = "../substrate" }
+base64 = "0.22"
+httparse = "1"
+jsonschema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

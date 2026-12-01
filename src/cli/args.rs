@@ -1,0 +1,358 @@
+//! Declares the root command tree and the arguments shared across subcommands.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
+
+use super::CliError;
+use super::acp::AcpArgs;
+use super::inspect::{JournalArgs, SessionsArgs};
+use super::learn::LearnArgs;
+use super::ops::{AgentsArgs, BlameArgs, EventsArgs};
+use super::serve::ServeArgs;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ansi",
+    version,
+    about = "An inspectable agent in your shell, backed by a durable runtime",
+    long_about = "ansi is a terminal agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session in the current workspace, or provide a prompt for one submission. Every turn is recorded in the shared runtime database, so a session can be resumed, inspected turn by turn, and forked.",
+    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
+    override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
+    subcommand_precedence_over_arg = true
+)]
+pub(super) struct Cli {
+    #[command(flatten)]
+    pub(super) shared: SharedArgs,
+    #[command(subcommand)]
+    pub(super) command: Option<Command>,
+    #[command(flatten)]
+    pub(super) session: CliSessionArgs,
+}
+
+/// Options every command accepts before its own.
+#[derive(Debug, Args)]
+pub(super) struct SharedArgs {
+    #[arg(
+        short = 'C',
+        long,
+        value_name = "PATH",
+        help_heading = "Environment",
+        help = "Select the workspace without changing the invoking shell directory"
+    )]
+    pub(super) workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Sessions",
+        help = "Override the default $HOME/.ansi/ansi.sqlite runtime database"
+    )]
+    pub(super) session_store: Option<PathBuf>,
+}
+
+impl SharedArgs {
+    /// The runtime database this invocation reads and writes: explicit flag,
+    /// then `ANSI_SESSION_STORE`, then `$HOME/.ansi/ansi.sqlite`.
+    pub(super) fn database(&self) -> Result<PathBuf, CliError> {
+        database_path(self.session_store.clone())
+    }
+
+    /// The selected workspace, canonicalized.
+    pub(super) fn workspace(&self) -> Result<PathBuf, CliError> {
+        let path = self
+            .workspace
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::canonicalize(path).map_err(|error| {
+            super::io_error(format!(
+                "could not resolve workspace {}: {error}",
+                path.display()
+            ))
+        })
+    }
+}
+
+pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
+        return Ok(PathBuf::from(path));
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return Err(super::usage_error(
+            "HOME is not set; pass --session-store to choose the runtime database",
+        ));
+    };
+    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum Command {
+    #[command(about = "Inspect recorded human and agent commands without running a turn")]
+    History(HistoryArgs),
+    #[command(about = "Attach to a session’s conversation, or its VM shell with --shell")]
+    Attach(AttachArgs),
+    #[command(about = "Start a new background agent session and print its ID")]
+    Spawn(SpawnArgs),
+    #[command(about = "Cancel active turns; use --cascade to include descendants")]
+    Cancel(CancelArgs),
+    #[command(about = "Wait for the latest turn in a session and print its answer")]
+    Wait(SessionControlArgs),
+    #[command(about = "Queue a follow-up in an existing session")]
+    Send(SessionMessageArgs),
+    #[command(
+        about = "Generate a shell completion script",
+        long_about = "Generate ansi command and option completions for a supported shell.",
+        after_long_help = "Examples:\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n  ansi completions fish > ~/.config/fish/completions/ansi.fish\n  ansi completions zsh > ~/.zfunc/_ansi\n  ansi completions powershell > ansi.ps1\n\nBash scripts may also be loaded for the current shell with:\n  source <(ansi completions bash)"
+    )]
+    Completions(CompletionArgs),
+    #[command(
+        about = "Run an Agent Client Protocol (ACP v1) server on stdio",
+        long_about = "Speak the Agent Client Protocol (ACP v1) as newline-delimited JSON-RPC 2.0 over stdin and stdout so external editors and terminal UIs (such as Zed, Toad, JetBrains, and Neovim) can drive ANSI sessions backed by the durable runtime."
+    )]
+    Acp(AcpArgs),
+    #[command(
+        about = "Run the runtime for this workspace's agents in the foreground",
+        long_about = "Start the runtime over the shared database with the workspace's declared agents. Schedules fire, declared events route, and REPLs on this machine attach to it. Stop it with Ctrl-C or `ansi stop`."
+    )]
+    Serve(ServeArgs),
+    #[command(about = "Report whether a runtime is serving and what it runs")]
+    Status(StatusArgs),
+    #[command(about = "Stop the runtime serving this database")]
+    Stop,
+    #[command(
+        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
+    )]
+    Restart,
+    #[command(
+        about = "List the sessions of this workspace or replay one",
+        after_long_help = "Examples:\n  ansi sessions list\n  ansi sessions show SESSION\n  ansi sessions show SESSION --last\n  ansi sessions show SESSION --turn 2 --request"
+    )]
+    Sessions(SessionsArgs),
+    #[command(about = "List declared agents or render their event choreography graph")]
+    Agents(AgentsArgs),
+    #[command(about = "List, emit, tail, trace, or requeue journal events")]
+    Events(EventsArgs),
+    #[command(about = "Trace which agent delivery, event, and session modified a file")]
+    Blame(BlameArgs),
+    #[command(about = "Check workspace config, agents, adapters, journal, and deliveries")]
+    Doctor(JsonArgs),
+    #[command(
+        about = "Review recent sessions and evolve an agent inside a copy-on-write stage",
+        long_about = "Analyze unreviewed sessions in the runtime database for friction (failures, retries, truncations, delivery conflicts, corrections, recurring commands), stage the target agent via copy-on-write, and run a steerable session to build, test, and diff upgrades before landing.",
+        after_long_help = "Examples:\n  ansi learn\n  ansi learn --last\n  ansi learn --agent coder --apply\n  ansi learn --since 7d --dry-run\n  ansi learn --session tests --branch evolve-coder"
+    )]
+    Learn(LearnArgs),
+    #[command(
+        about = "Export or import the hash-chained journal as JSONL",
+        after_long_help = "Examples:\n  ansi journal export > backup.jsonl\n  ansi journal export --output backup.jsonl\n  ansi --session-store new.sqlite journal import backup.jsonl\n  ansi --session-store new.sqlite journal import < backup.jsonl"
+    )]
+    Journal(JournalArgs),
+    #[command(about = "List queue items and their status")]
+    Queue(JsonArgs),
+    #[command(
+        about = "Install, connect, and inspect external-service plugins",
+        long_about = "Plugins make a service available to the model as a program in its shell, such as `gmail`. Install one, connect an account in the browser once, and the agent can use it. The program is not on your login shell's PATH; from the REPL, `!!gmail search 'is:unread'` runs it and shows the model the result.",
+        after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins list\n  ansi plugins show gmail\n  ansi plugins connect gmail --account other@example.com\n  ansi plugins disconnect gmail\n  ansi plugins remove gmail"
+    )]
+    Plugins(super::plugins::PluginsArgs),
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SessionControlArgs {
+    #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
+    pub(super) id: String,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct CancelArgs {
+    #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
+    pub(super) id: String,
+    #[arg(long, help = "Also cancel active turns in descendant sessions")]
+    pub(super) cascade: bool,
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SessionMessageArgs {
+    #[arg(value_name = "SESSION")]
+    pub(super) session: String,
+    #[arg(value_name = "TEXT")]
+    pub(super) text: String,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct AttachArgs {
+    #[arg(value_name = "SESSION")]
+    pub(super) session: String,
+    #[arg(long, help = "Attach to the session's VM shell")]
+    pub(super) shell: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct SpawnArgs {
+    #[arg(value_name = "PROMPT")]
+    pub(super) prompt: String,
+    #[arg(long)]
+    pub(super) name: Option<String>,
+    #[arg(long)]
+    pub(super) agent: Option<String>,
+    #[arg(long)]
+    pub(super) model: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct HistoryArgs {
+    #[arg(long, value_name = "OBJECT_ID", conflicts_with_all = ["session", "after"], help = "Read an immutable command or output record by its CAS address")]
+    pub(super) object: Option<String>,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "Session to inspect; defaults to ANSI_SESSION"
+    )]
+    pub(super) session: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Return records after this journal cursor"
+    )]
+    pub(super) after: u64,
+    #[arg(
+        long,
+        help = "Print records as JSON, including provenance and execution identity"
+    )]
+    pub(super) json: bool,
+}
+
+/// A command whose only option is JSON output.
+#[derive(Debug, Args)]
+pub(super) struct JsonArgs {
+    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
+    pub(super) json: bool,
+}
+
+/// `ansi status` output selection.
+#[derive(Debug, Args)]
+pub(super) struct StatusArgs {
+    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct CompletionArgs {
+    #[arg(
+        value_enum,
+        value_name = "SHELL",
+        help = "Shell whose completion script to generate"
+    )]
+    pub(super) shell: Shell,
+}
+
+/// Everything the root command accepts when it runs a session.
+#[derive(Debug, Args)]
+pub(super) struct CliSessionArgs {
+    #[arg(
+        value_name = "PROMPT",
+        help = "Prompt to run; omit for interactive mode",
+        long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is the instruction; redirected stdin is collected separately as evidence (up to 1 MiB). Terminal stdin is never collected. Pass `-` or omit the prompt to use redirected stdin as the instruction. Ctrl-C cancels input collection."
+    )]
+    pub(super) prompt: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Agent behavior",
+        help = "Limit model calls for one submission; unlimited when omitted"
+    )]
+    pub(super) max_steps: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "SLUG",
+        help_heading = "Agent behavior",
+        help = "Run as an agent declared in the workspace's agents directory"
+    )]
+    pub(super) agent: Option<String>,
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        help_heading = "Agent behavior",
+        help = "Override the agent or default model with a named profile from ansi.toml or ~/.ansi/models.toml"
+    )]
+    pub(super) model: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "agent",
+        help_heading = "Agent behavior",
+        help = "Replace the built-in agent's instructions with the file's contents"
+    )]
+    pub(super) instructions: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "agent",
+        help_heading = "Agent behavior",
+        help = "Bypass any custom ~/.ansi/agents/default and run the built-in interactive agent"
+    )]
+    pub(super) raw: bool,
+    #[command(flatten)]
+    pub(super) persistence: PersistenceArgs,
+    #[arg(
+        long = "jsonl",
+        help_heading = "Output",
+        help = "Emit versioned newline-delimited runtime events"
+    )]
+    pub(super) jsonl: bool,
+    #[arg(long, hide = true, requires = "shell_workspace")]
+    pub(super) shell_session: Option<String>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_workspace: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "shell_session")]
+    pub(super) shell_history_notice: Option<PathBuf>,
+}
+
+/// Which session the run opens.
+#[derive(Debug, Args)]
+pub(super) struct PersistenceArgs {
+    #[arg(
+        long = "new",
+        conflicts_with_all = ["resume", "continue_session", "ephemeral", "name"],
+        help_heading = "Sessions",
+        help = "Start a fresh conversation; optionally provide a prompt"
+    )]
+    pub(super) new_session: bool,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        conflicts_with_all = ["ephemeral", "continue_session"],
+        help_heading = "Sessions",
+        help = "Resume a session by its full or short ID"
+    )]
+    pub(super) resume: Option<String>,
+    #[arg(
+        long = "continue",
+        conflicts_with_all = ["ephemeral", "resume"],
+        help_heading = "Sessions",
+        help = "Resume the most recently active session in this workspace"
+    )]
+    pub(super) continue_session: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["ephemeral", "resume", "continue_session"],
+        help_heading = "Sessions",
+        help = "Name the new session so it can be resumed by name"
+    )]
+    pub(super) name: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
+        help_heading = "Sessions",
+        help = "Keep this run's sessions in a temporary database that is discarded on exit"
+    )]
+    pub(super) ephemeral: bool,
+}

@@ -1,0 +1,395 @@
+//! Sessions as files: `/agents` in every session's namespace.
+//!
+//! Whoever is attached to a session's namespace, the model in its shell or a
+//! frontend on the host, finds the session itself at `/agents/self` and its
+//! children beside it, one directory each, all of one shape, described in
+//! [`session`]. A child is created by writing a record to `/agents/new`. The
+//! tree is rooted at whoever is looking, so a frontend and the model use the
+//! same paths and no session id appears in one. Writes go to the runtime
+//! actor through the same session-control actions the CLI uses, so admission
+//! limits, lineage, and cancellation apply unchanged; reads use a read-only
+//! connection and never wait on the actor. The same directories are served
+//! to a trusted client under the namespace root's `sessions/`, by id.
+
+mod session;
+mod streams;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use ansi_dispatch::Dispatch;
+use ansi_ninep::{Control, Entry, Listing, View, Wake};
+use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
+
+use crate::Projection;
+use crate::journal_read::SharedReaders;
+use crate::runtime::{AgentProgress, RuntimeError};
+use crate::runtime_services::{Delegation, delegations};
+use crate::session_request::{Admission, SessionRequest};
+use session::Agent;
+
+/// What the growing files are served from: the runtime's transient
+/// observations, and the signal fired when a commit or an observation
+/// arrives.
+#[derive(Clone)]
+pub(crate) struct Streams {
+    pub(crate) wake: Wake,
+    pub(crate) progress: broadcast::Sender<AgentProgress>,
+}
+
+/// Sends one session-control request to the runtime actor.
+pub(crate) type SessionControl =
+    Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
+const HELP: &str = "/agents holds this session at self and its children beside it, one \
+directory per child, named by the child's name or session id.\n\n\
+Create a child by writing one JSON line to /agents/new: {\"objective\":\"...\"} with an \
+optional \"name\" and \"key\"; the reply is the child's path. The child starts on its \
+objective at once and inherits this session's agent, revision, and workspace unless the \
+record names agent, revision_id, and cwd of its own.\n\n\
+The turn is the unit. Each directory has turns/N/ for its turns, numbered from one: \
+input is the prompt, answer is the completed answer and a read of it waits until the \
+answer exists, status is queued, running, completed, cancelled, or failed, progress is \
+what the turn reports while it runs, item.json and attempts are the runtime's records. \
+To wait for a child's answer, read turns/N/answer. status at the top is the session's \
+one summary; config.json says how it was admitted, session.json is the runtime's \
+record, questions what its runs asked, and agents/ its own children.\n\n\
+events is the session's journal, one event per line with its cursor, and the source \
+the other files are computed from. The offset of the first read is the cursor to \
+start after, 0 for the beginning; read on from there and a read at the end waits \
+for what comes next. While the file is open, what a running turn reports and the \
+journal does not keep is interleaved in order as lines without a cursor, each an \
+observation; a line {\"gap\":true} means some were missed. progress is those \
+transient lines alone, from the moment the file is opened.\n\n\
+ctl takes one JSON line with an op: send {\"text\"} queues a turn and the reply's \
+queued field names its number, queue item, and run; cancel {\"cascade\"?} cancels \
+active turns; answer {\"text\",\"question_id\"?} answers a question; claim_input, \
+wait_on, wait_off, and history_notice carry what the runtime's session control takes \
+for them. A session's first turn, sent to its own ctl, also names agent, revision_id, \
+and context.\n\n\
+A frontend states facts about its session through the same file: name {\"name\"} \
+names it or clears the name with null; fork {\"turn\"} forks it at a turn and the \
+reply names the new session; bind {\"workspace\"} binds a shell to it; command \
+{\"record\"} records one state of a command that shell ran. An agent cannot state them.\n";
+
+/// The `/agents` directory of one session.
+pub(crate) struct Agents {
+    pub(super) session: String,
+    readers: Arc<SharedReaders>,
+    control: SessionControl,
+    pub(super) streams: Streams,
+    /// The `/agents` of other sessions reached through this one's children.
+    siblings: Mutex<BTreeMap<String, Arc<Agents>>>,
+}
+
+impl Agents {
+    pub(crate) fn new(
+        session: &str,
+        readers: Arc<SharedReaders>,
+        control: SessionControl,
+        streams: Streams,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session: session.to_owned(),
+            readers,
+            control,
+            streams,
+            siblings: Mutex::default(),
+        })
+    }
+
+    /// The `/agents` of `session`: this one when it is this session's, and
+    /// otherwise a sibling made on first use.
+    pub(super) fn for_session(self: &Arc<Self>, session: &str) -> Arc<Self> {
+        if session == self.session {
+            return Arc::clone(self);
+        }
+        let mut siblings = self
+            .siblings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(siblings.entry(session.to_owned()).or_insert_with(|| {
+            Agents::new(
+                session,
+                Arc::clone(&self.readers),
+                Arc::clone(&self.control),
+                self.streams.clone(),
+            )
+        }))
+    }
+
+    /// Runs one read on a shared read-only connection.
+    pub(super) fn read<T>(&self, read: impl FnOnce(&Dispatch) -> io::Result<T>) -> io::Result<T> {
+        self.readers.read(read)
+    }
+
+    /// This session's children, with the name each is known by.
+    fn children(&self, dispatch: &Dispatch) -> io::Result<Vec<(String, Delegation)>> {
+        let names = Projection::new(dispatch)
+            .session_names()
+            .map_err(io::Error::other)?;
+        let mut children = Vec::new();
+        for child in delegations(dispatch).map_err(io::Error::other)? {
+            if child.parent_session != self.session {
+                continue;
+            }
+            let name = names
+                .get(&child.session_id)
+                .cloned()
+                .unwrap_or_else(|| child.session_id.clone());
+            children.push((name, child));
+        }
+        Ok(children)
+    }
+
+    fn child(&self, name: &str) -> io::Result<Option<Delegation>> {
+        self.read(|dispatch| {
+            Ok(self
+                .children(dispatch)?
+                .into_iter()
+                .find(|(known, child)| known == name || child.session_id == name)
+                .map(|(_name, child)| child))
+        })
+    }
+
+    /// This session's own directory: how it was admitted, when it is itself
+    /// a child, and otherwise only what the journal says of it.
+    pub(crate) fn own(self: &Arc<Self>) -> io::Result<Entry> {
+        let admitted = self.read(|dispatch| {
+            Ok(delegations(dispatch)
+                .map_err(io::Error::other)?
+                .into_iter()
+                .find(|child| child.session_id == self.session))
+        })?;
+        Ok(Entry::Directory(Arc::new(Agent {
+            agents: Arc::clone(self),
+            session: self.session.clone(),
+            child: admitted,
+        })))
+    }
+
+    /// Sends a request the runtime treats as the session acting for itself:
+    /// the namespace is the session's own, so its origin is trusted the way a
+    /// registered shell is, and the socket never accepts that origin.
+    pub(super) fn act(&self, mut params: Map<String, Value>) -> io::Result<Value> {
+        params.insert("origin".to_owned(), json!("namespace"));
+        (self.control)(params).map_err(io::Error::other)
+    }
+
+    fn directory(self: &Arc<Self>, child: Delegation) -> Entry {
+        Entry::Directory(Arc::new(Agent {
+            agents: Arc::clone(self),
+            session: child.session_id.clone(),
+            child: Some(child),
+        }))
+    }
+}
+
+/// Makes the `/agents` directory of any session, and keeps each one made:
+/// every actor's mount, and the root's `sessions/` for a trusted client,
+/// come from here, and all of them read through one shared set of
+/// connections.
+pub(crate) struct Directories {
+    readers: Arc<SharedReaders>,
+    control: SessionControl,
+    streams: Streams,
+    made: Mutex<BTreeMap<String, Arc<Agents>>>,
+}
+
+impl Directories {
+    pub(crate) fn new(database: PathBuf, control: SessionControl, streams: Streams) -> Arc<Self> {
+        Arc::new(Self {
+            readers: Arc::new(SharedReaders::new(database)),
+            control,
+            streams,
+            made: Mutex::default(),
+        })
+    }
+
+    /// The [`Agents`] of `session`, made on first use.
+    pub(crate) fn agents(&self, session: &str) -> Arc<Agents> {
+        let mut made = self
+            .made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(made.entry(session.to_owned()).or_insert_with(|| {
+            Agents::new(
+                session,
+                Arc::clone(&self.readers),
+                Arc::clone(&self.control),
+                self.streams.clone(),
+            )
+        }))
+    }
+
+    /// The `/agents` entry mounted in `session`'s actor.
+    pub(crate) fn mount(&self, session: &str) -> Entry {
+        Entry::Directory(Arc::new(AgentsListing {
+            agents: self.agents(session),
+            with_self: true,
+        }))
+    }
+
+    /// The directory of `session` itself, as `/agents/self` shows it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the journal cannot be read.
+    pub(crate) fn session(&self, session: &str) -> io::Result<Entry> {
+        self.agents(session).own()
+    }
+}
+
+/// The `/agents` directory: a handle to [`Agents`] that its children can
+/// hold. At the root of a namespace it holds `self`; inside a session's
+/// directory, where the directory itself is the self, it does not.
+pub(super) struct AgentsListing {
+    pub(super) agents: Arc<Agents>,
+    pub(super) with_self: bool,
+}
+
+impl Listing for AgentsListing {
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let agents = &self.agents;
+        let mut entries = vec![
+            ("help".to_owned(), Entry::View(Arc::new(Help))),
+            (
+                "new".to_owned(),
+                Entry::Control(Arc::new(New(Arc::clone(agents)))),
+            ),
+        ];
+        if self.with_self {
+            entries.push(("self".to_owned(), agents.own()?));
+        }
+        for (name, child) in agents.read(|dispatch| agents.children(dispatch))? {
+            entries.push((name, agents.directory(child)));
+        }
+        Ok(entries)
+    }
+
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        let agents = &self.agents;
+        match name {
+            "help" => Ok(Some(Entry::View(Arc::new(Help)))),
+            "new" => Ok(Some(Entry::Control(Arc::new(New(Arc::clone(agents)))))),
+            "self" if self.with_self => Ok(Some(agents.own()?)),
+            other => Ok(agents.child(other)?.map(|child| agents.directory(child))),
+        }
+    }
+}
+
+struct Help;
+
+impl View for Help {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        Ok(HELP.as_bytes().to_vec())
+    }
+}
+
+/// `/agents/new`: admits a child of this session.
+struct New(Arc<Agents>);
+
+impl Control for New {
+    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        let record: Value = serde_json::from_slice(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let objective = record
+            .get("objective")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a creation record needs an objective",
+                )
+            })?;
+        let name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let key = record
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // A child inherits the revision, agent, and working directory of
+        // its parent's latest turn unless the record names them: a shell
+        // session with no turn of its own names them from the CLI.
+        let named = |field: &str| record.get(field).and_then(Value::as_str);
+        let (revision_id, agent, cwd) = match (named("revision_id"), named("agent"), named("cwd")) {
+            (Some(revision), Some(agent), Some(cwd)) => {
+                (revision.to_owned(), agent.to_owned(), Some(cwd.to_owned()))
+            }
+            _inherited => self
+                .0
+                .read(|dispatch| parent_context(dispatch, &self.0.session))?,
+        };
+        let admission = SessionRequest::Admit(Admission {
+            parent: self.0.session.clone(),
+            objective: objective.to_owned(),
+            key,
+            revision_id,
+            agent,
+            cwd: cwd.map(PathBuf::from),
+            stdin: named("stdin").map(str::to_owned),
+            history_notice: named("history_notice").map(PathBuf::from),
+            strict_filter: record
+                .get("strict_filter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+        let mut params = admission.to_params();
+        if let Some(lease) = named("lease") {
+            params.insert("lease".to_owned(), json!(lease));
+        }
+        let admitted = self.0.act(params)?;
+        let id = admitted
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other("admission returned no session id"))?
+            .to_owned();
+        if let Some(name) = &name {
+            self.0.act(
+                SessionRequest::Name {
+                    id: id.clone(),
+                    name: Some(name.clone()),
+                }
+                .to_params(),
+            )?;
+        }
+        Ok(format!("/agents/{}\n", name.unwrap_or(id)).into_bytes())
+    }
+}
+
+/// The revision, agent, and working directory a child inherits: those of
+/// the session's latest turn. Event-driven daemon sessions may have no
+/// `payload.context.cwd`, in which case the runtime falls back to the agent's
+/// base directory in the pinned revision.
+fn parent_context(
+    dispatch: &Dispatch,
+    session: &str,
+) -> io::Result<(String, String, Option<String>)> {
+    let projection = Projection::new(dispatch);
+    let turns = projection.turns(session).map_err(io::Error::other)?;
+    let turn = turns
+        .last()
+        .ok_or_else(|| io::Error::other("the session has no turn to inherit from"))?;
+    let revision = turn
+        .project_revision()
+        .ok_or_else(|| io::Error::other("the session's turn has no pinned revision"))?
+        .to_owned();
+    let agent = turn.target_agent().to_owned();
+    let event = dispatch
+        .get_event(turn.event_id())
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("the session's request is missing"))?;
+    let cwd = event
+        .payload
+        .get("context")
+        .and_then(|context| context.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok((revision, agent, cwd))
+}

@@ -1,0 +1,513 @@
+//! Serves the runtime to its clients as a namespace on one socket.
+//!
+//! A server owns the runtime actor for one state directory and binds the
+//! runtime's socket, where a client attaches by session id to a session's
+//! own directory or by no name to the root: the journal, the project's
+//! revisions, session control, plugin leases, the runtime's status, and its
+//! `ctl`. The [`ApplicationState`] holds what those files answer with.
+//!
+//! Requests that only read the journal are answered by a pool of read-only
+//! connections rather than the actor, so a frontend's read completes while
+//! the actor is busy committing or refreshing work.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ansi_journal::DraftEvent;
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+
+use crate::builtin_agent::{INTERACTIVE_AGENT, built_in_agent};
+use crate::journal_read::JournalReaders;
+use crate::runtime_services::RuntimePaths;
+use crate::{ProjectRevision, Runtime, RuntimeError};
+use ansi_interpreter::StepBudget;
+
+pub(crate) mod agents;
+pub(crate) mod documents;
+mod local;
+mod owned;
+mod root;
+
+pub use local::LocalServer;
+pub use owned::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
+
+/// Read-only connections answering journal reads beside the actor.
+const READER_CONNECTIONS: usize = 4;
+
+/// The runtime actor plus everything the namespace's root files answer with.
+pub struct ApplicationState {
+    database: PathBuf,
+    workspace: PathBuf,
+    active_project: PathBuf,
+    revision: Mutex<ProjectRevision>,
+    revisions: super::ProjectRevisionStore,
+    runtime: Runtime,
+    readers: JournalReaders,
+}
+
+impl ApplicationState {
+    /// Builds the workspace's revision, with the built-in interactive agent
+    /// added so attached REPLs have an agent to run as, and starts the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace has no loadable agents or
+    /// the runtime cannot start.
+    pub fn start(workspace: &Path, paths: &RuntimePaths) -> Result<Self, RuntimeError> {
+        Self::start_with_runtime(workspace, paths, |database, revision| {
+            Runtime::start(database, revision)
+        })
+    }
+
+    /// Hosts explicit session work without activating unrelated schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace or runtime cannot be opened.
+    pub(crate) fn start_sessions(
+        workspace: &Path,
+        paths: &RuntimePaths,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_runtime(workspace, paths, |database, revision| {
+            Runtime::start_interactive(database, revision)
+        })
+    }
+
+    /// Hosts explicit session work for a revision the client already
+    /// compiled, as a local or ephemeral run does inside its own process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot be opened.
+    pub fn start_sessions_for(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_revision(workspace, paths, revision, |database, revision| {
+            Runtime::start_interactive(database, revision)
+        })
+    }
+
+    fn start_with_runtime(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        start: fn(&Path, ProjectRevision) -> Result<Runtime, RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
+        let revision = served_revision(&workspace)?;
+        Self::start_with_revision(&workspace, paths, revision, start)
+    }
+
+    fn start_with_revision(
+        workspace: &Path,
+        paths: &RuntimePaths,
+        revision: ProjectRevision,
+        start: fn(&Path, ProjectRevision) -> Result<Runtime, RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
+        let workspace = std::fs::canonicalize(workspace)
+            .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
+        revision.write(paths.active_project())?;
+        let runtime = start(paths.dispatch(), revision.clone())?;
+        let readers = JournalReaders::open(paths.dispatch(), READER_CONNECTIONS)?;
+        Ok(Self {
+            database: paths.dispatch().to_path_buf(),
+            workspace,
+            active_project: paths.active_project().to_path_buf(),
+            revision: Mutex::new(revision),
+            revisions: super::ProjectRevisionStore::new(
+                paths
+                    .dispatch()
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("revisions"),
+            ),
+            runtime,
+            readers,
+        })
+    }
+
+    /// Returns the runtime this state serves.
+    #[must_use]
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Returns the served revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the revision lock is poisoned.
+    pub fn revision(&self) -> Result<ProjectRevision, RuntimeError> {
+        self.revision
+            .lock()
+            .map(|revision| revision.clone())
+            .map_err(|_poisoned| RuntimeError::new("the active project state is unavailable"))
+    }
+
+    /// Stops the runtime actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor did not stop cleanly.
+    pub fn shutdown(&self) -> Result<(), RuntimeError> {
+        self.runtime.shutdown()
+    }
+
+    /// One session-control request from a client: what `ansi sessions` and
+    /// the session files send. Reads are answered from the reader pool with
+    /// the actor's published executor view; writes go to the actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the request is refused or fails.
+    pub fn session_control(&self, params: Map<String, Value>) -> Result<Value, RuntimeError> {
+        if params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.starts_with('_'))
+        {
+            return Err(RuntimeError::new(
+                "this operation belongs to the runtime executor",
+            ));
+        }
+        if params.contains_key("origin") {
+            return Err(RuntimeError::new(
+                "the request origin is set by the runtime, not by clients",
+            ));
+        }
+        if crate::runtime::session_read_action(&params) {
+            let executors = self.runtime.executor_views();
+            return self.readers.read(move |dispatch| {
+                crate::runtime::answer_session_read(dispatch, &executors, params)
+            })?;
+        }
+        self.runtime.session_control(params)
+    }
+
+    /// The runtime's identity and what it serves: the active project's
+    /// status and the durable queue and timer state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime cannot report.
+    pub(crate) fn status_document(&self) -> Result<Value, RuntimeError> {
+        Ok(json!({
+            "pid": std::process::id(),
+            "project": self.revision()?.status(),
+            "runtime": self.runtime.status()?,
+        }))
+    }
+
+    /// Reloads the workspace's declared agents and serves them, as
+    /// `ansi serve` beside a running runtime asks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace cannot be loaded.
+    pub(crate) fn serve_workspace(&self) -> Result<Value, RuntimeError> {
+        let project = self.reload_project()?;
+        self.runtime.serve_project()?;
+        Ok(project)
+    }
+
+    /// Reloads the workspace's declared agents for future ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the workspace cannot be loaded.
+    pub(crate) fn reload_project(&self) -> Result<Value, RuntimeError> {
+        let replacement = served_revision(&self.workspace)?;
+        let mut revision = self
+            .revision
+            .lock()
+            .map_err(|_poisoned| RuntimeError::new("the active project state is unavailable"))?;
+        replacement.write(&self.active_project)?;
+        self.runtime.reload(replacement.clone())?;
+        *revision = replacement;
+        Ok(serde_json::to_value(revision.status())?)
+    }
+
+    /// Leases the plugin programs for a person's shell `pid` in `session`;
+    /// the reply names the lease and the owner-only file holding its secret,
+    /// including when no plugins are installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the plugin service is unavailable.
+    pub(crate) fn lease_plugins(&self, session: &str, pid: u32) -> Result<Value, RuntimeError> {
+        let plugins = self.runtime.plugins();
+        let installed = plugins.installed()?;
+        let mut grants = std::collections::BTreeMap::new();
+        for plugin in &installed {
+            grants.insert(
+                plugin.manifest.name.as_str().to_owned(),
+                ansi_plugin::Grants::new([
+                    ansi_plugin::Permission::Read,
+                    ansi_plugin::Permission::Write,
+                ]),
+            );
+        }
+        let request = crate::plugins::LeaseRequest {
+            session_id: session.to_owned(),
+            tool_context: crate::services::Context::new(
+                session.to_owned(),
+                "human".into(),
+                self.database.clone(),
+            ),
+            source: ansi_plugin::Source::Human,
+            source_label: "user".to_owned(),
+            grants,
+            web_search: None,
+            event_id: None,
+            journal: self.runtime.fact_journal(),
+        };
+        let lease = plugins.service()?.lease_owned(request, pid)?;
+        Ok(json!({"lease_id": lease.id, "path": lease.path}))
+    }
+
+    /// Ends a person's lease by the id the lease reply named.
+    pub(crate) fn release_plugins(&self, lease_id: &str) -> Value {
+        if let Some(service) = self.runtime.plugins().started() {
+            service.release_owned(lease_id);
+        }
+        json!({"released": true})
+    }
+
+    /// Appends one fact a client states, `type` and `payload` with the
+    /// optional `source`, `idempotency_key`, `caused_by`, `session_id`,
+    /// `run_id`, and `turn_id`, as runtime ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when a field is malformed or ingress refuses it.
+    pub(crate) fn publish_fact(&self, params: Map<String, Value>) -> Result<Value, RuntimeError> {
+        let _revision = self
+            .revision
+            .lock()
+            .map_err(|_poisoned| RuntimeError::new("the active project revision is unavailable"))?;
+        let event_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeError::new("a fact needs a type"))?;
+        let payload = params
+            .get("payload")
+            .and_then(Value::as_object)
+            .ok_or_else(|| RuntimeError::new("a fact needs a payload object"))?
+            .clone();
+        let optional = |field: &str| -> Result<Option<String>, RuntimeError> {
+            match params.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+                Some(_other) => Err(RuntimeError::new(format!(
+                    "{field} must be a non-empty string"
+                ))),
+            }
+        };
+        // A fact about a session is stated through the session's ctl, where
+        // the actor judges it; the publish file is the door for what comes
+        // from outside and is routed by the project's rules.
+        for field in ["session_id", "run_id", "turn_id"] {
+            if params.get(field).is_some_and(|value| !value.is_null()) {
+                return Err(RuntimeError::new(
+                    "a fact about a session is written through the session's ctl",
+                ));
+            }
+        }
+        let result = self.runtime.ingest(DraftEvent {
+            event_type: event_type.to_owned(),
+            source: optional("source")?.unwrap_or_else(|| "ansi:client".to_owned()),
+            payload,
+            idempotency_key: optional("idempotency_key")?,
+            caused_by: optional("caused_by")?,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+        })?;
+        Ok(serde_json::to_value(result)?)
+    }
+
+    /// Re-enqueues a terminal failed, cancelled, or dead-lettered queue item
+    /// through the runtime actor so workers immediately claim it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the id is invalid, the item cannot be
+    /// requeued, or the runtime actor stops.
+    pub(crate) fn requeue_queue_item(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        let queue_item_id = params
+            .get("queue_item_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeError::new("requeue requires a non-empty queue_item_id"))?;
+        let queue_item_id: ansi_dispatch::QueueItemId = queue_item_id.parse()?;
+        let force = params
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()
+            .map_err(|_error| RuntimeError::new("current time overflows i64 milliseconds"))?;
+        let identity = ansi_dispatch::RuntimeEventIdentity::new(
+            format!("runtime_{}", uuid::Uuid::new_v4()),
+            now_ms,
+        )?;
+        let event = self.runtime.mutate(move |dispatch| {
+            dispatch.requeue_queue_item(&queue_item_id, identity, force)
+        })??;
+        Ok(serde_json::to_value(event)?)
+    }
+
+    /// Runs one read on the reader pool, beside the actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the pool is gone or the read fails.
+    pub fn read_journal<T>(
+        &self,
+        read: impl FnOnce(&ansi_dispatch::Dispatch) -> Result<T, ansi_dispatch::DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        Ok(self.readers.read(read)??)
+    }
+
+    /// A retained revision by id: the active one, or one the store holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the store cannot be read.
+    pub(crate) fn load_revision(
+        &self,
+        revision_id: &str,
+    ) -> Result<Option<ProjectRevision>, RuntimeError> {
+        let active = self.revision()?;
+        if active.revision_id() == revision_id {
+            return Ok(Some(active));
+        }
+        Ok(self.revisions.load(revision_id)?)
+    }
+
+    /// Retains a revision a frontend compiled, so its turns can pin it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the store refuses it.
+    pub(crate) fn record_revision(&self, revision: &ProjectRevision) -> Result<(), RuntimeError> {
+        Ok(self.revisions.record(revision)?)
+    }
+}
+
+/// A running server: the state and the socket its namespace is served on.
+pub struct Server {
+    state: Arc<ApplicationState>,
+    namespace: ansi_ninep::Listener,
+    host_shutdown: watch::Sender<bool>,
+    instance_id: String,
+    socket_dir: PathBuf,
+}
+
+impl Server {
+    /// Binds the runtime's socket over an already started state and mounts
+    /// the root files for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the socket cannot be bound.
+    pub async fn bind(
+        state: Arc<ApplicationState>,
+        paths: &RuntimePaths,
+        instance_id: &str,
+    ) -> Result<Self, RuntimeError> {
+        crate::runtime_services::prepare_socket_dir(paths)
+            .map_err(|error| RuntimeError::new(format!("socket directory: {error}")))?;
+        let namespace = crate::environment::serve_namespace(paths.dispatch(), paths.socket())
+            .map_err(|error| {
+                RuntimeError::new(format!("cannot bind {}: {error}", paths.socket().display()))
+            })?;
+        let (host_shutdown, _initial_receiver) = watch::channel(false);
+        let requests = host_shutdown.clone();
+        crate::environment::mount_root(
+            paths.dispatch(),
+            root::entries(
+                &state,
+                instance_id,
+                Arc::new(move || {
+                    requests.send_replace(true);
+                }),
+                state.runtime().session_directories(paths.dispatch()),
+            ),
+        )
+        .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
+        Ok(Self {
+            state,
+            namespace,
+            host_shutdown,
+            instance_id: instance_id.to_owned(),
+            socket_dir: paths.socket_dir().to_path_buf(),
+        })
+    }
+
+    /// Returns the instance id the socket identifies itself with.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Returns the served state.
+    #[must_use]
+    pub fn state(&self) -> &Arc<ApplicationState> {
+        &self.state
+    }
+
+    /// Returns a receiver that turns true when a client asked the host to stop.
+    #[must_use]
+    pub fn host_shutdown(&self) -> watch::Receiver<bool> {
+        self.host_shutdown.subscribe()
+    }
+
+    /// Reports whether the socket stopped accepting connections.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.namespace.is_finished()
+    }
+
+    /// Closes the socket and removes its directory; the runtime is left to
+    /// the caller.
+    ///
+    /// # Errors
+    ///
+    /// This never fails today; the signature leaves room for a close that can.
+    pub async fn shutdown(self) -> Result<(), RuntimeError> {
+        drop(self.namespace);
+        let _removed = std::fs::remove_dir(&self.socket_dir);
+        Ok(())
+    }
+}
+
+/// Loads the workspace's declared agents and adds the built-in interactive
+/// agent when the workspace does not declare one of its own.
+fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
+    let mut bundle = if workspace.join("agents").exists() {
+        ProjectRevision::load_agent_bundle(workspace)?
+    } else {
+        Default::default()
+    };
+    if !bundle.agents.contains_key(INTERACTIVE_AGENT) {
+        let agent = built_in_agent(None, StepBudget::Unlimited)?;
+        bundle.agents.insert(agent.slug.clone(), agent);
+    }
+    ProjectRevision::from_agents_with_assets(workspace, bundle.agents, bundle.assets)
+        .map_err(RuntimeError::from)
+}

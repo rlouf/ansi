@@ -1,0 +1,23 @@
+[package]
+name = "ansi-dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+jiff.workspace = true
+num-bigint.workspace = true
+rusqlite.workspace = true
+rustpython-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ansi-journal = { path = "../journal" }
+ansi-substrate = { path = "../substrate" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

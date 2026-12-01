@@ -1,0 +1,19 @@
+[package]
+name = "ansi-acp"
+description = "Agent Client Protocol (ACP v1) stdio JSON-RPC 2.0 frontend for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-host = { path = "../host" }
+ansi-interpreter = { path = "../interpreter" }
+ansi-manifest = { path = "../manifest" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

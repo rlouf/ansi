@@ -1,0 +1,28 @@
+[package]
+name = "ansi-ui"
+description = "Terminal rendering, line editing, and shell presentation for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-interpreter = { path = "../interpreter" }
+crossterm.workspace = true
+nix = { workspace = true, features = ["fs", "poll", "process", "term"] }
+nu-ansi-term.workspace = true
+reedline.workspace = true
+rustix = { workspace = true, features = ["stdio", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+shell-words.workspace = true
+signal-hook.workspace = true
+tempfile.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+vt100.workspace = true
+
+[lints]
+workspace = true

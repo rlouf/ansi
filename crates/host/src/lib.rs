@@ -1,0 +1,76 @@
+#![warn(missing_docs)]
+//! Composes operating-system services for the native ansi application: the
+//! runtime actor and its lanes, the scheduler, the interactive host, the
+//! server that serves the namespace, project revisions, model profiles and
+//! Codex login, and plugins. The journal vocabulary the runtime appends is the
+//! appendix of `spec/journal-v0.md`; the `ansi.*` event types there are
+//! format identities and keep their names.
+
+mod client;
+mod journal;
+mod namespace;
+pub mod plugins;
+mod project;
+pub mod runtime;
+pub mod server;
+
+// Internal and public module aliases preserving the flat host API surface.
+pub use client::{backend, interactive, observation};
+use journal::{context_state, session_facts, timeline};
+pub use journal::{event_types, journal_read, projection, session_index, session_request};
+use namespace::{environment, shell_backend};
+pub use namespace::{services, terminal};
+pub use plugins::mcp;
+pub use project::{config as project_config, revision as project_revision};
+use project::{model, skills};
+pub use runtime::runtime_services;
+use runtime::{builtin_agent, io_runtime};
+use server::{agents, documents};
+
+pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
+pub use builtin_agent::INTERACTIVE_AGENT;
+pub use environment::{configure_session_evidence, namespace_actor, namespace_socket};
+pub use interactive::{
+    FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
+};
+pub use journal_read::JournalRead;
+pub use mcp::{McpError, McpPluginClient};
+pub use model::codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
+pub use project_config::{ProjectConfig, WorkspaceConfig};
+pub use project_revision::{
+    ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
+    ProjectRevision, ProjectRevisionStore, routes_from_project,
+};
+pub use projection::Projection;
+pub use runtime::{
+    AgentProgress, CompletionHandoffError, CompletionHandoffErrorKind, IngressResult, Runtime,
+    RuntimeError, RuntimeStatus, RuntimeWake, attempt_completion,
+};
+pub use runtime_services::{
+    CancellationToken, ExecutorSelection, InvocationInputs, PrepareAgentError,
+    PrepareAgentErrorKind, PreparedAgent, ScheduleStatus, Scheduler, SchedulerError,
+    SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
+};
+pub use server::{
+    ApplicationState, LocalServer, OwnedRuntime, OwnedRuntimeStart, OwnershipError, Server,
+};
+pub use session_facts::{
+    ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
+    shell_command_event, validate_session_name,
+};
+pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
+pub use session_request::{SessionEnvelope, SessionRequest};
+pub use shell_backend::configure_shell_controller;
+pub use skills::instructions_with_skills;
+
+/// Checks model profiles and verifies their endpoints before runtime startup.
+pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {
+    model::check_models(
+        revision.project_root(),
+        revision
+            .agents()
+            .filter(|agent| agent.enabled)
+            .map(|agent| (agent.slug.as_str(), agent.model.as_ref())),
+    )
+    .await
+}

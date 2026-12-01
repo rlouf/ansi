@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup +stable target add ${{ matrix.target }}
+      - name: Build
+        run: cargo +stable build --release --locked --target ${{ matrix.target }}
+      - name: Build VM companions
+        if: runner.os == 'macOS'
+        run: |
+          brew install zig
+          cargo +stable install --locked cargo-zigbuild
+          rustup +stable target add aarch64-unknown-linux-musl
+          cargo +stable build --release --locked -p ansi-shell --target aarch64-apple-darwin
+          cargo +stable zigbuild --release --locked -p ansi-shell --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/ansi-shell target/aarch64-apple-darwin/release/ansi-shell-guest
+          codesign --sign - --force target/aarch64-apple-darwin/release/ansi-shell
+      - name: Build Linux VM companions
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable build --release --locked -p ansi-shell --target ${{ matrix.target }}
+          rustup +stable target add x86_64-unknown-linux-musl
+          cargo +stable rustc --release --locked -p ansi-shell --target x86_64-unknown-linux-musl -- -C linker=rust-lld
+          cp target/x86_64-unknown-linux-musl/release/ansi-shell target/${{ matrix.target }}/release/ansi-shell-guest
+      - name: Sign ad hoc
+        if: runner.os == 'macOS'
+        run: codesign --sign - --force target/${{ matrix.target }}/release/ansi
+      - name: Check the binary runs
+        run: target/${{ matrix.target }}/release/ansi --version
+      - name: Package
+        run: |
+          version="${RELEASE_TAG#v}"
+          name="ansi-${version}-${{ matrix.target }}"
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-shell ansi-shell-guest
+          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]] || gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --title "ansi $RELEASE_TAG" \
+              --generate-notes \
+              dist/*
+          fi

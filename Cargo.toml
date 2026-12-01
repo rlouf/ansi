@@ -1,0 +1,135 @@
+[package]
+name = "ansi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[workspace]
+members = ["crates/*"]
+exclude = ["vendor/rs9p", "vendor/stagefs"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# Kani proof harnesses (tests/verification/kani.sh) compile under cfg(kani).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[workspace.dependencies]
+rs9p = { path = "vendor/rs9p" }
+stagefs = { path = "vendor/stagefs" }
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = { version = "1.8.6", features = ["mmap"] }
+clap = { version = "4", features = ["derive", "env", "string"] }
+clap_complete = "4"
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+crossterm = "0.29"
+futures-util = "0.3"
+jiff = "1"
+jsonschema = { version = "0.33", default-features = false }
+minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
+nix = "0.31"
+nu-ansi-term = "0.50"
+num-bigint = "0.4"
+oauth2 = { version = "5", default-features = false }
+reedline = { version = "0.49", features = ["external_printer"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["auth", "client", "reqwest", "transport-streamable-http-client-reqwest"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rustix = "1"
+rustpython-format = { version = "0.4", default-features = false, features = ["num-bigint"] }
+serde = { version = "1.0.219", features = ["derive"] }
+# Canonical float rendering, part of the on-disk identity format, is pinned
+# where it happens: ryu in the substrate crate. Features are set once here so
+# every crate, tested alone or linked into the binary, parses and serializes
+# JSON the same way.
+serde_json = { version = "1.0.140", features = ["arbitrary_precision", "preserve_order"] }
+shell-words = "1"
+signal-hook = "0.3"
+tempfile = "3"
+tokio = "1"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+vt100 = "0.16.2"
+yaml_serde = "0.10"
+
+[dependencies]
+ansi-acp = { path = "crates/acp", optional = true }
+ansi-adapter = { path = "crates/adapter" }
+ansi-dispatch = { path = "crates/dispatch" }
+ansi-host = { path = "crates/host" }
+ansi-interpreter = { path = "crates/interpreter" }
+ansi-journal = { path = "crates/journal" }
+ansi-learn = { path = "crates/learn" }
+ansi-manifest = { path = "crates/manifest" }
+ansi-ninep = { path = "crates/ninep" }
+ansi-plugin = { path = "crates/plugin" }
+ansi-shell-protocol = { path = "crates/shell-protocol" }
+ansi-ui = { path = "crates/ui", optional = true }
+ansi-worktree = { path = "crates/worktree" }
+blake3.workspace = true
+clap = { workspace = true, optional = true }
+clap_complete = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+shell-words = { workspace = true, optional = true }
+signal-hook = { workspace = true, optional = true }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid.workspace = true
+
+[features]
+default = ["tui"]
+# The terminal frontend: the `ansi` command line, its line editor, and the
+# renderer. Without it the library is the headless host and interpreter.
+tui = [
+    "dep:ansi-acp",
+    "dep:ansi-ui",
+    "dep:clap",
+    "dep:clap_complete",
+    "dep:crossterm",
+    "dep:shell-words",
+    "dep:signal-hook",
+]
+
+[dev-dependencies]
+ansi-agent = { path = "crates/agent" }
+jiff.workspace = true
+oauth2.workspace = true
+rmcp.workspace = true
+rs9p.workspace = true
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+vt100.workspace = true
+
+[[bin]]
+name = "ansi"
+path = "src/main.rs"
+required-features = ["tui"]
+
+# The VM shell controller's host-side stand-in, for the tests; the
+# installer and the release name the binaries they ship, and this is not
+# one of them.
+[[bin]]
+name = "ansi-test-shell-controller"
+path = "tests/support/shell_controller.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = true
+codegen-units = 1

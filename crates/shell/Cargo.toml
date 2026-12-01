@@ -1,0 +1,27 @@
+[package]
+name = "ansi-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ansi-shell"
+path = "src/main.rs"
+
+[dependencies]
+ansi-shell-protocol = { path = "../shell-protocol" }
+nix = { workspace = true, features = ["fs", "process", "signal", "user", "term"] }
+rustix = { workspace = true, features = ["termios"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-vsock = "0.7"
+
+# Spawning the shell as a session leader needs one pre_exec hook, which is
+# unsafe by signature; it is allowed where it is, with its SAFETY argument.
+[lints.rust]
+unsafe_code = "deny"

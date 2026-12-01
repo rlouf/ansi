@@ -1,0 +1,53 @@
+---
+name: gmail
+version: 3
+description: Search and read Gmail, download attachments.
+skill: SKILL.md
+server:
+  transport: http
+  url: https://gmailmcp.googleapis.com/mcp/v1
+auth:
+  provider: google
+  scopes:
+  - https://www.googleapis.com/auth/gmail.readonly
+tools:
+  search_threads:
+    permission: read
+    input_schema:
+      type: object
+      properties:
+        view:
+          const: THREAD_VIEW_MINIMAL
+        query: {}
+        pageSize:
+          type: integer
+          maximum: 50
+        pageToken: {}
+      required:
+      - view
+      - query
+      additionalProperties: false
+  get_thread:
+    permission: read
+    input_schema:
+      type: object
+      properties:
+        messageFormat:
+          const: FULL_CONTENT
+        threadId: {}
+      required:
+      - messageFormat
+      - threadId
+      additionalProperties: false
+  get_message:
+    permission: read
+    input_schema:
+      type: object
+      properties:
+        messageFormat:
+          const: FULL_CONTENT
+        messageId: {}
+      required:
+      - messageFormat
+      - messageId
+      additionalProperties: false

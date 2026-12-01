@@ -1,0 +1,65 @@
+{
+  "base_dir": "<workspace>",
+  "bounds": {
+    "bash_output": {
+      "expected_text": "01234\n... 6 characters truncated ...\nBCDEF",
+      "expected_truncated": true,
+      "input": "0123456789ABCDEF",
+      "limit": 10
+    }
+  },
+  "capabilities": [
+    {
+      "delivery_semantics": "unsafe_to_retry",
+      "description": "Execute a shell command.",
+      "id": "ansi.bash",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds before the command is killed (default 120).",
+            "maximum": 600.0,
+            "minimum": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "capability": "ansi.bash",
+      "expected": {
+        "content": [
+          {
+            "text": "$ printf 'hello ansi\\n'\nexit 0\nstdout:\nhello ansi\n",
+            "type": "text"
+          }
+        ],
+        "metadata": {
+          "command": "printf 'hello ansi\\n'",
+          "duration_ms": "<duration-ms>",
+          "status": 0,
+          "stderr_truncated": false,
+          "stdout_truncated": false,
+          "timed_out": false
+        },
+        "ok": true
+      },
+      "fixture": {},
+      "input": {
+        "command": "printf 'hello ansi\\n'",
+        "timeout": 5
+      },
+      "name": "bash_success"
+    }
+  ],
+  "version": 0
+}

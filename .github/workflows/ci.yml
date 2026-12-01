@@ -1,0 +1,121 @@
+name: CI
+
+# Pull requests and main get checked; a branch push without a pull request
+# does not, so a pushed pull-request branch runs once, not twice. The
+# top-level prose and the TLA+ models compile into nothing, so a change to
+# them alone skips the run; crate READMEs and plugin skills are compiled in
+# and are not ignored.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ARCHITECTURE.md
+      - README.md
+      - tests/verification/tla/**
+  pull_request:
+    paths-ignore:
+      - ARCHITECTURE.md
+      - README.md
+      - tests/verification/tla/**
+  workflow_dispatch:
+
+# A newer push to the same pull request cancels the run it supersedes; runs
+# on main always finish, so every commit there keeps its verdict.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The static checks share one build cache, so the workspace is compiled
+  # for them once rather than once per check.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run Clippy
+        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check the headless library, without the terminal frontend
+        run: cargo +stable check --lib --no-default-features --locked
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --workspace --no-deps --locked
+      - name: Run ShellCheck
+        run: git ls-files '*.sh' '*.bash' | xargs shellcheck --severity=warning
+
+  test:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      # The CLI tests drive zsh as well as bash; macOS ships it, Ubuntu does not.
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo +stable test --workspace --all-targets --locked
+      - name: Test VM setup and retry behavior
+        run: python3 tests/vm_setup.py
+      - name: Run doctests
+        run: cargo +stable test --workspace --doc --locked
+
+  # A macOS minute is billed as ten Linux minutes, so macOS runs on main and
+  # on request rather than on every pull-request push.
+  test-macos:
+    name: Test (macos-latest)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo +stable test --workspace --all-targets --locked
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the minimum supported Rust
+        run: rustup toolchain install 1.91 --profile minimal
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+      - name: Build with the minimum supported Rust
+        run: cargo +1.91 check --workspace --all-targets --locked

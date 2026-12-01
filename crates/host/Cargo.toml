@@ -1,0 +1,46 @@
+[package]
+name = "ansi-host"
+description = "Native runtime actor, 9P namespace server, project loader, model resolver, scheduler, interactive host, MCP client, and plugin service for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-adapter = { path = "../adapter" }
+ansi-agent = { path = "../agent" }
+ansi-dispatch = { path = "../dispatch" }
+ansi-executor = { path = "../executor" }
+ansi-interpreter = { path = "../interpreter" }
+ansi-journal = { path = "../journal" }
+ansi-manifest = { path = "../manifest" }
+ansi-ninep = { path = "../ninep" }
+ansi-plugin = { path = "../plugin" }
+ansi-shell-protocol = { path = "../shell-protocol" }
+ansi-substrate = { path = "../substrate" }
+ansi-worktree = { path = "../worktree" }
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+croner.workspace = true
+jiff.workspace = true
+jsonschema.workspace = true
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
+oauth2.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rmcp.workspace = true
+rusqlite.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid.workspace = true
+yaml_serde.workspace = true
+
+[dev-dependencies]
+rs9p.workspace = true
+
+[lints]
+workspace = true

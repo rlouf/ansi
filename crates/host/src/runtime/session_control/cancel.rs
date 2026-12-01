@@ -1,0 +1,122 @@
+//! Cancelling a turn and the subtree of children it started.
+use super::*;
+
+pub(super) fn cancel_child_turns(
+    dispatch: &mut Dispatch,
+    children: &[crate::runtime_services::Delegation],
+    mut sessions: BTreeSet<String>,
+    reason: &str,
+) -> Result<BTreeSet<String>, RuntimeError> {
+    loop {
+        let before = sessions.len();
+        for child in children {
+            if sessions.contains(&child.parent_session) {
+                sessions.insert(child.session_id.clone());
+            }
+        }
+        if sessions.len() == before {
+            break;
+        }
+    }
+    for session in &sessions {
+        append_child_fact(
+            dispatch,
+            "cancelled",
+            session,
+            session,
+            serde_json::json!({"reason": reason, "tree": !children.is_empty()}),
+            None,
+        )?;
+        let turns = crate::Projection::new(dispatch).turns(session)?;
+        for turn in turns {
+            let now = current_time_ms()?;
+            dispatch.cancel_queue_item(
+                turn.id(),
+                Some(session),
+                Some("job subtree cancelled"),
+                ansi_dispatch::CancellationIdentities::new(
+                    runtime_identity(now),
+                    runtime_identity(now),
+                ),
+            )?;
+        }
+    }
+    Ok(sessions)
+}
+
+pub(super) fn cancel_child_tree(
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+    sessions: BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    let children = state.children(dispatch)?;
+    let sessions = cancel_child_turns(
+        dispatch,
+        &children,
+        sessions,
+        "explicit subtree cancellation",
+    )?;
+    for active in state.active_agents.values() {
+        if sessions.contains(&active.session) {
+            let _cancelled = active
+                .cancellation
+                .cancel(ansi_agent::AbortReason::Cancelled);
+        }
+    }
+    for lease in state.executors.values() {
+        if sessions.contains(&lease.session) {
+            let _cancelled = lease
+                .cancellation
+                .cancel(ansi_agent::AbortReason::Cancelled);
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::runtime) fn cancel_turn_tree(
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+    item: &QueueItemId,
+) -> Result<bool, RuntimeError> {
+    let Some(item) = dispatch.queue_item(item)? else {
+        return Ok(false);
+    };
+    let Some(session) = item.session_id().map(|session| session.as_str()) else {
+        return Ok(false);
+    };
+    let run = crate::Projection::new(dispatch).turn_run(&item)?;
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    let delegations = state.children(dispatch)?;
+    let mut children = BTreeSet::new();
+    for child in &delegations {
+        if child.parent_run.as_deref() == Some(run.as_str()) {
+            children.insert(child.session_id.clone());
+        }
+    }
+    append_child_fact(
+        dispatch,
+        "run_cancelled",
+        session,
+        session,
+        serde_json::json!({"run": run}),
+        Some(format!("job-run-cancel:{run}")),
+    )?;
+    cancel_child_tree(dispatch, state, children)?;
+    for active in state.active_agents.values() {
+        if active.run == run {
+            let _cancelled = active
+                .cancellation
+                .cancel(ansi_agent::AbortReason::Cancelled);
+        }
+    }
+    for lease in state.executors.values() {
+        if lease.run == run {
+            let _cancelled = lease
+                .cancellation
+                .cancel(ansi_agent::AbortReason::Cancelled);
+        }
+    }
+    Ok(true)
+}

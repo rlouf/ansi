@@ -1,0 +1,15 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+/notes.md
+/cli.md
+/spec/*
+!/spec/vectors/
+!/spec/*.md
+/videos/
+
+# Added by cargo
+
+/target
+/target-*

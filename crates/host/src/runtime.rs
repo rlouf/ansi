@@ -1,0 +1,753 @@
+//! Reactively routes durable native runtime ingress and agent work.
+//!
+//! Threads, and where async runs:
+//!
+//! - The actor (`runtime/actor.rs`) is one plain thread. It owns the writing
+//!   database connection and a mailbox of `RuntimeCommand`s, and never
+//!   blocks on async work.
+//! - Each claimed turn, egress delivery, and mounted operation runs on a
+//!   worker thread of its own, reporting back through the mailbox. A worker
+//!   that needs async I/O, a turn's model calls or a web search, blocks on
+//!   the host's one shared I/O runtime (`host/io_runtime.rs`).
+//! - Three services own a runtime because dropping it is how they stop:
+//!   the plugin service, whose MCP connections and mounted tools share its
+//!   small multi-thread runtime, the namespace server on its thread, and
+//!   the local server on its own.
+//! - Observers learn of commits through [`RuntimeWake`], a tokio `watch`
+//!   the actor signals once per batch, before any caller hears its reply.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ansi_dispatch::{
+    AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, Effect,
+    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, QueueItemId, QueueLane,
+    RetryPolicy, Route, RuntimeEventIdentity, effect_key, route_event,
+};
+use ansi_journal::{DraftEvent, Event, EventFilter};
+use ansi_manifest::AgentSpec;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::sync::{broadcast, watch};
+use uuid::Uuid;
+
+use crate::plugins::{LazyPluginService, LeaseRequest, PluginService, ServiceConfig};
+use crate::{
+    CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
+    model,
+};
+use crate::{InvocationContext, timeline};
+
+pub(crate) mod builtin_agent;
+mod completion;
+pub use completion::{CompletionHandoffError, CompletionHandoffErrorKind, attempt_completion};
+mod egress;
+pub(crate) mod io_runtime;
+pub mod runtime_services;
+use egress::{
+    EGRESS_CAPACITY, EgressExecution, EgressLane, EgressServices, built_in_egress_services,
+    commit_egress_execution, fill_egress_lane, plan_pending_egress, renew_due_egress,
+};
+#[cfg(test)]
+use egress::{EgressRunner, EgressTarget};
+
+mod actor;
+use actor::*;
+pub use actor::{ExecutorView, ExecutorViews, Lanes};
+mod agent_execution;
+pub use agent_execution::AgentProgress;
+use agent_execution::*;
+pub(super) use agent_execution::{AgentEventSink, agent_base_directory};
+mod session_control;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+use session_control::open_executor;
+use session_control::{
+    append_child_fact, is_read_action, record_child_results, recover_interrupted_children,
+    recover_open_calls, session_control, session_read,
+};
+
+const DUE_ADVANCE_LIMIT: usize = 128;
+const AGENT_CAPACITY: usize = 4;
+const INTERACTIVE_CAPACITY: usize = 2;
+const SUBAGENT_CAPACITY: usize = 8;
+const AGENT_LEASE_MS: u64 = 60_000;
+const AGENT_HEARTBEAT_MS: i64 = 15_000;
+const AGENT_WORKER_NAME: &str = "native-agent";
+const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
+
+/// Whether a session-control request only reads, so a server may answer it
+/// from a journal reader and the published executor view instead of the
+/// actor's mailbox.
+#[must_use]
+pub fn session_read_action(params: &Map<String, Value>) -> bool {
+    is_read_action(params)
+}
+
+/// Answers a read-only session-control request against a journal reader.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError`] when the request is malformed, names an unknown
+/// session, or presents a lease the actor does not hold.
+pub fn answer_session_read(
+    dispatch: &Dispatch,
+    executors: &ExecutorViews,
+    params: Map<String, Value>,
+) -> Result<Value, RuntimeError> {
+    let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+    let children = crate::runtime_services::delegations(dispatch)?;
+    session_read(
+        dispatch,
+        &children,
+        executors,
+        envelope.lease.as_deref(),
+        &envelope.request,
+    )
+}
+
+/// Reports a native runtime failure: what went wrong, and the lower-level
+/// error it came from when there was one.
+#[derive(Debug)]
+pub struct RuntimeError {
+    detail: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl RuntimeError {
+    pub(crate) fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            source: None,
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// Lets `?` carry a lower-level failure into the runtime: its message
+/// becomes the runtime's, and the error itself stays as the source.
+macro_rules! runtime_error_from {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for RuntimeError {
+            fn from(error: $error) -> Self {
+                Self {
+                    detail: error.to_string(),
+                    source: Some(Box::new(error)),
+                }
+            }
+        }
+    )*};
+}
+
+runtime_error_from!(
+    ansi_adapter::AdapterError,
+    ansi_dispatch::DispatchError,
+    ansi_dispatch::RetryPolicyError,
+    ansi_dispatch::RuntimeIdParseError,
+    ansi_dispatch::SessionError,
+    ansi_substrate::CanonicalJsonError,
+    ansi_worktree::WorktreeError,
+    crate::plugins::PluginStoreError,
+    crate::plugins::ServiceError,
+    crate::project_revision::ProjectError,
+    ansi_interpreter::SessionError,
+    crate::runtime_services::SchedulerError,
+    ansi_interpreter::InterpreterError,
+    serde_json::Error,
+    std::io::Error,
+    std::string::FromUtf8Error,
+    std::time::SystemTimeError,
+);
+
+/// Reports the result of one durably accepted ingress event.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct IngressResult {
+    /// Contains the retained event identity.
+    pub event_id: String,
+    /// Reports whether this call appended a new durable event.
+    pub inserted: bool,
+    /// Counts the durable agent routes retained for the event.
+    pub route_count: usize,
+}
+
+/// Reports durable work that the runtime can observe.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct RuntimeStatus {
+    /// Identifies the latest local wake epoch.
+    pub wake_epoch: u64,
+    /// Counts queue items by durable lifecycle state.
+    pub queue: BTreeMap<String, usize>,
+    /// Counts active agent executions.
+    pub active_agents: usize,
+    /// States the configured agent execution capacity.
+    pub agent_capacity: usize,
+    /// Counts active connector deliveries.
+    pub active_egress: usize,
+    /// States the configured connector delivery capacity.
+    pub egress_capacity: usize,
+    /// Counts planned or retry-ready connector deliveries.
+    pub pending_egress: usize,
+    /// Counts active waits.
+    pub active_waits: usize,
+    /// Counts pending deferred publications.
+    pub pending_publications: usize,
+    /// Contains the next durable maintenance deadline when one exists.
+    pub next_deadline_ms: Option<i64>,
+}
+
+/// Carries a coalescing local notification after durable work commits.
+#[derive(Clone)]
+pub struct RuntimeWake {
+    sender: watch::Sender<u64>,
+    /// Reads parked at the end of a journal file, woken with the epoch.
+    readers: ansi_ninep::Wake,
+}
+
+impl RuntimeWake {
+    fn new(readers: ansi_ninep::Wake) -> (Self, watch::Receiver<u64>) {
+        let (sender, receiver) = watch::channel(0_u64);
+        (Self { sender, readers }, receiver)
+    }
+
+    /// Returns a receiver for future wake epochs.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.sender.subscribe()
+    }
+
+    /// The signal a file served from the journal parks on.
+    pub(crate) fn readers(&self) -> ansi_ninep::Wake {
+        self.readers.clone()
+    }
+
+    fn signal(&self) -> u64 {
+        let next = self.sender.borrow().saturating_add(1);
+        self.sender.send_replace(next);
+        self.readers.wake();
+        next
+    }
+
+    fn epoch(&self) -> u64 {
+        *self.sender.borrow()
+    }
+}
+
+/// Where a run's transient observations go: every subscriber, and every
+/// read parked at the end of a `progress` file.
+#[derive(Clone)]
+pub(super) struct ProgressSink {
+    sender: broadcast::Sender<AgentProgress>,
+    readers: ansi_ninep::Wake,
+}
+
+impl ProgressSink {
+    fn new(readers: ansi_ninep::Wake) -> Self {
+        let (sender, _initial_receiver) = broadcast::channel(256);
+        Self { sender, readers }
+    }
+
+    pub(super) fn send(&self, update: AgentProgress) {
+        let _receivers = self.sender.send(update);
+        self.readers.wake();
+    }
+
+    #[cfg(test)]
+    fn subscribe(&self) -> broadcast::Receiver<AgentProgress> {
+        self.sender.subscribe()
+    }
+}
+
+enum EgressSetup {
+    None,
+    BuiltIn,
+    #[cfg(test)]
+    Custom(EgressServices),
+}
+
+/// Owns Dispatch, agent lanes, and connector delivery lanes.
+pub struct Runtime {
+    sender: mpsc::Sender<RuntimeCommand>,
+    wake: RuntimeWake,
+    progress: ProgressSink,
+    executors: watch::Receiver<ExecutorViews>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    plugins: Arc<LazyPluginService>,
+}
+
+impl Runtime {
+    /// Returns the plugin service this runtime serves its shells with.
+    pub fn plugins(&self) -> Arc<LazyPluginService> {
+        Arc::clone(&self.plugins)
+    }
+
+    /// Returns a journal that records a person's plugin facts as runtime
+    /// ingress, the way `events.publish` records `ansi.*` facts.
+    pub(crate) fn fact_journal(&self) -> Arc<dyn crate::plugins::PluginJournal> {
+        Arc::new(FactJournal {
+            sender: self.sender.clone(),
+        })
+    }
+
+    /// Opens a durable Dispatch actor with the built-in Rust agent executor.
+    pub fn start(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
+        let runtime = Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::BuiltIn,
+            Lanes::server(),
+        )?;
+        runtime.mount_agents(&environment, database_path.as_ref())?;
+        runtime.configure_context(&environment, database_path.as_ref())?;
+        Ok(runtime)
+    }
+
+    /// Opens an actor for human turns and delegated children.
+    ///
+    /// Scheduled and event-triggered work remains reserved for the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the database or the actor cannot start.
+    pub fn start_interactive(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
+        let runtime = Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::None,
+            Lanes::interactive_only(),
+        )?;
+        runtime.mount_agents(&environment, database_path.as_ref())?;
+        runtime.configure_context(&environment, database_path.as_ref())?;
+        Ok(runtime)
+    }
+
+    /// Gives every session's namespace an `/agents` directory backed by this
+    /// runtime: creation and steering go through the actor, reads through a
+    /// read-only connection.
+    fn mount_agents(
+        &self,
+        environment: &crate::environment::Environment,
+        database: &Path,
+    ) -> Result<(), RuntimeError> {
+        let directories = self.session_directories(database);
+        environment
+            .mount_for_sessions(Arc::new(move |session: &str| {
+                vec![("agents".to_owned(), directories.mount(session))]
+            }))
+            .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
+    }
+
+    /// Connects every session's `/context/` control and object views to this
+    /// runtime's actor mailbox (for durable writes) and read-only journal pool.
+    fn configure_context(
+        &self,
+        environment: &crate::environment::Environment,
+        database: &Path,
+    ) -> Result<(), RuntimeError> {
+        let backend = crate::services::context::ContextBackend {
+            sink: AgentEventSink {
+                sender: self.sender.clone(),
+            },
+            readers: Arc::new(crate::journal_read::SharedReaders::new(
+                database.to_path_buf(),
+            )),
+        };
+        environment
+            .set_context_backend(backend)
+            .map_err(|error| RuntimeError::new(format!("cannot configure /context: {error}")))
+    }
+
+    /// The directories of this runtime's sessions, as `/agents` shows them:
+    /// what every actor mounts, and what the namespace root serves a trusted
+    /// client under `sessions/`.
+    pub(crate) fn session_directories(&self, database: &Path) -> Arc<crate::agents::Directories> {
+        let database = database.to_path_buf();
+        let control_sender = self.sender.clone();
+        let control: crate::agents::SessionControl = Arc::new(move |params| {
+            let (reply, receiver) = mpsc::channel();
+            control_sender
+                .send(RuntimeCommand::SessionControl { params, reply })
+                .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+            receiver
+                .recv()
+                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
+        });
+        crate::agents::Directories::new(database, control, self.streams())
+    }
+
+    fn start_inner(
+        database_path: &Path,
+        revision: ProjectRevision,
+        agent_runner: Option<Arc<AgentRunner>>,
+        egress_setup: EgressSetup,
+        lanes: Lanes,
+    ) -> Result<Self, RuntimeError> {
+        let lanes = lanes.configured()?;
+        let routes = revision.routes()?;
+        let scheduler = Scheduler::from_agents(revision.agents())?;
+        let archive_parent = database_path.parent().ok_or_else(|| {
+            RuntimeError::new("the native dispatch database has no parent directory")
+        })?;
+        let archive = ProjectRevisionStore::new(archive_parent.join("revisions"));
+        archive.record(&revision)?;
+        let mut dispatch = Dispatch::open(database_path)
+            .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
+        recover_interrupted_children(&mut dispatch)?;
+        recover_open_calls(&mut dispatch)?;
+        let _recovered_deliveries = recover_prepared_deliveries(&mut dispatch)?;
+        let plugins = ServiceConfig::for_this_process()
+            .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
+        let plugins = Arc::new(LazyPluginService::new(plugins));
+        let (sender, receiver) = mpsc::channel();
+        let egress = match egress_setup {
+            EgressSetup::None => None,
+            EgressSetup::BuiltIn => Some(built_in_egress_services(&revision, sender.clone())?),
+            #[cfg(test)]
+            EgressSetup::Custom(services) => Some(services),
+        };
+        // One signal wakes every read parked at the end of a session file,
+        // whether a commit or an observation is what arrived.
+        let readers = ansi_ninep::Wake::new();
+        let (wake, _initial_receiver) = RuntimeWake::new(readers.clone());
+        let progress = ProgressSink::new(readers);
+        let (views, executors) = watch::channel(ExecutorViews::default());
+        let actor_wake = wake.clone();
+        let actor_sender = sender.clone();
+        let actor_progress = progress.clone();
+        let actor_plugins = Arc::clone(&plugins);
+        let thread = thread::Builder::new()
+            .name("ansi-dispatch".to_owned())
+            .spawn(move || {
+                run_actor(ActorConfig {
+                    dispatch,
+                    project: ServedProject {
+                        revision,
+                        routes,
+                        scheduler,
+                        next_schedule_tick_ms: current_time_ms().unwrap_or(0),
+                        archive,
+                    },
+                    receiver,
+                    sender: actor_sender,
+                    wake: actor_wake,
+                    progress: actor_progress,
+                    views,
+                    agent_runner,
+                    egress,
+                    lanes,
+                    plugins: actor_plugins,
+                })
+            })
+            .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
+        Ok(Self {
+            sender,
+            wake,
+            progress,
+            executors,
+            thread: Mutex::new(Some(thread)),
+            plugins,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_without_agents_for_test(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            None,
+            EgressSetup::None,
+            Lanes::server(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_sink_for_test(&self) -> AgentEventSink {
+        AgentEventSink {
+            sender: self.sender.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn start_with_test_agent_runner(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_test_lanes(database_path, revision, agent_runner, Lanes::server())
+    }
+
+    #[cfg(test)]
+    fn start_with_test_lanes(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+        lanes: Lanes,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::None,
+            lanes,
+        )
+    }
+
+    #[cfg(test)]
+    fn start_interactive_with_test_agent_runner(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::None,
+            Lanes::interactive_only(),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_with_test_agent_and_egress_runners(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+        egress_runner: Arc<EgressRunner>,
+        targets: BTreeMap<String, EgressTarget>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::Custom(EgressServices {
+                runner: egress_runner,
+                targets,
+                adapters: None,
+            }),
+            Lanes::server(),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_with_test_agent_and_built_in_egress(
+        database_path: impl AsRef<Path>,
+        revision: ProjectRevision,
+        agent_runner: Arc<AgentRunner>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            EgressSetup::BuiltIn,
+            Lanes::server(),
+        )
+    }
+
+    #[cfg(test)]
+    fn webhook_addr(&self) -> Result<Option<std::net::SocketAddr>, RuntimeError> {
+        self.request(|reply| RuntimeCommand::WebhookAddr { reply })
+    }
+
+    /// Returns a receiver for every post-commit work notification.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.wake.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_progress(&self) -> broadcast::Receiver<AgentProgress> {
+        self.progress.subscribe()
+    }
+
+    /// Returns the wake handle signaled whenever durable journal events commit.
+    pub(crate) fn readers_wake(&self) -> ansi_ninep::Wake {
+        self.wake.readers()
+    }
+
+    /// What a session's `events` and `progress` files are served from.
+    fn streams(&self) -> crate::agents::Streams {
+        crate::agents::Streams {
+            wake: self.wake.readers(),
+            progress: self.progress.sender.clone(),
+        }
+    }
+
+    /// Durably stores and immediately routes one external event.
+    pub fn ingest(&self, draft: DraftEvent) -> Result<IngressResult, RuntimeError> {
+        self.request(|reply| RuntimeCommand::Ingest { draft, reply })
+    }
+
+    /// Replaces routes for future ingress without changing existing work.
+    pub fn reload(&self, revision: ProjectRevision) -> Result<(), RuntimeError> {
+        self.request(|reply| RuntimeCommand::Reload { revision, reply })
+    }
+
+    pub(crate) fn serve_project(&self) -> Result<(), RuntimeError> {
+        self.request(|reply| RuntimeCommand::ServeProject { reply })
+    }
+
+    pub(crate) fn session_control(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, RuntimeError> {
+        self.request(|reply| RuntimeCommand::SessionControl { params, reply })
+    }
+
+    /// The actor's executor leases as last published, for reads that must
+    /// not wait on the actor.
+    #[must_use]
+    pub fn executor_views(&self) -> ExecutorViews {
+        self.executors.borrow().clone()
+    }
+
+    /// Returns durable queue and timer state.
+    pub fn status(&self) -> Result<RuntimeStatus, RuntimeError> {
+        self.request(|reply| RuntimeCommand::Status { reply })
+    }
+
+    /// Publishes due schedules and starts their routed agent work.
+    pub fn tick_schedules(&self, now_ms: i64) -> Result<usize, RuntimeError> {
+        self.request(|reply| RuntimeCommand::TickSchedules { now_ms, reply })
+    }
+
+    /// Reads durable state through the actor's own dispatch connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn query<T>(
+        &self,
+        query: impl FnOnce(&Dispatch) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = mpsc::channel();
+        let query = Box::new(move |dispatch: &mut Dispatch| {
+            let _sent = reply.send(query(dispatch));
+        });
+        self.sender
+            .send(RuntimeCommand::Query { query })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during a query"))
+    }
+
+    /// Changes durable state through the actor, then lets it pick up new work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn mutate<T>(
+        &self,
+        mutation: impl FnOnce(&mut Dispatch) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+    {
+        let (reply, receiver) = mpsc::channel();
+        let mutation = Box::new(move |dispatch: &mut Dispatch| {
+            let _sent = reply.send(mutation(dispatch));
+        });
+        self.sender
+            .send(RuntimeCommand::Mutate { mutation })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during a mutation"))
+    }
+
+    /// Stops the actor and asks active agents to cancel.
+    pub fn shutdown(&self) -> Result<(), RuntimeError> {
+        let result = self.request(|reply| RuntimeCommand::Shutdown { reply });
+        let thread = self
+            .thread
+            .lock()
+            .map_err(|_error| RuntimeError::new("the dispatch actor state is unavailable"))?
+            .take();
+        if let Some(thread) = thread {
+            thread
+                .join()
+                .map_err(|_error| RuntimeError::new("the dispatch actor panicked"))?;
+        }
+        result
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(mpsc::Sender<Result<T, RuntimeError>>) -> RuntimeCommand,
+    ) -> Result<T, RuntimeError> {
+        let (sender, receiver) = mpsc::channel();
+        self.sender
+            .send(build(sender))
+            .map_err(|_error| RuntimeError::new("the dispatch actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the dispatch actor stopped before replying"))?
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _result = self.shutdown();
+    }
+}
+
+pub(crate) fn current_time_ms() -> Result<i64, RuntimeError> {
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    duration
+        .as_millis()
+        .try_into()
+        .map_err(|_error| RuntimeError::new("the current time does not fit Unix milliseconds"))
+}
+
+fn format_timestamp(timestamp_ms: i64) -> Result<String, RuntimeError> {
+    let timestamp = Timestamp::from_millisecond(timestamp_ms)
+        .map_err(|_error| RuntimeError::new("the current time is outside the RFC 3339 range"))?;
+    Ok(format!("{timestamp:.3}"))
+}
+
+fn format_timestamp_now() -> String {
+    format!("{:.3}", Timestamp::now())
+}
+
+fn next_event_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4())
+}
+
+fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {
+    RuntimeEventIdentity::new(next_event_id("runtime"), now_ms)
+        .expect("generated runtime identities are non-empty")
+}
