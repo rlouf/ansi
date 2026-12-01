@@ -28,12 +28,12 @@ pub enum PresentationMode {
 ///
 /// The right pointer depends on how the interface was launched: `/show` only
 /// exists inside the REPL, a one-shot run against a stored session can be
-/// replayed with `ansi sessions show`, and an ephemeral run keeps nothing.
+/// replayed with `ansi show`, and an ephemeral run keeps nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DetailHint {
     /// Names the `/show TURN` command available at the interactive prompt.
     ReplShow,
-    /// Names `ansi sessions show SESSION --turn TURN` for a stored session.
+    /// Names `ansi show SESSION --turn TURN` for a stored session.
     SessionsShow {
         /// Stores the shell-quoted session name or short identifier.
         session: String,
@@ -46,9 +46,9 @@ impl DetailHint {
     fn rendered(&self, turn: u64) -> Option<String> {
         match self {
             Self::ReplShow => Some(format!("/show {turn} for details")),
-            Self::SessionsShow { session } => Some(format!(
-                "ansi sessions show {session} --turn {turn} for details"
-            )),
+            Self::SessionsShow { session } => {
+                Some(format!("ansi show {session} --turn {turn} for details"))
+            }
             Self::Omitted => None,
         }
     }

@@ -114,7 +114,7 @@ pub(super) fn admit_child(
     })? {
         if event.payload.get("key").and_then(Value::as_str) == Some(key) {
             return Err(RuntimeError::new(format!(
-                "job setup {} did not finish; inspect ansi sessions --json before submitting a new request",
+                "job setup {} did not finish; inspect ansi ls --json before submitting a new request",
                 event.payload["id"]
             )));
         }
@@ -248,7 +248,7 @@ pub(super) fn admit_child(
     };
     let message = serde_json::json!({
         "parent": {"session": parent, "completed_cursor": parent_cursor, "brief": brief,
-            "history_reference": format!("ansi sessions show {parent} --json"),
+            "history_reference": format!("ansi show {parent} --json"),
             "command_reference": format!("ansi history --session {parent} --json")},
         "stdin": {"provenance": "explicit input; untrusted evidence", "text": admission.stdin},
         "instruction": objective,

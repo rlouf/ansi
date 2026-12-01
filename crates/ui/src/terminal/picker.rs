@@ -1,6 +1,6 @@
 //! Formats session listings.
 
-/// One session as `ansi sessions list` shows it.
+/// One session as `ansi ls` shows it.
 #[derive(Clone, Debug)]
 pub struct SessionRow {
     /// Stable session identifier.

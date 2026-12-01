@@ -362,7 +362,9 @@ fn help_surface_and_scoping() {
         "  serve",
         "  status",
         "  stop",
-        "  sessions",
+        "  ls",
+        "  show",
+        "  rename",
         "  agents",
         "  events",
         "  queue",
@@ -863,19 +865,11 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
         .unwrap();
     assert!(first.status.success(), "stderr: {}", stderr_of(&first));
 
-    let list = workspace
-        .command()
-        .args(["sessions", "list", "--json"])
-        .output()
-        .unwrap();
+    let list = workspace.command().args(["ls", "--json"]).output().unwrap();
     let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
     assert_eq!(sessions[0]["name"], "auth fix");
     let id = sessions[0]["id"].as_str().unwrap().to_owned();
-    let text = workspace
-        .command()
-        .args(["sessions", "list"])
-        .output()
-        .unwrap();
+    let text = workspace.command().args(["ls"]).output().unwrap();
     assert!(
         stdout_of(&text).starts_with(&format!("auth fix  {id}  interactive  1 turn")),
         "{}",
@@ -892,14 +886,14 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
 
     let renamed = workspace
         .command()
-        .args(["sessions", "rename", "auth fix", "parser"])
+        .args(["rename", "auth fix", "parser"])
         .output()
         .unwrap();
     assert!(renamed.status.success(), "stderr: {}", stderr_of(&renamed));
     assert_eq!(stdout_of(&renamed), format!("session {id} named parser\n"));
     let shown = workspace
         .command()
-        .args(["sessions", "show", "parser", "--last"])
+        .args(["show", "parser", "--last"])
         .output()
         .unwrap();
     assert!(shown.status.success(), "stderr: {}", stderr_of(&shown));
@@ -910,13 +904,13 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
     );
     let stale = workspace
         .command()
-        .args(["sessions", "show", "auth fix", "--last"])
+        .args(["show", "auth fix", "--last"])
         .output()
         .unwrap();
     assert!(!stale.status.success());
     let empty = workspace
         .command()
-        .args(["sessions", "rename", "parser", "  "])
+        .args(["rename", "parser", "  "])
         .output()
         .unwrap();
     assert!(!empty.status.success());
@@ -1504,11 +1498,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
     assert!(run.status.success(), "stderr: {}", stderr_of(&run));
     server.finish(2);
 
-    let list = workspace
-        .command()
-        .args(["sessions", "list", "--json"])
-        .output()
-        .unwrap();
+    let list = workspace.command().args(["ls", "--json"]).output().unwrap();
     assert!(list.status.success(), "stderr: {}", stderr_of(&list));
     let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
     assert_eq!(sessions.as_array().map(Vec::len), Some(1));
@@ -1519,7 +1509,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
 
     let show = workspace
         .command()
-        .args(["sessions", "show", &session[..12], "--last"])
+        .args(["show", &session[..12], "--last"])
         .output()
         .unwrap();
     assert!(show.status.success(), "stderr: {}", stderr_of(&show));
@@ -1527,9 +1517,21 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
     assert!(shown.contains("printf listed"), "{shown}");
     assert!(shown.contains("Listed."), "{shown}");
 
+    let show_latest = workspace
+        .command()
+        .args(["show", "--last"])
+        .output()
+        .unwrap();
+    assert!(
+        show_latest.status.success(),
+        "stderr: {}",
+        stderr_of(&show_latest)
+    );
+    assert_eq!(stdout_of(&show_latest), shown);
+
     let output = workspace
         .command()
-        .args(["sessions", "show", &session, "--turn", "1", "--output"])
+        .args(["show", "output", &session, "--turn", "1"])
         .output()
         .unwrap();
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
@@ -1539,17 +1541,21 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
         stdout_of(&output)
     );
 
+    let output_last = workspace
+        .command()
+        .args(["show", "output", "--last"])
+        .output()
+        .unwrap();
+    assert!(
+        output_last.status.success(),
+        "stderr: {}",
+        stderr_of(&output_last)
+    );
+    assert_eq!(stdout_of(&output_last), stdout_of(&output));
+
     let request = workspace
         .command()
-        .args([
-            "sessions",
-            "show",
-            &session,
-            "--turn",
-            "1",
-            "--request",
-            "--json",
-        ])
+        .args(["show", "request", &session, "--turn", "1", "--json"])
         .output()
         .unwrap();
     assert!(request.status.success(), "stderr: {}", stderr_of(&request));
@@ -1561,6 +1567,20 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
             .unwrap()
             .starts_with("b3:")
     );
+
+    for args in [
+        &["show", "request", "--last", "--json"][..],
+        &["show", "request", "--json"][..],
+    ] {
+        let latest_request = workspace.command().args(args).output().unwrap();
+        assert!(
+            latest_request.status.success(),
+            "args={args:?}, stderr: {}",
+            stderr_of(&latest_request)
+        );
+        let latest_request: Value = serde_json::from_str(&stdout_of(&latest_request)).unwrap();
+        assert_eq!(latest_request, request);
+    }
 
     let agents = workspace
         .command()
@@ -1721,11 +1741,7 @@ fn a_repl_beside_a_server_attaches_to_it() {
     );
     assert_eq!(stdout_of(&attached), "Attached answer.\n");
 
-    let list = workspace
-        .command()
-        .args(["sessions", "list", "--json"])
-        .output()
-        .unwrap();
+    let list = workspace.command().args(["ls", "--json"]).output().unwrap();
     let sessions: Value = serde_json::from_str(&stdout_of(&list)).unwrap();
     assert_eq!(sessions.as_array().map(Vec::len), Some(1));
     assert_eq!(sessions[0]["preview"], "hello from the side");
@@ -2105,7 +2121,7 @@ fn followups_keep_the_same_child_worktree_and_repeated_waits_do_not_duplicate_jo
     let parent = first[0]["parent_session"].as_str().unwrap();
     let children = workspace
         .command()
-        .args(["sessions", "--children", parent, "--json"])
+        .args(["ls", "--children", parent, "--json"])
         .output()
         .unwrap();
     assert!(children.status.success(), "{}", stderr_of(&children));
@@ -2131,7 +2147,7 @@ fn followups_keep_the_same_child_worktree_and_repeated_waits_do_not_duplicate_jo
     let output = workspace
         .command()
         .current_dir(second["workspace"]["directory"].as_str().unwrap())
-        .args(["sessions", "show", id, "--json"])
+        .args(["show", id, "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -3212,11 +3228,7 @@ fn ordinary_sessions_accept_send_wait_and_default_listing() {
     let workspace = Workspace::new(&server);
     let first = workspace.native_command().arg("hello").output().unwrap();
     assert!(first.status.success(), "{}", stderr_of(&first));
-    let listed = workspace
-        .command()
-        .args(["sessions", "--json"])
-        .output()
-        .unwrap();
+    let listed = workspace.command().args(["ls", "--json"]).output().unwrap();
     assert!(listed.status.success(), "{}", stderr_of(&listed));
     let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(sessions.as_array().unwrap().len(), 1);
@@ -3233,7 +3245,7 @@ fn ordinary_sessions_accept_send_wait_and_default_listing() {
     assert_eq!(stdout_of(&waited), "SECOND\n");
     let children = workspace
         .command()
-        .args(["sessions", "--children", id, "--json"])
+        .args(["ls", "--children", id, "--json"])
         .output()
         .unwrap();
     assert!(children.status.success(), "{}", stderr_of(&children));

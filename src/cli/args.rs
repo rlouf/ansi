@@ -8,7 +8,7 @@ use clap_complete::Shell;
 
 use super::CliError;
 use super::acp::AcpArgs;
-use super::inspect::{JournalArgs, SessionsArgs};
+use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
 use super::learn::LearnArgs;
 use super::ops::{AgentsArgs, BlameArgs, EventsArgs};
 use super::serve::ServeArgs;
@@ -128,10 +128,20 @@ pub(super) enum Command {
     )]
     Restart,
     #[command(
-        about = "List the sessions of this workspace or replay one",
-        after_long_help = "Examples:\n  ansi sessions list\n  ansi sessions show SESSION\n  ansi sessions show SESSION --last\n  ansi sessions show SESSION --turn 2 --request"
+        about = "List the sessions of this workspace, most recent first",
+        after_long_help = "Examples:\n  ansi ls\n  ansi ls --children SESSION\n  ansi ls --json"
     )]
-    Sessions(SessionsArgs),
+    Ls(ListArgs),
+    #[command(
+        about = "Replay a session, turn, model request, or command output",
+        after_long_help = "Examples:\n  ansi show\n  ansi show SESSION\n  ansi show --last\n  ansi show request --last\n  ansi show request SESSION --turn 2\n  ansi show output --last"
+    )]
+    Show(ShowArgs),
+    #[command(
+        about = "Name a session so it can be resumed by name",
+        after_long_help = "Examples:\n  ansi rename SESSION NAME"
+    )]
+    Rename(RenameArgs),
     #[command(about = "List declared agents or render their event choreography graph")]
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]

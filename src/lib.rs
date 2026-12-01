@@ -3,7 +3,7 @@
 //!
 //! The binary is the product: `ansi` runs one turn in the current workspace,
 //! every turn becomes a queue item on a session in the shared journal, and
-//! `ansi sessions show` replays any turn, request, or session exactly as it
+//! `ansi show` replays any turn, request, or session exactly as it
 //! was. The runtime that runs the turns also runs scheduled and event-driven
 //! agents, in this process or behind `ansi serve`.
 //!

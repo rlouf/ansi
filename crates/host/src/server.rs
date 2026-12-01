@@ -156,7 +156,7 @@ impl ApplicationState {
         self.runtime.shutdown()
     }
 
-    /// One session-control request from a client: what `ansi sessions` and
+    /// One session-control request from a client: what `ansi ls` and
     /// the session files send. Reads are answered from the reader pool with
     /// the actor's published executor view; writes go to the actor.
     ///

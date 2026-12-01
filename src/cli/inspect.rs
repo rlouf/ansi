@@ -2,7 +2,7 @@
 //! sessions, journal export/import, and the queue.
 //!
 //! Every command here opens the shared database read-only through the same
-//! projection the REPL uses, so what `ansi sessions show` prints is what the
+//! projection the REPL uses, so what `ansi show` prints is what the
 //! person saw in the REPL.
 
 use std::fs::File;
@@ -21,26 +21,7 @@ use crate::ui::terminal::{SessionRow, session_line};
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
 
-/// `ansi sessions`: list the workspace's sessions or replay one.
-#[derive(Debug, Args)]
-pub(super) struct SessionsArgs {
-    #[command(subcommand)]
-    pub(super) command: Option<SessionsCommand>,
-    #[command(flatten)]
-    pub(super) list: ListArgs,
-}
-
-#[derive(Debug, Subcommand)]
-pub(super) enum SessionsCommand {
-    #[command(about = "List the sessions of this workspace, most recent first")]
-    List(ListArgs),
-    #[command(about = "Replay one session's turns from the journal")]
-    Show(ShowArgs),
-    #[command(about = "Name a session so it can be resumed by name")]
-    Rename(RenameArgs),
-}
-
-/// `ansi sessions rename`: give one session a name.
+/// `ansi rename`: give one session a name.
 #[derive(Debug, Args)]
 pub(super) struct RenameArgs {
     #[arg(value_name = "SESSION", help = "Session id, name, or unique id prefix")]
@@ -49,7 +30,7 @@ pub(super) struct RenameArgs {
     pub(super) name: String,
 }
 
-/// `ansi sessions list` output selection.
+/// `ansi ls` output selection.
 #[derive(Debug, Args, Default)]
 pub(super) struct ListArgs {
     #[arg(
@@ -62,12 +43,17 @@ pub(super) struct ListArgs {
     pub(super) json: bool,
 }
 
-/// `ansi sessions show`: one session, one turn, or one turn's request or output.
+/// `ansi show`: one session, one turn, or one turn's request or output.
 #[derive(Debug, Args)]
-#[command(group = clap::ArgGroup::new("selection").args(["turn", "last"]))]
+#[command(args_conflicts_with_subcommands = true)]
 pub(super) struct ShowArgs {
-    #[arg(value_name = "SESSION", help = "Session id, name, or unique id prefix")]
-    pub(super) session: String,
+    #[command(subcommand)]
+    pub(super) command: Option<ShowCommand>,
+    #[arg(
+        value_name = "SESSION",
+        help = "Session id, name, or unique id prefix; defaults to the most recent session"
+    )]
+    pub(super) session: Option<String>,
     #[arg(
         long,
         value_name = "N",
@@ -77,19 +63,35 @@ pub(super) struct ShowArgs {
     pub(super) turn: Option<u64>,
     #[arg(long, help = "Select the most recent submitted turn")]
     pub(super) last: bool,
+    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum ShowCommand {
+    #[command(about = "Show the last model request a turn sent")]
+    Request(ShowTurnArgs),
+    #[command(about = "Show captured shell-command output for a turn")]
+    Output(ShowTurnArgs),
+}
+
+/// Turn-scoped `ansi show request` / `ansi show output` selection.
+#[derive(Debug, Args)]
+pub(super) struct ShowTurnArgs {
+    #[arg(
+        value_name = "SESSION",
+        help = "Session id, name, or unique id prefix; defaults to the most recent session"
+    )]
+    pub(super) session: Option<String>,
     #[arg(
         long,
-        requires = "selection",
-        conflicts_with = "request",
-        help = "Show captured shell-command output for the selected turn"
+        value_name = "N",
+        conflicts_with = "last",
+        help = "Show one numbered submitted turn"
     )]
-    pub(super) output: bool,
-    #[arg(
-        long,
-        requires = "selection",
-        help = "Show the last model request the selected turn sent"
-    )]
-    pub(super) request: bool,
+    pub(super) turn: Option<u64>,
+    #[arg(long, help = "Select the most recent submitted turn (default)")]
+    pub(super) last: bool,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
     pub(super) json: bool,
 }
@@ -131,95 +133,97 @@ pub(super) struct JournalImportArgs {
     pub(super) input: Option<PathBuf>,
 }
 
-pub(super) fn run_sessions(args: SessionsArgs, shared: SharedArgs) -> Result<u8, CliError> {
+pub(super) fn run_ls(list: ListArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
-    match args.command.unwrap_or(SessionsCommand::List(args.list)) {
-        SessionsCommand::List(list) => {
-            let projection = Projection::new(&dispatch);
-            let all = list.children.is_some();
-            let mut sessions = recorded_sessions(
-                &projection,
-                &revisions,
-                if all { None } else { Some(&workspace) },
-            )?;
-            let delegations = crate::host::runtime_services::delegations(&dispatch)
-                .map_err(session_backend_error)?;
-            let mut setups =
-                crate::host::runtime_services::incomplete_delegations(&dispatch, &delegations)
-                    .map_err(session_backend_error)?;
-            if let Some(parent) = &list.children {
-                let mut parents = std::collections::BTreeSet::new();
-                for session in &sessions {
-                    parents.insert(session.id.clone());
-                }
-                for delegation in &delegations {
-                    parents.insert(delegation.parent_session.clone());
-                }
-                for binding in projection
-                    .shell_bindings()
-                    .map_err(session_backend_error)?
-                    .keys()
-                {
-                    parents.insert(binding.clone());
-                }
-                let parent = if parents.contains(parent) {
-                    parent.clone()
-                } else if sessions
-                    .iter()
-                    .any(|session| session.name.as_deref() == Some(parent))
-                {
-                    resolve_session(&sessions, parent)?
-                } else {
-                    let mut selected = None;
-                    for candidate in parents {
-                        if candidate.starts_with(parent) {
-                            if selected.is_some() {
-                                return Err(usage_error(
-                                    "ambiguous parent session; use a longer prefix",
-                                ));
-                            }
-                            selected = Some(candidate);
-                        }
+    let projection = Projection::new(&dispatch);
+    let all = list.children.is_some();
+    let mut sessions = recorded_sessions(
+        &projection,
+        &revisions,
+        if all { None } else { Some(&workspace) },
+    )?;
+    let delegations =
+        crate::host::runtime_services::delegations(&dispatch).map_err(session_backend_error)?;
+    let mut setups = crate::host::runtime_services::incomplete_delegations(&dispatch, &delegations)
+        .map_err(session_backend_error)?;
+    if let Some(parent) = &list.children {
+        let mut parents = std::collections::BTreeSet::new();
+        for session in &sessions {
+            parents.insert(session.id.clone());
+        }
+        for delegation in &delegations {
+            parents.insert(delegation.parent_session.clone());
+        }
+        for binding in projection
+            .shell_bindings()
+            .map_err(session_backend_error)?
+            .keys()
+        {
+            parents.insert(binding.clone());
+        }
+        let parent = if parents.contains(parent) {
+            parent.clone()
+        } else if sessions
+            .iter()
+            .any(|session| session.name.as_deref() == Some(parent))
+        {
+            resolve_session(&sessions, parent)?
+        } else {
+            let mut selected = None;
+            for candidate in parents {
+                if candidate.starts_with(parent) {
+                    if selected.is_some() {
+                        return Err(usage_error("ambiguous parent session; use a longer prefix"));
                     }
-                    selected
-                        .ok_or_else(|| usage_error(format!("unknown parent session {parent:?}")))?
-                };
-                setups.retain(|setup| setup["parent_session"] == parent);
-                sessions.retain(|session| {
-                    delegations.iter().any(|delegation| {
-                        delegation.session_id == session.id && delegation.parent_session == parent
-                    })
-                });
+                    selected = Some(candidate);
+                }
             }
-            if !all {
-                let bindings = projection.shell_bindings().map_err(session_backend_error)?;
-                setups.retain(|setup| {
-                    setup["parent_session"].as_str().is_some_and(|parent| {
-                        sessions.iter().any(|session| session.id == parent)
-                            || bindings.get(parent) == Some(&workspace)
-                    })
-                });
-            }
-            list_sessions(
-                &dispatch,
-                sessions,
-                setups,
-                &workspace,
-                OutputFormat::from_json_flag(list.json),
-            )
-        }
-        SessionsCommand::Rename(rename) => {
-            let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
-            rename_session(&database, &workspace, &sessions, &rename)
-        }
-        SessionsCommand::Show(show) => {
-            let projection = Projection::new(&dispatch);
-            show_session(&projection, &revisions, &workspace, &show)
-        }
+            selected.ok_or_else(|| usage_error(format!("unknown parent session {parent:?}")))?
+        };
+        setups.retain(|setup| setup["parent_session"] == parent);
+        sessions.retain(|session| {
+            delegations.iter().any(|delegation| {
+                delegation.session_id == session.id && delegation.parent_session == parent
+            })
+        });
     }
+    if !all {
+        let bindings = projection.shell_bindings().map_err(session_backend_error)?;
+        setups.retain(|setup| {
+            setup["parent_session"].as_str().is_some_and(|parent| {
+                sessions.iter().any(|session| session.id == parent)
+                    || bindings.get(parent) == Some(&workspace)
+            })
+        });
+    }
+    list_sessions(
+        &dispatch,
+        sessions,
+        setups,
+        &workspace,
+        OutputFormat::from_json_flag(list.json),
+    )
+}
+
+pub(super) fn run_rename(rename: RenameArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
+    let dispatch = open_dispatch(&database)?;
+    let revisions = revision_store(&database);
+    let sessions = workspace_sessions(&Projection::new(&dispatch), &revisions, &workspace)?;
+    rename_session(&database, &workspace, &sessions, &rename)
+}
+
+pub(super) fn run_show(show: ShowArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
+    let dispatch = open_dispatch(&database)?;
+    let revisions = revision_store(&database);
+    let projection = Projection::new(&dispatch);
+    show_session(&projection, &revisions, &workspace, &show)
 }
 
 fn list_sessions(
@@ -326,21 +330,48 @@ fn show_session(
     workspace: &Path,
     show: &ShowArgs,
 ) -> Result<u8, CliError> {
-    let exact = projection.first_turns().map_err(session_backend_error)?;
-    let session = if exact.contains_key(&show.session) {
-        show.session.clone()
-    } else {
-        let sessions = workspace_sessions(projection, revisions, workspace)?;
-        resolve_session(&sessions, &show.session)?
+    let (selector, json_output) = match &show.command {
+        Some(ShowCommand::Request(args) | ShowCommand::Output(args)) => {
+            (args.session.as_deref(), args.json)
+        }
+        None => (show.session.as_deref(), show.json),
     };
+    let session = resolve_show_session(projection, revisions, workspace, selector)?;
     let inspection = show_inspection(projection, &session, show)?;
-    if show.json {
+    if json_output {
         let view = json!({"session": session, "view": inspection});
         println!("{}", serde_json::to_string(&view).map_err(io_error)?);
         return Ok(0);
     }
     println!("{}", render_inspection(&inspection));
     Ok(0)
+}
+
+fn resolve_show_session(
+    projection: &Projection<'_>,
+    revisions: &ProjectRevisionStore,
+    workspace: &Path,
+    selector: Option<&str>,
+) -> Result<String, CliError> {
+    match selector {
+        Some(selector) => {
+            let exact = projection.first_turns().map_err(session_backend_error)?;
+            if exact.contains_key(selector) {
+                Ok(selector.to_owned())
+            } else {
+                let sessions = workspace_sessions(projection, revisions, workspace)?;
+                resolve_session(&sessions, selector)
+            }
+        }
+        None => {
+            let sessions = workspace_sessions(projection, revisions, workspace)?;
+            sessions
+                .into_iter()
+                .max_by_key(|row| row.latest_cursor)
+                .map(|row| row.id)
+                .ok_or_else(|| usage_error(format!("no sessions in {}", workspace.display())))
+        }
+    }
 }
 
 pub(super) fn run_journal(args: JournalArgs, shared: SharedArgs) -> Result<u8, CliError> {
@@ -553,49 +584,67 @@ fn resolve_session(sessions: &[SessionRow], selector: &str) -> Result<String, Cl
     }
 }
 
+fn select_turn(
+    projection: &Projection<'_>,
+    session: &str,
+    turn: Option<u64>,
+    select_last: bool,
+) -> Result<Option<u64>, CliError> {
+    if let Some(turn) = turn {
+        return Ok(Some(turn));
+    }
+    if !select_last {
+        return Ok(None);
+    }
+    let turns = projection.turns(session).map_err(session_backend_error)?;
+    match turns.len() {
+        0 => Err(usage_error("the session has no turns")),
+        count => Ok(Some(u64::try_from(count).unwrap_or(u64::MAX))),
+    }
+}
+
 fn show_inspection(
     projection: &Projection<'_>,
     session: &str,
     show: &ShowArgs,
 ) -> Result<InterpreterInspection, CliError> {
-    let turns = projection.turns(session).map_err(session_backend_error)?;
-    let selected = if show.last {
-        match turns.len() {
-            0 => return Err(usage_error("the session has no turns")),
-            count => Some(u64::try_from(count).unwrap_or(u64::MAX)),
+    match &show.command {
+        Some(ShowCommand::Output(args)) => {
+            let number = select_turn(projection, session, args.turn, true)?
+                .expect("output always selects a turn");
+            let output = projection
+                .command_output(session, number)
+                .map_err(session_backend_error)?;
+            let Some(output) = output else {
+                return Err(usage_error(format!("turn {number} does not exist")));
+            };
+            Ok(InterpreterInspection::CommandOutput(Box::new(output)))
         }
-    } else {
-        show.turn
-    };
-    let Some(number) = selected else {
-        let history = projection.history(session).map_err(session_backend_error)?;
-        return Ok(InterpreterInspection::History(history));
-    };
-    if show.output {
-        let output = projection
-            .command_output(session, number)
-            .map_err(session_backend_error)?;
-        let Some(output) = output else {
-            return Err(usage_error(format!("turn {number} does not exist")));
-        };
-        return Ok(InterpreterInspection::CommandOutput(Box::new(output)));
+        Some(ShowCommand::Request(args)) => {
+            let number = select_turn(projection, session, args.turn, true)?
+                .expect("request always selects a turn");
+            let request = projection
+                .request(session, number, "", "")
+                .map_err(session_backend_error)?;
+            let Some(request) = request else {
+                return Err(usage_error(format!("turn {number} has no model request")));
+            };
+            Ok(InterpreterInspection::Request(Box::new(request)))
+        }
+        None => {
+            let Some(number) = select_turn(projection, session, show.turn, show.last)? else {
+                let history = projection.history(session).map_err(session_backend_error)?;
+                return Ok(InterpreterInspection::History(history));
+            };
+            let turn = projection
+                .turn_inspection(session, number)
+                .map_err(session_backend_error)?;
+            let Some(turn) = turn else {
+                return Err(usage_error(format!("turn {number} does not exist")));
+            };
+            Ok(InterpreterInspection::Turn(Box::new(turn)))
+        }
     }
-    if show.request {
-        let request = projection
-            .request(session, number, "", "")
-            .map_err(session_backend_error)?;
-        let Some(request) = request else {
-            return Err(usage_error(format!("turn {number} has no model request")));
-        };
-        return Ok(InterpreterInspection::Request(Box::new(request)));
-    }
-    let turn = projection
-        .turn_inspection(session, number)
-        .map_err(session_backend_error)?;
-    let Some(turn) = turn else {
-        return Err(usage_error(format!("turn {number} does not exist")));
-    };
-    Ok(InterpreterInspection::Turn(Box::new(turn)))
 }
 
 /// Opens the store for inspection. Frontends only ever read it; the runtime

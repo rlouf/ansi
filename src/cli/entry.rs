@@ -11,7 +11,7 @@ use clap_complete::Shell;
 use super::acp::run_acp;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
-use super::inspect::{run_journal, run_queue, run_sessions};
+use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::learn::run_learn;
 use super::ops::{run_agents, run_blame, run_doctor, run_events};
 use super::output::EventEncoding;
@@ -71,7 +71,9 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Completions(_)
             | Command::Status(_)
             | Command::Stop
-            | Command::Sessions(_)
+            | Command::Ls(_)
+            | Command::Show(_)
+            | Command::Rename(_)
             | Command::Agents(_)
             | Command::Events(_)
             | Command::Blame(_)
@@ -157,9 +159,16 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
 }
 
 /// How many edits away from a command name a prompt may be before it is
-/// taken for a typo: short names are one edit from ordinary words.
+/// taken for a typo: two-letter commands require an exact match, and short
+/// names are one edit from ordinary words.
 const fn tolerated_distance(name: &str) -> usize {
-    if name.len() <= 5 { 1 } else { 2 }
+    if name.len() <= 2 {
+        0
+    } else if name.len() <= 5 {
+        1
+    } else {
+        2
+    }
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {
@@ -233,7 +242,9 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         Command::Status(args) => run_status(shared, OutputFormat::from_json_flag(args.json)),
         Command::Stop => run_stop(shared),
         Command::Restart => run_restart(shared),
-        Command::Sessions(args) => run_sessions(args, shared),
+        Command::Ls(args) => run_ls(args, shared),
+        Command::Show(args) => run_show(args, shared),
+        Command::Rename(args) => run_rename(args, shared),
         Command::Plugins(args) => {
             reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
@@ -340,14 +351,15 @@ mod tests {
     fn root_command_typo_guard_suggests_near_misses_and_allows_prompts_and_escapes() {
         for (typo, expected) in [
             ("completons", "ansi completions"),
-            ("sessons", "ansi sessions"),
+            ("renam", "ansi rename"),
+            ("sho", "ansi show"),
             ("sto", "ansi stop"),
             ("sent", "ansi send"),
             ("restat", "ansi restart"),
         ] {
             assert!(guard(typo).unwrap_err().contains(expected), "{typo}");
         }
-        for prompt in ["what", "hello", "explain this repository"] {
+        for prompt in ["is", "as", "what", "hello", "explain this repository"] {
             guard(prompt).unwrap();
         }
         let escaped = Cli::try_parse_from(["ansi", "--", "sto"]).unwrap();

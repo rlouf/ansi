@@ -43,9 +43,9 @@ Both modes use the same durable runtime. Detaching leaves the agent running.
 
 `ansi --continue` resumes the most recently active session in the current
 workspace; `ansi --resume SESSION` picks one by name or id. `ansi --name NAME` names a new session and `ansi
-sessions rename SESSION NAME` names any session. `ansi sessions show SESSION
---turn N` replays a turn from the journal, and `--request` on it shows the exact
-request that turn sent.
+rename SESSION NAME` names any session. `ansi show SESSION
+--turn N` replays a turn from the journal, and `ansi show request --last` shows the exact
+request a turn sent.
 
 An agent can inspect and manage its own working context through `/context/` (or the `context` helper inside the VM):
 
@@ -212,7 +212,7 @@ ansi wait "$session"                      # wait for the latest turn
 ansi send tests 'Also add a regression test' # queue a follow-up and return
 ansi attach tests                         # conversation and progress
 ansi cancel tests                         # stop active work
-ansi sessions show tests --last            # inspect the latest turn
+ansi show tests --last                     # inspect the latest turn
 ```
 
 `send`, `wait`, and `cancel` accept session names, IDs, or unique prefixes.
@@ -221,13 +221,13 @@ future submissions. `send` prints the session ID after queuing the follow-up.
 Cancelling a session stops its active turns; `--cascade` also stops descendants.
 A later `send` or `--resume` can continue the conversation. `spawn` uses the selected workspace.
 
-`ansi sessions` lists workspace sessions. Use `ansi sessions --children SESSION`
+`ansi ls` lists workspace sessions. Use `ansi ls --children SESSION`
 to list direct children across workspaces. Delegation creates child sessions
 with `session-…` IDs; historical `job-…` IDs remain valid. Each request adds a
 turn to its session, and cancelling a turn leaves the session available.
 
 Delegated sessions retain their own Git worktrees and can be inspected with
-`ansi sessions show SESSION`. Child changes remain in those worktrees until
+`ansi show SESSION`. Child changes remain in those worktrees until
 explicitly applied. A successful exit means the turn completed, not that the
 requested outcome was independently verified.
 
@@ -405,9 +405,11 @@ marked as interrupted rather than re-run.
 ### Inspect and serve
 
 ```bash
-ansi sessions list                       # sessions of this workspace, most recent first
-ansi sessions show SESSION --last        # replay the last turn
-ansi sessions show SESSION --turn 2 --request
+ansi ls                                  # sessions of this workspace, most recent first
+ansi show --last                         # replay the last turn of the most recent session
+ansi show request --last                 # exact model request for the last turn
+ansi show request SESSION --turn 2       # exact model request for a specific turn
+ansi show output --last                  # captured shell output for the last turn
 ansi agents                              # agents declared in agents/
 ansi events --session SESSION --limit 20 # journal events, one JSON object per line
 ansi journal export [--output PATH]      # export a lossless, hash-chain-verified journal-v0 archive
@@ -425,7 +427,7 @@ ansi stop
 (ACP v1, newline-delimited JSON-RPC 2.0 over stdio), so external editors and
 terminal UIs can drive ANSI sessions without maintaining a custom UI. Sessions
 created or resumed over ACP use the same durable runtime and VM as the CLI, so
-they appear in `ansi sessions list` and can be inspected or shell-attached with
+they appear in `ansi ls` and can be inspected or shell-attached with
 `ansi attach --shell SESSION`.
 
 In **Zed** (`settings.json`):
@@ -475,7 +477,7 @@ workspace's schedules without interrupting existing session work.
 
 While a server is running, plain `ansi` attaches to it: a turn is a line
 written to the session's `ctl` in the runtime's 9P namespace and followed by
-reading the session's `events` file. `ansi sessions`, `ansi events`, and
+reading the session's `events` file. `ansi ls`, `ansi show`, `ansi events`, and
 `ansi queue` read the shared database read-only.
 
 ## The VM

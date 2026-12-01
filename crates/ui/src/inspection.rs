@@ -1,6 +1,6 @@
 //! Renders inspection payloads and durable output as plain text.
 //!
-//! The REPL, the pager, and `ansi sessions show` all print history through
+//! The REPL, the pager, and `ansi show` all print history through
 //! this module so the wording of a replayed turn never diverges from the
 //! wording the user saw live.
 

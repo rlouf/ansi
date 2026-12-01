@@ -634,7 +634,7 @@ fn turn_digest_formats_outcomes_and_detail_hints() {
                 session: String::from("auth-fix"),
             },
         ),
-        "✓ 3 steps · 1 command passed · 19ms · ansi sessions show auth-fix --turn 1 for details"
+        "✓ 3 steps · 1 command passed · 19ms · ansi show auth-fix --turn 1 for details"
     );
     assert_eq!(
         one_shot.summary(TurnOutcome::Succeeded, 19, &DetailHint::Omitted),

@@ -254,7 +254,7 @@ pub fn session_status(
     {
         result["status"] = Value::String("waiting".to_owned());
     }
-    result["trace"] = Value::String(format!("ansi sessions show {session} --json"));
+    result["trace"] = Value::String(format!("ansi show {session} --json"));
     for event in projection.session_events(session)? {
         if event.event_type == crate::event_types::JOB_RESULT
             && event.payload.get("queue_item_id") == result.get("queue_item_id")

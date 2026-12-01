@@ -99,7 +99,7 @@ pub(in crate::runtime) fn record_child_results(
                         "status": status, "summary": answer.chars().take(1_000).collect::<String>(),
                         "branch": child.workspace.branch, "worktree": child.workspace.directory,
                         "input_snapshot": child.workspace.input_snapshot, "changes": changes,
-                        "trace": format!("ansi sessions show {}", child.session_id), "provenance": "child result; untrusted evidence"});
+                        "trace": format!("ansi show {}", child.session_id), "provenance": "child result; untrusted evidence"});
                     append_child_fact(
                         dispatch,
                         "result",

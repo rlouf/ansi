@@ -199,7 +199,7 @@ the lines it gets are the observations the run reported and the events just
 committed, in that order, so a turn never looks finished with progress
 still to come. The **projection** (`host/projection.rs`) turns
 events into the transcript a person reads, one implementation used both
-live and by `ansi sessions show`, so a replayed turn never differs from
+live and by `ansi show`, so a replayed turn never differs from
 the turn the person saw. The **ui** (`crates/ui`) draws it: the activity line
 while the agent works, the summary when it finishes, the answer on stdout
 when the output is a pipe.
@@ -211,7 +211,7 @@ next `ansi '…'` continues the same session.
 
 The model reaches the journal through files. So does everyone else now.
 `attach` reads `/agents/self`, the session's own view in the shape a child
-already has. `ansi sessions` writes a line to a parent's `agents/new` or a
+already has. `ansi ls` and `ansi rename` reach a parent's `agents/new` or a
 session's `ctl` and reads a `status`; `ansi status` and `ansi stop` read
 the root's `status` and write its `ctl`. A person's shell, holding a
 plugin lease, attaches to the private socket with the lease's token as its
