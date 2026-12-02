@@ -709,15 +709,36 @@ fn connect_control(
     Ok((host, database, client))
 }
 
-pub(super) fn send(shared: SharedArgs, session: &str, text: String) -> Result<u8, CliError> {
+pub(super) fn send(
+    shared: SharedArgs,
+    session: &str,
+    text: String,
+    steer: bool,
+) -> Result<u8, CliError> {
     let (host, _database, client) = connect_control(&shared, session)?;
-    client.call(&SessionRequest::Send(
-        crate::host::session_request::Message {
-            id: host.session_name().to_owned(),
-            text,
-            ..Default::default()
-        },
-    ))?;
+    if steer {
+        let root =
+            crate::host::RootClient::attach(client.socket()).map_err(session_backend_error)?;
+        root.call(
+            "journal/publish",
+            &serde_json::json!({
+                "type": "session.message",
+                "source": "cli",
+                "session_id": host.session_name(),
+                "delivery": "steer",
+                "payload": {"text": text},
+            }),
+        )
+        .map_err(session_backend_error)?;
+    } else {
+        client.call(&SessionRequest::Send(
+            crate::host::session_request::Message {
+                id: host.session_name().to_owned(),
+                text,
+                ..Default::default()
+            },
+        ))?;
+    }
     println!("{}", host.session_name());
     Ok(0)
 }

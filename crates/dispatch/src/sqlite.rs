@@ -3,6 +3,7 @@
 mod abandoned;
 mod attempts;
 mod cancellation;
+mod consumers;
 mod coordination;
 pub use coordination::QueueLane;
 mod effects;

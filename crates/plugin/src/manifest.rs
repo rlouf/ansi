@@ -1,4 +1,5 @@
-//! The plugin manifest: identity, server, authentication, and curated commands.
+//! The plugin manifest: identity, MCP server, authentication, tool policies,
+//! declarative webhooks, and supervised event listeners.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -6,15 +7,16 @@ use std::fmt;
 use ansi_substrate::{Hash, hash_bytes};
 use serde::{Deserialize, Serialize};
 
-mod commands;
 mod documents;
 
-pub use commands::kebab_case;
-use commands::{validate_command, validate_command_name};
-use documents::{AuthDocument, ManifestDocument, ServerDocument};
+use documents::{
+    AuthDocument, ListenerDocument, ManifestDocument, WebhookDocument, WebhookVerifyDocument,
+};
+
+use crate::Permission;
 
 /// The manifest format this crate reads.
-pub const MANIFEST_VERSION: u32 = 3;
+pub const MANIFEST_VERSION: u32 = 1;
 
 /// Why a manifest document is not a valid plugin declaration.
 ///
@@ -124,31 +126,14 @@ impl fmt::Display for PluginName {
     }
 }
 
-/// How the host reaches the plugin's server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerSpec {
-    /// The transport; only HTTP exists today.
-    pub transport: Transport,
-    /// The server URL.
-    pub url: String,
-}
-
-/// The transports a server may be reached over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Transport {
-    /// MCP over HTTP, the token on each request.
-    Http,
-}
-
-/// How the host authenticates the user to the server.
+/// How the host authenticates the user to an MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthSpec {
     /// The authentication kind; only OAuth 2.0 exists today.
     pub kind: AuthKind,
     /// The identity provider, which fixes the endpoints and the registration.
     pub provider: OAuthProvider,
-    /// The scopes the read commands need, requested at connect time.
+    /// The OAuth scopes to request (empty defaults to server-discovered MCP scopes).
     pub scopes: Vec<String>,
     /// A tool whose result names the connected account, when the provider
     /// offers no identity endpoint of its own.
@@ -166,13 +151,14 @@ pub struct IdentitySpec {
 }
 
 /// The identity providers the host knows how to authorize against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthProvider {
     /// Google accounts, through Google's OAuth 2.0 endpoints.
     Google,
     /// The server's own authorization, discovered from its metadata as the
     /// MCP specification describes, registering the client dynamically.
+    #[default]
     Mcp,
 }
 
@@ -185,6 +171,44 @@ pub enum AuthKind {
     Oauth2,
 }
 
+/// Signature verification policy for a declarative plugin webhook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebhookVerify {
+    /// Verifies an HMAC-SHA256 hex signature in `header` (stripping `prefix` when configured).
+    HmacSha256 {
+        /// Request header carrying the digest (matched case-insensitively).
+        header: String,
+        /// Optional literal prefix before the lowercase hex digest (e.g. `"sha256="`).
+        prefix: Option<String>,
+    },
+    /// Verifies `Authorization: Bearer <secret>` against the plugin's webhook secret.
+    Bearer,
+    /// Accepts requests without signature verification.
+    None,
+}
+
+/// Declarative inbound HTTP webhook served at `POST /hooks/<plugin>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookSpec {
+    /// Signature or token verification rule.
+    pub verify: WebhookVerify,
+    /// Event type or header template (e.g. `"github.{header:x-github-event}"`).
+    pub event: String,
+    /// Optional idempotency key template (e.g. `"{header:x-github-delivery}"`).
+    pub idempotency: Option<String>,
+}
+
+/// Supervised background listener/bridge process managed by `ansi serve`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerSpec {
+    /// Executable and arguments to spawn.
+    pub command: Vec<String>,
+    /// When `true`, `ansi serve` reverse-proxies `/hooks/<plugin>/*` to `ANSI_HOOK_SOCKET`.
+    pub http: bool,
+    /// Host environment variable names forwarded to the listener process.
+    pub env: Vec<String>,
+}
+
 /// A validated plugin declaration.
 ///
 /// # Examples
@@ -192,21 +216,15 @@ pub enum AuthKind {
 /// ```
 /// let source = br#"
 /// name: echo
-/// version: 2
+/// version: 1
 /// description: Echoes.
-/// server: {transport: http, url: https://example.test/mcp}
-/// auth: {provider: google, scopes: [read]}
-/// commands:
-///   say:
-///     tool: say
-///     permission: read
-///     args:
-///       - {field: text, positional: true}
-///     output: text
+/// mcp: https://example.test/mcp
+/// tools:
+///   say: read
 /// "#;
 /// let manifest = ansi_plugin::parse_manifest(source).unwrap();
 /// assert_eq!(manifest.name.as_str(), "echo");
-/// assert!(manifest.tools.contains_key("say"));
+/// assert_eq!(manifest.tools.get("say"), Some(&ansi_plugin::Permission::Read));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -218,24 +236,29 @@ pub struct PluginManifest {
     pub description: String,
     /// The skill file beside the manifest, if any.
     pub skill: Option<String>,
-    /// The server.
-    pub server: ServerSpec,
-    /// The authentication.
-    pub auth: AuthSpec,
-    /// The permissions and input restrictions keyed by MCP tool name.
-    pub tools: BTreeMap<String, Vec<crate::ToolPolicy>>,
+    /// The Streamable HTTP MCP server URL, when this plugin exposes tools.
+    pub mcp: Option<String>,
+    /// The OAuth authentication for `mcp`, defaulted to MCP discovery when omitted.
+    pub auth: Option<AuthSpec>,
+    /// Authorized MCP tools and their permission class.
+    pub tools: BTreeMap<String, Permission>,
+    /// Declarative webhook served at `POST /hooks/<name>`, when declared.
+    pub webhook: Option<WebhookSpec>,
+    /// Supervised event listener / channel bridge, when declared.
+    pub listener: Option<ListenerSpec>,
     /// The identity of the exact manifest bytes.
     pub content_address: Hash,
 }
+
 /// Parses and validates a manifest from its exact YAML bytes.
 ///
 /// # Errors
 ///
 /// Returns [`ManifestError`] when the bytes are not UTF-8 YAML of the
-/// expected shape, or when a declaration is inconsistent: a command with
-/// both or neither of `tool` and `http`, duplicate flags or positions, a
-/// URL template naming an argument that does not exist, a `maps` target that
-/// collides with a `fixed` key, or an invalid name.
+/// expected shape, when `version` is not [`MANIFEST_VERSION`], or when a
+/// declaration is inconsistent (for example an invalid name, non-HTTPS remote
+/// URL, invalid tool name, conflicting `webhook` and `listener.http`, or a
+/// plugin that declares none of `tools`, `webhook`, or `listener`).
 ///
 /// # Examples
 ///
@@ -254,17 +277,18 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         version,
         description,
         skill,
-        server,
+        mcp,
         auth,
-        commands,
         tools,
+        webhook,
+        listener,
     } = document;
 
     let name = PluginName::new(name)?;
-    if version != 2 && version != MANIFEST_VERSION {
+    if version != MANIFEST_VERSION {
         return Err(ManifestError::new(
             Some("version"),
-            format!("must be 2 or {MANIFEST_VERSION}"),
+            format!("must be {MANIFEST_VERSION}"),
         ));
     }
     if description.trim().is_empty() {
@@ -278,57 +302,77 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
             "must be a file name beside the manifest",
         ));
     }
-    let ServerDocument { transport, url } = server;
-    if !is_secure_url(&url) {
-        return Err(ManifestError::new(Some("server.url"), "must use https"));
-    }
-    let server = ServerSpec { transport, url };
-    let AuthDocument {
-        kind,
-        provider,
-        scopes,
-        identity,
-    } = auth;
-    if let Some(identity) = &identity
-        && (identity.tool.is_empty() || identity.field.is_empty())
+    if let Some(url) = &mcp
+        && !is_secure_url(url)
     {
-        return Err(ManifestError::new(
-            Some("auth.identity"),
-            "must name a tool and a field",
-        ));
+        return Err(ManifestError::new(Some("mcp"), "must use https"));
     }
-    if scopes.is_empty() {
-        return Err(ManifestError::new(
-            Some("auth.scopes"),
-            "must list at least one scope",
-        ));
+    if auth.is_some() && mcp.is_none() {
+        return Err(ManifestError::new(Some("auth"), "auth requires mcp"));
     }
-    let auth = AuthSpec {
-        kind,
-        provider,
-        scopes,
-        identity,
+    let auth = match (mcp.is_some(), auth) {
+        (false, _) => None,
+        (true, None) => Some(AuthSpec {
+            kind: AuthKind::Oauth2,
+            provider: OAuthProvider::Mcp,
+            scopes: Vec::new(),
+            identity: None,
+        }),
+        (
+            true,
+            Some(AuthDocument {
+                kind,
+                provider,
+                scopes,
+                identity,
+            }),
+        ) => {
+            if let Some(identity) = &identity
+                && (identity.tool.is_empty() || identity.field.is_empty())
+            {
+                return Err(ManifestError::new(
+                    Some("auth.identity"),
+                    "must name a tool and a field",
+                ));
+            }
+            if provider == OAuthProvider::Google && scopes.is_empty() {
+                return Err(ManifestError::new(
+                    Some("auth.scopes"),
+                    "google auth requires at least one scope",
+                ));
+            }
+            Some(AuthSpec {
+                kind,
+                provider,
+                scopes,
+                identity,
+            })
+        }
     };
-    if commands.is_empty() && tools.is_empty() {
-        return Err(ManifestError::new(
-            Some("commands"),
-            "must declare at least one tool",
-        ));
+    if !tools.is_empty() && mcp.is_none() {
+        return Err(ManifestError::new(Some("mcp"), "tools require mcp"));
     }
-    if version == 3 && !commands.is_empty() {
-        return Err(ManifestError::new(
-            Some("commands"),
-            "version 3 uses tools, not CLI commands",
-        ));
-    }
-    if !tools.is_empty() && !commands.is_empty() {
+    if mcp.is_some() && tools.is_empty() {
         return Err(ManifestError::new(
             Some("tools"),
-            "cannot mix tools and legacy commands",
+            "mcp requires at least one tool",
         ));
     }
-    let mut policies: BTreeMap<String, Vec<crate::ToolPolicy>> = BTreeMap::new();
-    for (name, document) in tools {
+    let webhook = webhook.map(validate_webhook).transpose()?;
+    let listener = listener.map(validate_listener).transpose()?;
+    if webhook.is_some() && listener.as_ref().is_some_and(|l| l.http) {
+        return Err(ManifestError::new(
+            Some("webhook"),
+            "cannot declare both a declarative webhook and listener.http",
+        ));
+    }
+    if tools.is_empty() && webhook.is_none() && listener.is_none() {
+        return Err(ManifestError::new(
+            Some("tools"),
+            "must declare at least one tool, webhook, or listener",
+        ));
+    }
+    for name in tools.keys() {
         if name.is_empty()
             || name.len() > 128
             || name == "."
@@ -339,30 +383,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         {
             return Err(ManifestError::new(Some("tools"), "invalid tool name"));
         }
-        let entries = match document {
-            crate::tool::ToolDocument::One(policy) => vec![policy],
-            crate::tool::ToolDocument::Several(policies) => policies,
-        };
-        if entries.is_empty() {
-            return Err(ManifestError::new(
-                Some("tools"),
-                "tool policy must not be empty",
-            ));
-        }
-        for policy in &entries {
-            jsonschema::options()
-                .with_draft(jsonschema::Draft::Draft202012)
-                .build(&policy.input_schema)
-                .map_err(|error| ManifestError::new(Some("tools"), error.to_string()))?;
-        }
-        policies.insert(name, entries);
-    }
-    for (command_name, document) in commands {
-        validate_command_name(&command_name)?;
-        let command = validate_command(&command_name, document)?;
-        if let Some((tool, policy)) = crate::tool::legacy_policy(&command) {
-            policies.entry(tool).or_default().push(policy);
-        }
     }
 
     Ok(PluginManifest {
@@ -370,10 +390,84 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         version,
         description,
         skill,
-        server,
+        mcp,
         auth,
-        tools: policies,
+        tools,
+        webhook,
+        listener,
         content_address,
+    })
+}
+
+fn validate_webhook(doc: WebhookDocument) -> Result<WebhookSpec, ManifestError> {
+    if doc.event.trim().is_empty() {
+        return Err(ManifestError::new(
+            Some("webhook.event"),
+            "must not be empty",
+        ));
+    }
+    if let Some(idempotency) = &doc.idempotency
+        && idempotency.trim().is_empty()
+    {
+        return Err(ManifestError::new(
+            Some("webhook.idempotency"),
+            "must not be empty",
+        ));
+    }
+    let verify = match doc.verify {
+        WebhookVerifyDocument::DefaultNone => WebhookVerify::None,
+        WebhookVerifyDocument::Word(word) => match word.as_str() {
+            "none" => WebhookVerify::None,
+            "bearer" => WebhookVerify::Bearer,
+            other => {
+                return Err(ManifestError::new(
+                    Some("webhook.verify"),
+                    format!("unsupported verification mode {other:?}"),
+                ));
+            }
+        },
+        WebhookVerifyDocument::Hmac {
+            hmac_sha256,
+            prefix,
+        } => {
+            if hmac_sha256.trim().is_empty() {
+                return Err(ManifestError::new(
+                    Some("webhook.verify.hmac_sha256"),
+                    "header name must not be empty",
+                ));
+            }
+            WebhookVerify::HmacSha256 {
+                header: hmac_sha256.to_ascii_lowercase(),
+                prefix,
+            }
+        }
+    };
+    Ok(WebhookSpec {
+        verify,
+        event: doc.event,
+        idempotency: doc.idempotency,
+    })
+}
+
+fn validate_listener(doc: ListenerDocument) -> Result<ListenerSpec, ManifestError> {
+    if doc.command.is_empty() || doc.command[0].trim().is_empty() {
+        return Err(ManifestError::new(
+            Some("listener.command"),
+            "must be a non-empty command list",
+        ));
+    }
+    for env_name in &doc.env {
+        if env_name.trim().is_empty() {
+            return Err(ManifestError::new(
+                Some("listener.env"),
+                "environment variable names must not be empty",
+            ));
+        }
+    }
+    Ok(ListenerSpec {
+        command: doc.command,
+        http: doc.http,
+        env: doc.env,
     })
 }
 

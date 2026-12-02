@@ -14,7 +14,7 @@ use ansi_manifest::{
     AgentProjectInput, EventRegistry, ExecutorProviderSpec, ImplementationFingerprint,
     compile_project, parse_agent, project_manifest,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod support;
@@ -304,20 +304,20 @@ async fn runner_records_effect_barriers_around_native_write() {
 }
 
 #[test]
-fn authored_project_routes_use_slug_order_and_exact_accepts() {
+fn authored_project_routes_use_slug_order_globs_and_where_filters() {
     let alpha = parse_agent(
         "alpha",
-        b"---\nname: Alpha\ndescription: Alpha agent.\naccepts: [work.requested]\nsession: shared\nlocks: [repo:ansi]\n---\n",
+        b"---\nname: Alpha\ndescription: Alpha agent.\nsubscribes:\n  - event: work.requested\n    where:\n      priority: [high, urgent]\nsession: shared\nlocks: [repo:ansi]\n---\n",
     )
     .unwrap();
     let wildcard = parse_agent(
         "wildcard",
-        b"---\nname: Wildcard\ndescription: Literal wildcard agent.\naccepts: ['work.*']\n---\n",
+        b"---\nname: Wildcard\ndescription: Glob wildcard agent.\nsubscribes: ['work.*']\n---\n",
     )
     .unwrap();
     let disabled = parse_agent(
         "disabled",
-        b"---\nname: Disabled\ndescription: Disabled agent.\nenabled: false\naccepts: [work.requested]\n---\n",
+        b"---\nname: Disabled\ndescription: Disabled agent.\nenabled: false\nsubscribes: [work.requested]\n---\n",
     )
     .unwrap();
     let mut events = EventRegistry::new();
@@ -328,7 +328,6 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
         events,
         skill_resources: Vec::new(),
         skill_specs: Vec::new(),
-        connectors: Vec::new(),
         capabilities: Vec::new(),
         executor_providers: vec![ExecutorProviderSpec {
             id: "local".to_owned(),
@@ -345,11 +344,16 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
         agent_ids.push(route.agent_id());
     }
     assert_eq!(agent_ids, ["alpha", "wildcard"]);
-    let event = Event {
+
+    // Matches both alpha (`where: priority in [high, urgent]`) and wildcard (`work.*`).
+    let high_event = Event {
         id: "evt_authored".to_owned(),
         event_type: "work.requested".to_owned(),
         source: "test".to_owned(),
-        payload: Map::new(),
+        payload: serde_json::json!({"priority": "high"})
+            .as_object()
+            .cloned()
+            .unwrap(),
         idempotency_key: None,
         caused_by: None,
         session_id: None,
@@ -358,10 +362,8 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
         timestamp_ms: 1,
         cursor: None,
     };
-
-    let decisions = route_event(&event, &routes).unwrap();
-
-    assert_eq!(decisions.len(), 1);
+    let decisions = route_event(&high_event, &routes).unwrap();
+    assert_eq!(decisions.len(), 2);
     assert_eq!(decisions[0].agent_id(), "alpha");
     assert_eq!(decisions[0].session_id().as_str(), "agent/alpha");
     assert_eq!(decisions[0].lock_keys(), ["repo:ansi"]);
@@ -370,12 +372,17 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
         decisions[0].project_revision(),
         Some(project_revision.as_str())
     );
+    assert_eq!(decisions[1].agent_id(), "wildcard");
 
-    let literal_wildcard = Event {
-        id: "evt_literal_wildcard".to_owned(),
-        event_type: "work.*".to_owned(),
+    // Low-priority event is filtered out of `alpha` by `where:` but still matches `wildcard`.
+    let low_event = Event {
+        id: "evt_low".to_owned(),
+        event_type: "work.requested".to_owned(),
         source: "test".to_owned(),
-        payload: Map::new(),
+        payload: serde_json::json!({"priority": "low"})
+            .as_object()
+            .cloned()
+            .unwrap(),
         idempotency_key: None,
         caused_by: None,
         session_id: None,
@@ -384,13 +391,10 @@ fn authored_project_routes_use_slug_order_and_exact_accepts() {
         timestamp_ms: 2,
         cursor: None,
     };
-    let decisions = route_event(&literal_wildcard, &routes).unwrap();
+    let decisions = route_event(&low_event, &routes).unwrap();
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].agent_id(), "wildcard");
-    assert_eq!(
-        decisions[0].session_id().as_str(),
-        "agent/wildcard/evt_literal_wildcard"
-    );
+    assert_eq!(decisions[0].session_id().as_str(), "agent/wildcard/evt_low");
 
     let mut tampered = manifest.clone();
     tampered.agents.get_mut("alpha").unwrap().session = "per-event".to_owned();
@@ -409,7 +413,6 @@ fn authored_schedule_occurrence_uses_ordinary_idempotent_dispatch_ingress() {
         events: EventRegistry::new(),
         skill_resources: Vec::new(),
         skill_specs: Vec::new(),
-        connectors: Vec::new(),
         capabilities: Vec::new(),
         executor_providers: vec![ExecutorProviderSpec {
             id: "local".to_owned(),

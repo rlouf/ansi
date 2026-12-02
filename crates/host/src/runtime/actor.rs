@@ -43,10 +43,6 @@ pub(super) enum RuntimeCommand {
         now_ms: i64,
         reply: mpsc::Sender<Result<usize, RuntimeError>>,
     },
-    #[cfg(test)]
-    WebhookAddr {
-        reply: mpsc::Sender<Result<Option<std::net::SocketAddr>, RuntimeError>>,
-    },
     Shutdown {
         reply: mpsc::Sender<Result<(), RuntimeError>>,
     },
@@ -67,11 +63,14 @@ pub(super) enum RuntimeCommand {
         execution: AgentExecution,
         retry_policy: RetryPolicy,
     },
-    EgressFinished {
-        claim: EgressDeliveryClaim,
-        effect: Effect,
-        execution: EgressExecution,
-        retry_policy: RetryPolicy,
+    PushSteer {
+        session_id: String,
+        message: ansi_agent::SteerMessage,
+        reply: mpsc::Sender<bool>,
+    },
+    DrainSteer {
+        session_id: String,
+        reply: mpsc::Sender<Vec<ansi_agent::SteerMessage>>,
     },
     Query {
         query: Box<dyn FnOnce(&mut Dispatch) + Send>,
@@ -81,13 +80,11 @@ pub(super) enum RuntimeCommand {
     },
 }
 
-/// Everything the actor owns between commands. What changes together is
-/// grouped: the served project with what is compiled from it, and the
-/// egress lane with its services.
+/// Everything the actor owns between commands.
 pub(super) struct ActorState {
     pub(super) project: ServedProject,
-    pub(super) egress: EgressLane,
     pub(super) active_agents: BTreeMap<String, ActiveAgent>,
+    pub(super) steer_inboxes: BTreeMap<String, Vec<ansi_agent::SteerMessage>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     pub(super) executors: BTreeMap<String, ExecutorLease>,
@@ -327,7 +324,6 @@ pub(super) struct ActorConfig {
     pub(super) progress: ProgressSink,
     pub(super) views: watch::Sender<ExecutorViews>,
     pub(super) agent_runner: Option<Arc<AgentRunner>>,
-    pub(super) egress: Option<EgressServices>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
 }
@@ -342,17 +338,13 @@ pub(super) fn run_actor(config: ActorConfig) {
         progress,
         views,
         agent_runner,
-        egress,
         lanes,
         plugins,
     } = config;
     let mut state = ActorState {
         project,
-        egress: EgressLane {
-            services: egress,
-            active: BTreeMap::new(),
-        },
         active_agents: BTreeMap::new(),
+        steer_inboxes: BTreeMap::new(),
         lanes,
         executors: BTreeMap::new(),
         index: std::cell::RefCell::default(),
@@ -374,9 +366,7 @@ pub(super) fn run_actor(config: ActorConfig) {
                 .map(Received::Command)
                 .unwrap_or(Received::Closed),
         };
-        let _renewed = renew_due_agents(&mut dispatch, &mut state).and_then(|agents| {
-            renew_due_egress(&mut dispatch, &mut state).map(|egress| agents || egress)
-        });
+        let _renewed = renew_due_agents(&mut dispatch, &mut state);
         let mut batch = Batch::default();
         match received {
             Received::Command(command) => {
@@ -407,19 +397,11 @@ pub(super) fn run_actor(config: ActorConfig) {
                     .transpose()
                     .map(|count| count.unwrap_or(0) > 0)
                     .unwrap_or(false);
-                let renewed = renew_due_agents(&mut dispatch, &mut state)
-                    .and_then(|renewed_agents| {
-                        let renewed_egress = renew_due_egress(&mut dispatch, &mut state)?;
-                        Ok(renewed_agents || renewed_egress)
-                    })
-                    .unwrap_or(false);
+                let renewed = renew_due_agents(&mut dispatch, &mut state).unwrap_or(false);
                 batch.refresh = true;
                 batch.wake |= scheduled || renewed;
             }
             Received::Closed => {
-                if let Some(services) = state.egress.services.take() {
-                    services.shutdown();
-                }
                 return;
             }
         }
@@ -441,14 +423,8 @@ pub(super) fn run_actor(config: ActorConfig) {
             deferred(&refreshed);
         }
         publish_executor_views(&state, &views);
-        if state.stopping.is_some()
-            && state.active_agents.is_empty()
-            && state.egress.active.is_empty()
-            && state.executors.is_empty()
+        if state.stopping.is_some() && state.active_agents.is_empty() && state.executors.is_empty()
         {
-            if let Some(services) = state.egress.services.take() {
-                services.shutdown();
-            }
             if let Some(reply) = state.stopping.take() {
                 let _sent = reply.send(Ok(()));
             }
@@ -488,23 +464,14 @@ pub(super) fn next_actor_deadline(
         return Ok(Some(now_ms));
     }
     let durable = dispatch.next_deadline_ms(now_ms)?;
-    let egress = dispatch.next_egress_deadline_ms(now_ms)?;
     let agent_heartbeat = state
         .active_agents
         .values()
         .map(|active| active.heartbeat_at_ms)
         .min();
-    let egress_heartbeat = state
-        .egress
-        .active
-        .values()
-        .map(|active| active.heartbeat_at_ms)
-        .min();
     Ok([
         durable,
-        egress,
         agent_heartbeat,
-        egress_heartbeat,
         Some(state.project.next_schedule_tick_ms),
     ]
     .into_iter()

@@ -196,3 +196,92 @@ fn globs_match_like_fnmatch() {
         }
     }
 }
+
+#[test]
+fn payload_where_filters_match_dotted_paths_lists_and_operators() {
+    use std::collections::BTreeMap;
+
+    use ansi_journal::Event;
+    use serde_json::{Value, json};
+
+    use super::EventPattern;
+
+    let make_event = |event_type: &str, payload: serde_json::Value| Event {
+        id: "evt_1".to_owned(),
+        event_type: event_type.to_owned(),
+        source: "github".to_owned(),
+        payload: payload.as_object().cloned().unwrap(),
+        idempotency_key: None,
+        caused_by: None,
+        session_id: None,
+        run_id: None,
+        turn_id: None,
+        timestamp_ms: 1,
+        cursor: None,
+    };
+
+    let filter = BTreeMap::from([
+        ("action".to_owned(), json!(["opened", "synchronize"])),
+        ("pull_request.draft".to_owned(), json!(false)),
+        ("sender.type".to_owned(), json!({"not": "Bot"})),
+        ("repository.full_name".to_owned(), json!({"glob": "acme/*"})),
+        ("pull_request.title".to_owned(), json!({"prefix": "feat:"})),
+        ("pull_request.body".to_owned(), json!({"contains": "@ansi"})),
+        (
+            "pull_request.merged_at".to_owned(),
+            json!({"exists": false}),
+        ),
+    ]);
+    let pattern = EventPattern::new("github.*").with_filter(filter);
+
+    let matching = make_event(
+        "github.pull_request",
+        json!({
+            "action": "opened",
+            "pull_request": {
+                "draft": false,
+                "title": "feat: add where filter",
+                "body": "Please review @ansi",
+            },
+            "sender": {"type": "User"},
+            "repository": {"full_name": "acme/ansi"},
+        }),
+    );
+    assert!(pattern.matches(&matching));
+
+    // Wrong event type
+    let wrong_type = make_event("slack.message", Value::Object(matching.payload.clone()));
+    assert!(!pattern.matches(&wrong_type));
+
+    // Bot sender fails `{not: "Bot"}`
+    let mut bot_payload = matching.payload.clone();
+    bot_payload["sender"] = json!({"type": "Bot"});
+    assert!(!pattern.matches(&make_event(
+        "github.pull_request",
+        Value::Object(bot_payload)
+    )));
+
+    // Draft PR fails `pull_request.draft: false`
+    let mut draft_payload = matching.payload.clone();
+    draft_payload["pull_request"]["draft"] = json!(true);
+    assert!(!pattern.matches(&make_event(
+        "github.pull_request",
+        Value::Object(draft_payload)
+    )));
+
+    // Closed action fails list matcher
+    let mut closed_payload = matching.payload.clone();
+    closed_payload["action"] = json!("closed");
+    assert!(!pattern.matches(&make_event(
+        "github.pull_request",
+        Value::Object(closed_payload)
+    )));
+
+    // Existing `merged_at` fails `{exists: false}`
+    let mut merged_payload = matching.payload.clone();
+    merged_payload["pull_request"]["merged_at"] = json!("2026-12-01T00:00:00Z");
+    assert!(!pattern.matches(&make_event(
+        "github.pull_request",
+        Value::Object(merged_payload)
+    )));
+}

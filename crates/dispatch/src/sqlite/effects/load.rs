@@ -4,7 +4,7 @@
 
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row};
 use serde_json::Value;
 
 use super::{effect_status_is_terminal, parse_effect_semantics, parse_effect_status};
@@ -12,23 +12,7 @@ use crate::dispatch::Effect;
 use crate::identity::QueueItemId;
 use crate::sqlite::{DispatchError, corrupt_projection, database_error};
 
-pub(super) fn load_effect(
-    connection: &Connection,
-    key: &str,
-) -> Result<Option<Effect>, DispatchError> {
-    let sql = format!(
-        "SELECT {EFFECT_COLUMNS}
-         FROM effects AS effect
-         WHERE effect.effect_key = ?1"
-    );
-    let stored = connection
-        .query_row(&sql, params![key], StoredEffect::from_row)
-        .optional()
-        .map_err(|database| database_error("read effect", database))?;
-    stored.map(StoredEffect::into_model).transpose()
-}
-
-pub(super) const EFFECT_COLUMNS: &str = "effect.effect_key, effect.operation,
+const EFFECT_COLUMNS: &str = "effect.effect_key, effect.operation,
     effect.semantics, effect.scope, effect.queue_item_id,
     effect.params_json, effect.status, effect.result_json,
     effect.planned_event_id, effect.terminal_event_id, effect.updated_at,

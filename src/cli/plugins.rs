@@ -61,10 +61,10 @@ pub(super) enum PluginsCommand {
     #[command(about = "Remove an installed plugin and its connected accounts")]
     Remove(PluginNameArgs),
     #[command(
-        about = "Connect an account in the browser",
-        after_long_help = "Examples:\n  ansi plugins connect gmail\n  ansi plugins connect gmail --account another@example.com"
+        about = "Connect an account or configure a plugin's webhook secret",
+        after_long_help = "Examples:\n  ansi plugins connect gmail\n  ansi plugins connect gmail --account another@example.com\n  ansi plugins connect github --webhook-secret \"$GITHUB_SECRET\""
     )]
-    Connect(AccountArgs),
+    Connect(ConnectArgs),
     #[command(about = "Forget a connected account")]
     Disconnect(AccountArgs),
     #[command(about = "List a plugin's connected accounts")]
@@ -83,11 +83,29 @@ pub(super) struct PluginNameArgs {
 pub(super) struct InstallArgs {
     #[arg(
         value_name = "PLUGIN",
-        help = "A bundled plugin's name or a directory holding plugin.yaml"
+        help = "A bundled plugin name, a directory holding plugin.yaml, or a manifest YAML file"
     )]
     pub(super) source: String,
     #[arg(long, help = "Install without opening the browser to connect")]
     pub(super) no_connect: bool,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct ConnectArgs {
+    #[arg(value_name = "PLUGIN", help = "The plugin name")]
+    pub(super) name: String,
+    #[arg(
+        long,
+        value_name = "EMAIL",
+        help = "The account, when the plugin holds several"
+    )]
+    pub(super) account: Option<String>,
+    #[arg(
+        long,
+        value_name = "SECRET",
+        help = "Signing or bearer secret for a plugin's declarative webhook"
+    )]
+    pub(super) webhook_secret: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -115,7 +133,11 @@ pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
             install(&args.source, then)
         }
         PluginsCommand::Remove(args) => remove(&args.name),
-        PluginsCommand::Connect(args) => connect(&args.name, args.account.as_deref()),
+        PluginsCommand::Connect(args) => connect(
+            &args.name,
+            args.account.as_deref(),
+            args.webhook_secret.as_deref(),
+        ),
         PluginsCommand::Disconnect(args) => disconnect(&args.name, args.account.as_deref()),
         PluginsCommand::Accounts(args) => {
             accounts(&args.name, OutputFormat::from_json_flag(args.json))
@@ -143,8 +165,11 @@ fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
     read_plugin(&path).map_err(session_backend_error)
 }
 
-fn key_of(manifest: &ansi_plugin::PluginManifest) -> ProviderKey {
-    ProviderKey::of(manifest.auth.provider, &manifest.server.url)
+fn key_of(manifest: &ansi_plugin::PluginManifest) -> Option<ProviderKey> {
+    let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
+        return None;
+    };
+    Some(ProviderKey::of(auth.provider, mcp_url))
 }
 
 fn list(format: OutputFormat) -> Result<u8, CliError> {
@@ -153,13 +178,30 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
     let mut rows = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
         let key = key_of(&plugin.manifest);
-        let accounts = store.accounts(&key).map_err(session_backend_error)?;
+        let accounts = match &key {
+            Some(key) => store.accounts(key).map_err(session_backend_error)?,
+            None => Vec::new(),
+        };
+        let webhook_configured = plugin.manifest.webhook.is_some()
+            && store
+                .read_webhook_secret(plugin.manifest.name.as_str())
+                .map_err(session_backend_error)?
+                .is_some();
         rows.push(serde_json::json!({
             "name": plugin.manifest.name.as_str(),
             "version": plugin.manifest.version,
             "description": plugin.manifest.description,
-            "provider": key.as_str(),
+            "provider": key.as_ref().map(ProviderKey::as_str),
             "accounts": accounts,
+            "webhook": plugin.manifest.webhook.as_ref().map(|w| serde_json::json!({
+                "path": format!("/hooks/{}", plugin.manifest.name),
+                "event": w.event,
+                "secret_configured": webhook_configured,
+            })),
+            "listener": plugin.manifest.listener.as_ref().map(|l| serde_json::json!({
+                "command": l.command,
+                "http": l.http,
+            })),
         }));
     }
     if format == OutputFormat::Json {
@@ -175,14 +217,22 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
         return Ok(0);
     }
     for row in rows {
-        let accounts = match row["accounts"].as_array().map(Vec::len).unwrap_or(0) {
-            0 => "  not connected".to_owned(),
-            1 => format!("  {}", row["accounts"][0].as_str().unwrap_or("")),
-            count => format!("  {count} accounts"),
+        let status = if row["provider"].is_string() {
+            match row["accounts"].as_array().map(Vec::len).unwrap_or(0) {
+                0 => "  not connected".to_owned(),
+                1 => format!("  {}", row["accounts"][0].as_str().unwrap_or("")),
+                count => format!("  {count} accounts"),
+            }
+        } else if let Some(path) = row["webhook"]["path"].as_str() {
+            format!("  webhook {path}")
+        } else if row["listener"].is_object() {
+            "  listener".to_owned()
+        } else {
+            String::new()
         };
         writeln!(
             stdout,
-            "{}  {}{accounts}",
+            "{}  {}{status}",
             row["name"].as_str().unwrap_or(""),
             row["description"].as_str().unwrap_or("")
         )?;
@@ -194,12 +244,19 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
     let key = key_of(manifest);
-    let accounts = credentials()?
-        .accounts(&key)
-        .map_err(session_backend_error)?;
+    let store = credentials()?;
+    let accounts = match &key {
+        Some(key) => store.accounts(key).map_err(session_backend_error)?,
+        None => Vec::new(),
+    };
+    let webhook_configured = manifest.webhook.is_some()
+        && store
+            .read_webhook_secret(manifest.name.as_str())
+            .map_err(session_backend_error)?
+            .is_some();
     let mut tools = Vec::new();
-    for (tool, policies) in &manifest.tools {
-        tools.push(serde_json::json!({"tool":tool, "policies":policies}));
+    for (tool, permission) in &manifest.tools {
+        tools.push(serde_json::json!({"tool": tool, "permission": permission}));
     }
     if format == OutputFormat::Json {
         println!(
@@ -208,12 +265,23 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "name": manifest.name.as_str(),
                 "version": manifest.version,
                 "description": manifest.description,
-                "server": manifest.server.url,
-                "provider": key.as_str(),
-                "scopes": manifest.auth.scopes,
+                "mcp": manifest.mcp.as_deref(),
+                "provider": key.as_ref().map(ProviderKey::as_str),
+                "scopes": manifest.auth.as_ref().map(|a| a.scopes.as_slice()).unwrap_or(&[]),
                 "skill": plugin.skill_path(),
                 "tools": tools,
                 "accounts": accounts,
+                "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
+                    "path": format!("/hooks/{}", manifest.name),
+                    "event": w.event,
+                    "idempotency": w.idempotency,
+                    "secret_configured": webhook_configured,
+                })),
+                "listener": manifest.listener.as_ref().map(|l| serde_json::json!({
+                    "command": l.command,
+                    "http": l.http,
+                    "env": l.env,
+                })),
             })
         );
         return Ok(0);
@@ -221,25 +289,58 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}  {}", manifest.name, manifest.description)?;
     writeln!(stdout, "version   {}", manifest.version)?;
-    writeln!(stdout, "server    {}", manifest.server.url)?;
-    writeln!(stdout, "provider  {key}")?;
-    writeln!(stdout, "directory {}", plugin.directory.display())?;
-    match accounts.as_slice() {
-        [] => writeln!(
-            stdout,
-            "accounts  none; run: ansi plugins connect {}",
-            manifest.name
-        )?,
-        several => writeln!(stdout, "accounts  {}", several.join(", "))?,
+    if let Some(mcp_url) = &manifest.mcp {
+        writeln!(stdout, "mcp       {mcp_url}")?;
     }
-    writeln!(stdout, "tools")?;
-    for tool in tools {
+    if let Some(key) = &key {
+        writeln!(stdout, "provider  {key}")?;
+    }
+    writeln!(stdout, "directory {}", plugin.directory.display())?;
+    if key.is_some() {
+        match accounts.as_slice() {
+            [] => writeln!(
+                stdout,
+                "accounts  none; run: ansi plugins connect {}",
+                manifest.name
+            )?,
+            several => writeln!(stdout, "accounts  {}", several.join(", "))?,
+        }
+    }
+    if let Some(webhook) = &manifest.webhook {
         writeln!(
             stdout,
-            "  /tools/{}/{}",
+            "webhook   POST /hooks/{} -> {} (secret: {})",
             manifest.name,
-            tool["tool"].as_str().unwrap_or_default()
+            webhook.event,
+            if webhook_configured {
+                "configured"
+            } else {
+                "not set"
+            }
         )?;
+    }
+    if let Some(listener) = &manifest.listener {
+        writeln!(
+            stdout,
+            "listener  {} (http proxy: {})",
+            listener.command.join(" "),
+            if listener.http {
+                format!("/hooks/{}/*", manifest.name)
+            } else {
+                "off".to_owned()
+            }
+        )?;
+    }
+    if !tools.is_empty() {
+        writeln!(stdout, "tools")?;
+        for tool in tools {
+            writeln!(
+                stdout,
+                "  /tools/{}/{}",
+                manifest.name,
+                tool["tool"].as_str().unwrap_or_default()
+            )?;
+        }
     }
     Ok(0)
 }
@@ -261,6 +362,12 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
         AfterInstall::Stop => return Ok(0),
         AfterInstall::Connect => {}
     }
+    if plugin.manifest.auth.is_none() {
+        if plugin.manifest.webhook.is_some() {
+            return connect(&name, None, None);
+        }
+        return Ok(0);
+    }
     match existing_coverage(&plugin.manifest)? {
         Coverage::Covered(account) => {
             println!("already connected as {account}");
@@ -268,9 +375,9 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
         }
         Coverage::Partial(account) => {
             println!("{account} is connected but has not granted what {name} needs");
-            connect(&name, None)
+            connect(&name, None, None)
         }
-        Coverage::NoAccount => connect(&name, None),
+        Coverage::NoAccount => connect(&name, None, None),
     }
 }
 
@@ -282,13 +389,35 @@ struct PluginSource {
 }
 
 impl PluginSource {
-    /// A directory holding a manifest, or the name of a bundled plugin.
+    /// A directory holding a manifest, a single YAML manifest file, or the name of a bundled plugin.
     fn resolve(source: &str) -> Result<Self, CliError> {
         let path = Path::new(source);
         if path.join(MANIFEST_FILE).is_file() {
             return Self::from_directory(path);
         }
+        if path.is_file() {
+            return Self::from_file(path);
+        }
         Self::bundled(source)
+    }
+
+    fn from_file(path: &Path) -> Result<Self, CliError> {
+        let bytes = fs::read(path)?;
+        let manifest = ansi_plugin::parse_manifest(&bytes).map_err(session_backend_error)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|error| session_backend_error(format!("{}: {error}", path.display())))?;
+        let skill = match &manifest.skill {
+            Some(skill_name) => {
+                let skill_path = path.parent().unwrap_or(Path::new(".")).join(skill_name);
+                Some((skill_name.clone(), fs::read_to_string(&skill_path)?))
+            }
+            None => None,
+        };
+        Ok(Self {
+            name: manifest.name.as_str().to_owned(),
+            manifest: text,
+            skill,
+        })
     }
 
     fn from_directory(path: &Path) -> Result<Self, CliError> {
@@ -353,7 +482,9 @@ enum Coverage {
 }
 
 fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage, CliError> {
-    let key = key_of(manifest);
+    let (Some(key), Some(auth)) = (key_of(manifest), &manifest.auth) else {
+        return Ok(Coverage::NoAccount);
+    };
     let store = credentials()?;
     let accounts = store.accounts(&key).map_err(session_backend_error)?;
     let Some(account) = accounts.first() else {
@@ -364,7 +495,7 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
     };
     let granted = record.granted_scopes();
     let mut covered = true;
-    for scope in &manifest.auth.scopes {
+    for scope in &auth.scopes {
         if !granted.contains(scope) {
             covered = false;
             break;
@@ -379,32 +510,98 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
 fn remove(name: &str) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     fs::remove_dir_all(&plugin.directory)?;
-    let key = key_of(&plugin.manifest);
-    println!(
-        "removed {}; its {key} account stays connected for other plugins, or run: ansi plugins disconnect {}",
-        plugin.manifest.name, plugin.manifest.name
-    );
+    let store = credentials()?;
+    let _ = store.remove_webhook_secret(plugin.manifest.name.as_str());
+    if let Some(key) = key_of(&plugin.manifest) {
+        println!(
+            "removed {}; its {key} account stays connected for other plugins, or run: ansi plugins disconnect {}",
+            plugin.manifest.name, plugin.manifest.name
+        );
+    } else {
+        println!("removed {}", plugin.manifest.name);
+    }
     Ok(0)
 }
 
-/// Connects an account, or reauthorizes the connected one so it also
-/// grants what this plugin needs. Google's installed-app flow has no
-/// incremental consent, so the request carries the union of the scopes
-/// already granted and the plugin's, and the account is checked before the
-/// record is replaced.
-fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
+/// Connects an account, stores a webhook signing secret, or both.
+fn connect(
+    name: &str,
+    account: Option<&str>,
+    webhook_secret: Option<&str>,
+) -> Result<u8, CliError> {
     let plugin = installed(name)?;
     let manifest = &plugin.manifest;
-    let AuthKind::Oauth2 = manifest.auth.kind;
-    let provider = manifest.auth.provider;
-    let key = key_of(manifest);
     let store = credentials()?;
+
+    if let Some(secret) = webhook_secret {
+        if manifest.webhook.is_none() {
+            return Err(usage_error(format!(
+                "{} does not declare a webhook",
+                manifest.name
+            )));
+        }
+        if secret.trim().is_empty() {
+            return Err(usage_error("--webhook-secret must not be empty"));
+        }
+        store
+            .write_webhook_secret(manifest.name.as_str(), secret)
+            .map_err(session_backend_error)?;
+        println!(
+            "✓ Saved webhook secret for {} (POST /hooks/{})",
+            manifest.name, manifest.name
+        );
+        if manifest.auth.is_none() {
+            return Ok(0);
+        }
+    }
+
+    let (Some(mcp_url), Some(auth), Some(key)) = (&manifest.mcp, &manifest.auth, key_of(manifest))
+    else {
+        if let Some(webhook) = &manifest.webhook {
+            let needs_secret = !matches!(webhook.verify, ansi_plugin::WebhookVerify::None);
+            if needs_secret {
+                let existing = store
+                    .read_webhook_secret(manifest.name.as_str())
+                    .map_err(session_backend_error)?;
+                let secret = match existing {
+                    Some(secret) => secret,
+                    None => {
+                        let generated = format!(
+                            "{}{}",
+                            uuid::Uuid::new_v4().simple(),
+                            uuid::Uuid::new_v4().simple()
+                        );
+                        store
+                            .write_webhook_secret(manifest.name.as_str(), &generated)
+                            .map_err(session_backend_error)?;
+                        generated
+                    }
+                };
+                println!(
+                    "✓ Webhook {} ready at POST /hooks/{}",
+                    manifest.name, manifest.name
+                );
+                println!("  Secret: {secret}");
+            } else {
+                println!(
+                    "✓ Webhook {} ready at POST /hooks/{}",
+                    manifest.name, manifest.name
+                );
+            }
+        } else {
+            println!("{} has no OAuth account to connect", manifest.name);
+        }
+        return Ok(0);
+    };
+
+    let AuthKind::Oauth2 = auth.kind;
+    let provider = auth.provider;
     let target = target_account(&key, &store, account)?;
     let existing = match &target {
         Some(account) => store.read(&key, account).map_err(session_backend_error)?,
         None => None,
     };
-    let scopes = scopes_to_request(manifest, existing.as_ref());
+    let scopes = scopes_to_request(auth, existing.as_ref());
     let registration = match provider {
         OAuthProvider::Google => Some(google_registration().map_err(session_backend_error)?),
         OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
@@ -419,7 +616,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let (authorized, identity) = block_on(async {
         let authorized = authorize(
             provider,
-            &manifest.server.url,
+            mcp_url,
             registration.as_ref(),
             &scopes,
             &open_in_browser,
@@ -427,7 +624,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
         )
         .await
         .map_err(session_backend_error)?;
-        let identity = learn_identity(manifest, &authorized).await?;
+        let identity = learn_identity(manifest, mcp_url, auth, &authorized).await?;
         Ok((authorized, identity))
     })?;
     if let Some(expected) = &target
@@ -440,7 +637,7 @@ fn connect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let record = StoredCredential {
         account: identity.clone(),
         provider,
-        server: manifest.server.url.clone(),
+        server: mcp_url.clone(),
         registration: authorized.registration,
         credentials: serde_json::to_value(&authorized.credentials)
             .map_err(session_backend_error)?,
@@ -472,10 +669,10 @@ fn target_account(
 /// Google's installed-app flow has no incremental consent, plus the
 /// identity scopes Google needs to name the account.
 fn scopes_to_request(
-    manifest: &ansi_plugin::PluginManifest,
+    auth: &ansi_plugin::AuthSpec,
     existing: Option<&StoredCredential>,
 ) -> Vec<String> {
-    let mut scopes = manifest.auth.scopes.clone();
+    let mut scopes = auth.scopes.clone();
     if let Some(record) = existing {
         for scope in record.granted_scopes() {
             if !scopes.contains(&scope) {
@@ -483,7 +680,7 @@ fn scopes_to_request(
             }
         }
     }
-    match manifest.auth.provider {
+    match auth.provider {
         OAuthProvider::Google => {
             for scope in GOOGLE_IDENTITY_SCOPES {
                 if !scopes.iter().any(|granted| granted == scope) {
@@ -499,15 +696,17 @@ fn scopes_to_request(
 /// Asks the provider which account the fresh token belongs to.
 async fn learn_identity(
     manifest: &ansi_plugin::PluginManifest,
+    mcp_url: &str,
+    auth: &ansi_plugin::AuthSpec,
     authorized: &Authorized,
 ) -> Result<String, CliError> {
     let Some(bearer) = authorized.access_token() else {
         return Err(session_backend_error("the flow produced no token"));
     };
-    match (manifest.auth.provider, &manifest.auth.identity) {
+    match (auth.provider, &auth.identity) {
         (OAuthProvider::Google, _) => google_identity(bearer).await.map_err(session_backend_error),
         (OAuthProvider::Mcp, Some(identity)) => {
-            let client = McpPluginClient::connect(&manifest.server.url, bearer, &[])
+            let client = McpPluginClient::connect(mcp_url, bearer, &[])
                 .await
                 .map_err(session_backend_error)?;
             let result = client
@@ -537,7 +736,7 @@ fn report_connection(
     writeln!(stdout, "  Access: {}", access_summary(manifest))?;
     let mut siblings = Vec::new();
     for other in installed_plugins(&directory()?).map_err(session_backend_error)? {
-        if other.manifest.name != manifest.name && key_of(&other.manifest) == *key {
+        if other.manifest.name != manifest.name && key_of(&other.manifest).as_ref() == Some(key) {
             siblings.push(other.manifest.name.as_str().to_owned());
         }
     }
@@ -551,13 +750,26 @@ fn report_connection(
             manifest.name, tool
         )?;
     }
+    if manifest.webhook.is_some() {
+        writeln!(stdout, "  Webhook: POST /hooks/{}", manifest.name)?;
+    }
     Ok(0)
 }
 
 fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     let plugin = installed(name)?;
-    let key = key_of(&plugin.manifest);
     let store = credentials()?;
+    let Some(key) = key_of(&plugin.manifest) else {
+        if store
+            .remove_webhook_secret(plugin.manifest.name.as_str())
+            .map_err(session_backend_error)?
+        {
+            println!("removed webhook secret for {}", plugin.manifest.name);
+        } else {
+            println!("{} has no connected account", plugin.manifest.name);
+        }
+        return Ok(0);
+    };
     let accounts = store.accounts(&key).map_err(session_backend_error)?;
     let account = match (account, accounts.as_slice()) {
         (Some(named), _) => named.to_owned(),
@@ -586,7 +798,14 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
 
 fn accounts(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let plugin = installed(name)?;
-    let key = key_of(&plugin.manifest);
+    let Some(key) = key_of(&plugin.manifest) else {
+        if format == OutputFormat::Json {
+            println!("[]");
+        } else {
+            println!("{} has no OAuth accounts", plugin.manifest.name);
+        }
+        return Ok(0);
+    };
     let accounts = credentials()?
         .accounts(&key)
         .map_err(session_backend_error)?;
@@ -616,12 +835,9 @@ fn provider_name(provider: OAuthProvider) -> &'static str {
 
 fn access_summary(manifest: &ansi_plugin::PluginManifest) -> String {
     let mut classes = Vec::new();
-    for policies in manifest.tools.values() {
-        for policy in policies {
-            let class = policy.permission;
-            if !classes.contains(&class) {
-                classes.push(class);
-            }
+    for &class in manifest.tools.values() {
+        if !classes.contains(&class) {
+            classes.push(class);
         }
     }
     classes.sort();

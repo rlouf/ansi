@@ -2,6 +2,10 @@
   "version": "ansi-namespace-v0",
   "root": [
     [
+      "consumers",
+      "directory"
+    ],
+    [
       "ctl",
       "control"
     ],

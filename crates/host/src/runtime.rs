@@ -25,9 +25,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_dispatch::{
-    AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, Effect,
-    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, QueueClaim, QueueItemId, QueueLane,
-    RetryPolicy, Route, RuntimeEventIdentity, effect_key, route_event,
+    AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, QueueClaim,
+    QueueItemId, QueueLane, RetryPolicy, Route, RuntimeEventIdentity, route_event,
 };
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_manifest::AgentSpec;
@@ -48,15 +47,8 @@ use crate::{InvocationContext, timeline};
 pub(crate) mod builtin_agent;
 mod completion;
 pub use completion::{CompletionHandoffError, CompletionHandoffErrorKind, attempt_completion};
-mod egress;
 pub(crate) mod io_runtime;
 pub mod runtime_services;
-use egress::{
-    EGRESS_CAPACITY, EgressExecution, EgressLane, EgressServices, built_in_egress_services,
-    commit_egress_execution, fill_egress_lane, plan_pending_egress, renew_due_egress,
-};
-#[cfg(test)]
-use egress::{EgressRunner, EgressTarget};
 
 mod actor;
 use actor::*;
@@ -161,7 +153,6 @@ macro_rules! runtime_error_from {
 }
 
 runtime_error_from!(
-    ansi_adapter::AdapterError,
     ansi_dispatch::DispatchError,
     ansi_dispatch::RetryPolicyError,
     ansi_dispatch::RuntimeIdParseError,
@@ -184,6 +175,9 @@ runtime_error_from!(
 pub struct IngressResult {
     /// Contains the retained event identity.
     pub event_id: String,
+    /// Monotonic journal cursor assigned to the retained event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
     /// Reports whether this call appended a new durable event.
     pub inserted: bool,
     /// Counts the durable agent routes retained for the event.
@@ -201,12 +195,6 @@ pub struct RuntimeStatus {
     pub active_agents: usize,
     /// States the configured agent execution capacity.
     pub agent_capacity: usize,
-    /// Counts active connector deliveries.
-    pub active_egress: usize,
-    /// States the configured connector delivery capacity.
-    pub egress_capacity: usize,
-    /// Counts planned or retry-ready connector deliveries.
-    pub pending_egress: usize,
     /// Counts active waits.
     pub active_waits: usize,
     /// Counts pending deferred publications.
@@ -276,14 +264,7 @@ impl ProgressSink {
     }
 }
 
-enum EgressSetup {
-    None,
-    BuiltIn,
-    #[cfg(test)]
-    Custom(EgressServices),
-}
-
-/// Owns Dispatch, agent lanes, and connector delivery lanes.
+/// Owns Dispatch and agent lanes.
 pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
@@ -317,7 +298,6 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            EgressSetup::BuiltIn,
             Lanes::server(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
@@ -341,7 +321,6 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            EgressSetup::None,
             Lanes::interactive_only(),
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
@@ -407,7 +386,6 @@ impl Runtime {
         database_path: &Path,
         revision: ProjectRevision,
         agent_runner: Option<Arc<AgentRunner>>,
-        egress_setup: EgressSetup,
         lanes: Lanes,
     ) -> Result<Self, RuntimeError> {
         let lanes = lanes.configured()?;
@@ -426,12 +404,6 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));
         let (sender, receiver) = mpsc::channel();
-        let egress = match egress_setup {
-            EgressSetup::None => None,
-            EgressSetup::BuiltIn => Some(built_in_egress_services(&revision, sender.clone())?),
-            #[cfg(test)]
-            EgressSetup::Custom(services) => Some(services),
-        };
         // One signal wakes every read parked at the end of a session file,
         // whether a commit or an observation is what arrived.
         let readers = ansi_ninep::Wake::new();
@@ -460,7 +432,6 @@ impl Runtime {
                     progress: actor_progress,
                     views,
                     agent_runner,
-                    egress,
                     lanes,
                     plugins: actor_plugins,
                 })
@@ -481,13 +452,7 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            None,
-            EgressSetup::None,
-            Lanes::server(),
-        )
+        Self::start_inner(database_path.as_ref(), revision, None, Lanes::server())
     }
 
     #[cfg(test)]
@@ -513,13 +478,7 @@ impl Runtime {
         agent_runner: Arc<AgentRunner>,
         lanes: Lanes,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            EgressSetup::None,
-            lanes,
-        )
+        Self::start_inner(database_path.as_ref(), revision, Some(agent_runner), lanes)
     }
 
     #[cfg(test)]
@@ -532,50 +491,8 @@ impl Runtime {
             database_path.as_ref(),
             revision,
             Some(agent_runner),
-            EgressSetup::None,
             Lanes::interactive_only(),
         )
-    }
-
-    #[cfg(test)]
-    fn start_with_test_agent_and_egress_runners(
-        database_path: impl AsRef<Path>,
-        revision: ProjectRevision,
-        agent_runner: Arc<AgentRunner>,
-        egress_runner: Arc<EgressRunner>,
-        targets: BTreeMap<String, EgressTarget>,
-    ) -> Result<Self, RuntimeError> {
-        Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            EgressSetup::Custom(EgressServices {
-                runner: egress_runner,
-                targets,
-                adapters: None,
-            }),
-            Lanes::server(),
-        )
-    }
-
-    #[cfg(test)]
-    fn start_with_test_agent_and_built_in_egress(
-        database_path: impl AsRef<Path>,
-        revision: ProjectRevision,
-        agent_runner: Arc<AgentRunner>,
-    ) -> Result<Self, RuntimeError> {
-        Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            EgressSetup::BuiltIn,
-            Lanes::server(),
-        )
-    }
-
-    #[cfg(test)]
-    fn webhook_addr(&self) -> Result<Option<std::net::SocketAddr>, RuntimeError> {
-        self.request(|reply| RuntimeCommand::WebhookAddr { reply })
     }
 
     /// Returns a receiver for every post-commit work notification.
@@ -604,6 +521,27 @@ impl Runtime {
     /// Durably stores and immediately routes one external event.
     pub fn ingest(&self, draft: DraftEvent) -> Result<IngressResult, RuntimeError> {
         self.request(|reply| RuntimeCommand::Ingest { draft, reply })
+    }
+
+    /// Delivers a mid-turn steering message to `session_id` if it currently has
+    /// an active running turn, returning `true` if accepted for injection or
+    /// `false` if the session is idle.
+    pub fn push_steer(
+        &self,
+        session_id: &str,
+        message: ansi_agent::SteerMessage,
+    ) -> Result<bool, RuntimeError> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::PushSteer {
+                session_id: session_id.to_owned(),
+                message,
+                reply,
+            })
+            .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
+        receiver
+            .recv()
+            .map_err(|_error| RuntimeError::new("the runtime actor stopped during steer"))
     }
 
     /// Replaces routes for future ingress without changing existing work.

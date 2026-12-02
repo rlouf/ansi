@@ -95,6 +95,46 @@ impl AgentEventSink {
             })?
             .map_err(ansi_agent::AgentError::durability)
     }
+
+    pub(in crate::runtime) fn drain_steer(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ansi_agent::SteerMessage>, ansi_agent::AgentError> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::DrainSteer {
+                session_id: session_id.to_owned(),
+                reply,
+            })
+            .map_err(|_error| {
+                ansi_agent::AgentError::durability("the runtime actor is not running")
+            })?;
+        receiver.recv().map_err(|_error| {
+            ansi_agent::AgentError::durability(
+                "the runtime actor stopped before draining steering messages",
+            )
+        })
+    }
+}
+
+pub(in crate::runtime) struct RuntimeSteerInbox {
+    session_id: String,
+    sink: Option<AgentEventSink>,
+}
+
+impl RuntimeSteerInbox {
+    pub(in crate::runtime) fn new(session_id: String, sink: Option<AgentEventSink>) -> Self {
+        Self { session_id, sink }
+    }
+}
+
+impl ansi_agent::SteerInbox for RuntimeSteerInbox {
+    fn drain(&mut self) -> Result<Vec<ansi_agent::SteerMessage>, ansi_agent::AgentError> {
+        match &self.sink {
+            Some(sink) => sink.drain_steer(&self.session_id),
+            None => Ok(Vec::new()),
+        }
+    }
 }
 
 pub(in crate::runtime) struct RuntimeDraftRecorder {

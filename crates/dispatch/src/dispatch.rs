@@ -18,7 +18,7 @@ pub use self::cancellation::{
     CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
     CancellationStatus,
 };
-pub use self::effect::{Effect, EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim};
+pub use self::effect::{Effect, EffectDeliverySemantics, EffectStatus};
 pub use self::queue::{LockLease, QueueClaim, QueueItem, RoutingOutcome};
 pub use self::resource::{
     DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,

@@ -48,6 +48,7 @@ pub(in crate::runtime) fn ingest_and_route(
         .count();
     Ok(IngressResult {
         event_id: outcome.event.id,
+        cursor: outcome.event.cursor,
         inserted: outcome.inserted,
         route_count,
     })

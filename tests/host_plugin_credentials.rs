@@ -14,15 +14,12 @@ use support::now;
 
 const LINEAR: &str = r#"
 name: linear
-version: 2
+version: 1
 description: Read Linear.
-server: {transport: http, url: https://mcp.linear.example.test/mcp}
-auth: {provider: mcp, scopes: [read]}
-commands:
-  issues:
-    tool: list_issues
-    permission: read
-    output: text
+mcp: https://mcp.linear.example.test/mcp
+auth: {scopes: [read]}
+tools:
+  list_issues: read
 "#;
 
 #[derive(Clone, Debug)]
@@ -149,10 +146,12 @@ fn bearer(store: &CredentialStore, manifest: &PluginManifest) -> Result<String, 
         .build()
         .unwrap();
     runtime.block_on(async {
-        let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
+        let auth = manifest.auth.as_ref().unwrap();
+        let mcp_url = manifest.mcp.as_deref().unwrap();
+        let key = ProviderKey::of(auth.provider, mcp_url);
         let account = store.resolve_account(manifest, &key, None)?;
         let manager = store
-            .manager(manifest.auth.provider, &key, &account, &manifest.server.url)
+            .manager(auth.provider, &key, &account, mcp_url)
             .await?;
         manager
             .get_access_token()

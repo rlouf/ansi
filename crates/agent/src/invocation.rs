@@ -124,6 +124,9 @@ pub struct AgentInvocation {
     pub deadline_ms: Option<i64>,
     /// Lists schemas the publish control operation may propose.
     pub publishable_events: Map<String, Value>,
+    /// Optional Draft 2020-12 JSON Schema enforcing a structured JSON final answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Map<String, Value>>,
 }
 
 impl Default for AgentInvocation {
@@ -163,6 +166,7 @@ impl Default for AgentInvocation {
             compaction_threshold_tokens: None,
             deadline_ms: None,
             publishable_events: Map::new(),
+            output_schema: None,
         }
     }
 }

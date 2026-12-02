@@ -329,7 +329,7 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\naccepts: missing\n---\n",
+    ///     b"---\nsubscribes: missing\n---\n",
     /// )?;
     /// let events = ansi_manifest::EventRegistry::new();
     /// let error = ansi_manifest::validate_agent(
@@ -354,7 +354,7 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\naccepts: missing\n---\n",
+    ///     b"---\nsubscribes: missing\n---\n",
     /// )?;
     /// let events = ansi_manifest::EventRegistry::new();
     /// let error = ansi_manifest::validate_agent(
@@ -365,7 +365,7 @@ impl ManifestError {
     ///     },
     /// )
     /// .unwrap_err();
-    /// assert_eq!(error.field(), Some("accepts"));
+    /// assert_eq!(error.field(), Some("subscribes"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
     pub fn field(&self) -> Option<&str> {
@@ -379,7 +379,7 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\naccepts: missing\n---\n",
+    ///     b"---\nsubscribes: missing\n---\n",
     /// )?;
     /// let events = ansi_manifest::EventRegistry::new();
     /// let error = ansi_manifest::validate_agent(

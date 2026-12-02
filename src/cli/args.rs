@@ -193,6 +193,11 @@ pub(super) struct SessionMessageArgs {
     pub(super) session: String,
     #[arg(value_name = "TEXT")]
     pub(super) text: String,
+    #[arg(
+        long,
+        help = "Inject into the active turn before the next model step (queues if idle)"
+    )]
+    pub(super) steer: bool,
 }
 
 #[derive(Debug, Args)]

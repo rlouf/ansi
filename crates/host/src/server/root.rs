@@ -104,6 +104,10 @@ pub(crate) fn entries(
             ]),
         ),
         (
+            "consumers".to_owned(),
+            Entry::Directory(Arc::new(Consumers(Arc::clone(state)))),
+        ),
+        (
             "sessions".to_owned(),
             Entry::Directory(Arc::new(Sessions {
                 state: Arc::clone(state),
@@ -668,5 +672,78 @@ impl Listing for Revisions {
             ("revision.json".to_owned(), record),
             ("skills.json".to_owned(), skills),
         ])))
+    }
+}
+
+/// `consumers/NAME/`: durable journal cursor checkpoint for an external
+/// consumer (`cursor` reads the current checkpoint; `ctl` sets it).
+struct Consumers(Arc<ApplicationState>);
+
+impl Listing for Consumers {
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let cursors = self.0.list_consumer_cursors().map_err(io::Error::other)?;
+        let mut out = Vec::with_capacity(cursors.len());
+        for (name, _) in cursors {
+            out.push((name.clone(), consumer_directory(Arc::clone(&self.0), name)));
+        }
+        Ok(out)
+    }
+
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        if self.0.consumer_cursor(name).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(consumer_directory(
+            Arc::clone(&self.0),
+            name.to_owned(),
+        )))
+    }
+}
+
+fn consumer_directory(state: Arc<ApplicationState>, name: String) -> Entry {
+    let cursor_view = {
+        let state = Arc::clone(&state);
+        let name = name.clone();
+        view(move || {
+            let cursor = state.consumer_cursor(&name).map_err(io::Error::other)?;
+            Ok(line(&json!({"consumer": name, "cursor": cursor})))
+        })
+    };
+    let ctl = Entry::Control(Arc::new(ConsumerCtl { state, name }));
+    directory(vec![
+        ("cursor".to_owned(), cursor_view),
+        ("ctl".to_owned(), ctl),
+    ])
+}
+
+struct ConsumerCtl {
+    state: Arc<ApplicationState>,
+    name: String,
+}
+
+impl Control for ConsumerCtl {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let text = std::str::from_utf8(line_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+            .trim();
+        let cursor = if let Ok(n) = text.parse::<u64>() {
+            n
+        } else {
+            let request = record(line_bytes)?;
+            request
+                .get("cursor")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cursor must be a non-negative integer or {\"cursor\": N}",
+                    )
+                })?
+        };
+        let saved = self
+            .state
+            .set_consumer_cursor(&self.name, cursor)
+            .map_err(io::Error::other)?;
+        Ok(line(&json!({"consumer": self.name, "cursor": saved})))
     }
 }

@@ -302,12 +302,17 @@ pub async fn authorize_discovered(
 ) -> Result<Authorized, OAuthError> {
     let manager = AuthorizationManager::new(server_url).await?;
     let (metadata, manager) = resolve(manager).await?;
+    let effective_scopes = if scopes.is_empty() {
+        metadata.scopes_supported.as_slice()
+    } else {
+        scopes
+    };
     run_flow(
         manager,
         registration,
         metadata.registration_endpoint,
         Offline::NotRequested,
-        scopes,
+        effective_scopes,
         open_browser,
         prompt,
     )

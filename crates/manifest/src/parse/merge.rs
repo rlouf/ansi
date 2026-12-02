@@ -16,7 +16,7 @@ use super::{parse_agent, parse_frontmatter, split_frontmatter};
 ///
 /// - Grouped `model`, `context`, and `limits` merge field-by-field (child wins).
 /// - Top-level scalar/list fields (`session`, `skills`, `plugins`,
-///   `accepts`, `publishes`, `schedules`, `retry`, `jobs`, `locks`,
+///   `subscribes`, `publishes`, `schedules`, `retry`, `jobs`, `locks`,
 ///   `base_dir`, `executor`) inherit from `parent` when omitted by `child` and
 ///   are replaced when explicitly set by `child`.
 /// - `name` and `description` come from `child` (falling back to `parent`'s

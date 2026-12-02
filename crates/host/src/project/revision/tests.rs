@@ -183,7 +183,7 @@ fn routes_preserve_agent_session_locks_and_revision() {
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Routes work.\nsession: shared\naccepts: [example.created]\nlocks: [account]\n---\nRoute work.\n",
+        "---\nname: Worker\ndescription: Routes work.\nsession: shared\nsubscribes: [example.created]\nlocks: [account]\n---\nRoute work.\n",
     )
     .expect("agent source");
     let revision = ProjectRevision::load(temporary.path()).expect("project loads");
@@ -220,7 +220,7 @@ fn opt_in_event_schemas_load_from_events_directory_and_affect_revision_id() {
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\naccepts: docs.requested\npublishes: docs.updated\n---\nWork.\n",
+        "---\nsubscribes: docs.requested\npublishes: docs.updated\n---\nWork.\n",
     )
     .expect("agent source");
 

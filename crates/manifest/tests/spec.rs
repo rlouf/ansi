@@ -1,13 +1,13 @@
 //! Public behavior tests for authored agent declarations.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_manifest::{
-    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, ManifestErrorKind,
-    ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec, SpecErrorKind,
-    agent_accepts_event, load_agent, parse_agent, parse_skill, render_prompt, scheduled_event_type,
-    validate_prompt,
+    AgentSpec, EventRegistry, ExecutorSpec, ManifestErrorKind, ModelSpec, RetrySpec, ScheduleEntry,
+    SkillResource, SkillSpec, SpecErrorKind, SubscriptionSpec, agent_subscribes_to, load_agent,
+    parse_agent, parse_skill, render_prompt, scheduled_event_type, validate_prompt,
 };
 use serde_json::{Map, Value, json};
 
@@ -25,15 +25,12 @@ executor:
     enabled: true
     regions: [eu-west, us-east]
     fallback: null
-accepts:
+subscribes:
   - event: slack.message.received
-    filter:
-      channel_ids: [C123]
-    idempotency_key: slack:{team_id}:{message_ts}
+    where:
+      channel_id: [C123]
 publishes:
-  - event: slack.message.post
-    with:
-      channel_ids: [C123]
+  - slack.message.post
 skills:
   - code-review
 schedules:
@@ -78,15 +75,13 @@ fn complete_agent_matches_python_declaration_behavior() {
         session,
         model,
         executor,
-        accepts,
+        subscribes,
         publishes,
         skills,
         skills_inherit,
         schedules,
         retry,
         base_dir,
-        ingress,
-        egress,
         locks,
         plugins,
         jobs,
@@ -94,6 +89,7 @@ fn complete_agent_matches_python_declaration_behavior() {
         extends,
         context,
         limits,
+        output,
         extensions,
     } = spec;
     assert!(plugins.is_empty());
@@ -102,6 +98,7 @@ fn complete_agent_matches_python_declaration_behavior() {
     assert_eq!(extends, None);
     assert_eq!(context, None);
     assert_eq!(limits, None);
+    assert_eq!(output, None);
 
     assert_eq!(slug, "slack-qa");
     assert_eq!(name, "Slack Q&A");
@@ -126,10 +123,13 @@ fn complete_agent_matches_python_declaration_behavior() {
         }
     );
     assert_eq!(
-        accepts,
+        subscribes,
         vec![
-            "slack.message.received".to_owned(),
-            "agent.slack-qa.scheduled".to_owned(),
+            SubscriptionSpec::with_filter(
+                "slack.message.received",
+                BTreeMap::from([("channel_id".to_owned(), json!(["C123"]))]),
+            ),
+            SubscriptionSpec::new("agent.slack-qa.scheduled"),
         ]
     );
     assert_eq!(publishes, vec!["slack.message.post"]);
@@ -151,22 +151,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         })
     );
     assert_eq!(base_dir, Some(PathBuf::from("/srv/ansi")));
-    assert_eq!(
-        ingress,
-        vec![IngressBinding {
-            event: "slack.message.received".to_owned(),
-            filter: object(json!({"channel_ids": ["C123"]})),
-            idempotency_key: Some("slack:{team_id}:{message_ts}".to_owned()),
-        }]
-    );
-    assert_eq!(
-        egress,
-        vec![EgressBinding {
-            event: "slack.message.post".to_owned(),
-            options: object(json!({"channel_ids": ["C123"]})),
-            idempotency_key: None,
-        }]
-    );
     assert!(locks.is_empty());
     assert_eq!(extensions, object(json!({"custom_ext": {"flag": true}})));
 }
@@ -354,15 +338,6 @@ fn shared_authoring_vectors_match_parser() {
         );
     }
 
-    for vector in vectors["connectors"].as_array().unwrap() {
-        let implementation = ansi_manifest::ImplementationFingerprint::new(
-            ansi_substrate::hash_bytes(vector["implementation_utf8"].as_str().unwrap().as_bytes()),
-        );
-        let connector = ansi_manifest::parse_connector(&vector["describe"], implementation)
-            .unwrap_or_else(|error| panic!("{}: {error}", vector["name"]));
-        assert_eq!(serde_json::to_value(connector).unwrap(), vector["expected"]);
-    }
-
     for vector in vectors["semantic_diagnostics"].as_array().unwrap() {
         let error = semantic_fixture_error(vector["fixture"].as_str().unwrap());
         assert_eq!(
@@ -453,34 +428,34 @@ fn loader_validates_the_filename_slug() {
 }
 
 #[test]
-fn schedules_add_one_synthetic_accept_type() {
+fn schedules_add_one_synthetic_subscription() {
     let spec = parse_agent(
         "digest",
-        b"---\nname: Digest\ndescription: Summarizes.\naccepts: [repo.changed]\nschedules:\n  - cron: '* * * * *'\n  - cron: '0 18 * * 0'\n---\nSummarize.\n",
+        b"---\nname: Digest\ndescription: Summarizes.\nsubscribes: [repo.changed]\nschedules:\n  - cron: '* * * * *'\n  - cron: '0 18 * * 0'\n---\nSummarize.\n",
     )
     .unwrap();
 
     assert_eq!(
-        spec.accepts,
+        spec.subscribes,
         vec![
-            "repo.changed".to_owned(),
-            "agent.digest.scheduled".to_owned()
+            SubscriptionSpec::new("repo.changed"),
+            SubscriptionSpec::new("agent.digest.scheduled"),
         ]
     );
-    assert!(agent_accepts_event(&spec, "repo.changed"));
-    assert!(agent_accepts_event(&spec, "agent.digest.scheduled"));
+    assert!(agent_subscribes_to(&spec, "repo.changed"));
+    assert!(agent_subscribes_to(&spec, "agent.digest.scheduled"));
     assert_eq!(scheduled_event_type("digest"), "agent.digest.scheduled");
 }
 
 #[test]
-fn disabled_agents_never_accept_events() {
+fn disabled_agents_never_subscribe_to_events() {
     let spec = parse_agent(
         "worker",
-        b"---\nname: Worker\ndescription: Works.\nenabled: false\naccepts: [work.requested]\n---\nWork.\n",
+        b"---\nname: Worker\ndescription: Works.\nenabled: false\nsubscribes: [work.requested]\n---\nWork.\n",
     )
     .unwrap();
 
-    assert!(!agent_accepts_event(&spec, "work.requested"));
+    assert!(!agent_subscribes_to(&spec, "work.requested"));
 }
 
 #[test]
@@ -610,10 +585,10 @@ fn every_core_declaration_rejects_the_wrong_shape() {
     let cases: &[(&str, &str)] = &[
         ("session: later\n", "session"),
         ("enabled: yes\n", "enabled"),
-        ("accepts: 123\n", "accepts"),
+        ("subscribes: 123\n", "subscribes"),
         (
-            "accepts:\n  - event: slack.mention\n    connector: slack\n",
-            "accepts",
+            "subscribes:\n  - event: slack.mention\n    connector: slack\n",
+            "subscribes",
         ),
         ("publishes: [1]\n", "publishes"),
         (
@@ -627,10 +602,22 @@ fn every_core_declaration_rejects_the_wrong_shape() {
             "executor:\n  provider: local\n  config:\n    threshold: .inf\n",
             "executor",
         ),
-        ("accepts:\n  - filter: {}\n", "accepts"),
+        ("subscribes:\n  - where: {}\n", "subscribes"),
         (
-            "accepts:\n  - event: work.requested\n    filter: []\n",
-            "accepts",
+            "subscribes:\n  - event: work.requested\n    where: []\n",
+            "subscribes",
+        ),
+        (
+            "subscribes:\n  - event: work.requested\n    where:\n      action: {unknown_op: x}\n",
+            "subscribes",
+        ),
+        (
+            "subscribes:\n  - event: work.requested\n    where:\n      action: {exists: 'yes'}\n",
+            "subscribes",
+        ),
+        (
+            "subscribes:\n  - event: work.requested\n    where:\n      action: []\n",
+            "subscribes",
         ),
         (
             "publishes:\n  - event: work.completed\n    with: []\n",
@@ -727,14 +714,17 @@ fn session_templates_and_authored_base_directories_are_preserved() {
 }
 
 #[test]
-fn authored_accepts_do_not_duplicate_the_synthetic_schedule_event() {
+fn authored_subscribes_do_not_duplicate_the_synthetic_schedule_event() {
     let spec = parse_agent(
         "digest",
-        b"---\nname: Digest\ndescription: Summarizes.\naccepts: [agent.digest.scheduled]\nschedules:\n  - cron: '* * * * *'\n---\n",
+        b"---\nname: Digest\ndescription: Summarizes.\nsubscribes: [agent.digest.scheduled]\nschedules:\n  - cron: '* * * * *'\n---\n",
     )
     .unwrap();
 
-    assert_eq!(spec.accepts, vec!["agent.digest.scheduled"]);
+    assert_eq!(
+        spec.subscribes,
+        vec![SubscriptionSpec::new("agent.digest.scheduled")]
+    );
 }
 
 #[test]
@@ -829,7 +819,7 @@ fn event_registry_iteration_is_sorted_and_scheduled_events_describe_occurrences(
 fn simplified_authoring_defaults_and_shorthands_work() {
     let spec = parse_agent(
         "docs-updater",
-        b"---\naccepts: github.push\npublishes: docs.updated\nschedules: '0 9 * * 1'\n---\nRefresh docs.\n",
+        b"---\nsubscribes: github.push\npublishes: docs.updated\nschedules: '0 9 * * 1'\n---\nRefresh docs.\n",
     )
     .unwrap();
 
@@ -838,10 +828,10 @@ fn simplified_authoring_defaults_and_shorthands_work() {
     assert_eq!(spec.description, "");
     assert_eq!(spec.session, "per-event");
     assert_eq!(
-        spec.accepts,
+        spec.subscribes,
         vec![
-            "github.push".to_owned(),
-            "agent.docs-updater.scheduled".to_owned(),
+            SubscriptionSpec::new("github.push"),
+            SubscriptionSpec::new("agent.docs-updater.scheduled"),
         ]
     );
     assert_eq!(spec.publishes, vec!["docs.updated".to_owned()]);
@@ -854,133 +844,6 @@ fn simplified_authoring_defaults_and_shorthands_work() {
         }]
     );
     assert!(spec.extensions.is_empty());
-}
-
-#[test]
-fn connector_http_capability_is_parsed_and_optional() {
-    let fingerprint =
-        ansi_manifest::ImplementationFingerprint::new(ansi_substrate::hash_bytes(b"github"));
-    let webhook = ansi_manifest::parse_connector(
-        &json!({
-            "id": "github",
-            "protocol_versions": [0],
-            "http": true,
-            "events": {"github.push": null}
-        }),
-        fingerprint.clone(),
-    )
-    .unwrap();
-    assert!(webhook.http);
-
-    let polling = ansi_manifest::parse_connector(
-        &json!({
-            "id": "telegram",
-            "protocol_versions": [0],
-            "events": {"telegram.message": null}
-        }),
-        fingerprint,
-    )
-    .unwrap();
-    assert!(!polling.http);
-}
-
-#[test]
-fn connector_descriptions_become_language_neutral_declarations() {
-    let description = json!({
-        "id": "slack",
-        "protocol_versions": [0],
-        "events": {
-            "slack.message.received": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}}
-            },
-            "slack.message.post": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}}
-            }
-        },
-        "filters": {
-            "slack.message.received": {
-                "type": "object",
-                "properties": {
-                    "channel_ids": {
-                        "type": "array",
-                        "items": {"type": "string"}
-                    }
-                }
-            }
-        },
-        "operations": [{
-            "name": "slack.message.post",
-            "semantics": "idempotent_with_key",
-            "options_schema": {
-                "type": "object",
-                "properties": {"channel_id": {"type": "string"}}
-            }
-        }],
-        "settings": ["SLACK_TOKEN"],
-        "command": ["python", "-m", "connector"]
-    });
-    let fingerprint = ansi_manifest::ImplementationFingerprint::new(ansi_substrate::hash_bytes(
-        b"slack implementation",
-    ));
-
-    let connector = ansi_manifest::parse_connector(&description, fingerprint).unwrap();
-
-    assert_eq!(connector.id, "slack");
-    assert_eq!(connector.protocol_versions, vec![0]);
-    assert!(connector.events.knows("slack.message.received"));
-    assert!(connector.ingress_event("slack.message.received"));
-    assert!(!connector.ingress_event("slack.message.post"));
-    assert_eq!(
-        connector.operations["slack.message.post"].semantics,
-        ansi_manifest::DeliverySemantics::IdempotentWithKey
-    );
-    let serialized = serde_json::to_value(&connector).unwrap();
-    assert!(serialized.get("command").is_none());
-}
-
-#[test]
-fn connector_descriptions_reject_invalid_protocols_operations_and_schemas() {
-    let fingerprint =
-        ansi_manifest::ImplementationFingerprint::new(ansi_substrate::hash_bytes(b"connector"));
-    let cases = [
-        json!({"id": "future", "protocol_versions": [1], "events": {}}),
-        json!({
-            "id": "missing-event",
-            "protocol_versions": [0],
-            "events": {},
-            "operations": [{"name": "work.run", "semantics": "at_least_once"}]
-        }),
-        json!({
-            "id": "unsafe",
-            "protocol_versions": [0],
-            "events": {"work.run": null},
-            "operations": [{"name": "work.run", "semantics": "whenever"}]
-        }),
-        json!({
-            "id": "bad-schema",
-            "protocol_versions": [0],
-            "events": {"work.run": {"type": "not-a-type"}}
-        }),
-        json!({
-            "id": "duplicate-setting",
-            "protocol_versions": [0],
-            "events": {},
-            "settings": ["TOKEN", "TOKEN"]
-        }),
-        json!({
-            "id": "unknown-field",
-            "protocol_versions": [0],
-            "events": {},
-            "future": true
-        }),
-    ];
-
-    for description in cases {
-        let error = ansi_manifest::parse_connector(&description, fingerprint.clone()).unwrap_err();
-        assert_eq!(error.kind(), ManifestErrorKind::InvalidConnector);
-    }
 }
 
 fn compiler_fingerprint(label: &str) -> ansi_manifest::ImplementationFingerprint {
@@ -1034,7 +897,6 @@ fn compiler_input(agents: Vec<ansi_manifest::AgentSpec>) -> ansi_manifest::Agent
         events: ansi_manifest::EventRegistry::new(),
         skill_resources: Vec::new(),
         skill_specs: Vec::new(),
-        connectors: Vec::new(),
         capabilities: Vec::new(),
         executor_providers: vec![compiler_provider("local")],
         model: None,
@@ -1047,16 +909,9 @@ fn semantic_fixture_error(fixture: &str) -> ansi_manifest::ManifestError {
         "unknown_skill" => compiler_agent("worker", "skills: [missing]\n"),
         "unknown_executor_provider" => compiler_agent("worker", "executor:\n  provider: missing\n"),
         "unknown_extension" => compiler_agent("worker", "future_section: true\n"),
-        "invalid_connector_binding" => compiler_agent(
-            "worker",
-            "accepts:\n  - event: mail.received\n    idempotency_key: 'mail:{id}'\n",
-        ),
         unknown => panic!("unknown semantic fixture {unknown:?}"),
     };
-    let mut input = compiler_input(vec![agent]);
-    if fixture == "invalid_connector_binding" {
-        input.events.register("mail.received", None).unwrap();
-    }
+    let input = compiler_input(vec![agent]);
     ansi_manifest::compile_project(input).unwrap_err()
 }
 
@@ -1110,44 +965,10 @@ fn project_compilation_rejects_duplicate_and_conflicting_declarations() {
     ];
     let error = ansi_manifest::compile_project(duplicate_agent).unwrap_err();
     assert_eq!(error.kind(), ManifestErrorKind::DuplicateDeclaration);
-
-    let describe = serde_json::json!({
-        "id": "mail",
-        "protocol_versions": [0],
-        "events": {"mail.received": {"type": "string"}}
-    });
-    let connector =
-        ansi_manifest::parse_connector(&describe, compiler_fingerprint("mail")).unwrap();
-    let mut conflict = compiler_input(vec![agent]);
-    conflict.connectors.push(connector);
-    conflict
-        .events
-        .register(
-            "mail.received",
-            Some(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap()),
-        )
-        .unwrap();
-    let error = ansi_manifest::compile_project(conflict).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::ConflictingDeclaration);
 }
 
 #[test]
 fn project_compilation_rejects_invalid_typed_declarations() {
-    let mut invalid_connector = ansi_manifest::parse_connector(
-        &serde_json::json!({
-            "id": "mail",
-            "protocol_versions": [0],
-            "events": {"mail.received": null}
-        }),
-        compiler_fingerprint("mail"),
-    )
-    .unwrap();
-    invalid_connector.protocol_versions.clear();
-    let mut input = compiler_input(vec![compiler_agent("worker", "")]);
-    input.connectors.push(invalid_connector);
-    let error = ansi_manifest::compile_project(input).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::InvalidConnector);
-
     let mut invalid_agent = compiler_agent("worker", "");
     invalid_agent.locks.push(String::new());
     let error = ansi_manifest::compile_project(compiler_input(vec![invalid_agent])).unwrap_err();
@@ -1188,7 +1009,10 @@ fn project_compilation_preserves_relative_base_directories_in_manifests() {
 
 #[test]
 fn project_compilation_infers_unregistered_events_and_rejects_other_unknowns() {
-    let inferred = compiler_agent("worker", "accepts: work.requested\npublishes: work.done\n");
+    let inferred = compiler_agent(
+        "worker",
+        "subscribes: work.requested\npublishes: work.done\n",
+    );
     let project = ansi_manifest::compile_project(compiler_input(vec![inferred])).unwrap();
     assert_eq!(project.events.schema("work.requested"), Some(None));
     assert_eq!(project.events.schema("work.done"), Some(None));
@@ -1236,67 +1060,10 @@ fn project_compilation_enforces_exact_model_api_vocabulary() {
     }
 }
 
-#[test]
-fn project_compilation_validates_connector_bindings() {
-    let describe = serde_json::json!({
-        "id": "mail",
-        "protocol_versions": [0],
-        "events": {
-            "mail.received": null,
-            "mail.send": null
-        },
-        "filters": {
-            "mail.received": {
-                "type": "object",
-                "properties": {"folder": {"type": "string"}},
-                "required": ["folder"],
-                "additionalProperties": false
-            }
-        },
-        "operations": [{
-            "name": "mail.send",
-            "semantics": "idempotent_with_key",
-            "options_schema": {
-                "type": "object",
-                "properties": {"priority": {"type": "integer"}},
-                "required": ["priority"],
-                "additionalProperties": false
-            }
-        }]
-    });
-    let connector =
-        ansi_manifest::parse_connector(&describe, compiler_fingerprint("mail")).unwrap();
-    let valid = compiler_agent(
-        "worker",
-        "accepts:\n  - event: mail.received\n    filter: {folder: inbox}\n    idempotency_key: 'mail:{id}'\npublishes:\n  - event: mail.send\n    with: {priority: 1}\n",
-    );
-    let mut input = compiler_input(vec![valid]);
-    input.connectors.push(connector.clone());
-    ansi_manifest::compile_project(input).unwrap();
-
-    let missing_key = compiler_agent(
-        "worker",
-        "accepts:\n  - event: mail.received\n    filter: {folder: inbox}\n",
-    );
-    let mut input = compiler_input(vec![missing_key]);
-    input.connectors.push(connector.clone());
-    let error = ansi_manifest::compile_project(input).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::InvalidBinding);
-
-    let invalid_options = compiler_agent(
-        "worker",
-        "publishes:\n  - event: mail.send\n    with: {priority: urgent}\n",
-    );
-    let mut input = compiler_input(vec![invalid_options]);
-    input.connectors.push(connector);
-    let error = ansi_manifest::compile_project(input).unwrap_err();
-    assert_eq!(error.kind(), ManifestErrorKind::InvalidBinding);
-}
-
 fn manifest_project_input(reverse: bool) -> ansi_manifest::AgentProjectInput {
     let worker = compiler_agent(
         "worker",
-        "accepts: [work.requested]\npublishes: [work.completed]\nskills: [review]\n",
+        "subscribes: [work.requested]\npublishes: [work.completed]\nskills: [review]\n",
     );
     let idle = compiler_agent("idle", "skills: []\n");
     let mut input = compiler_input(if reverse {
@@ -1393,7 +1160,6 @@ fn execution_manifests_select_only_agent_relevant_declarations() {
     );
     assert_eq!(manifest.skill_resources.keys().next().unwrap(), "review");
     assert!(manifest.capabilities.is_empty());
-    assert!(manifest.connectors.is_empty());
     assert_eq!(manifest.executor_provider.id, "local");
 
     let value = serde_json::to_value(&manifest).unwrap();

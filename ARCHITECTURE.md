@@ -94,7 +94,7 @@ state passes through that mailbox in order, and the actor drains the
 mailbox in batches: handle what has queued, refresh once, wake the
 observers once, publish its executor view once. Refreshing means renewing
 leases, recording the results of finished children, advancing due work,
-planning outbound deliveries, and filling the lanes with claimable work.
+and filling the lanes with claimable work.
 
 Beside the actor sits **session control** (`runtime/session_control.rs`),
 the dispatcher for everything a client may ask of a session, with one file
@@ -103,12 +103,12 @@ a turn and the subtree it started (`cancel.rs`), the executor leases a
 child's shell holds (`executors.rs`), the questions a child asks and the
 answers it gets (`questions.rs`), what a restarted runtime does with the
 children the previous one left behind (`recover.rs`), and joining finished
-children back into their parents (`results.rs`). Outbound effects live in
-`runtime/egress.rs`, backed by the **adapter** crate (`crates/adapter`)
-speaking `spec/adapter-v0.md` (stdio NDJSON with an optional shared
-`[webhooks]` HTTP router configured in `ansi.toml`, parsed by
-`host/project/config.rs`) so integrations in any language bridge ingress
-and leased egress without entering the VM.
+children back into their parents (`results.rs`). External HTTP/SSE ingress,
+declarative plugin webhooks, cursor checkpoints (`consumers/<name>/cursor`),
+and supervised plugin listeners live in the thin HTTP bridge (`server/http.rs`,
+configured via `[http]` in `ansi.toml`, parsed by `host/project/config.rs`)
+translating directly onto the runtime's journal and 9P namespace without
+entering the VM.
 
 Under the actor sits the **dispatch** crate (`crates/dispatch`), the durable
 truth: an SQLite file holding the event journal, the queue of items

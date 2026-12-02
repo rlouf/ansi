@@ -109,32 +109,13 @@ fn manifest(base: &str) -> String {
     format!(
         r#"
 name: gmail
-version: 2
+version: 1
 description: Search and read Gmail, download attachments.
-server: {{transport: http, url: {base}/mcp}}
+mcp: {base}/mcp
 auth: {{provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}}
-commands:
-  search:
-    tool: search_threads
-    permission: read
-    args:
-      - {{field: query, positional: true}}
-      - {{field: pageSize, flag: limit, default: 20, max: 50, kind: int}}
-    fixed: {{view: THREAD_VIEW_MINIMAL}}
-    output: {{table: [id, subject], rows: threads, cursor: nextPageToken}}
-  attachment.download:
-    http: {{method: GET, url: "{base}/attachments/{{messageId}}/{{id}}"}}
-    permission: read
-    args:
-      - {{field: messageId, positional: true}}
-      - {{field: id, positional: true}}
-    output: {{file: data, encoding: base64url, flag: output}}
-  draft.send:
-    tool: send_draft
-    permission: sensitive
-    args:
-      - {{field: draftId, positional: true}}
-    output: {{fields: [id]}}
+tools:
+  search_threads: read
+  send_draft: sensitive
 "#
     )
 }
@@ -586,15 +567,12 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     );
     let tool = &tools[0];
     assert_eq!((&*tool.server, &*tool.tool), ("gmail", "search_threads"));
-    for input in [
-        json!({"query":"hello"}),
-        json!({"query":"hello","view":"UNRESTRICTED"}),
-        json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","pageSize":51}),
-        json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","undeclared":true}),
-    ] {
-        assert!(tool.operation.validate(&input).is_err());
-    }
-    let input = json!({"query":"hello","view":"THREAD_VIEW_MINIMAL","pageSize":5});
+    assert_eq!(
+        tool.operation.schema(),
+        json!({"type": "object", "required": ["query"]})
+    );
+    assert!(tool.operation.validate(&json!(123)).is_err());
+    let input = json!({"query": "hello", "pageSize": 5});
     tool.operation.validate(&input).unwrap();
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let ninep = ansi_ninep::Server::bind(directory.path().join("tools.sock")).unwrap();
@@ -725,10 +703,7 @@ fn call_over_ninep(socket: &std::path::Path, path: &str, input: &Value) -> Value
     );
     open(&mut stream, 1, &format!("{path}/input.schema.json"), 0);
     let schema: Value = serde_json::from_slice(&read(&mut stream, 1)).unwrap();
-    assert_eq!(
-        schema["allOf"][1]["anyOf"][0]["properties"]["view"]["const"],
-        "THREAD_VIEW_MINIMAL"
-    );
+    assert_eq!(schema, json!({"type": "object", "required": ["query"]}));
     open(&mut stream, 2, &format!("{path}/call"), 2);
     let request = format!("{}\n", json!({"id":"ninep-key", "input":input}));
     let reply = exchange(
@@ -806,9 +781,8 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
     assert_eq!(listing, "/tools/gmail/search_threads\n");
     let (code, schema, error) = run("call gmail/search_threads --schema");
     assert_eq!(code, 0, "{error}");
-    assert!(schema.contains("THREAD_VIEW_MINIMAL"));
-    let command =
-        r#"call gmail/search_threads --key saved '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#;
+    assert!(schema.contains("\"query\""));
+    let command = r#"call gmail/search_threads --key saved '{"query":"hello"}'"#;
     let (code, first, error) = run(command);
     assert_eq!(code, 0, "{error}");
     assert_eq!(
@@ -843,8 +817,7 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
     let (code, result, error) = run(&format!("call wait {}", receipt.trim()));
     assert_eq!(code, 0, "{error}");
     assert!(serde_json::from_str::<Value>(&result).unwrap()["content"].is_array());
-    let (code, _output, _error) =
-        run(r#"call gmail/search_threads '{"query":"hello","view":"unsafe"}'"#);
+    let (code, _output, _error) = run(r#"call gmail/search_threads '123'"#);
     assert_ne!(code, 0);
     let (code, _output, _error) = run("command -v gmail");
     assert_ne!(code, 0, "plugin CLI must not be installed on PATH");

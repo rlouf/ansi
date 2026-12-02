@@ -11,7 +11,7 @@ pub use dispatch::{
     Attempt, AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
     CancellationStatus, DeferredPublication, DeferredPublicationStatus, Effect,
-    EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, LockLease, QueueClaim, QueueItem,
+    EffectDeliverySemantics, EffectStatus, LockLease, QueueClaim, QueueItem,
     ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind, RoutingOutcome,
     RuntimeEventIdentity, Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,
     SessionMessageIdentities, SessionMessageRequest, StartedAttempt, SubmittedSessionMessage, Wait,

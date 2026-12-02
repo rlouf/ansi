@@ -246,7 +246,7 @@ that appends them.
 |---|---|---|---|
 | `session.message.requested` | `user` | `message`, `agent_id`, `session_id`, `run_id`, optional `context`, `lock_keys` | dispatch, for a direct turn; binds one queue item, invocation context, and selected authored locks in the same transaction |
 | `agent.<slug>.scheduled` | `scheduler` | `date` (calendar date), `timestamp` (RFC 3339 occurrence) | the host's scheduler, as ordinary application ingress; idempotency key `schedule:<slug>:<cron>:<timestamp>` |
-| any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `accepts` declarations |
+| any declared application type | connector or caller identity | the declared schema | `ingest_event`; routed by the manifest's `subscribes` declarations |
 
 External ingress MUST NOT use the `runtime.*` namespace. Events under
 `runtime.*` and `ansi.*` are facts, never queueable ingress: dispatch

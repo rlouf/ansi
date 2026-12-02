@@ -142,6 +142,7 @@ fn placeholder(parent: &str, name: &str, session: &str) -> Option<&'static str> 
         "journal/events" => Some("{event}"),
         "journal/objects" => Some("{object}"),
         "project/revisions" => Some("{revision}"),
+        "consumers" => Some("{consumer}"),
         _ => None,
     }
 }

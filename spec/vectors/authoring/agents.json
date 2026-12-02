@@ -21,42 +21,25 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": null,
-          "ingress": [],
-          "egress": [],
           "locks": [],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": []
         }
       },
       {
         "name": "complete declaration",
         "path": "agents/slack-qa.md",
-        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+        "source_utf8": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\nsubscribes:\n  - event: slack.message.received\n    where:\n      channel_id: [C123]\npublishes:\n  - slack.message.post\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
         "expected": {
-          "accepts": [
-            "slack.message.received",
-            "agent.slack-qa.scheduled"
-          ],
           "base_dir": "/srv/ansi",
-          "content_address": "b3:e02c58ef58a7f5f6ef27b378a2bf75824f901c8ab522eaeac0bcefd7824acf97",
+          "content_address": "b3:043bccd9e47aacfd8ef9d9998f0f9fd858a726be1d4615fa365a78a27791128c",
           "description": "Answers workspace questions.",
-          "egress": [
-            {
-              "event": "slack.message.post",
-              "idempotency_key": "post:{message_id}",
-              "options": {
-                "channel_ids": [
-                  "C123"
-                ]
-              }
-            }
-          ],
           "enabled": true,
           "executor": {
             "config": {
@@ -78,17 +61,6 @@
               ]
             }
           },
-          "ingress": [
-            {
-              "event": "slack.message.received",
-              "filter": {
-                "channel_ids": [
-                  "C123"
-                ]
-              },
-              "idempotency_key": "slack:{team_id}:{message_ts}"
-            }
-          ],
           "instructions": "User asked: {{ event.payload.text }}\n",
           "locks": [],
           "model": "qwen3.6",
@@ -113,26 +85,34 @@
           ],
           "skills_inherit": false,
           "slug": "slack-qa",
-          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\naccepts:\n  - event: slack.message.received\n    filter:\n      channel_ids: [C123]\n    idempotency_key: \"slack:{team_id}:{message_ts}\"\npublishes:\n  - event: slack.message.post\n    with:\n      channel_ids: [C123]\n    idempotency_key: \"post:{message_id}\"\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n"
+          "source": "---\nname: Slack Q&A\ndescription: Answers workspace questions.\nenabled: true\nsession: shared\nmodel: qwen3.6\nexecutor:\n  provider: modal\n  config:\n    retries: 3\n    timeout: 1.5\n    enabled: true\n    regions: [eu-west, us-east]\n    fallback: null\nsubscribes:\n  - event: slack.message.received\n    where:\n      channel_id: [C123]\npublishes:\n  - slack.message.post\nskills:\n  - code-review\nschedules:\n  - cron: \"0 18 * * 0\"\n    timezone: Europe/Paris\n    catchup: latest\nretry:\n  max_attempts: 3\n  backoff_seconds: 1.5\nbase_dir: /srv/ansi\nwrites:\n  paths: [docs/**.md]\n---\nUser asked: {{ event.payload.text }}\n",
+          "subscribes": [
+            {
+              "event": "slack.message.received",
+              "where": {
+                "channel_id": [
+                  "C123"
+                ]
+              }
+            },
+            "agent.slack-qa.scheduled"
+          ]
         }
       },
       {
         "name": "explicit empty capabilities",
         "path": "agents/empty.md",
-        "source_utf8": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n",
+        "source_utf8": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\nsubscribes: null\npublishes: []\n---\n",
         "expected": {
-          "accepts": [],
           "base_dir": null,
-          "content_address": "b3:a69dbc255732131ca1152fc867589976a11d3588bfaf1853ae601cb3d84c1433",
+          "content_address": "b3:7bfe3dbadb83e83cb0f023ab06dac6d49243ee7a2c9503f26042c777c1b97d04",
           "description": "Selects no capabilities.",
-          "egress": [],
           "enabled": true,
           "executor": {
             "config": {},
             "provider": "local"
           },
           "extensions": {},
-          "ingress": [],
           "instructions": "",
           "locks": [],
           "model": null,
@@ -144,7 +124,8 @@
           "skills": [],
           "skills_inherit": false,
           "slug": "empty",
-          "source": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\naccepts: null\npublishes: []\n---\n"
+          "source": "---\nname: Empty\ndescription: Selects no capabilities.\nskills: null\nsubscribes: null\npublishes: []\n---\n",
+          "subscribes": []
         }
       },
       {
@@ -165,17 +146,15 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": "~/vaults/CEO",
-          "ingress": [],
-          "egress": [],
           "locks": [],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": []
         }
       },
       {
@@ -196,17 +175,15 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": "notes/vault",
-          "ingress": [],
-          "egress": [],
           "locks": [],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": []
         }
       },
       {
@@ -227,17 +204,15 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": "~root/vault",
-          "ingress": [],
-          "egress": [],
           "locks": [],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": []
         }
       },
       {
@@ -258,21 +233,19 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": null,
-          "ingress": [],
-          "egress": [],
           "locks": [],
           "extensions": {
             "labels": {
               "caf\u00e9": "\u6771\u4eac"
             }
-          }
+          },
+          "subscribes": []
         }
       },
       {
@@ -293,7 +266,6 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
@@ -303,8 +275,6 @@
             "backoff_seconds": 1000.0
           },
           "base_dir": null,
-          "ingress": [],
-          "egress": [],
           "locks": [],
           "extensions": {
             "metadata": {
@@ -321,20 +291,21 @@
               "null_value": null,
               "overflow": "1e400"
             }
-          }
+          },
+          "subscribes": []
         }
       },
       {
         "name": "scheduled accept deduplication",
         "path": "agents/digest.md",
-        "source_utf8": "---\nname: Digest\ndescription: Summarizes updates.\naccepts: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
+        "source_utf8": "---\nname: Digest\ndescription: Summarizes updates.\nsubscribes: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
         "expected": {
           "slug": "digest",
           "name": "Digest",
           "description": "Summarizes updates.",
           "instructions": "Summarize.\n",
-          "source": "---\nname: Digest\ndescription: Summarizes updates.\naccepts: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
-          "content_address": "b3:e885460f48289ecd46689d82ecf760f71ae997efca4bdaba9befd2ae912e58af",
+          "source": "---\nname: Digest\ndescription: Summarizes updates.\nsubscribes: [agent.digest.scheduled]\nschedules:\n  - cron: \"* * * * *\"\n  - cron: \"0 18 * * 0\"\n    timezone: UTC\n    catchup: latest\n---\nSummarize.\n",
+          "content_address": "b3:f6bcb54ec601de72f27395548cd9ae39ffb9a5777b43b1f516dc769f2f002557",
           "enabled": true,
           "session": "per-event",
           "model": null,
@@ -342,9 +313,6 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [
-            "agent.digest.scheduled"
-          ],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
@@ -362,10 +330,11 @@
           ],
           "retry": null,
           "base_dir": null,
-          "ingress": [],
-          "egress": [],
           "locks": [],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": [
+            "agent.digest.scheduled"
+          ]
         }
       },
       {
@@ -386,20 +355,18 @@
             "provider": "local",
             "config": {}
           },
-          "accepts": [],
           "publishes": [],
           "skills": [],
           "skills_inherit": true,
           "schedules": [],
           "retry": null,
           "base_dir": null,
-          "ingress": [],
-          "egress": [],
           "locks": [
             "repo",
             "network"
           ],
-          "extensions": {}
+          "extensions": {},
+          "subscribes": []
         }
       }
     ],
@@ -623,59 +590,6 @@
       }
     ]
   },
-  "connectors": [
-    {
-      "name": "language-neutral mail connector",
-      "language_neutral_contract": true,
-      "implementation_utf8": "mail",
-      "describe": {
-        "id": "mail",
-        "protocol_versions": [
-          0
-        ],
-        "events": {
-          "mail.received": null,
-          "mail.send": null
-        },
-        "operations": [
-          {
-            "name": "mail.send",
-            "semantics": "idempotent_with_key"
-          }
-        ],
-        "settings": [
-          "TOKEN"
-        ],
-        "command": [
-          "python",
-          "-m",
-          "mail_connector"
-        ]
-      },
-      "expected": {
-        "id": "mail",
-        "protocol_versions": [
-          0
-        ],
-        "events": {
-          "mail.received": null,
-          "mail.send": null
-        },
-        "filters": {},
-        "operations": {
-          "mail.send": {
-            "name": "mail.send",
-            "semantics": "idempotent_with_key",
-            "options_schema": null
-          }
-        },
-        "settings": [
-          "TOKEN"
-        ],
-        "implementation": "b3:a5d56811b40efd3460119439d14d5228cfa45b30462a00e6ddbf33a1c98a1da9"
-      }
-    }
-  ],
   "semantic_diagnostics": [
     {
       "fixture": "unknown_skill",
@@ -688,17 +602,13 @@
     {
       "fixture": "unknown_extension",
       "error": "unknown_extension"
-    },
-    {
-      "fixture": "invalid_connector_binding",
-      "error": "invalid_binding"
     }
   ],
   "projects": {
     "language_neutral_contract": true,
     "fixture": "portable_project",
-    "expected_project_id": "project:b3:a45e923da2cf6be22011182def7a1941095691482636838753e5cd3ec8c51709",
-    "expected_worker_execution_id": "execution_manifest:b3:71c117993d4c38e053d507a0ae16ef93176cc4024f433974781cf9d6ce68a9f3",
+    "expected_project_id": "project:b3:e60f29b339a811293f2a1421746faf0455c8e92e168d2a6b3ab15ee81b7d92dd",
+    "expected_worker_execution_id": "execution_manifest:b3:4bc577c7a5be19bf8908f5dce9240b88134988e1c11471bfa3edab1a2a33b18b",
     "excluded_fields": [
       "command",
       "callable",

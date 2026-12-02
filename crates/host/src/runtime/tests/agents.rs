@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn plugin_grants_follow_the_agent_declaration() {
     let manifest = ansi_plugin::parse_manifest(
-        b"name: gmail\nversion: 2\ndescription: Mail.\nserver: {transport: http, url: https://s.test/mcp}\nauth: {provider: google, scopes: [s]}\ncommands:\n  search:\n    tool: search\n    permission: read\n    output: text\n",
+        b"name: gmail\nversion: 1\ndescription: Mail.\nmcp: https://s.test/mcp\nauth: {provider: google, scopes: [s]}\ntools:\n  search: read\n",
     )
     .unwrap();
     let installed = vec![crate::plugins::InstalledPlugin {
@@ -45,7 +45,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\nmodel: unit-model\n---\nWork.\n",
+        "---\nname: Worker\ndescription: Routes events.\nsubscribes: [example.created]\nmodel: unit-model\n---\nWork.\n",
     )
     .expect("agent source");
     fs::write(
@@ -204,7 +204,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\nmodel: unit-model\n---\nWork.\n",
+        "---\nname: Worker\ndescription: Routes events.\nsubscribes: [example.created]\nmodel: unit-model\n---\nWork.\n",
     )
     .expect("agent source");
     fs::write(

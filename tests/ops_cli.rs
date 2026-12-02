@@ -113,12 +113,12 @@ fn cli_events_emit_stream_trace_root_descendants_and_agents_graph() {
     fs::create_dir_all(env.root.path().join("agents")).unwrap();
     fs::write(
         env.root.path().join("agents/triage.md"),
-        "---\naccepts: hook.received\npublishes: ticket.triaged\n---\nTriage.\n",
+        "---\nsubscribes: hook.received\npublishes: ticket.triaged\n---\nTriage.\n",
     )
     .unwrap();
     fs::write(
         env.root.path().join("agents/responder.md"),
-        "---\naccepts: ticket.triaged\npublishes: reply.post\n---\nRespond.\n",
+        "---\nsubscribes: ticket.triaged\npublishes: reply.post\n---\nRespond.\n",
     )
     .unwrap();
     fs::write(
@@ -269,7 +269,7 @@ fn cli_doctor_reports_workspace_health() {
     fs::write(env.root.path().join("docs/guide.md"), "updated by agent\n").unwrap();
     fs::write(
         env.root.path().join("agents/docs.md"),
-        "---\naccepts: docs.sync\n---\nSync docs.\n",
+        "---\nsubscribes: docs.sync\n---\nSync docs.\n",
     )
     .unwrap();
 

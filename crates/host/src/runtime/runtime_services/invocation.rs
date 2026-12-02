@@ -542,6 +542,7 @@ impl InvocationProfile {
             compaction_threshold_tokens,
             deadline_ms,
             publishable_events: self.publishable_events,
+            output_schema: None,
         })
     }
 }

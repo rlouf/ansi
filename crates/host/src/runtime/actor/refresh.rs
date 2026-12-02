@@ -12,24 +12,14 @@ pub(in crate::runtime) fn refresh_actor_state(
     agent_runner: Option<&Arc<AgentRunner>>,
 ) -> Result<bool, RuntimeError> {
     let renewed_agents = renew_due_agents(dispatch, state)?;
-    let renewed_egress = renew_due_egress(dispatch, state)?;
     let recovered = recover_abandoned_attempts(dispatch, state)?;
     let joined = record_child_results(dispatch, state)?;
     if state.stopping.is_some() {
-        return Ok(joined || renewed_agents || renewed_egress || recovered);
+        return Ok(joined || renewed_agents || recovered);
     }
     let advanced = advance_actor_state(dispatch, &state.project.routes)?;
-    let planned = plan_pending_egress(dispatch, state)?;
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
-    let claimed_egress = fill_egress_lane(dispatch, state, sender)?;
-    Ok(joined
-        || renewed_agents
-        || renewed_egress
-        || recovered
-        || advanced
-        || planned
-        || claimed_agents
-        || claimed_egress)
+    Ok(joined || renewed_agents || recovered || advanced || claimed_agents)
 }
 
 pub(in crate::runtime) fn advance_actor_state(
@@ -38,10 +28,9 @@ pub(in crate::runtime) fn advance_actor_state(
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
     let reconciled = dispatch.reconcile_expired_claims(now_ms)?;
-    let reconciled_egress = dispatch.reconcile_expired_egress_delivery_claims(now_ms)?;
     let due = dispatch.advance_due(now_ms, DUE_ADVANCE_LIMIT, || Ok(runtime_identity(now_ms)))?;
     let routed = route_unrouted(dispatch, routes)?;
-    Ok(reconciled > 0 || reconciled_egress > 0 || !due.is_empty() || routed > 0)
+    Ok(reconciled > 0 || !due.is_empty() || routed > 0)
 }
 
 pub(in crate::runtime) fn fill_agent_lane(
@@ -496,28 +485,11 @@ pub(in crate::runtime) fn status(
             publication.status() == ansi_dispatch::DeferredPublicationStatus::Pending
         })
         .count();
-    let pending_egress = dispatch
-        .list_effects()?
-        .into_iter()
-        .filter(|effect| {
-            effect.operation().starts_with("connector:")
-                && matches!(
-                    effect.status(),
-                    EffectStatus::Planned | EffectStatus::Failed
-                )
-                && effect
-                    .available_at()
-                    .is_some_and(|available_at| available_at <= now_ms)
-        })
-        .count();
     Ok(RuntimeStatus {
         wake_epoch: wake.epoch(),
         queue,
         active_agents: state.active_agents.len(),
         agent_capacity: state.lanes.capacity(),
-        active_egress: state.egress.active.len(),
-        egress_capacity: EGRESS_CAPACITY,
-        pending_egress,
         active_waits,
         pending_publications,
         next_deadline_ms: dispatch.next_deadline_ms(now_ms)?,

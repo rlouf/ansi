@@ -17,10 +17,11 @@ mod prompt;
 mod skill;
 
 use agent_config::{take_context, take_extends, take_limits, take_model};
+pub(crate) use fields::validate_where_filter;
 use fields::{
-    invalid_field, reject_unknown_fields, take_accepts, take_base_dir, take_bool, take_description,
+    invalid_field, reject_unknown_fields, take_base_dir, take_bool, take_description,
     take_executor, take_locks, take_name, take_plugins, take_publishes, take_retry, take_schedules,
-    take_session, take_string_list,
+    take_session, take_string_list, take_subscribes,
 };
 pub use merge::merge_agent_specs;
 pub use prompt::{render_prompt, validate_prompt};
@@ -94,8 +95,8 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let session = take_session(&mut frontmatter)?;
     let model = take_model(&mut frontmatter)?;
     let executor = take_executor(&mut frontmatter)?;
-    let (mut accepts, ingress) = take_accepts(&mut frontmatter)?;
-    let (publishes, egress) = take_publishes(&mut frontmatter)?;
+    let mut subscribes = take_subscribes(&mut frontmatter)?;
+    let mut publishes = take_publishes(&mut frontmatter)?;
     let skills = take_string_list(&mut frontmatter, "skills")?;
     let schedules = take_schedules(&mut frontmatter)?;
     let retry = take_retry(&mut frontmatter)?;
@@ -106,6 +107,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
     let context = take_context(&mut frontmatter)?;
     let limits = take_limits(&mut frontmatter)?;
+    let output = take_output(&mut frontmatter)?;
 
     if max_model_calls.is_some() && limits.as_ref().and_then(|l| l.steps).is_some() {
         return Err(invalid_field(
@@ -116,9 +118,14 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
 
     if !schedules.is_empty() {
         let scheduled = scheduled_event_type(&slug);
-        if !accepts.contains(&scheduled) {
-            accepts.push(scheduled);
+        if !subscribes.iter().any(|sub| sub.event == scheduled) {
+            subscribes.push(crate::spec::SubscriptionSpec::new(scheduled));
         }
+    }
+    if let Some(event) = output.as_ref().and_then(|o| o.event.as_ref())
+        && !publishes.contains(event)
+    {
+        publishes.push(event.clone());
     }
 
     Ok(AgentSpec {
@@ -132,15 +139,13 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         session,
         model,
         executor,
-        accepts,
+        subscribes,
         publishes,
         skills,
         skills_inherit,
         schedules,
         retry,
         base_dir,
-        ingress,
-        egress,
         locks,
         plugins,
         jobs,
@@ -148,8 +153,52 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         extends,
         context,
         limits,
+        output,
         extensions: frontmatter,
     })
+}
+
+fn take_output(
+    values: &mut Map<String, Value>,
+) -> Result<Option<crate::spec::OutputSpec>, AgentSpecError> {
+    let Some(value) = values.remove("output") else {
+        return Ok(None);
+    };
+    if value == Value::Null {
+        return Ok(None);
+    }
+    let Value::Object(mut map) = value else {
+        return Err(invalid_field("output", "must be an object"));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "event" | "schema") {
+            return Err(invalid_field(
+                "output",
+                format!("unknown field {key:?}; expected 'event' or 'schema'"),
+            ));
+        }
+    }
+    let event = match map.remove("event") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+        Some(_) => {
+            return Err(invalid_field("output.event", "must be a non-empty string"));
+        }
+    };
+    let schema = match map.remove("schema") {
+        Some(Value::Object(obj)) => obj,
+        _ => {
+            return Err(invalid_field(
+                "output.schema",
+                "must be a JSON Schema object",
+            ));
+        }
+    };
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&Value::Object(schema.clone()))
+        .map_err(|error| invalid_field("output.schema", error.to_string()))?;
+    Ok(Some(crate::spec::OutputSpec { event, schema }))
 }
 
 fn take_jobs(values: &mut Map<String, Value>) -> Result<Option<JobsSpec>, AgentSpecError> {

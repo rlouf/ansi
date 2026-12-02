@@ -1,12 +1,9 @@
-//! Effects and the claims that deliver them.
-//!
-//! An effect is egress a session asks the runtime to perform; its semantics say
-//! whether a delivery may be retried.
+//! External effects recorded by tool invocations.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::identity::{ClaimToken, QueueItemId};
+use crate::identity::QueueItemId;
 
 /// Names the retry guarantee declared for an external effect.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -120,36 +117,5 @@ impl Effect {
     /// Returns the earliest time when a failed delivery may run again.
     pub fn available_at(&self) -> Option<i64> {
         self.available_at
-    }
-}
-
-/// Describes one live claim for a connector egress delivery.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EgressDeliveryClaim {
-    pub(crate) effect_key: String,
-    pub(crate) worker_name: String,
-    pub(crate) token: ClaimToken,
-    pub(crate) claimed_until: i64,
-}
-
-impl EgressDeliveryClaim {
-    /// Returns the durable effect identity for the claimed delivery.
-    pub fn effect_key(&self) -> &str {
-        &self.effect_key
-    }
-
-    /// Returns the worker identity that owns the delivery.
-    pub fn worker_name(&self) -> &str {
-        &self.worker_name
-    }
-
-    /// Returns the claim fence token.
-    pub fn token(&self) -> &ClaimToken {
-        &self.token
-    }
-
-    /// Returns the exclusive claim deadline in Unix milliseconds.
-    pub fn claimed_until(&self) -> i64 {
-        self.claimed_until
     }
 }

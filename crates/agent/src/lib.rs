@@ -27,7 +27,8 @@ pub use control::AgentProposal;
 pub use error::{AgentError, AgentErrorKind, AgentRunAborted, AgentRunError};
 pub use hooks::{
     CommandHooks, NoopCommandHooks, NoopPreFinishCheck, PRE_FINISH_REJECTED_EVENT,
-    PreCommandDecision, PreFinishCheck, PreFinishDecision,
+    PreCommandDecision, PreFinishCheck, PreFinishDecision, SESSION_STEERED_EVENT, SteerInbox,
+    SteerMessage,
 };
 pub use invocation::{AgentInvocation, PromptEnvironment, RuntimeControls};
 pub use model::{

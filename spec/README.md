@@ -12,7 +12,6 @@ may change in any commit.
 | `journal-v0`: events, payload identity, the hash chain | [journal-v0.md](journal-v0.md) | `vectors/journal/` | the leading `0` of every chain value, §4 |
 | `ansi-namespace-v0`: the 9P tree a runtime serves | [namespace-v0.md](namespace-v0.md) | `vectors/namespace/tree.json`, walked from a live runtime by `tests/namespace.rs` | the `version` file at the root and in every session |
 | Shell protocol v1: host to VM shell controller | `crates/shell-protocol` | the host and the controller compile against one set of types | `hello` and `ready` carry `version`; the controller refuses another |
-| `adapter-v0`: host to external adapter stdio NDJSON protocol | [adapter-v0.md](adapter-v0.md) | `vectors/adapter/messages.json`, verified by `crates/adapter/tests/adapter.rs` | `--describe` carries `protocol_versions` containing `0` |
 
 The durable database also carries a base epoch and a projection epoch
 (`crates/dispatch/src/sqlite/schema.rs`). They describe one backend's table

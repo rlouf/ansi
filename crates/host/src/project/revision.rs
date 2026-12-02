@@ -353,10 +353,9 @@ impl ProjectRevision {
             routes.push(Route::new(
                 agent.slug.clone(),
                 agent
-                    .accepts
+                    .subscribes
                     .iter()
-                    .cloned()
-                    .map(EventPattern::new)
+                    .map(|sub| EventPattern::new(&sub.event).with_filter(sub.filter.clone()))
                     .collect(),
                 session,
                 agent.locks.clone(),
@@ -766,9 +765,10 @@ pub fn routes_from_project(
         if !spec.enabled {
             continue;
         }
-        let mut accepts = Vec::new();
-        for event_type in &spec.accepts {
-            accepts.push(ansi_dispatch::EventPattern::exact(event_type));
+        let mut patterns = Vec::new();
+        for sub in &spec.subscribes {
+            patterns
+                .push(ansi_dispatch::EventPattern::new(&sub.event).with_filter(sub.filter.clone()));
         }
         let session = if spec.session == "shared" {
             ansi_dispatch::SessionRule::Shared
@@ -779,7 +779,7 @@ pub fn routes_from_project(
         };
         routes.push(ansi_dispatch::Route::new(
             &spec.slug,
-            accepts,
+            patterns,
             session,
             spec.locks.clone(),
             Some(manifest.id.to_string()),

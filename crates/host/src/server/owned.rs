@@ -101,7 +101,8 @@ impl OwnedRuntime {
         }
         .map_err(failed)?;
         let state = Arc::new(state);
-        let server = Server::bind(Arc::clone(&state), &paths, instance_id)
+        let start_http = matches!(mode, RuntimeOwnerMode::Foreground);
+        let server = Server::bind_with_options(Arc::clone(&state), &paths, instance_id, start_http)
             .await
             .map_err(failed)?;
         let metadata = RuntimeMetadata::new(

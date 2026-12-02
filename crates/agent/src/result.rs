@@ -48,6 +48,9 @@ pub enum StepName {
 pub struct AgentRunResult {
     /// Carries the selected final answer.
     pub final_answer: String,
+    /// Parsed structured JSON value when an `output_schema` was declared and validated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
     /// Identifies a selected final content object.
     pub final_object_id: Option<String>,
     /// Names why an ordinary run stopped.

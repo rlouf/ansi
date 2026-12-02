@@ -25,6 +25,7 @@ use ansi_interpreter::StepBudget;
 
 pub(crate) mod agents;
 pub(crate) mod documents;
+mod http;
 mod local;
 mod owned;
 mod root;
@@ -133,6 +134,44 @@ impl ApplicationState {
     #[must_use]
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// Returns the canonical workspace directory this state serves.
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Reads one stream consumer's persisted cursor (`0` when absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the consumer name is invalid or SQLite fails.
+    pub(crate) fn consumer_cursor(&self, name: &str) -> Result<u64, RuntimeError> {
+        let name = name.to_owned();
+        self.read_journal(move |dispatch| dispatch.consumer_cursor(&name))
+    }
+
+    /// Updates one stream consumer's persisted cursor through the actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the consumer name is invalid or SQLite fails.
+    pub(crate) fn set_consumer_cursor(&self, name: &str, cursor: u64) -> Result<u64, RuntimeError> {
+        let name = name.to_owned();
+        let now_ms = crate::runtime::current_time_ms()?;
+        self.runtime
+            .mutate(move |dispatch| dispatch.set_consumer_cursor(&name, cursor, now_ms))??;
+        Ok(cursor)
+    }
+
+    /// Lists all persisted `(consumer_name, cursor)` pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when SQLite fails.
+    pub(crate) fn list_consumer_cursors(&self) -> Result<Vec<(String, u64)>, RuntimeError> {
+        self.read_journal(|dispatch| dispatch.list_consumer_cursors())
     }
 
     /// Returns the served revision.
@@ -307,27 +346,155 @@ impl ApplicationState {
                 ))),
             }
         };
-        // A fact about a session is stated through the session's ctl, where
-        // the actor judges it; the publish file is the door for what comes
-        // from outside and is routed by the project's rules.
-        for field in ["session_id", "run_id", "turn_id"] {
+        for field in ["run_id", "turn_id"] {
             if params.get(field).is_some_and(|value| !value.is_null()) {
                 return Err(RuntimeError::new(
-                    "a fact about a session is written through the session's ctl",
+                    "run_id and turn_id are assigned by the runtime, not by clients",
                 ));
             }
         }
+        let source = optional("source")?.unwrap_or_else(|| "ansi:client".to_owned());
+        let idempotency_key = optional("idempotency_key")?;
+        let caused_by = optional("caused_by")?;
+        let session_id = optional("session_id")?;
+        let delivery = optional("delivery")?;
+
+        if let Some(session_id) = session_id {
+            return self.publish_to_session(
+                &session_id,
+                event_type,
+                source,
+                payload,
+                idempotency_key,
+                caused_by,
+                delivery.as_deref(),
+            );
+        }
+
+        if delivery.is_some() {
+            return Err(RuntimeError::new(
+                "delivery mode requires a target session_id",
+            ));
+        }
+
         let result = self.runtime.ingest(DraftEvent {
             event_type: event_type.to_owned(),
-            source: optional("source")?.unwrap_or_else(|| "ansi:client".to_owned()),
+            source,
             payload,
-            idempotency_key: optional("idempotency_key")?,
-            caused_by: optional("caused_by")?,
+            idempotency_key,
+            caused_by,
             session_id: None,
             run_id: None,
             turn_id: None,
         })?;
         Ok(serde_json::to_value(result)?)
+    }
+
+    fn resolve_target_session(&self, selector: &str) -> Result<String, RuntimeError> {
+        let selector_owned = selector.to_owned();
+        let resolved = self.runtime.query(move |dispatch| {
+            let projection = crate::Projection::new(dispatch);
+            let names = projection.session_names()?;
+            let mut ids = std::collections::BTreeSet::new();
+            for session in dispatch.list_sessions()? {
+                ids.insert(session.session_id().as_str().to_owned());
+            }
+            for id in projection.first_turns()?.keys() {
+                ids.insert(id.clone());
+            }
+            let candidates = ids
+                .iter()
+                .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
+            Ok::<_, ansi_dispatch::DispatchError>(crate::select_session(
+                candidates,
+                &selector_owned,
+            ))
+        })??;
+        match resolved {
+            crate::Selection::Unique(id) => Ok(id),
+            crate::Selection::Ambiguous => Err(RuntimeError::new(format!(
+                "ambiguous session ID {selector:?}; use a longer prefix"
+            ))),
+            crate::Selection::None => Ok(selector.to_owned()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_to_session(
+        &self,
+        session_id: &str,
+        event_type: &str,
+        _source: String,
+        payload: Map<String, Value>,
+        idempotency_key: Option<String>,
+        caused_by: Option<String>,
+        delivery: Option<&str>,
+    ) -> Result<Value, RuntimeError> {
+        let session_id = self.resolve_target_session(session_id)?;
+        let mode = delivery.unwrap_or("queue");
+        match mode {
+            "cancel" => {
+                let mut req = Map::new();
+                req.insert("action".to_owned(), Value::String("cancel".to_owned()));
+                req.insert("id".to_owned(), Value::String(session_id.clone()));
+                let reply = self.runtime.session_control(req)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "delivered": "cancelled",
+                    "result": reply,
+                }))
+            }
+            "steer" => {
+                let content = session_event_content(event_type, &payload);
+                let steered = self.runtime.push_steer(
+                    &session_id,
+                    ansi_agent::SteerMessage {
+                        content: content.clone(),
+                        event_id: caused_by,
+                        event_type: event_type.to_owned(),
+                    },
+                )?;
+                if steered {
+                    Ok(json!({
+                        "session_id": session_id,
+                        "delivered": "steered",
+                    }))
+                } else {
+                    let mut req = Map::new();
+                    req.insert("action".to_owned(), Value::String("send".to_owned()));
+                    req.insert("id".to_owned(), Value::String(session_id.clone()));
+                    req.insert("text".to_owned(), Value::String(content));
+                    if let Some(key) = idempotency_key {
+                        req.insert("key".to_owned(), Value::String(key));
+                    }
+                    let reply = self.runtime.session_control(req)?;
+                    Ok(json!({
+                        "session_id": session_id,
+                        "delivered": "queued",
+                        "result": reply,
+                    }))
+                }
+            }
+            "queue" => {
+                let text = session_event_content(event_type, &payload);
+                let mut req = Map::new();
+                req.insert("action".to_owned(), Value::String("send".to_owned()));
+                req.insert("id".to_owned(), Value::String(session_id.clone()));
+                req.insert("text".to_owned(), Value::String(text));
+                if let Some(key) = idempotency_key {
+                    req.insert("key".to_owned(), Value::String(key));
+                }
+                let reply = self.runtime.session_control(req)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "delivered": "queued",
+                    "result": reply,
+                }))
+            }
+            other => Err(RuntimeError::new(format!(
+                "delivery must be 'queue', 'steer', or 'cancel', got {other:?}"
+            ))),
+        }
     }
 
     /// Re-enqueues a terminal failed, cancelled, or dead-lettered queue item
@@ -409,10 +576,11 @@ impl ApplicationState {
     }
 }
 
-/// A running server: the state and the socket its namespace is served on.
+/// A running server: the state, its 9P socket, and optional HTTP/SSE bridge.
 pub struct Server {
     state: Arc<ApplicationState>,
     namespace: ansi_ninep::Listener,
+    http: Option<http::HttpBridge>,
     host_shutdown: watch::Sender<bool>,
     instance_id: String,
     socket_dir: PathBuf,
@@ -429,6 +597,22 @@ impl Server {
         state: Arc<ApplicationState>,
         paths: &RuntimePaths,
         instance_id: &str,
+    ) -> Result<Self, RuntimeError> {
+        Self::bind_with_options(state, paths, instance_id, false).await
+    }
+
+    /// Binds the runtime's socket and, when `start_http` is `true` and
+    /// `ansi.toml` configures `[http]`, starts the HTTP/SSE bridge and plugin
+    /// listener supervisor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the socket or HTTP bridge cannot bind.
+    pub(crate) async fn bind_with_options(
+        state: Arc<ApplicationState>,
+        paths: &RuntimePaths,
+        instance_id: &str,
+        start_http: bool,
     ) -> Result<Self, RuntimeError> {
         crate::runtime_services::prepare_socket_dir(paths)
             .map_err(|error| RuntimeError::new(format!("socket directory: {error}")))?;
@@ -450,13 +634,35 @@ impl Server {
             ),
         )
         .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
+
+        let http = if start_http {
+            let config = crate::project_config::ProjectConfig::load(state.workspace())
+                .map_err(RuntimeError::new)?;
+            match config.http {
+                Some(http_config) => Some(
+                    http::HttpBridge::start(Arc::clone(&state), http_config, paths.socket_dir())
+                        .await?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             state,
             namespace,
+            http,
             host_shutdown,
             instance_id: instance_id.to_owned(),
             socket_dir: paths.socket_dir().to_path_buf(),
         })
+    }
+
+    /// Returns the bound HTTP/SSE bridge address when `[http]` is active.
+    #[must_use]
+    pub fn http_addr(&self) -> Option<std::net::SocketAddr> {
+        self.http.as_ref().map(http::HttpBridge::local_addr)
     }
 
     /// Returns the instance id the socket identifies itself with.
@@ -483,13 +689,16 @@ impl Server {
         self.namespace.is_finished()
     }
 
-    /// Closes the socket and removes its directory; the runtime is left to
-    /// the caller.
+    /// Closes the HTTP bridge and 9P socket and removes its directory; the
+    /// runtime is left to the caller.
     ///
     /// # Errors
     ///
     /// This never fails today; the signature leaves room for a close that can.
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
+        if let Some(http) = self.http {
+            http.shutdown().await;
+        }
         drop(self.namespace);
         let _removed = std::fs::remove_dir(&self.socket_dir);
         Ok(())
@@ -510,4 +719,14 @@ fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
     }
     ProjectRevision::from_agents_with_assets(workspace, bundle.agents, bundle.assets)
         .map_err(RuntimeError::from)
+}
+
+fn session_event_content(event_type: &str, payload: &Map<String, Value>) -> String {
+    if let Some(text) = payload.get("text").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        return text.to_owned();
+    }
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    format!("[event:{event_type}] {body}")
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn parses_adapters_and_webhooks_alongside_models() {
+fn parses_http_config_alongside_models() {
     let toml = r#"
 [[models]]
 name = "default"
@@ -11,45 +11,26 @@ default = true
 [models.headers]
 X-Custom = "ok"
 
-[webhooks]
-bind = "127.0.0.1:8080"
-route_prefix = "/hooks"
+[http]
+bind = "127.0.0.1:8787"
+token_env = "ANSI_HTTP_TOKEN"
 max_body_bytes = 524_288
-
-[[adapters]]
-id = "slack"
-command = ["uvx", "ansi-adapter-slack"]
-env = ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET"]
-
-[[adapters]]
-id = "github"
-command = ['npx', '-y', '@ansi-ai/adapter-github']
+request_timeout_ms = 5_000
 "#;
     let config = parse_project_config(toml).unwrap();
-    let hooks = config.webhooks.unwrap();
-    assert_eq!(hooks.bind, "127.0.0.1:8080");
-    assert_eq!(hooks.route_prefix, "/hooks");
-    assert_eq!(hooks.max_body_bytes, 524_288);
-    assert_eq!(config.adapters.len(), 2);
-    assert_eq!(config.adapters[0].id, "slack");
-    assert_eq!(
-        config.adapters[0].command,
-        vec!["uvx", "ansi-adapter-slack"]
-    );
-    assert_eq!(
-        config.adapters[0].env,
-        vec!["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET"]
-    );
-    assert_eq!(config.adapters[1].id, "github");
-    assert_eq!(
-        config.adapters[1].command,
-        vec!["npx", "-y", "@ansi-ai/adapter-github"]
-    );
+    let http = config.http.unwrap();
+    assert_eq!(http.bind, "127.0.0.1:8787");
+    assert_eq!(http.token_env.as_deref(), Some("ANSI_HTTP_TOKEN"));
+    assert_eq!(http.max_body_bytes, 524_288);
+    assert_eq!(http.request_timeout_ms, 5_000);
 }
 
 #[test]
-fn rejects_invalid_adapter_and_webhook_fields() {
-    assert!(parse_project_config("[[adapters]]\ncommand = [\"x\"]\n").is_err());
-    assert!(parse_project_config("[[adapters]]\nid = \"a\"\ncommand = []\n").is_err());
-    assert!(parse_project_config("[webhooks]\nroute_prefix = \"hooks\"\n").is_err());
+fn rejects_invalid_http_fields() {
+    assert!(parse_project_config("[http]\ntoken_env = \"T\"\n").is_err());
+    assert!(parse_project_config("[http]\nbind = \"\"\n").is_err());
+    assert!(
+        parse_project_config("[http]\nbind = \"127.0.0.1:8787\"\nmax_body_bytes = 0\n").is_err()
+    );
+    assert!(parse_project_config("[http]\nbind = \"127.0.0.1:8787\"\nunknown = true\n").is_err());
 }

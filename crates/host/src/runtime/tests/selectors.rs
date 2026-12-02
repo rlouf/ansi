@@ -212,11 +212,8 @@ fn public_child_prefixes_preserve_direct_child_authorization() {
             next_schedule_tick_ms: 0,
             archive: ProjectRevisionStore::new(temporary.path().join("revisions")),
         },
-        egress: EgressLane {
-            services: None,
-            active: BTreeMap::new(),
-        },
         active_agents: BTreeMap::new(),
+        steer_inboxes: BTreeMap::new(),
         lanes: Lanes::server(),
         plugins: Arc::new(LazyPluginService::new(ServiceConfig {
             plugins_dir: None,

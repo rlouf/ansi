@@ -1,75 +1,14 @@
----
 name: drive
-version: 3
+version: 1
 description: Search and read Google Drive files, download their content.
 skill: SKILL.md
-server:
-  transport: http
-  url: https://drivemcp.googleapis.com/mcp/v1
+mcp: https://drivemcp.googleapis.com/mcp/v1
 auth:
   provider: google
-  scopes:
-  - https://www.googleapis.com/auth/drive.readonly
+  scopes: [https://www.googleapis.com/auth/drive.readonly]
 tools:
-  search_files:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        excludeContentSnippets:
-          const: true
-        query: {}
-        pageSize:
-          type: integer
-          maximum: 50
-        pageToken: {}
-      required:
-      - excludeContentSnippets
-      - query
-      additionalProperties: false
-  list_recent_files:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        excludeContentSnippets:
-          const: true
-        pageSize:
-          type: integer
-          maximum: 50
-        pageToken: {}
-      required:
-      - excludeContentSnippets
-      additionalProperties: false
-  get_file_metadata:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        excludeContentSnippets:
-          const: true
-        fileId: {}
-      required:
-      - excludeContentSnippets
-      - fileId
-      additionalProperties: false
-  read_file_content:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        fileId: {}
-        includeComments: {}
-      required:
-      - fileId
-      additionalProperties: false
-  download_file_content:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        fileId: {}
-        exportMimeType: {}
-      required:
-      - fileId
-      additionalProperties: false
+  search_files: read
+  list_recent_files: read
+  get_file_metadata: read
+  read_file_content: read
+  download_file_content: read

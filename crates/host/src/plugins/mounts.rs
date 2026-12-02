@@ -1,8 +1,10 @@
 //! Selects filesystem operations from installed manifests and session grants.
 
+use std::collections::BTreeSet;
+
 use super::*;
-use crate::services::{Operation, Outcome, mcp::McpTool};
-use ansi_plugin::{Decision, ToolCatalogue, ToolPolicy, ToolSpec, decide};
+use crate::services::{Operation, mcp::McpTool};
+use ansi_plugin::{Decision, decide};
 
 /// Names one authorized operation in a session's tool namespace.
 pub struct MountedTool {
@@ -17,8 +19,8 @@ pub struct MountedTool {
 impl PluginService {
     /// Discovers MCP tools covered by this caller's plugin grants.
     ///
-    /// Reuses host credentials and connections. Unknown tools, HTTP-only policies,
-    /// and policies requiring human approval are not exposed to model callers.
+    /// Reuses host credentials and connections. Unlisted tools and tools
+    /// requiring human approval are not exposed to model callers.
     /// Discovery runs on the plugin runtime; this synchronous call waits for its result.
     ///
     /// # Errors
@@ -48,22 +50,21 @@ impl PluginService {
                     let Some(grants) = grants.get(manifest.name.as_str()) else {
                         continue;
                     };
-                    let mut allowed: BTreeMap<String, Vec<ToolPolicy>> = BTreeMap::new();
-                    for (name, policies) in &manifest.tools {
-                        for policy in policies {
-                            match decide(policy.permission, grants, source) {
-                                Decision::Denied | Decision::ApprovalRequired => continue,
-                                Decision::Allowed => {}
+                    let mut allowed: BTreeSet<String> = BTreeSet::new();
+                    for (name, &permission) in &manifest.tools {
+                        match decide(permission, grants, source) {
+                            Decision::Denied | Decision::ApprovalRequired => continue,
+                            Decision::Allowed => {
+                                allowed.insert(name.clone());
                             }
-                            allowed
-                                .entry(name.clone())
-                                .or_default()
-                                .push(policy.clone());
                         }
                     }
                     if allowed.is_empty() {
                         continue;
                     }
+                    let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
+                        continue;
+                    };
                     let credentials =
                         service.inner.config.credentials.as_ref().ok_or_else(|| {
                             PluginError::new(
@@ -71,7 +72,7 @@ impl PluginService {
                                 "no credential store; HOME is not set",
                             )
                         })?;
-                    let key = ProviderKey::of(manifest.auth.provider, &manifest.server.url);
+                    let key = ProviderKey::of(auth.provider, mcp_url);
                     let account = credentials.resolve_account(&manifest, &key, None)?;
                     let connection = service
                         .inner
@@ -88,9 +89,9 @@ impl PluginService {
                     };
                     for tool in tools {
                         let name = tool.name.to_string();
-                        let Some(policies) = allowed.remove(&name) else {
+                        if !allowed.remove(&name) {
                             continue;
-                        };
+                        }
                         let operation = McpTool::shared(
                             tool,
                             Arc::clone(&client),
@@ -100,10 +101,7 @@ impl PluginService {
                         mounted.push(MountedTool {
                             server: manifest.name.to_string(),
                             tool: name,
-                            operation: Arc::new(AuthorizedOperation {
-                                operation,
-                                policies,
-                            }),
+                            operation: Arc::new(operation),
                         });
                     }
                     if !allowed.is_empty() {
@@ -127,46 +125,5 @@ impl PluginService {
                 format!("tool discovery stopped before returning a result: {error}"),
             )
         })?
-    }
-}
-
-struct AuthorizedOperation {
-    operation: McpTool,
-    policies: Vec<ToolPolicy>,
-}
-
-impl Operation for AuthorizedOperation {
-    fn help(&self) -> String {
-        format!(
-            "{}\nThe input schema includes the plugin's tool policy restrictions. Fixed fields must be supplied exactly; call does not insert defaults.\n",
-            self.operation.help()
-        )
-    }
-
-    fn schema(&self) -> Value {
-        let mut branches = Vec::new();
-        for policy in &self.policies {
-            branches.push(policy.input_schema.clone());
-        }
-        json!({"allOf":[self.operation.schema(), {"anyOf":branches}]})
-    }
-
-    fn validate(&self, input: &Value) -> io::Result<()> {
-        let mut catalogue = ToolCatalogue::default();
-        catalogue.insert(
-            "input",
-            ToolSpec {
-                description: String::new(),
-                input_schema: self.schema(),
-            },
-        );
-        catalogue
-            .validate("input", input)
-            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))
-    }
-
-    fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
-        self.validate(&input)?;
-        self.operation.execute(input, cancellation)
     }
 }

@@ -203,18 +203,6 @@ pub(super) const CREATE_PROJECTIONS: &str = "
     ) STRICT;
     CREATE INDEX effects_retry_blocker
         ON effects(queue_item_id, semantics, status);
-    CREATE INDEX effects_egress_ready
-        ON effects(operation, status, available_at, effect_key);
-    CREATE TABLE effect_claims (
-        effect_key TEXT PRIMARY KEY CHECK (length(effect_key) > 0),
-        worker_name TEXT NOT NULL CHECK (length(worker_name) > 0),
-        claim_token TEXT NOT NULL UNIQUE CHECK (length(claim_token) > 0),
-        claimed_at INTEGER NOT NULL,
-        claimed_until INTEGER NOT NULL,
-        CHECK (claimed_until > claimed_at),
-        FOREIGN KEY (effect_key) REFERENCES effects(effect_key)
-            ON DELETE CASCADE
-    ) STRICT;
 ";
 
 pub(super) const CREATE_TRACE_SCHEMA: &str = "
@@ -229,6 +217,11 @@ pub(super) const CREATE_TRACE_SCHEMA: &str = "
     ) STRICT;
     CREATE INDEX IF NOT EXISTS substrate_derivations_output
         ON substrate_derivations(output_id, derivation_id);
+    CREATE TABLE IF NOT EXISTS consumer_cursors (
+        consumer_name TEXT PRIMARY KEY CHECK (length(consumer_name) > 0),
+        cursor INTEGER NOT NULL CHECK (cursor >= 0),
+        updated_at INTEGER NOT NULL
+    ) STRICT;
 ";
 
 pub(super) const DROP_PROJECTIONS: &str = "
@@ -364,7 +357,6 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
         "waits",
         "deferred_publications",
         "effects",
-        "effect_claims",
     ] {
         if !has_table(&tables, expected) {
             projections_present = false;

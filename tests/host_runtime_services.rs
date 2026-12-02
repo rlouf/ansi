@@ -113,7 +113,6 @@ fn manifest_pair(
         events,
         skill_resources: Vec::new(),
         skill_specs: Vec::new(),
-        connectors: Vec::new(),
         capabilities,
         executor_providers: vec![ExecutorProviderSpec {
             id: "scripted".to_owned(),
@@ -204,7 +203,6 @@ fn scheduling_vector_manifest(case: &Value) -> ProjectManifest {
         events: EventRegistry::new(),
         skill_resources: Vec::new(),
         skill_specs: Vec::new(),
-        connectors: Vec::new(),
         capabilities: Vec::new(),
         executor_providers: vec![ExecutorProviderSpec {
             id: "scripted".to_owned(),
@@ -564,6 +562,7 @@ fn prepared_agent_preserves_the_verified_authored_projection() {
         compaction_threshold_tokens,
         deadline_ms,
         publishable_events,
+        output_schema: _,
     } = invocation;
     assert_eq!(objective, "Deliver the requested work.");
     assert_eq!(

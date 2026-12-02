@@ -45,19 +45,18 @@ fn run_agents_graph(args: AgentsGraphArgs, shared: SharedArgs) -> Result<u8, Cli
     let workspace = shared.workspace()?;
     let project = Project::open(&workspace).map_err(session_backend_error)?;
     let revision = project.revision().map_err(session_backend_error)?;
-    let config = ProjectConfig::load(&workspace).map_err(session_backend_error)?;
 
     let mut events = BTreeSet::new();
     let mut edges: Vec<(String, String, &'static str)> = Vec::new();
     let mut agent_nodes = Vec::new();
     for agent in revision.agents().filter(|agent| agent.enabled) {
         agent_nodes.push(agent.slug.clone());
-        for accepted in &agent.accepts {
-            events.insert(accepted.clone());
+        for sub in &agent.subscribes {
+            events.insert(sub.event.clone());
             edges.push((
-                format!("event:{accepted}"),
+                format!("event:{}", sub.event),
                 format!("agent:{}", agent.slug),
-                "accepts",
+                "subscribes",
             ));
         }
         for published in &agent.publishes {
@@ -70,31 +69,6 @@ fn run_agents_graph(args: AgentsGraphArgs, shared: SharedArgs) -> Result<u8, Cli
         }
     }
 
-    let mut adapter_nodes = Vec::new();
-    for adapter in &config.adapters {
-        adapter_nodes.push(adapter.id.clone());
-        if let Ok(spec) = ansi_adapter::describe_adapter(adapter) {
-            for (event_name, _schema) in spec.events.iter() {
-                if spec.ingress_event(event_name) {
-                    events.insert(event_name.to_owned());
-                    edges.push((
-                        format!("adapter:{}", adapter.id),
-                        format!("event:{event_name}"),
-                        "emits",
-                    ));
-                }
-            }
-            for op in spec.operations.keys() {
-                events.insert(op.clone());
-                edges.push((
-                    format!("event:{op}"),
-                    format!("adapter:{}", adapter.id),
-                    "delivers",
-                ));
-            }
-        }
-    }
-
     if args.json {
         let edge_docs: Vec<Value> = edges
             .iter()
@@ -103,7 +77,6 @@ fn run_agents_graph(args: AgentsGraphArgs, shared: SharedArgs) -> Result<u8, Cli
         let doc = json!({
             "revision_id": revision.revision_id(),
             "agents": agent_nodes,
-            "adapters": adapter_nodes,
             "events": events,
             "edges": edge_docs,
         });
@@ -114,9 +87,6 @@ fn run_agents_graph(args: AgentsGraphArgs, shared: SharedArgs) -> Result<u8, Cli
     let mut stdout = io::stdout().lock();
     if args.dot {
         writeln!(stdout, "digraph ansi {{")?;
-        for adapter in &adapter_nodes {
-            writeln!(stdout, "  \"adapter:{adapter}\" [shape=box];")?;
-        }
         for agent in &agent_nodes {
             writeln!(stdout, "  \"agent:{agent}\" [shape=ellipse];")?;
         }
@@ -158,11 +128,8 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
         }));
     };
 
-    let config = doctor_config(&workspace, &mut push);
+    doctor_config(&workspace, &mut push);
     doctor_agents(&workspace, &mut push);
-    if let Some(config) = &config {
-        doctor_adapters(config, &mut push);
-    }
     doctor_database(&database, &mut push);
 
     if format == OutputFormat::Json {
@@ -188,30 +155,24 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
     Ok(u8::from(has_error))
 }
 
-fn doctor_config(
-    workspace: &Path,
-    push: &mut impl FnMut(&str, &str, String),
-) -> Option<ProjectConfig> {
+fn doctor_config(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
     match ProjectConfig::load(workspace) {
         Ok(config) => {
             push(
                 "config",
                 "ok",
                 format!(
-                    "ansi.toml valid (adapters={}, webhooks={})",
-                    config.adapters.len(),
-                    if config.webhooks.is_some() {
-                        "enabled"
-                    } else {
-                        "off"
-                    }
+                    "ansi.toml valid (http={})",
+                    config
+                        .http
+                        .as_ref()
+                        .map(|http| http.bind.as_str())
+                        .unwrap_or("off")
                 ),
             );
-            Some(config)
         }
         Err(error) => {
             push("config", "error", error);
-            None
         }
     }
 }
@@ -253,31 +214,6 @@ fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         }
         Ok(_) => {}
         Err(error) => push("global-agents", "error", error.to_string()),
-    }
-}
-
-fn doctor_adapters(config: &ProjectConfig, push: &mut impl FnMut(&str, &str, String)) {
-    for adapter in &config.adapters {
-        let check_name = format!("adapter:{}", adapter.id);
-        match ansi_adapter::describe_adapter(adapter) {
-            Ok(spec) => {
-                let ingress_count = spec
-                    .events
-                    .iter()
-                    .filter(|(name, _)| spec.ingress_event(name))
-                    .count();
-                push(
-                    &check_name,
-                    "ok",
-                    format!(
-                        "ingress={ingress_count}, egress={}, http={}",
-                        spec.operations.len(),
-                        spec.http
-                    ),
-                );
-            }
-            Err(error) => push(&check_name, "error", error.to_string()),
-        }
     }
 }
 

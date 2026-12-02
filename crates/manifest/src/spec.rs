@@ -10,7 +10,6 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-pub use crate::connector::{ConnectorOperation, ConnectorSpec, parse_connector};
 use crate::error::{ManifestError, ManifestErrorKind};
 pub use crate::event::{EventRegistry, scheduled_event_type};
 pub use crate::manifest::{
@@ -402,56 +401,101 @@ impl Default for ExecutorSpec {
     }
 }
 
-/// Declares how an external event enters an agent.
+/// Declares one event subscription (exact event type or shell glob) with an
+/// optional declarative `where:` payload filter.
 ///
-/// Adapter ownership is inferred from the event type; bindings carry only
-/// optional filter values and an optional idempotency key template.
+/// Serializes as a plain event string when `filter` is empty, and as an object
+/// `{"event": ..., "where": {...}}` when payload predicates are present.
 ///
 /// # Examples
 ///
 /// ```
-/// let binding = ansi_manifest::IngressBinding {
-///     event: "message.received".to_owned(),
-///     filter: serde_json::Map::new(),
-///     idempotency_key: Some("message:{id}".to_owned()),
-/// };
-/// assert_eq!(binding.event, "message.received");
+/// let sub = ansi_manifest::SubscriptionSpec::new("github.pull_request");
+/// assert_eq!(sub.event, "github.pull_request");
+/// assert!(sub.filter.is_empty());
 /// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngressBinding {
-    /// Names the accepted event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptionSpec {
+    /// Event type or shell glob pattern (e.g. `github.pull_request`, `github.*`).
     pub event: String,
-    /// Carries adapter-specific filter values.
-    pub filter: Map<String, Value>,
-    /// Defines the stable external idempotency identity.
-    pub idempotency_key: Option<String>,
+    /// Optional dotted-path payload predicates combined with logical AND.
+    pub filter: BTreeMap<String, Value>,
 }
 
-/// Declares how an agent publishes an external event.
-///
-/// Adapter ownership is inferred from the event type; bindings carry only
-/// optional delivery options and an optional idempotency key template.
-///
-/// # Examples
-///
-/// ```
-/// let binding = ansi_manifest::EgressBinding {
-///     event: "message.send".to_owned(),
-///     options: serde_json::Map::new(),
-///     idempotency_key: None,
-/// };
-/// assert_eq!(binding.event, "message.send");
-/// ```
+impl SubscriptionSpec {
+    /// Creates an unfiltered subscription to `event`.
+    pub fn new(event: impl Into<String>) -> Self {
+        Self {
+            event: event.into(),
+            filter: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a subscription with payload predicates.
+    pub fn with_filter(event: impl Into<String>, filter: BTreeMap<String, Value>) -> Self {
+        Self {
+            event: event.into(),
+            filter,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SubscriptionSpecObject<'a> {
+    event: &'a str,
+    #[serde(rename = "where")]
+    filter: &'a BTreeMap<String, Value>,
+}
+
+impl Serialize for SubscriptionSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.filter.is_empty() {
+            return serializer.serialize_str(&self.event);
+        }
+        SubscriptionSpecObject {
+            event: &self.event,
+            filter: &self.filter,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SubscriptionSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawSubscription {
+            Event(String),
+            Object(RawSubscriptionObject),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSubscriptionObject {
+            event: String,
+            #[serde(default, rename = "where")]
+            filter: BTreeMap<String, Value>,
+        }
+
+        match RawSubscription::deserialize(deserializer)? {
+            RawSubscription::Event(event) => Ok(SubscriptionSpec::new(event)),
+            RawSubscription::Object(obj) => {
+                Ok(SubscriptionSpec::with_filter(obj.event, obj.filter))
+            }
+        }
+    }
+}
+
+/// Declares an opt-in structured JSON output contract for an agent's final turn.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EgressBinding {
-    /// Names the published event.
-    pub event: String,
-    /// Carries adapter-specific delivery options.
-    pub options: Map<String, Value>,
-    /// Defines a caller-authored idempotency identity when present.
-    pub idempotency_key: Option<String>,
+pub struct OutputSpec {
+    /// Optional journal event type automatically published with the validated
+    /// JSON object when the turn completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// Draft 2020-12 JSON Schema that the agent's final answer must satisfy.
+    pub schema: Map<String, Value>,
 }
 
 /// Holds one validated authored agent declaration.
@@ -493,8 +537,8 @@ pub struct AgentSpec {
     pub model: Option<ModelSpec>,
     /// Selects the tool executor.
     pub executor: ExecutorSpec,
-    /// Lists event types the agent accepts.
-    pub accepts: Vec<String>,
+    /// Lists event subscriptions (event type or glob, plus optional `where:` payload filters).
+    pub subscribes: Vec<SubscriptionSpec>,
     /// Lists event types the agent may publish.
     pub publishes: Vec<String>,
     /// Lists explicitly selected skills.
@@ -507,10 +551,6 @@ pub struct AgentSpec {
     pub retry: Option<RetrySpec>,
     /// Carries the authored base directory.
     pub base_dir: Option<PathBuf>,
-    /// Carries typed ingress bindings parsed from `accepts`.
-    pub ingress: Vec<IngressBinding>,
-    /// Carries typed egress bindings parsed from `publishes`.
-    pub egress: Vec<EgressBinding>,
     /// Lists runtime lock identities required by one invocation.
     #[serde(default)]
     pub locks: Vec<String>,
@@ -533,6 +573,9 @@ pub struct AgentSpec {
     /// Configures per-turn step, timeout, and hook-retry limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<LimitsSpec>,
+    /// Declares an opt-in structured JSON output contract for the final turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputSpec>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
 }
@@ -651,26 +694,50 @@ pub struct ModelSelectionSpec {
     pub implementation: ImplementationFingerprint,
 }
 
-/// Returns whether an enabled agent accepts an exact event type.
+/// Returns whether an enabled agent subscribes to `event_type` (exact or glob match on event name).
 ///
 /// # Examples
 ///
 /// ```
 /// let spec = ansi_manifest::parse_agent(
 ///     "worker",
-///     b"---\naccepts: work.requested\n---\n",
+///     b"---\nsubscribes: work.requested\n---\n",
 /// )?;
-/// assert!(ansi_manifest::agent_accepts_event(&spec, "work.requested"));
+/// assert!(ansi_manifest::agent_subscribes_to(&spec, "work.requested"));
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())
 /// ```
-pub fn agent_accepts_event(spec: &AgentSpec, event_type: &str) -> bool {
+pub fn agent_subscribes_to(spec: &AgentSpec, event_type: &str) -> bool {
     if !spec.enabled {
         return false;
     }
-    for accepted in &spec.accepts {
-        if accepted == event_type {
-            return true;
+    spec.subscribes
+        .iter()
+        .any(|sub| sub.event == event_type || shell_glob_matches(&sub.event, event_type))
+}
+
+fn shell_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_pi, mut star_ti) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
         }
     }
-    false
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

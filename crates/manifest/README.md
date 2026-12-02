@@ -6,17 +6,12 @@ deterministic for every runtime host.
 
 ## Contents
 
-- Agent, model, executor, retry, schedule, job-limit, plugin-grant,
-  write-scope (`writes`), and landing-policy (`landing`) declarations.
-- Ingress and egress binding syntax with adapter ownership inferred from the
-  event type (single-string, object, or list shorthand).
+- Agent, model, executor, retry, schedule, job-limit, plugin-grant, and
+  opt-in structured `output` declarations.
 - Opt-in Draft 2020-12 event schemas (events referenced by agents are valid
-  without pre-registration; local `events/` or adapter schemas add payload
-  validation).
+  without pre-registration; local `events/` schemas add payload validation).
 - Jinja-compatible prompt validation and rendering against `event`.
 - Flat skill resources and pure `SKILL.md` declaration parsing.
-- Language-neutral connector descriptions with stable implementation
-  fingerprints.
 - Whole-project reference validation and skill inheritance.
 - Strict version 1 project and per-agent execution manifests.
 - YAML frontmatter validation with JSON-shaped extension values.
@@ -97,17 +92,12 @@ their exact bytes; this crate neither discovers search roots nor expands skill
 directives. A flat resource receives an `ansi.skill.v1` substrate identity,
 while `parse_skill` extracts portable metadata and preserves the body.
 
-Connector declarations follow the same boundary: `parse_connector` validates
-a supplied describe value and drops launch commands or process metadata. The
-host supplies a stable implementation fingerprint and remains responsible for
-discovery and execution.
-
 ## Project compilation and manifests
 
 `compile_project` accepts declarations the host has already discovered. It
 merges event schemas, adds scheduled events, applies skill inheritance, and
-validates every prompt, event reference, executor provider, extension, and
-connector binding. Capabilities are checked for well-formed ids, schemas, and
+validates every prompt, event reference, executor provider, and extension.
+Capabilities are checked for well-formed ids, schemas, and
 owners; `execution_manifest` then selects the capabilities owned by one agent.
 There is no alias resolution or capability inheritance. Disabled agents remain
 in the normalized project.
@@ -125,7 +115,6 @@ let project = ansi_manifest::compile_project(ansi_manifest::AgentProjectInput {
     events: ansi_manifest::EventRegistry::new(),
     skill_resources: vec![],
     skill_specs: vec![],
-    connectors: vec![],
     capabilities: vec![],
     executor_providers: vec![ansi_manifest::ExecutorProviderSpec {
         id: "local".to_owned(),

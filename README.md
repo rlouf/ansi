@@ -306,8 +306,10 @@ Refresh MAP.md so it describes every top-level directory.
 
 Frontmatter accepts `name` (defaults to filename slug), `description`,
 `enabled`, `session` (defaults to `per-event`), `model`, `executor`,
-`accepts`, `publishes`, `skills`, `schedules`, `retry`, `base_dir`, `locks`,
-`plugins`, `jobs`, and `max_model_calls`. `accepts`,
+`subscribes` (exact event types, shell globs, or `{event, where}` payload
+filters), `publishes`, `skills`, `schedules`, `retry`, `base_dir`, `locks`,
+`plugins`, `jobs`, `max_model_calls`, and `output` (opt-in JSON Schema for
+structured final turns, optionally auto-publishing an `event`). `subscribes`,
 `publishes`, and `schedules` accept a single string or list
 shorthand. Optional payload JSON Schemas live under `events/<event_type>.json`.
 Any other key is an error when the workspace loads. There is no `tools` key:

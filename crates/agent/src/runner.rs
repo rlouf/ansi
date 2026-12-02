@@ -6,7 +6,9 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::{Capability, CapabilityExecutor, DraftRecorder, IdSource};
 use crate::error::{AgentError, AgentRunAborted, AgentRunError};
-use crate::hooks::{PRE_FINISH_REJECTED_EVENT, PreFinishCheck, PreFinishDecision};
+use crate::hooks::{
+    PRE_FINISH_REJECTED_EVENT, PreFinishCheck, PreFinishDecision, SESSION_STEERED_EVENT, SteerInbox,
+};
 use crate::invocation::AgentInvocation;
 use crate::model::{AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest};
 use crate::prompt::{ContextState, ContextStateProvider, PromptBuild, PromptInput, build_prompt};
@@ -42,6 +44,7 @@ pub struct AgentRunner<'a> {
     clock: &'a dyn Clock,
     pre_finish: Option<(&'a mut dyn PreFinishCheck, usize)>,
     context_state: Option<&'a mut dyn ContextStateProvider>,
+    steer_inbox: Option<&'a mut dyn SteerInbox>,
 }
 
 impl<'a> AgentRunner<'a> {
@@ -68,6 +71,7 @@ impl<'a> AgentRunner<'a> {
             clock,
             pre_finish: None,
             context_state: None,
+            steer_inbox: None,
         }
     }
 
@@ -90,6 +94,12 @@ impl<'a> AgentRunner<'a> {
         provider: &'a mut dyn ContextStateProvider,
     ) -> Self {
         self.context_state = Some(provider);
+        self
+    }
+
+    /// Attaches an optional mid-turn steering inbox drained between model steps.
+    pub fn with_steer_inbox(mut self, inbox: &'a mut dyn SteerInbox) -> Self {
+        self.steer_inbox = Some(inbox);
         self
     }
 
@@ -213,6 +223,7 @@ impl<'a> AgentRunner<'a> {
         result: &mut AgentRunResult,
         state: &mut RunState,
     ) -> Result<RunLoopControl, AgentRunError> {
+        let _steered = self.drain_steer_inbox(invocation, result, state)?;
         result.steps.push(StepName::BuildPrompt);
         let current_events = current_event_views(&result.events, &state.projection);
         let context_state = match self.context_state.as_mut() {
@@ -377,6 +388,49 @@ impl<'a> AgentRunner<'a> {
                     return Ok(RunLoopControl::Continue);
                 }
             }
+            if self.drain_steer_inbox(invocation, result, state)? > 0 {
+                return Ok(RunLoopControl::Continue);
+            }
+            if let Some(schema) = &invocation.output_schema {
+                match validate_structured_output(&proposed_answer, schema) {
+                    Ok(parsed) => {
+                        result.structured_output = Some(parsed);
+                    }
+                    Err(reason) => {
+                        const MAX_OUTPUT_RETRIES: usize = 2;
+                        if state.output_schema_rejections < MAX_OUTPUT_RETRIES {
+                            state.output_schema_rejections += 1;
+                            let attempt = state.output_schema_rejections;
+                            let rejection_id = next_event_id(self.id_source)?;
+                            let content = format!(
+                                "Final answer did not match the required JSON output schema (attempt {attempt} of {MAX_OUTPUT_RETRIES}): {reason}\nReturn ONLY a valid JSON document matching the schema."
+                            );
+                            let draft = draft_with_invocation_context(
+                                invocation,
+                                "ansi.agent.output_rejected".to_owned(),
+                                invocation.event_source.clone(),
+                                object(json!({
+                                    "_timeline_type": "user_message",
+                                    "role": "user",
+                                    "content": content,
+                                    "error": reason,
+                                    "attempt": attempt,
+                                })),
+                                Some(format!("ansi.agent.output_rejected:{rejection_id}")),
+                                Some(event_id),
+                            );
+                            let recorded_id =
+                                self.record_durable_draft(result, &rejection_id, draft)?;
+                            state.next_model_caused_by = Some(recorded_id);
+                            return Ok(RunLoopControl::Continue);
+                        }
+                        return Err(AgentError::model(format!(
+                            "final answer failed output schema validation after {MAX_OUTPUT_RETRIES} retries: {reason}"
+                        ))
+                        .into());
+                    }
+                }
+            }
             result.final_answer = proposed_answer;
             result.answer_streamed = output.streamed_content;
             result.stop_reason = Some(RunStopReason::Finished);
@@ -387,6 +441,43 @@ impl<'a> AgentRunner<'a> {
         state.pending_model_telemetry = output.telemetry;
         state.pending_tool_parent_id = Some(event_id);
         Ok(RunLoopControl::Continue)
+    }
+
+    fn drain_steer_inbox(
+        &mut self,
+        invocation: &AgentInvocation,
+        result: &mut AgentRunResult,
+        state: &mut RunState,
+    ) -> Result<usize, AgentRunError> {
+        let Some(inbox) = self.steer_inbox.as_mut() else {
+            return Ok(0);
+        };
+        let messages = inbox.drain()?;
+        let count = messages.len();
+        for msg in messages {
+            let steer_id = next_event_id(self.id_source)?;
+            let caused_by = msg
+                .event_id
+                .clone()
+                .or_else(|| state.next_model_caused_by.clone());
+            let draft = draft_with_invocation_context(
+                invocation,
+                SESSION_STEERED_EVENT.to_owned(),
+                invocation.event_source.clone(),
+                object(json!({
+                    "_timeline_type": "user_message",
+                    "role": "user",
+                    "content": msg.content,
+                    "steered_event_type": msg.event_type,
+                    "steered_from_event_id": msg.event_id,
+                })),
+                Some(format!("{SESSION_STEERED_EVENT}:{steer_id}")),
+                caused_by,
+            );
+            let recorded_id = self.record_durable_draft(result, &steer_id, draft)?;
+            state.next_model_caused_by = Some(recorded_id);
+        }
+        Ok(count)
     }
 
     fn abort_reason(&self, invocation: &AgentInvocation) -> Option<AbortReason> {
@@ -458,8 +549,36 @@ struct RunState {
     next_model_caused_by: Option<String>,
     model_calls: usize,
     pre_finish_rejections: usize,
+    output_schema_rejections: usize,
     next_tool_position: usize,
     projection: TraceProjection,
+}
+
+fn validate_structured_output(raw: &str, schema: &Map<String, Value>) -> Result<Value, String> {
+    let trimmed = strip_json_fence(raw.trim());
+    let parsed: Value =
+        serde_json::from_str(trimmed).map_err(|error| format!("invalid JSON: {error}"))?;
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&Value::Object(schema.clone()))
+        .map_err(|error| format!("invalid output schema: {error}"))?;
+    if let Err(error) = validator.validate(&parsed) {
+        return Err(error.to_string());
+    }
+    Ok(parsed)
+}
+
+fn strip_json_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let Some((_lang, body)) = rest.split_once('\n') else {
+        return text;
+    };
+    body.trim_end()
+        .strip_suffix("```")
+        .map(str::trim)
+        .unwrap_or(text)
 }
 
 enum RunLoopControl {

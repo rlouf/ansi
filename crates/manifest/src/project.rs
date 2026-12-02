@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ansi_substrate::hash_bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
-use crate::connector::{ConnectorSpec, validate_connector_spec};
 use crate::error::{ManifestError, ManifestErrorKind};
 use crate::event::{EventRegistry, validate_schema};
 use crate::parse::{SkillResource, SkillSpec, validate_prompt};
@@ -29,8 +27,6 @@ pub struct AgentProjectInput {
     pub skill_resources: Vec<SkillResource>,
     /// Carries parsed `SKILL.md` declarations.
     pub skill_specs: Vec<SkillSpec>,
-    /// Carries language-neutral connector descriptions.
-    pub connectors: Vec<ConnectorSpec>,
     /// Carries host-supplied capabilities.
     pub capabilities: Vec<CapabilitySpec>,
     /// Carries host-supplied executor providers.
@@ -53,8 +49,6 @@ pub struct AgentProject {
     pub skill_resources: BTreeMap<String, SkillResource>,
     /// Maps parsed `SKILL.md` names to declarations.
     pub skill_specs: BTreeMap<String, SkillSpec>,
-    /// Maps connector identities to language-neutral descriptions.
-    pub connectors: BTreeMap<String, ConnectorSpec>,
     /// Maps canonical capability identities to declarations.
     pub capabilities: BTreeMap<String, CapabilitySpec>,
     /// Maps executor-provider identities to declarations.
@@ -75,8 +69,6 @@ pub struct AgentValidationContext<'a> {
     pub events: Option<&'a EventRegistry>,
     /// Supplies known skill names when skill references should be checked.
     pub skill_names: Option<&'a BTreeSet<String>>,
-    /// Supplies connector ownership and binding schemas when bindings should be checked.
-    pub connectors: Option<&'a BTreeMap<String, ConnectorSpec>>,
     /// Supplies known executor providers when provider references should be checked.
     pub executor_providers: Option<&'a BTreeMap<String, ExecutorProviderSpec>>,
 }
@@ -93,37 +85,13 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         events: local_events,
         skill_resources,
         skill_specs,
-        connectors,
         capabilities,
         executor_providers,
         model,
         runtime_fingerprint,
     } = input;
 
-    let mut connectors_by_id = BTreeMap::new();
-    let mut event_owners = BTreeMap::new();
     let mut events = EventRegistry::new();
-    for connector in connectors {
-        validate_connector_spec(&connector)?;
-        if connectors_by_id.contains_key(&connector.id) {
-            return Err(duplicate_declaration("connector", &connector.id));
-        }
-        for (event_type, schema) in connector.events.iter() {
-            if let Some(owner) = event_owners.insert(event_type.clone(), connector.id.clone()) {
-                return Err(ManifestError::new(
-                    ManifestErrorKind::DuplicateDeclaration,
-                    Some(event_type),
-                    Some("connectors"),
-                    format!(
-                        "connectors {owner:?} and {:?} both own this event",
-                        connector.id
-                    ),
-                ));
-            }
-            events.register(event_type, schema.clone())?;
-        }
-        connectors_by_id.insert(connector.id.clone(), connector);
-    }
     for (event_type, schema) in local_events.iter() {
         events.register(event_type, schema.clone())?;
     }
@@ -193,7 +161,12 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         // Opt-in event schemas: any event referenced by an agent is valid
         // without pre-registration; local `events/` or adapter schemas enrich it
         // when supplied.
-        for event_type in agent.accepts.iter().chain(&agent.publishes) {
+        for event_type in agent
+            .subscribes
+            .iter()
+            .map(|sub| &sub.event)
+            .chain(&agent.publishes)
+        {
             if !events.knows(event_type) {
                 events.register(event_type, None)?;
             }
@@ -205,7 +178,6 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         let context = AgentValidationContext {
             events: Some(&events),
             skill_names: Some(&skill_names),
-            connectors: Some(&connectors_by_id),
             executor_providers: Some(&executor_providers_by_id),
         };
         validate_agent(agent, &context)?;
@@ -216,7 +188,6 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         events,
         skill_resources: skill_resources_by_name,
         skill_specs: skill_specs_by_name,
-        connectors: connectors_by_id,
         capabilities: capabilities_by_id,
         executor_providers: executor_providers_by_id,
         model,
@@ -271,9 +242,6 @@ pub fn validate_agent(
     }
     if let Some(events) = context.events {
         validate_event_references(spec, events)?;
-    }
-    if let Some(connectors) = context.connectors {
-        validate_connector_bindings(spec, connectors)?;
     }
     Ok(())
 }
@@ -390,7 +358,6 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
         ));
     }
     let lists = [
-        ("accepts", spec.accepts.as_slice()),
         ("publishes", spec.publishes.as_slice()),
         ("skills", spec.skills.as_slice()),
         ("locks", spec.locks.as_slice()),
@@ -404,6 +371,18 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
                     "declaration list values must be non-empty",
                 ));
             }
+        }
+    }
+    for sub in &spec.subscribes {
+        if sub.event.is_empty() {
+            return Err(invalid_agent(
+                spec,
+                Some("subscribes"),
+                "declaration list values must be non-empty",
+            ));
+        }
+        if let Err(message) = crate::parse::validate_where_filter(&sub.filter) {
+            return Err(invalid_agent(spec, Some("subscribes"), message));
         }
     }
     for schedule in &spec.schedules {
@@ -455,24 +434,6 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
                 spec,
                 Some("base_dir"),
                 "base directory must be non-empty",
-            ));
-        }
-    }
-    for binding in &spec.ingress {
-        if binding.event.is_empty() || binding.idempotency_key.as_deref() == Some("") {
-            return Err(invalid_agent(
-                spec,
-                Some("accepts"),
-                "ingress binding values must be non-empty",
-            ));
-        }
-    }
-    for binding in &spec.egress {
-        if binding.event.is_empty() || binding.idempotency_key.as_deref() == Some("") {
-            return Err(invalid_agent(
-                spec,
-                Some("publishes"),
-                "egress binding values must be non-empty",
             ));
         }
     }
@@ -617,148 +578,25 @@ fn validate_event_references(
     spec: &AgentSpec,
     events: &EventRegistry,
 ) -> Result<(), ManifestError> {
-    let references = [
-        ("accepts", spec.accepts.as_slice()),
-        ("publishes", spec.publishes.as_slice()),
-    ];
-    for (field, event_types) in references {
-        for event_type in event_types {
-            if !events.knows(event_type) {
-                return Err(ManifestError::new(
-                    ManifestErrorKind::UnknownEvent,
-                    Some(&spec.slug),
-                    Some(field),
-                    format!("references unknown event {event_type:?}"),
-                ));
-            }
+    for sub in &spec.subscribes {
+        if !events.knows(&sub.event) {
+            return Err(ManifestError::new(
+                ManifestErrorKind::UnknownEvent,
+                Some(&spec.slug),
+                Some("subscribes"),
+                format!("references unknown event {:?}", sub.event),
+            ));
+        }
+    }
+    for event_type in &spec.publishes {
+        if !events.knows(event_type) {
+            return Err(ManifestError::new(
+                ManifestErrorKind::UnknownEvent,
+                Some(&spec.slug),
+                Some("publishes"),
+                format!("references unknown event {event_type:?}"),
+            ));
         }
     }
     Ok(())
-}
-
-fn validate_connector_bindings(
-    spec: &AgentSpec,
-    connectors: &BTreeMap<String, ConnectorSpec>,
-) -> Result<(), ManifestError> {
-    for binding in &spec.ingress {
-        let connector = connector_for_event(connectors, &binding.event).ok_or_else(|| {
-            binding_error(
-                spec,
-                "accepts",
-                format!("unknown ingress event {:?}", binding.event),
-            )
-        })?;
-        if !connector.ingress_event(&binding.event) || !spec.accepts.contains(&binding.event) {
-            return Err(binding_error(
-                spec,
-                "accepts",
-                format!("event {:?} is not connector ingress", binding.event),
-            ));
-        }
-        if binding.idempotency_key.is_none() {
-            return Err(binding_error(
-                spec,
-                "accepts",
-                format!("ingress event {:?} requires idempotency_key", binding.event),
-            ));
-        }
-        let schema = connector
-            .filters
-            .get(&binding.event)
-            .and_then(Option::as_ref);
-        validate_binding_value(spec, "accepts", "filter", &binding.filter, schema)?;
-    }
-    for binding in &spec.egress {
-        let connector = connector_for_event(connectors, &binding.event).ok_or_else(|| {
-            binding_error(
-                spec,
-                "publishes",
-                format!("unknown egress event {:?}", binding.event),
-            )
-        })?;
-        let Some(operation) = connector.operations.get(&binding.event) else {
-            return Err(binding_error(
-                spec,
-                "publishes",
-                format!("event {:?} is not a connector operation", binding.event),
-            ));
-        };
-        if !spec.publishes.contains(&binding.event) {
-            return Err(binding_error(
-                spec,
-                "publishes",
-                format!(
-                    "egress event {:?} is not listed in publishes",
-                    binding.event
-                ),
-            ));
-        }
-        validate_binding_value(
-            spec,
-            "publishes",
-            "options",
-            &binding.options,
-            operation.options_schema.as_ref(),
-        )?;
-    }
-    Ok(())
-}
-
-fn connector_for_event<'a>(
-    connectors: &'a BTreeMap<String, ConnectorSpec>,
-    event_type: &str,
-) -> Option<&'a ConnectorSpec> {
-    let mut owner = None;
-    for connector in connectors.values() {
-        if !connector.events.knows(event_type) {
-            continue;
-        }
-        if owner.is_some() {
-            return None;
-        }
-        owner = Some(connector);
-    }
-    owner
-}
-
-fn validate_binding_value(
-    spec: &AgentSpec,
-    field: &'static str,
-    noun: &str,
-    value: &Map<String, Value>,
-    schema: Option<&Map<String, Value>>,
-) -> Result<(), ManifestError> {
-    let Some(schema) = schema else {
-        if value.is_empty() {
-            return Ok(());
-        }
-        return Err(binding_error(
-            spec,
-            field,
-            format!("connector {noun} is not supported"),
-        ));
-    };
-    let schema = Value::Object(schema.clone());
-    let validator = jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .build(&schema)
-        .map_err(|error| binding_error(spec, field, error.to_string()))?;
-    let instance = Value::Object(value.clone());
-    if let Err(error) = validator.validate(&instance) {
-        return Err(binding_error(spec, field, error.to_string()));
-    }
-    Ok(())
-}
-
-fn binding_error(
-    spec: &AgentSpec,
-    field: &'static str,
-    detail: impl Into<String>,
-) -> ManifestError {
-    ManifestError::new(
-        ManifestErrorKind::InvalidBinding,
-        Some(&spec.slug),
-        Some(field),
-        detail,
-    )
 }

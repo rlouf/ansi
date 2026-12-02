@@ -213,7 +213,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             args.cascade,
             OutputFormat::from_json_flag(args.json),
         ),
-        Command::Send(args) => super::session::send(shared, &args.session, args.text),
+        Command::Send(args) => super::session::send(shared, &args.session, args.text, args.steer),
         Command::Wait(args) => {
             super::session::wait(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
         }

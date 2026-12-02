@@ -1,136 +1,16 @@
----
 name: linear
-version: 3
+version: 1
 description: Read issues, projects, documents, and teams in Linear.
 skill: SKILL.md
-server:
-  transport: http
-  url: https://mcp.linear.app/mcp
+mcp: https://mcp.linear.app/mcp
 auth:
-  provider: mcp
-  scopes:
-  - read
+  scopes: [read]
 tools:
-  list_issues:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        fields:
-          const:
-          - id
-          - title
-          - status
-          - assignee
-          - priority
-          - updatedAt
-          - url
-        query: {}
-        assignee: {}
-        state: {}
-        project: {}
-        team: {}
-        label: {}
-        updatedAt: {}
-        limit:
-          type: integer
-          maximum: 250
-        cursor: {}
-      required:
-      - fields
-      additionalProperties: false
-  get_issue:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        id: {}
-        includeRelations: {}
-      required:
-      - id
-      additionalProperties: false
-  list_comments:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        issueId: {}
-        limit:
-          type: integer
-          maximum: 250
-        cursor: {}
-      required:
-      - issueId
-      additionalProperties: false
-  list_projects:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        fields:
-          const:
-          - id
-          - name
-          - status
-          - lead
-          - targetDate
-          - updatedAt
-          - url
-        query: {}
-        team: {}
-        state: {}
-        limit:
-          type: integer
-          maximum: 50
-        cursor: {}
-      required:
-      - fields
-      additionalProperties: false
-  get_project:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        query: {}
-        includeMilestones: {}
-      required:
-      - query
-      additionalProperties: false
-  list_teams:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        query: {}
-      required: []
-      additionalProperties: false
-  list_documents:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        fields:
-          const:
-          - id
-          - title
-          - project
-          - updatedAt
-          - url
-        query: {}
-        projectId: {}
-        limit:
-          type: integer
-          maximum: 250
-        cursor: {}
-      required:
-      - fields
-      additionalProperties: false
-  get_document:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        id: {}
-      required:
-      - id
-      additionalProperties: false
+  list_issues: read
+  get_issue: read
+  list_comments: read
+  list_projects: read
+  get_project: read
+  list_teams: read
+  list_documents: read
+  get_document: read

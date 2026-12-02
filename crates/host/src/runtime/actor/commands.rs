@@ -116,15 +116,6 @@ pub(super) fn handle_command(
             }
             batch.reply_when_refreshed(reply, result);
         }
-        #[cfg(test)]
-        RuntimeCommand::WebhookAddr { reply } => {
-            let addr = state
-                .egress
-                .services
-                .as_ref()
-                .and_then(EgressServices::webhook_addr);
-            let _sent = reply.send(Ok(addr));
-        }
         RuntimeCommand::Shutdown { reply } => begin_shutdown(state, reply),
         RuntimeCommand::RecordAgentDraft {
             event_id,
@@ -149,6 +140,28 @@ pub(super) fn handle_command(
             execution,
             retry_policy,
         } => agent_finished(dispatch, state, batch, &claim, execution, retry_policy),
+        RuntimeCommand::PushSteer {
+            session_id,
+            message,
+            reply,
+        } => {
+            let active = state
+                .active_agents
+                .values()
+                .any(|agent| agent.session == session_id);
+            if active {
+                state
+                    .steer_inboxes
+                    .entry(session_id)
+                    .or_default()
+                    .push(message);
+            }
+            let _sent = reply.send(active);
+        }
+        RuntimeCommand::DrainSteer { session_id, reply } => {
+            let drained = state.steer_inboxes.remove(&session_id).unwrap_or_default();
+            let _sent = reply.send(drained);
+        }
         RuntimeCommand::Query { query } => {
             query(dispatch);
         }
@@ -156,42 +169,20 @@ pub(super) fn handle_command(
             mutation(dispatch);
             batch.changed();
         }
-        RuntimeCommand::EgressFinished {
-            claim,
-            effect,
-            execution,
-            retry_policy,
-        } => egress_finished(
-            dispatch,
-            state,
-            batch,
-            &claim,
-            &effect,
-            execution,
-            retry_policy,
-        ),
     }
 }
 
-/// Starts the built-in egress services and the background lane, which a
-/// runtime serving only interactive turns leaves idle.
+/// Starts the background lane, which a runtime serving only interactive turns
+/// leaves idle.
 fn serve_project(
     state: &mut ActorState,
-    sender: &mpsc::Sender<RuntimeCommand>,
+    _sender: &mpsc::Sender<RuntimeCommand>,
     batch: &mut Batch,
     reply: mpsc::Sender<Result<(), RuntimeError>>,
 ) {
-    let prepared = if state.egress.services.is_some() {
-        state.lanes.background = AGENT_CAPACITY;
-        Ok(())
-    } else {
-        built_in_egress_services(&state.project.revision, sender.clone()).map(|egress| {
-            state.egress.services = Some(egress);
-            state.lanes.background = AGENT_CAPACITY;
-        })
-    };
+    state.lanes.background = AGENT_CAPACITY;
     batch.changed();
-    batch.reply_when_refreshed(reply, prepared);
+    batch.reply_when_refreshed(reply, Ok(()));
 }
 
 /// Cancels everything running and holds `reply` until the loop sees the
@@ -199,11 +190,6 @@ fn serve_project(
 fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), RuntimeError>>) {
     state.stopping = Some(reply);
     for active in state.active_agents.values() {
-        let _cancelled = active
-            .cancellation
-            .cancel(ansi_agent::AbortReason::Cancelled);
-    }
-    for active in state.egress.active.values() {
         let _cancelled = active
             .cancellation
             .cancel(ansi_agent::AbortReason::Cancelled);
@@ -239,27 +225,6 @@ fn agent_finished(
     )
     .or_else(|error| fail_claimed_agent(dispatch, claim, retry_policy, error.to_string()))
     .unwrap_or(false);
-    batch.refresh = true;
-    batch.wake |= changed;
-}
-
-/// Joins a finished egress delivery's thread and commits its outcome.
-fn egress_finished(
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-    batch: &mut Batch,
-    claim: &EgressDeliveryClaim,
-    effect: &Effect,
-    execution: EgressExecution,
-    retry_policy: RetryPolicy,
-) {
-    let key = claim.token().as_str().to_owned();
-    let Some(active) = state.egress.active.remove(&key) else {
-        return;
-    };
-    let _joined = active.thread.join();
-    let changed =
-        commit_egress_execution(dispatch, claim, effect, execution, retry_policy).unwrap_or(false);
     batch.refresh = true;
     batch.wake |= changed;
 }

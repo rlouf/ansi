@@ -1,7 +1,7 @@
 //! Compiles agent declarations into verified manifests for ansi agent systems.
 //!
-//! Callers supply exact agent and skill bytes plus immutable connector,
-//! capability, executor-provider, model, and implementation declarations. The
+//! Callers supply exact agent and skill bytes plus immutable capability,
+//! executor-provider, model, and implementation declarations. The
 //! crate validates and normalizes the whole project, then constructs strict
 //! content-addressed project and per-agent execution manifests. Filesystem
 //! discovery, process launch, model calls, execution, and persistence remain
@@ -11,7 +11,6 @@
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-mod connector;
 mod error;
 mod event;
 mod manifest;
@@ -26,13 +25,12 @@ pub use parse::{
 };
 pub use spec::{
     AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext, BashOutputSpec,
-    BashTruncationSpec, CapabilityId, CapabilitySpec, ConnectorOperation, ConnectorSpec,
-    ContextSpec, DeliverySemantics, EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION,
-    EgressBinding, EventRegistry, ExecutionManifest, ExecutionManifestId, ExecutorProviderSpec,
-    ExecutorSpec, ImplementationFingerprint, IngressBinding, JobsSpec, LimitsSpec,
-    ModelSelectionSpec, ModelSpec, PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION,
-    ProjectManifest, ProjectRevisionId, RetrySpec, ScheduleEntry, agent_accepts_event,
-    compile_project, execution_manifest, parse_connector, project_manifest,
+    BashTruncationSpec, CapabilityId, CapabilitySpec, ContextSpec, DeliverySemantics,
+    EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, EventRegistry, ExecutionManifest,
+    ExecutionManifestId, ExecutorProviderSpec, ExecutorSpec, ImplementationFingerprint, JobsSpec,
+    LimitsSpec, ModelSelectionSpec, ModelSpec, OutputSpec, PROJECT_MANIFEST_SCHEMA,
+    PROJECT_MANIFEST_VERSION, ProjectManifest, ProjectRevisionId, RetrySpec, ScheduleEntry,
+    SubscriptionSpec, agent_subscribes_to, compile_project, execution_manifest, project_manifest,
     restore_execution_manifest, restore_project_manifest, scheduled_event_type, validate_agent,
     verify_execution_manifest, verify_project_manifest,
 };

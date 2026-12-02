@@ -1,33 +1,30 @@
 use ansi_plugin::{
-    Decision, ErrorCode, Grants, Permission, Source, ToolCatalogue, ToolSpec, decide,
-    parse_manifest,
+    Decision, ErrorCode, Grants, MANIFEST_VERSION, OAuthProvider, Permission, Source,
+    ToolCatalogue, ToolSpec, decide, parse_manifest,
 };
 use serde_json::json;
 
 #[test]
-fn tool_policy_is_independent_of_cli_and_enforced_as_json_schema() {
+fn minimal_mcp_manifest_defaults_auth_and_maps_tool_permissions() {
     let source = br#"
 name: example
-version: 3
+version: 1
 description: Search.
-server: {transport: http, url: https://example.test/mcp}
-auth: {provider: mcp, scopes: [read]}
+mcp: https://example.test/mcp
 tools:
-  search:
-    permission: read
-    input_schema:
-      type: object
-      properties:
-        mode: {const: safe}
-        limit: {type: integer, maximum: 20}
-      required: [mode]
-      additionalProperties: false
+  search: read
+  create_item: write
 "#;
     let manifest = parse_manifest(source).unwrap();
-    let policy = &manifest.tools["search"][0];
+    assert_eq!(manifest.mcp.as_deref(), Some("https://example.test/mcp"));
+    let auth = manifest.auth.as_ref().unwrap();
+    assert_eq!(auth.provider, OAuthProvider::Mcp);
+    assert!(auth.scopes.is_empty());
+    assert_eq!(manifest.tools["search"], Permission::Read);
+    assert_eq!(manifest.tools["create_item"], Permission::Write);
     assert_eq!(
         decide(
-            policy.permission,
+            manifest.tools["search"],
             &Grants::new([Permission::Read]),
             Source::Model
         ),
@@ -38,50 +35,24 @@ tools:
         "search",
         ToolSpec {
             description: String::new(),
-            input_schema: policy.input_schema.clone(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            }),
         },
     );
     assert!(
         catalogue
-            .validate("search", &json!({"mode":"safe","limit":10}))
+            .validate("search", &json!({"query": "hi"}))
             .is_ok()
     );
-    for input in [
-        json!({"mode":"unsafe"}),
-        json!({"mode":"safe","limit":21}),
-        json!({"mode":"safe","extra":true}),
-    ] {
-        assert!(catalogue.validate("search", &input).is_err());
-    }
+    assert!(catalogue.validate("search", &json!({})).is_err());
 }
 
 #[test]
-fn legacy_manifest_migrates_fixed_fields_limits_and_permissions() {
-    let manifest = parse_manifest(
-        br#"
-name: example
-version: 2
-description: Search.
-server: {transport: http, url: https://example.test/mcp}
-auth: {provider: mcp, scopes: [read]}
-commands:
-  search:
-    tool: search
-    permission: read
-    fixed: {mode: safe}
-    args: [{field: query, positional: true}, {field: limit, kind: int, max: 20}]
-    output: text
-"#,
-    )
-    .unwrap();
-    let policy = &manifest.tools["search"][0];
-    assert_eq!(policy.input_schema["properties"]["mode"]["const"], "safe");
-    assert_eq!(policy.input_schema["properties"]["limit"]["maximum"], 20);
-    assert_eq!(policy.permission, Permission::Read);
-}
-
-#[test]
-fn bundled_plugins_use_tool_policies() {
+fn bundled_plugins_use_version_1_manifests() {
     for bytes in [
         include_bytes!("../../../plugins/gmail/plugin.yaml").as_slice(),
         include_bytes!("../../../plugins/drive/plugin.yaml"),
@@ -89,83 +60,25 @@ fn bundled_plugins_use_tool_policies() {
         include_bytes!("../../../plugins/granola/plugin.yaml"),
     ] {
         let manifest = parse_manifest(bytes).unwrap();
-        assert_eq!(manifest.version, 3);
+        assert_eq!(manifest.version, MANIFEST_VERSION);
+        assert_eq!(manifest.version, 1);
+        assert!(manifest.mcp.is_some());
         assert!(!manifest.tools.is_empty());
-        for policies in manifest.tools.values() {
-            assert!(!policies.is_empty());
-        }
     }
 }
 
 const GMAIL: &str = r#"
 name: gmail
-version: 2
+version: 1
 description: Search and read Gmail, download attachments.
 skill: SKILL.md
-
-server:
-  transport: http
-  url: https://gmailmcp.googleapis.com/mcp/v1
-
+mcp: https://gmailmcp.googleapis.com/mcp/v1
 auth:
   provider: google
   scopes: [https://www.googleapis.com/auth/gmail.readonly]
-
-commands:
-  search:
-    tool: search_threads
-    permission: read
-    args:
-      - {field: query, positional: true}
-      - {field: pageSize, flag: limit, default: 20, max: 50, kind: int}
-      - {field: pageToken, flag: cursor}
-    fixed: {view: THREAD_VIEW_MINIMAL}
-    output:
-      table: [id, date, from, subject, messages, labelIds]
-      rows: threads
-      cursor: nextPageToken
-
-  thread.get:
-    tool: get_thread
-    permission: read
-    args:
-      - {field: threadId, positional: true}
-    fixed: {messageFormat: FULL_CONTENT}
-    output:
-      thread: {messages: messages, id: id, date: date, from: sender, to: toRecipients, subject: subject, body: plaintextBody, attachments: attachments}
-
-  message.get:
-    tool: get_message
-    permission: read
-    args:
-      - {field: messageId, positional: true}
-    fixed: {messageFormat: FULL_CONTENT}
-    output:
-      thread: {messages: ".", id: id, date: date, from: sender, to: toRecipients, subject: subject, body: plaintextBody, attachments: attachments}
-
-  attachment.download:
-    http:
-      method: GET
-      url: "https://gmail.googleapis.com/gmail/v1/users/me/messages/{messageId}/attachments/{id}"
-    permission: read
-    args:
-      - {field: messageId, positional: true}
-      - {field: id, positional: true}
-    output: {file: data, encoding: base64url, flag: output}
-
-  read:
-    tool: read_file_content
-    permission: read
-    args:
-      - {field: fileId, positional: true}
-    output: {text: fileContent}
-
-  draft.send:
-    tool: send_draft
-    permission: sensitive
-    args:
-      - {field: draftId, positional: true}
-    output: {fields: [id, threadId]}
+tools:
+  search_threads: read
+  send_draft: sensitive
 "#;
 
 #[test]
@@ -177,13 +90,13 @@ fn manifest_validation_rejects_inconsistent_declarations() {
 
     let cases: Vec<(String, &str)> = vec![
         (variant("name: gmail", "name: Gmail"), "name"),
-        (variant("version: 2", "version: 1"), "must be 2"),
+        (variant("version: 1", "version: 2"), "must be 1"),
         (
             variant(
-                "url: https://gmailmcp.googleapis.com/mcp/v1",
-                "url: http://x",
+                "mcp: https://gmailmcp.googleapis.com/mcp/v1",
+                "mcp: http://x",
             ),
-            "server.url",
+            "mcp",
         ),
         (
             variant(
@@ -192,64 +105,27 @@ fn manifest_validation_rejects_inconsistent_declarations() {
             ),
             "auth.scopes",
         ),
-        (
-            variant(
-                "      - {field: pageToken, flag: cursor}",
-                "      - {field: query, flag: cursor}",
-            ),
-            "declared twice",
-        ),
-        (
-            variant(
-                "      - {field: pageToken, flag: cursor}",
-                "      - {field: pageToken, flag: json}",
-            ),
-            "provided by the runtime",
-        ),
-        (
-            variant(
-                "      - {field: pageToken, flag: cursor}",
-                "      - {field: pageToken, flag: limit}",
-            ),
-            "--limit is declared twice",
-        ),
-        (
-            variant(
-                "      - {field: query, positional: true}",
-                "      - {field: query, positional: true, flag: q}",
-            ),
-            "no flag",
-        ),
-        (
-            variant(
-                "      - {field: threadId, positional: true}",
-                "      - {field: threadId, positional: true, kind: bool}",
-            ),
-            "booleans",
-        ),
-        (
-            variant(
-                "    fixed: {view: THREAD_VIEW_MINIMAL}",
-                "    fixed: {pageSize: 1}",
-            ),
-            "collides",
-        ),
-        (
-            variant("attachments/{id}", "attachments/{nope}"),
-            "not an argument",
-        ),
-        (
-            variant(
-                "    tool: send_draft\n",
-                "    tool: send_draft\n    http: {method: GET, url: https://x/y}\n",
-            ),
-            "both tool and http",
-        ),
-        (
-            variant("output: {fields: [id, threadId]}", "output: pretty"),
-            "unknown renderer",
-        ),
         (variant("skill: SKILL.md", "skill: ../SKILL.md"), "skill"),
+        (
+            variant("  search_threads:", "  bad/tool:"),
+            "invalid tool name",
+        ),
+        (
+            "name: empty\nversion: 1\ndescription: Empty.\n".to_owned(),
+            "must declare at least one tool, webhook, or listener",
+        ),
+        (
+            "name: orphan\nversion: 1\ndescription: Orphan.\nauth: {provider: mcp}\nwebhook: {event: x.y}\n".to_owned(),
+            "auth requires mcp",
+        ),
+        (
+            "name: no-tools\nversion: 1\ndescription: No tools.\nmcp: https://example.test/mcp\n".to_owned(),
+            "mcp requires at least one tool",
+        ),
+        (
+            "name: legacy\nversion: 1\ndescription: Legacy.\ncommands: {}\n".to_owned(),
+            "unknown field `commands`",
+        ),
     ];
     for (source, expected) in cases {
         let error = parse_manifest(source.as_bytes()).expect_err(expected);
@@ -266,8 +142,8 @@ fn loopback_servers_may_use_plain_http() {
         "http://[::1]:9/mcp",
     ] {
         let source = GMAIL.replace(
-            "url: https://gmailmcp.googleapis.com/mcp/v1",
-            &format!("url: {url}"),
+            "mcp: https://gmailmcp.googleapis.com/mcp/v1",
+            &format!("mcp: {url}"),
         );
         assert!(parse_manifest(source.as_bytes()).is_ok(), "{url}");
     }
@@ -277,8 +153,8 @@ fn loopback_servers_may_use_plain_http() {
         "ftp://localhost/x",
     ] {
         let source = GMAIL.replace(
-            "url: https://gmailmcp.googleapis.com/mcp/v1",
-            &format!("url: {url}"),
+            "mcp: https://gmailmcp.googleapis.com/mcp/v1",
+            &format!("mcp: {url}"),
         );
         assert!(parse_manifest(source.as_bytes()).is_err(), "{url}");
     }
@@ -324,10 +200,7 @@ fn permissions_follow_the_one_rule() {
     );
 
     let manifest = parse_manifest(GMAIL.as_bytes()).unwrap();
-    assert_eq!(
-        manifest.tools["send_draft"][0].permission,
-        Permission::Sensitive
-    );
+    assert_eq!(manifest.tools["send_draft"], Permission::Sensitive);
 }
 
 #[test]
@@ -358,4 +231,59 @@ fn error_codes_have_stable_names_and_nonzero_exits() {
         let wire = serde_json::to_string(&code).unwrap();
         assert_eq!(wire, format!("\"{}\"", code.name()));
     }
+}
+
+#[test]
+fn manifests_support_declarative_webhooks_and_supervised_listeners() {
+    let webhook_only = br#"
+name: github
+version: 1
+description: GitHub webhook ingress.
+webhook:
+  verify: {hmac_sha256: X-Hub-Signature-256, prefix: "sha256="}
+  event: "github.{header:x-github-event}"
+  idempotency: "{header:x-github-delivery}"
+"#;
+    let manifest = parse_manifest(webhook_only).unwrap();
+    assert!(manifest.mcp.is_none());
+    assert!(manifest.auth.is_none());
+    assert!(manifest.tools.is_empty());
+    let hook = manifest.webhook.unwrap();
+    assert_eq!(
+        hook.verify,
+        ansi_plugin::WebhookVerify::HmacSha256 {
+            header: "x-hub-signature-256".to_owned(),
+            prefix: Some("sha256=".to_owned()),
+        }
+    );
+    assert_eq!(hook.event, "github.{header:x-github-event}");
+    assert_eq!(
+        hook.idempotency.as_deref(),
+        Some("{header:x-github-delivery}")
+    );
+
+    let listener = br#"
+name: slack
+version: 1
+description: Slack bridge.
+listener:
+  command: ["uvx", "ansi-plugin-slack", "listen"]
+  http: true
+  env: ["SLACK_BOT_TOKEN"]
+"#;
+    let manifest = parse_manifest(listener).unwrap();
+    let spec = manifest.listener.unwrap();
+    assert_eq!(spec.command, vec!["uvx", "ansi-plugin-slack", "listen"]);
+    assert!(spec.http);
+    assert_eq!(spec.env, vec!["SLACK_BOT_TOKEN"]);
+
+    // Reject webhook + listener.http conflict.
+    let conflict = br#"
+name: bad
+version: 1
+description: Conflict.
+webhook: {event: bad.hook}
+listener: {command: ["echo"], http: true}
+"#;
+    assert!(parse_manifest(conflict).is_err());
 }

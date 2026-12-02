@@ -2,11 +2,12 @@
 
 mod template;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
 use ansi_journal::Event;
+use serde_json::{Map, Value};
 
 pub use self::template::render_event_template;
 use crate::identity::{QueueItemId, SessionId, queue_item_id};
@@ -36,6 +37,7 @@ use crate::identity::{QueueItemId, SessionId, queue_item_id};
 pub struct EventPattern {
     text: String,
     kind: PatternKind,
+    filter: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +52,7 @@ impl EventPattern {
         EventPattern {
             text: pattern.into(),
             kind: PatternKind::ShellGlob,
+            filter: BTreeMap::new(),
         }
     }
 
@@ -58,7 +61,14 @@ impl EventPattern {
         EventPattern {
             text: event_type.into(),
             kind: PatternKind::Exact,
+            filter: BTreeMap::new(),
         }
+    }
+
+    /// Attaches declarative dotted-path `where:` payload predicates (combined with logical AND).
+    pub fn with_filter(mut self, filter: BTreeMap<String, Value>) -> Self {
+        self.filter = filter;
+        self
     }
 
     /// Returns the authored pattern text.
@@ -66,13 +76,90 @@ impl EventPattern {
         &self.text
     }
 
-    /// Reports whether the event type satisfies this pattern.
+    /// Returns any attached payload filter predicates.
+    pub fn filter(&self) -> &BTreeMap<String, Value> {
+        &self.filter
+    }
+
+    /// Reports whether the event type and all `where:` payload predicates satisfy this pattern.
     pub fn matches(&self, event: &Event) -> bool {
-        match self.kind {
+        let type_matches = match self.kind {
             PatternKind::Exact => self.text == event.event_type,
             PatternKind::ShellGlob => shell_glob_matches(&self.text, &event.event_type),
+        };
+        if !type_matches {
+            return false;
+        }
+        payload_matches_filter(&event.payload, &self.filter)
+    }
+}
+
+fn payload_matches_filter(payload: &Map<String, Value>, filter: &BTreeMap<String, Value>) -> bool {
+    for (path, matcher) in filter {
+        let actual = resolve_payload_path(payload, path);
+        if !matcher_matches(actual, matcher) {
+            return false;
         }
     }
+    true
+}
+
+fn resolve_payload_path<'a>(payload: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let mut segments = path.split('.');
+    let first = segments.next()?;
+    let mut current = payload.get(first)?;
+    for segment in segments {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+fn matcher_matches(actual: Option<&Value>, matcher: &Value) -> bool {
+    match matcher {
+        Value::Array(items) => items.iter().any(|item| matcher_matches(actual, item)),
+        Value::Object(map) => {
+            if map.len() != 1 {
+                return false;
+            }
+            let (op, operand) = map.iter().next().expect("checked len == 1");
+            match op.as_str() {
+                "not" => !matcher_matches(actual, operand),
+                "exists" => operand
+                    .as_bool()
+                    .is_some_and(|expected| actual.is_some() == expected),
+                "glob" => operand.as_str().is_some_and(|pattern| {
+                    actual
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| shell_glob_matches(pattern, text))
+                }),
+                "prefix" => operand.as_str().is_some_and(|prefix| {
+                    actual
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.starts_with(prefix))
+                }),
+                "contains" => operand.as_str().is_some_and(|needle| {
+                    actual
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains(needle))
+                }),
+                _ => false,
+            }
+        }
+        scalar => match actual {
+            Some(value) => scalar_eq(value, scalar),
+            None => false,
+        },
+    }
+}
+
+fn scalar_eq(actual: &Value, expected: &Value) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (actual.as_f64(), expected.as_f64()) {
+        return a == b;
+    }
+    false
 }
 
 /// Selects how an authored agent scopes durable session history.

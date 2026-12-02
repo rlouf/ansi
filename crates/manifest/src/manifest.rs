@@ -8,7 +8,6 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::connector::ConnectorSpec;
 use crate::error::{ManifestError, ManifestErrorKind};
 use crate::event::EventRegistry;
 use crate::parse::{SkillResource, SkillSpec};
@@ -120,8 +119,6 @@ pub struct ProjectManifest {
     pub skill_resources: BTreeMap<String, SkillResource>,
     /// Carries parsed `SKILL.md` declarations.
     pub skill_specs: BTreeMap<String, SkillSpec>,
-    /// Carries language-neutral connector declarations.
-    pub connectors: BTreeMap<String, ConnectorSpec>,
     /// Carries canonical capability declarations.
     pub capabilities: BTreeMap<String, CapabilitySpec>,
     /// Carries executor-provider declarations.
@@ -140,7 +137,6 @@ struct ProjectManifestBody {
     events: EventRegistry,
     skill_resources: BTreeMap<String, SkillResource>,
     skill_specs: BTreeMap<String, SkillSpec>,
-    connectors: BTreeMap<String, ConnectorSpec>,
     capabilities: BTreeMap<String, CapabilitySpec>,
     executor_providers: BTreeMap<String, ExecutorProviderSpec>,
     model: Option<ModelSelectionSpec>,
@@ -156,7 +152,6 @@ impl ProjectManifest {
             events: self.events.clone(),
             skill_resources: self.skill_resources.clone(),
             skill_specs: self.skill_specs.clone(),
-            connectors: self.connectors.clone(),
             capabilities: self.capabilities.clone(),
             executor_providers: self.executor_providers.clone(),
             model: self.model.clone(),
@@ -187,8 +182,6 @@ pub struct ExecutionManifest {
     pub skill_specs: BTreeMap<String, SkillSpec>,
     /// Carries selected canonical capabilities.
     pub capabilities: BTreeMap<String, CapabilitySpec>,
-    /// Carries connectors owning relevant events.
-    pub connectors: BTreeMap<String, ConnectorSpec>,
     /// Carries the selected executor-provider declaration.
     pub executor_provider: ExecutorProviderSpec,
     /// Carries the project model selection.
@@ -207,7 +200,6 @@ struct ExecutionManifestBody {
     skill_resources: BTreeMap<String, SkillResource>,
     skill_specs: BTreeMap<String, SkillSpec>,
     capabilities: BTreeMap<String, CapabilitySpec>,
-    connectors: BTreeMap<String, ConnectorSpec>,
     executor_provider: ExecutorProviderSpec,
     model: Option<ModelSelectionSpec>,
     runtime_fingerprint: ImplementationFingerprint,
@@ -224,7 +216,6 @@ impl ExecutionManifest {
             skill_resources: self.skill_resources.clone(),
             skill_specs: self.skill_specs.clone(),
             capabilities: self.capabilities.clone(),
-            connectors: self.connectors.clone(),
             executor_provider: self.executor_provider.clone(),
             model: self.model.clone(),
             runtime_fingerprint: self.runtime_fingerprint.clone(),
@@ -246,7 +237,6 @@ pub fn project_manifest(project: &AgentProject) -> Result<ProjectManifest, Manif
         events: project.events.clone(),
         skill_resources: project.skill_resources.clone(),
         skill_specs: project.skill_specs.clone(),
-        connectors: project.connectors.clone(),
         capabilities: project.capabilities.clone(),
         executor_providers: project.executor_providers.clone(),
         model: project.model.clone(),
@@ -261,7 +251,6 @@ pub fn project_manifest(project: &AgentProject) -> Result<ProjectManifest, Manif
         events: body.events,
         skill_resources: body.skill_resources,
         skill_specs: body.skill_specs,
-        connectors: body.connectors,
         capabilities: body.capabilities,
         executor_providers: body.executor_providers,
         model: body.model,
@@ -299,8 +288,8 @@ pub fn execution_manifest(
     };
 
     let mut relevant_event_types = BTreeSet::new();
-    for event_type in &agent.accepts {
-        relevant_event_types.insert(event_type.clone());
+    for sub in &agent.subscribes {
+        relevant_event_types.insert(sub.event.clone());
     }
     for event_type in &agent.publishes {
         relevant_event_types.insert(event_type.clone());
@@ -344,20 +333,6 @@ pub fn execution_manifest(
         }
     }
 
-    let mut connectors = BTreeMap::new();
-    for (id, connector) in &project.connectors {
-        let mut relevant = false;
-        for event_type in &relevant_event_types {
-            if connector.events.knows(event_type) {
-                relevant = true;
-                break;
-            }
-        }
-        if relevant {
-            connectors.insert(id.clone(), connector.clone());
-        }
-    }
-
     let Some(executor_provider) = project
         .executor_providers
         .get(&agent.executor.provider)
@@ -379,7 +354,6 @@ pub fn execution_manifest(
         skill_resources,
         skill_specs,
         capabilities,
-        connectors,
         executor_provider,
         model: project.model.clone(),
         runtime_fingerprint: project.runtime_fingerprint.clone(),
@@ -395,7 +369,6 @@ pub fn execution_manifest(
         skill_resources: body.skill_resources,
         skill_specs: body.skill_specs,
         capabilities: body.capabilities,
-        connectors: body.connectors,
         executor_provider: body.executor_provider,
         model: body.model,
         runtime_fingerprint: body.runtime_fingerprint,
@@ -468,7 +441,6 @@ fn compile_project_manifest(manifest: &ProjectManifest) -> Result<AgentProject, 
         events: manifest.events.clone(),
         skill_resources: manifest.skill_resources.values().cloned().collect(),
         skill_specs: manifest.skill_specs.values().cloned().collect(),
-        connectors: manifest.connectors.values().cloned().collect(),
         capabilities: manifest.capabilities.values().cloned().collect(),
         executor_providers: manifest.executor_providers.values().cloned().collect(),
         model: manifest.model.clone(),

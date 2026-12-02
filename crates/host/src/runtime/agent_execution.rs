@@ -19,6 +19,7 @@ pub(super) use shell::*;
 pub(crate) use sink::AgentEventSink;
 pub(super) use sink::{
     RuntimeAgentObserver, RuntimeContextStateProvider, RuntimeDraftRecorder, RuntimeModelGateway,
+    RuntimeSteerInbox,
 };
 
 /// Carries one claimed agent invocation outside the Dispatch actor.
@@ -231,6 +232,8 @@ impl AgentExecutor {
         };
         let mut context_provider =
             RuntimeContextStateProvider::new(&task.session_id, Arc::clone(&self.environment));
+        let mut steer_inbox =
+            RuntimeSteerInbox::new(task.session_id.clone(), task.event_sink.clone());
         let runner = ansi_agent::AgentRunner::new(
             &capabilities,
             &mut gateway,
@@ -241,7 +244,8 @@ impl AgentExecutor {
             cancellation,
             &clock,
         )
-        .with_context_state_provider(&mut context_provider);
+        .with_context_state_provider(&mut context_provider)
+        .with_steer_inbox(&mut steer_inbox);
         let runner = if has_pre_finish {
             runner.with_pre_finish_check(&mut pre_finish, pre_finish_retries)
         } else {
@@ -263,10 +267,40 @@ impl AgentExecutor {
             return attempt_completion(format_timestamp_now(), &result)
                 .map_err(|error| execution_failed(error.to_string()));
         }
-        let staged_controls = self
+        let mut staged_controls = self
             .environment
             .take_staged_events(&task.session_id)
             .map_err(|error| execution_failed(format!("cannot read staged events: {error}")))?;
+        if let Some(output_spec) = &task.agent.output
+            && let Some(event_type) = &output_spec.event
+            && let Some(structured) = &result.structured_output
+        {
+            let payload = match structured {
+                Value::Object(map) => map.clone(),
+                other => {
+                    let mut map = Map::new();
+                    map.insert("value".to_owned(), other.clone());
+                    map
+                }
+            };
+            let next_pos = staged_controls
+                .iter()
+                .map(ansi_dispatch::AttemptControl::position)
+                .max()
+                .map_or(0, |max| max.saturating_add(1));
+            let queue_item_id = task
+                .queue_item_id
+                .parse::<QueueItemId>()
+                .map_err(|error| execution_failed(error.to_string()))?;
+            let handle = ansi_dispatch::publish_event_handle(&queue_item_id, next_pos);
+            staged_controls.push(ansi_dispatch::AttemptControl::publish(
+                handle.to_string(),
+                event_type.clone(),
+                payload,
+                None,
+                next_pos,
+            ));
+        }
         finalize_completion(&result, staged_controls)
     }
 

@@ -13,6 +13,31 @@ use crate::{AbortSignal, AgentError};
 /// Journal event type emitted when a `pre-finish` hook rejects a proposed answer.
 pub const PRE_FINISH_REJECTED_EVENT: &str = "ansi.agent.pre_finish_rejected";
 
+/// Journal event type emitted when a steering event is injected mid-turn.
+pub const SESSION_STEERED_EVENT: &str = "ansi.session.steered";
+
+/// One steering event delivered to an active session between model steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerMessage {
+    /// Human- or model-readable content injected as a user message.
+    pub content: String,
+    /// Optional journal event ID of the triggering external/CLI event.
+    pub event_id: Option<String>,
+    /// Event type that produced this steer (for example `"session.message"`).
+    pub event_type: String,
+}
+
+/// Optional inbox consulted between model steps to inject mid-turn steering
+/// events into an active run.
+pub trait SteerInbox: Send {
+    /// Drains any pending steering messages for this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the inbox cannot be read.
+    fn drain(&mut self) -> Result<Vec<SteerMessage>, AgentError>;
+}
+
 /// Decision returned by a [`PreFinishCheck`] before an agent turn completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreFinishDecision {

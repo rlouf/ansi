@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::error::{AgentSpecError, SpecErrorKind};
-use crate::spec::{EgressBinding, ExecutorSpec, IngressBinding, RetrySpec, ScheduleEntry};
+use crate::spec::{ExecutorSpec, RetrySpec, ScheduleEntry, SubscriptionSpec};
 
 pub(super) fn take_name(
     values: &mut Map<String, Value>,
@@ -219,33 +219,27 @@ fn validate_plugin_name(name: &str) -> Result<(), AgentSpecError> {
     ))
 }
 
-pub(super) fn take_accepts(
+pub(super) fn take_subscribes(
     values: &mut Map<String, Value>,
-) -> Result<(Vec<String>, Vec<IngressBinding>), AgentSpecError> {
-    let entries = take_event_entries(values, "accepts")?;
-    let mut events = Vec::with_capacity(entries.len());
-    let mut bindings = Vec::new();
+) -> Result<Vec<SubscriptionSpec>, AgentSpecError> {
+    let entries = take_event_entries(values, "subscribes")?;
+    let mut subscriptions = Vec::with_capacity(entries.len());
     for entry in entries {
         match entry {
-            Value::String(event) if !event.is_empty() => events.push(event),
+            Value::String(event) if !event.is_empty() => {
+                subscriptions.push(SubscriptionSpec::new(event));
+            }
             Value::Object(mut entry) => {
-                if entry.contains_key("connector") {
-                    return Err(invalid_field(
-                        "accepts",
-                        "adapter ownership is inferred from event type; omit 'connector'",
-                    ));
+                reject_unknown_fields(&entry, &["event", "where"], "subscribes")?;
+                let event = take_nested_required_string(&mut entry, "event", "subscribes")?;
+                let raw_filter = take_object(&mut entry, "where", "subscribes")?;
+                let mut filter = BTreeMap::new();
+                for (path, matcher) in raw_filter {
+                    validate_where_entry(&path, &matcher)
+                        .map_err(|msg| invalid_field("subscribes", msg))?;
+                    filter.insert(path, matcher);
                 }
-                reject_unknown_fields(&entry, &["event", "filter", "idempotency_key"], "accepts")?;
-                let event = take_nested_required_string(&mut entry, "event", "accepts")?;
-                let filter = take_object(&mut entry, "filter", "accepts")?;
-                let idempotency_key =
-                    take_optional_string(&mut entry, "idempotency_key", "accepts")?;
-                events.push(event.clone());
-                bindings.push(IngressBinding {
-                    event,
-                    filter,
-                    idempotency_key,
-                });
+                subscriptions.push(SubscriptionSpec::with_filter(event, filter));
             }
             Value::Null
             | Value::Bool(_)
@@ -253,62 +247,96 @@ pub(super) fn take_accepts(
             | Value::String(_)
             | Value::Array(_) => {
                 return Err(invalid_field(
-                    "accepts",
-                    "items must be non-empty strings or objects",
+                    "subscribes",
+                    "items must be non-empty strings or objects with event and optional where",
                 ));
             }
         }
     }
-    Ok((events, bindings))
+    Ok(subscriptions)
+}
+
+pub(crate) fn validate_where_filter(filter: &BTreeMap<String, Value>) -> Result<(), String> {
+    for (path, matcher) in filter {
+        validate_where_entry(path, matcher)?;
+    }
+    Ok(())
+}
+
+fn validate_where_entry(path: &str, matcher: &Value) -> Result<(), String> {
+    if path.is_empty() || path.split('.').any(|segment| segment.is_empty()) {
+        return Err(format!(
+            "where key {path:?} must be a non-empty dotted path"
+        ));
+    }
+    validate_matcher(path, matcher)
+}
+
+fn validate_matcher(path: &str, matcher: &Value) -> Result<(), String> {
+    match matcher {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(format!("where.{path}: list matcher must not be empty"));
+            }
+            for item in items {
+                validate_matcher(path, item)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            if map.len() != 1 {
+                return Err(format!(
+                    "where.{path}: operator object must have exactly one operator key (not, exists, glob, prefix, contains)"
+                ));
+            }
+            let (op, operand) = map.iter().next().expect("checked len == 1");
+            match op.as_str() {
+                "not" => validate_matcher(path, operand),
+                "exists" => {
+                    if operand.is_boolean() {
+                        Ok(())
+                    } else {
+                        Err(format!("where.{path}.exists must be a boolean"))
+                    }
+                }
+                "glob" | "prefix" | "contains" => {
+                    if operand.is_string() {
+                        Ok(())
+                    } else {
+                        Err(format!("where.{path}.{op} must be a string"))
+                    }
+                }
+                other => Err(format!(
+                    "where.{path}: unknown operator {other:?}; expected one of not, exists, glob, prefix, contains"
+                )),
+            }
+        }
+    }
 }
 
 pub(super) fn take_publishes(
     values: &mut Map<String, Value>,
-) -> Result<(Vec<String>, Vec<EgressBinding>), AgentSpecError> {
+) -> Result<Vec<String>, AgentSpecError> {
     let entries = take_event_entries(values, "publishes")?;
     let mut events = Vec::with_capacity(entries.len());
-    let mut bindings = Vec::new();
     for entry in entries {
         match entry {
             Value::String(event) if !event.is_empty() => events.push(event),
-            Value::Object(mut entry) => {
-                if entry.contains_key("filter") {
-                    return Err(invalid_field(
-                        "publishes",
-                        "published event options use 'with'",
-                    ));
-                }
-                if entry.contains_key("connector") {
-                    return Err(invalid_field(
-                        "publishes",
-                        "adapter ownership is inferred from event type; omit 'connector'",
-                    ));
-                }
-                reject_unknown_fields(&entry, &["event", "with", "idempotency_key"], "publishes")?;
-                let event = take_nested_required_string(&mut entry, "event", "publishes")?;
-                let options = take_object(&mut entry, "with", "publishes")?;
-                let idempotency_key =
-                    take_optional_string(&mut entry, "idempotency_key", "publishes")?;
-                events.push(event.clone());
-                bindings.push(EgressBinding {
-                    event,
-                    options,
-                    idempotency_key,
-                });
-            }
             Value::Null
             | Value::Bool(_)
             | Value::Number(_)
             | Value::String(_)
-            | Value::Array(_) => {
+            | Value::Array(_)
+            | Value::Object(_) => {
                 return Err(invalid_field(
                     "publishes",
-                    "items must be non-empty strings or objects",
+                    "items must be non-empty strings",
                 ));
             }
         }
     }
-    Ok((events, bindings))
+    Ok(events)
 }
 
 fn take_event_entries(

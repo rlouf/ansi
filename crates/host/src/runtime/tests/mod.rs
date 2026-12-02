@@ -16,7 +16,6 @@ mod actor;
 mod agents;
 mod cancellation;
 mod children;
-mod egress;
 mod lanes;
 mod selectors;
 
@@ -39,7 +38,7 @@ fn project_with_front_matter(root: &Path, extra: &str) -> ProjectRevision {
     fs::write(
         agents.join("worker.md"),
         format!(
-            "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\n{extra}---\nWork.\n"
+            "---\nname: Worker\ndescription: Routes events.\nsubscribes: [example.created]\n{extra}---\nWork.\n"
         ),
     )
     .expect("agent source");

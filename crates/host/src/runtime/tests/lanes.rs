@@ -409,7 +409,7 @@ fn queued_work_uses_its_recorded_revision_after_restart() {
     runtime.ingest(draft(1)).expect("ingress");
     fs::write(
         temporary.path().join("agents/worker.md"),
-        "---\nname: Worker\ndescription: Routes events.\naccepts: [example.created]\n---\nReplacement work.\n",
+        "---\nname: Worker\ndescription: Routes events.\nsubscribes: [example.created]\n---\nReplacement work.\n",
     )
     .expect("replacement agent source");
     let replacement = ProjectRevision::load(temporary.path()).expect("replacement project");

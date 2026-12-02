@@ -23,7 +23,7 @@ use ansi_journal::DraftEvent;
 use ansi_plugin::{ErrorCode, Grants, PluginError, PluginManifest, Source};
 use rmcp::transport::auth::AuthClient;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
@@ -600,8 +600,14 @@ impl Inner {
         if let Some(connection) = connections.get(&connection_key) {
             return Ok(Arc::clone(connection));
         }
+        let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
+            return Err(PluginError::new(
+                ErrorCode::ConnectorUnavailable,
+                format!("plugin {} has no MCP server", manifest.name),
+            ));
+        };
         let manager = credentials
-            .manager(manifest.auth.provider, key, account, &manifest.server.url)
+            .manager(auth.provider, key, account, mcp_url)
             .await?;
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -610,7 +616,7 @@ impl Inner {
                 PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
             })?;
         let authorized = AuthClient::new(http, manager);
-        let client = McpPluginClient::connect_with(authorized, &manifest.server.url, &[]).await?;
+        let client = McpPluginClient::connect_with(authorized, mcp_url, &[]).await?;
         let connection = Arc::new(Connection { client });
         connections.insert(connection_key, Arc::clone(&connection));
         Ok(connection)
