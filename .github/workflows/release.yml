@@ -99,12 +99,11 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
       - name: Build micro-VM kernel and initramfs
         run: |
-          mkdir -p dist
+          mkdir -p "dist/microvm-${{ matrix.arch }}"
           docker run --rm -v "$PWD:/src" -w /src alpine:3.21 \
             /src/scripts/build_microvm_boot.sh "${{ matrix.arch }}" "/src/dist/microvm-${{ matrix.arch }}"
           tar -C "dist/microvm-${{ matrix.arch }}" -czf "dist/ansi-microvm-${{ matrix.arch }}.tar.gz" vmlinuz initramfs.cpio.gz
           (cd dist && sha256sum "ansi-microvm-${{ matrix.arch }}.tar.gz" > "ansi-microvm-${{ matrix.arch }}.tar.gz.sha256")
-          rm -rf "dist/microvm-${{ matrix.arch }}"
       - name: Upload micro-VM artifact
         uses: actions/upload-artifact@v4
         with:

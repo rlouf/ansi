@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::process::Command;
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const DEFAULT_VFKIT_EXECUTABLE: &str = "/opt/homebrew/bin/vfkit";
 #[cfg(any(test, target_os = "macos"))]
 const WORKSPACE_MOUNT_TAG: &str = "workspace";
@@ -407,7 +407,7 @@ pub(crate) fn resolve_vfkit_executable() -> io::Result<PathBuf> {
     )
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn resolve_vfkit_from(
     override_path: Option<&OsStr>,
     path_env: Option<&OsStr>,
