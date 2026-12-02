@@ -2820,14 +2820,20 @@ for line in sys.stdin:
     )
     .unwrap();
     fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
-    let image = workspace.home.path().join("test.raw");
-    fs::write(&image, "fixture").unwrap();
+    let kernel = workspace.home.path().join("vmlinuz");
+    let initrd = workspace.home.path().join("initramfs.cpio.gz");
+    let rootfs = workspace.home.path().join("rootfs.raw");
+    fs::write(&kernel, "fixture-kernel").unwrap();
+    fs::write(&initrd, "fixture-initrd").unwrap();
+    fs::write(&rootfs, "fixture-rootfs").unwrap();
     let output = workspace
         .command()
         .env_remove("ANSI_SESSION")
         .env("ANSI_SHELL_CONTROLLER", &controller)
         .env("MINIMAL_VM_EXECUTOR", &controller)
-        .env("MINIMAL_VM_IMAGE", &image)
+        .env("MINIMAL_VM_KERNEL", &kernel)
+        .env("MINIMAL_VM_INITRD", &initrd)
+        .env("MINIMAL_VM_OCI_ROOTFS", &rootfs)
         .env_remove("ANSI_SHELL_WORKSPACE_ROOT")
         .arg("-C")
         .arg(&project)

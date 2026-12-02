@@ -17,24 +17,29 @@ install_formula() {
 
 platform=$(uname -s)
 case "$platform:$(uname -m)" in
-    Darwin:arm64) architecture=arm64; target=aarch64-unknown-linux-musl ;;
-    Linux:x86_64) architecture=amd64; target=x86_64-unknown-linux-musl ;;
-    Linux:aarch64) architecture=arm64; target=aarch64-unknown-linux-musl ;;
+    Darwin:arm64) microvm_arch=aarch64; target=aarch64-unknown-linux-musl ;;
+    Linux:x86_64) microvm_arch=x86_64; target=x86_64-unknown-linux-musl ;;
+    Linux:aarch64) microvm_arch=aarch64; target=aarch64-unknown-linux-musl ;;
     *) fail 'VM mode supports Apple Silicon macOS and x86_64/aarch64 Linux' ;;
 esac
+
 if [ -z "${ANSI_SHELL_CONTROLLER:-}" ]; then
     if [ "$platform" = Darwin ]; then
         if [ -n "${ANSI_VFKIT:-}" ]; then
-            [ -f "$ANSI_VFKIT" ] && [ -x "$ANSI_VFKIT" ] || fail "ANSI_VFKIT is not an executable file: $ANSI_VFKIT"
+            if [ ! -f "$ANSI_VFKIT" ] || [ ! -x "$ANSI_VFKIT" ]; then
+                fail "ANSI_VFKIT is not an executable file: $ANSI_VFKIT"
+            fi
         elif ! command -v vfkit >/dev/null; then
             install_formula vfkit
         fi
     else
         command -v "qemu-system-$(uname -m)" >/dev/null || fail 'Install QEMU (qemu-system-x86 or qemu-system-arm) first'
-        command -v cloud-localds >/dev/null || fail 'Install cloud-image-utils (cloud-localds) first'
-        [ -r /dev/kvm ] && [ -w /dev/kvm ] || fail 'KVM access is required; enable virtualization and grant your user access to /dev/kvm'
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            fail 'KVM access is required; enable virtualization and grant your user access to /dev/kvm'
+        fi
     fi
 fi
+
 controller=${ANSI_SHELL_CONTROLLER:-$binary_directory/ansi-shell}
 executor=${MINIMAL_VM_EXECUTOR:-$binary_directory/ansi-shell-guest}
 if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
@@ -61,31 +66,34 @@ if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
 fi
 [ -x "$controller" ] || fail "VM controller missing beside ANSI; reinstall an ANSI build that includes VM support"
 [ -x "$executor" ] || fail "Linux executor missing beside ANSI; reinstall an ANSI build that includes VM support"
-image_name=debian-13.tools-v2.raw
-[ "$platform" = Darwin ] || image_name=debian-13.qemu-tools-v2.raw
-image=${MINIMAL_VM_IMAGE:-$cache/$image_name}
-if [ -n "${MINIMAL_VM_IMAGE:-}" ]; then
-    [ -f "$image" ] || fail "VM image does not exist: $image"
-elif [ ! -f "$image" ]; then
+
+bundle_dir=$cache/microvm-v1
+kernel=${MINIMAL_VM_KERNEL:-$bundle_dir/vmlinuz}
+initrd=${MINIMAL_VM_INITRD:-$bundle_dir/initramfs.cpio.gz}
+
+if [ -n "${MINIMAL_VM_KERNEL:-}" ] || [ -n "${MINIMAL_VM_INITRD:-}" ]; then
+    [ -f "$kernel" ] || fail "VM kernel does not exist: $kernel"
+    [ -f "$initrd" ] || fail "VM initrd does not exist: $initrd"
+elif [ ! -f "$kernel" ] || [ ! -f "$initrd" ]; then
     temporary=$(mktemp -d "$cache/setup.XXXXXX")
     trap 'rm -rf "$temporary"' EXIT
-    progress 'downloading the Debian VM image (first run only)'
-    base=https://cloud.debian.org/images/cloud/trixie/latest
-    archive=debian-13-generic-$architecture.tar.xz
+    base=${ANSI_MICROVM_URL:-https://github.com/rlouf/ansi/releases/latest/download}
+    archive="ansi-microvm-${microvm_arch}.tar.gz"
+    progress "downloading micro-VM kernel and initramfs (${microvm_arch}, first run only)"
     curl --fail --location --retry 3 "$base/$archive" -o "$temporary/$archive" >&2
-    curl --fail --location --retry 3 "$base/SHA512SUMS" -o "$temporary/SHA512SUMS" >&2
-    checksum=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$temporary/SHA512SUMS")
-    [ "${#checksum}" = 128 ] || fail 'Debian did not provide the expected image checksum'
-    progress 'verifying and unpacking the image'
+    curl --fail --location --retry 3 "$base/$archive.sha256" -o "$temporary/$archive.sha256" >&2
+    checksum=$(awk '{print $1; exit}' "$temporary/$archive.sha256")
+    [ "${#checksum}" = 64 ] || fail 'micro-VM release did not provide a valid SHA-256 checksum'
+    progress 'verifying and unpacking micro-VM boot bundle'
     if [ "$platform" = Darwin ]; then
-        (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | shasum -a 512 -c -) >&2
+        (cd "$temporary" || exit 1; printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -) >&2
     else
-        (cd "$temporary"; printf '%s  %s\n' "$checksum" "$archive" | sha512sum -c -) >&2
+        (cd "$temporary" || exit 1; printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -) >&2
     fi
-    tar -xJf "$temporary/$archive" -C "$temporary" disk.raw
-    mv "$temporary/disk.raw" "$temporary/debian.raw"
-    source_image=$temporary/debian.raw
-    progress 'preparing the VM image (first run only)'
-    "$controller" prepare-image "$source_image" "$image" >&2
+    mkdir -p "$temporary/out" "$bundle_dir"
+    tar -xzf "$temporary/$archive" -C "$temporary/out" vmlinuz initramfs.cpio.gz
+    mv "$temporary/out/vmlinuz" "$kernel"
+    mv "$temporary/out/initramfs.cpio.gz" "$initrd"
 fi
-printf '%s\n' "$controller" "$executor" "$image" > "$configuration"
+
+printf '%s\n' "$controller" "$executor" "$kernel" "$initrd" > "$configuration"

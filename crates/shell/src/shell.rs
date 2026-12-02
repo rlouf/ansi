@@ -30,6 +30,34 @@ const SHELL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHELL_BOOTSTRAP: &str = "export PS1= PS2= BASH_SILENCE_DEPRECATION_WARNING=1 TERM=xterm-256color; exec /bin/bash --noprofile --norc --noediting -i";
 
 pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
+    let oci_env_path = Path::new(crate::GUEST_OCI_ROOTFS).join(".ansi-oci-env");
+    let oci_env = read_oci_env_file(&oci_env_path);
+    sandboxed_shell_command_for_oci(workspace, actor, &oci_env)
+}
+
+pub(crate) fn read_oci_env_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && !key.is_empty()
+            && key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            pairs.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    pairs
+}
+
+fn validate_sandbox_paths(workspace: &Path, actor: &Path) -> io::Result<()> {
     if workspace == Path::new(WORKSPACE_ROOT)
         || !workspace.starts_with(WORKSPACE_ROOT)
         || workspace
@@ -47,7 +75,18 @@ pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Res
             "sandbox actor must be a direct child of the guest actor root",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn sandboxed_shell_command_for_oci(
+    workspace: &Path,
+    actor: &Path,
+    oci_env: &[(String, String)],
+) -> io::Result<Command> {
+    validate_sandbox_paths(workspace, actor)?;
     let mut command = Command::new(BWRAP_EXECUTABLE);
+    let call_helper = format!("{}/call", crate::GUEST_ANSI_BIN);
+    let context_helper = format!("{}/context", crate::GUEST_ANSI_BIN);
     command
         .env_clear()
         .current_dir("/")
@@ -66,11 +105,14 @@ pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Res
             "ALL",
             "--die-with-parent",
             "--ro-bind",
-            crate::GUEST_TOOLSET_ROOT,
+            crate::GUEST_OCI_ROOTFS,
             "/",
             "--ro-bind",
-            "/usr",
-            "/usr",
+            &call_helper,
+            "/usr/local/bin/call",
+            "--ro-bind",
+            &context_helper,
+            "/usr/local/bin/context",
             "--perms",
             "0755",
             "--size",
@@ -104,63 +146,81 @@ pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Res
         .arg(workspace)
         .args(["/workspace", "--bind"])
         .arg(actor)
-        .args([
-            "/agent",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--clearenv",
-            "--setenv",
-            "HOME",
-            "/home/agent",
-            "--setenv",
-            "HISTFILE",
-            "/dev/null",
-            "--setenv",
-            "PATH",
-            "/usr/local/bin:/usr/bin:/bin",
-            "--setenv",
-            "SHELL",
-            BASH_EXECUTABLE,
-            "--setenv",
-            "TMPDIR",
-            "/tmp",
-            "--setenv",
-            "USER",
-            "agent",
-            "--setenv",
-            "LOGNAME",
-            "agent",
-            "--setenv",
-            "CARGO_TARGET_DIR",
-            "/cache/cargo-target",
-            "--setenv",
-            "GOCACHE",
-            "/cache/go-build",
-            "--setenv",
-            "GOMODCACHE",
-            "/cache/go-mod",
-            "--setenv",
-            "PIP_CACHE_DIR",
-            "/cache/pip",
-            "--setenv",
-            "UV_CACHE_DIR",
-            "/cache/uv",
-            "--setenv",
-            "NPM_CONFIG_CACHE",
-            "/cache/npm",
-            "--setenv",
-            "PYTHONPYCACHEPREFIX",
-            "/cache/pycache",
-            "--chdir",
-            "/workspace",
-            "--",
-            BASH_EXECUTABLE,
-            "--noprofile",
-            "--norc",
-        ]);
+        .args(["/agent", "--proc", "/proc", "--dev", "/dev", "--clearenv"]);
+
+    let mut path_value = "/usr/local/bin:/usr/bin:/bin".to_owned();
+    for (key, value) in oci_env {
+        if key == "PATH" {
+            path_value = merge_oci_path(value);
+        } else {
+            command.args(["--setenv", key, value]);
+        }
+    }
+
+    command.args([
+        "--setenv",
+        "HOME",
+        "/home/agent",
+        "--setenv",
+        "HISTFILE",
+        "/dev/null",
+        "--setenv",
+        "PATH",
+        &path_value,
+        "--setenv",
+        "SHELL",
+        BASH_EXECUTABLE,
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "USER",
+        "agent",
+        "--setenv",
+        "LOGNAME",
+        "agent",
+        "--setenv",
+        "CARGO_TARGET_DIR",
+        "/cache/cargo-target",
+        "--setenv",
+        "GOCACHE",
+        "/cache/go-build",
+        "--setenv",
+        "GOMODCACHE",
+        "/cache/go-mod",
+        "--setenv",
+        "PIP_CACHE_DIR",
+        "/cache/pip",
+        "--setenv",
+        "UV_CACHE_DIR",
+        "/cache/uv",
+        "--setenv",
+        "NPM_CONFIG_CACHE",
+        "/cache/npm",
+        "--setenv",
+        "PYTHONPYCACHEPREFIX",
+        "/cache/pycache",
+        "--chdir",
+        "/workspace",
+        "--",
+        BASH_EXECUTABLE,
+        "--noprofile",
+        "--norc",
+    ]);
     Ok(command)
+}
+
+fn merge_oci_path(image_path: &str) -> String {
+    let mut segments: Vec<&str> = image_path
+        .split(':')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    for required in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if !segments.contains(&required) {
+            segments.push(required);
+        }
+    }
+    segments.join(":")
 }
 
 #[derive(Debug)]

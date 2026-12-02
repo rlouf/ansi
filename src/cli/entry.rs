@@ -109,8 +109,8 @@ pub fn run_coding_cli() -> ExitCode {
             _ => !live_daemon_available(&cli.shared),
         };
         if needs_vm_launch {
-            let setup = cli.shared.workspace().and_then(|_workspace| {
-                super::vm::launch(&arguments)?;
+            let setup = cli.shared.workspace().and_then(|workspace| {
+                super::vm::launch(&workspace, &arguments)?;
                 Ok(())
             });
             if let Err(error) = setup {

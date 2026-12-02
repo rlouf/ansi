@@ -34,3 +34,40 @@ fn rejects_invalid_http_fields() {
     );
     assert!(parse_project_config("[http]\nbind = \"127.0.0.1:8787\"\nunknown = true\n").is_err());
 }
+
+#[test]
+fn parses_vm_config_alongside_models_and_validates_bounds() {
+    let toml = r#"
+[[models]]
+name = "default"
+model = "claude-sonnet-4-5"
+default = true
+
+[vm]
+image = "rust:1.86-slim"
+packages = ["git", "ripgrep", "pkg-config"]
+setup = "cargo install --locked cargo-nextest"
+cpus = 6
+memory_mib = 8192
+"#;
+    let config = parse_project_config(toml).unwrap();
+    let vm = config.vm.unwrap();
+    assert_eq!(vm.image.as_deref(), Some("rust:1.86-slim"));
+    assert_eq!(vm.packages, ["git", "ripgrep", "pkg-config"]);
+    assert_eq!(
+        vm.setup.as_deref(),
+        Some("cargo install --locked cargo-nextest")
+    );
+    assert!(vm.uses_oci());
+    assert_eq!(vm.cpus, Some(6));
+    assert_eq!(vm.memory_mib, Some(8192));
+
+    assert!(parse_project_config("[vm]\nimage = \"\"\n").is_err());
+    assert!(parse_project_config("[vm]\npackages = [\"bad pkg\"]\n").is_err());
+    assert!(parse_project_config("[vm]\npackages = [\"--flag\"]\n").is_err());
+    assert!(parse_project_config("[vm]\nsetup = \"\"\n").is_err());
+    assert!(parse_project_config("[vm]\ncpus = 0\n").is_err());
+    assert!(parse_project_config("[vm]\ncpus = 65\n").is_err());
+    assert!(parse_project_config("[vm]\nmemory_mib = 128\n").is_err());
+    assert!(parse_project_config("[vm]\nunknown = \"x\"\n").is_err());
+}

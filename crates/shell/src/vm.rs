@@ -1,13 +1,16 @@
-//! Everything a VM launch needs before it starts: validated inputs, private
-//! directories and disk clones, cloud-init data and the launch command, kept
-//! apart from the controller that runs them.
+//! Everything a micro-VM launch needs before it starts: validated kernel,
+//! initrd, cached OCI ext4 rootfs, private runtime directory, and launch
+//! arguments for `vfkit` (macOS) or QEMU/KVM (Linux).
 
 #[cfg(any(test, target_os = "macos"))]
 use crate::{EXECUTOR_PORT, NINE_P_PORT};
-use crate::{GUEST_ACTOR_ROOT, GUEST_TOOLSET_ROOT, GUEST_WORKSPACE_ROOT};
+#[cfg(any(test, target_os = "macos"))]
+use std::ffi::OsString;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, DirBuilder},
     io,
     os::unix::{
@@ -15,21 +18,21 @@ use std::{
         fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
 };
 use tokio::process::Command;
 
 #[cfg(any(test, target_os = "macos"))]
 const DEFAULT_VFKIT_EXECUTABLE: &str = "/opt/homebrew/bin/vfkit";
-const COPY_EXECUTABLE: &str = "/bin/cp";
+#[cfg(any(test, target_os = "macos"))]
 const WORKSPACE_MOUNT_TAG: &str = "workspace";
+#[cfg(any(test, target_os = "macos"))]
 const RUNTIME_MOUNT_TAG: &str = "runtime";
+#[cfg(any(test, target_os = "macos"))]
 const PREPARATION_MOUNT_TAG: &str = "preparation";
+#[cfg(any(test, target_os = "macos"))]
+const OCI_MOUNT_TAG: &str = "oci";
 const SOCKET_PATH_LIMIT: usize = 104;
-const GUEST_EXECUTOR: &str = "/run/agent-runtime/executor";
-const GUEST_NINE_P_DIRECTORY: &str = "/run/agent-9p";
-const GUEST_NINE_P_SOCKET: &str = "/run/agent-9p/9p.sock";
-const GUEST_PREPARATION_MOUNT: &str = "/run/image-preparation";
+const OCI_ROOTFS_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub(crate) const DEFAULT_VM_CPUS: u32 = 4;
 pub(crate) const DEFAULT_VM_MEMORY_MIB: u32 = 4096;
 const PREPARATION_MARKER: &[u8] = b"prepared\n";
@@ -95,11 +98,13 @@ fn parse_bounded_u32(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct AgentUid(u32);
+pub(crate) struct AgentUid(pub(crate) u32);
 
 #[derive(Debug)]
 pub(crate) struct VmInputs {
-    pub(crate) image: PathBuf,
+    pub(crate) kernel: PathBuf,
+    pub(crate) initrd: PathBuf,
+    pub(crate) oci_rootfs: PathBuf,
     pub(crate) executor: PathBuf,
     pub(crate) workspace: PathBuf,
     pub(crate) nine_p_socket: PathBuf,
@@ -109,28 +114,42 @@ pub(crate) struct VmInputs {
 
 impl VmInputs {
     pub(crate) fn from_environment(workspace: PathBuf) -> io::Result<Self> {
-        let image = required_path("MINIMAL_VM_IMAGE")?;
+        let kernel = required_path("MINIMAL_VM_KERNEL")?;
+        let initrd = required_path("MINIMAL_VM_INITRD")?;
+        let oci_rootfs = required_path("MINIMAL_VM_OCI_ROOTFS")?;
         let executor = required_path("MINIMAL_VM_EXECUTOR")?;
         let nine_p_socket = required_path("MINIMAL_VM_9P_SOCKET")?;
         let resources = VmResources::from_environment()?;
         let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
-        let mut inputs = Self::for_agent(image, executor, workspace, nine_p_socket, agent_uid)?;
+        let mut inputs = Self::for_agent(
+            kernel,
+            initrd,
+            oci_rootfs,
+            executor,
+            workspace,
+            nine_p_socket,
+            agent_uid,
+        )?;
         inputs.resources = resources;
         Ok(inputs)
     }
 
-    /// Validates the inputs for a controller running as `agent_uid`, which
-    /// must not be root.
-    fn for_agent(
-        image: PathBuf,
+    pub(crate) fn for_agent(
+        kernel: PathBuf,
+        initrd: PathBuf,
+        oci_rootfs: PathBuf,
         executor: PathBuf,
         workspace: PathBuf,
         nine_p_socket: PathBuf,
         agent_uid: AgentUid,
     ) -> io::Result<Self> {
-        let image = canonical_regular_file(&image, "VM image")?;
-        require_raw_extension(&image, "MINIMAL_VM_IMAGE")?;
-        validate_device_path(&image)?;
+        let kernel = canonical_regular_file(&kernel, "VM kernel")?;
+        validate_device_path(&kernel)?;
+        let initrd = canonical_regular_file(&initrd, "VM initrd")?;
+        validate_device_path(&initrd)?;
+        let oci_rootfs = canonical_regular_file(&oci_rootfs, "OCI rootfs image")?;
+        require_raw_extension(&oci_rootfs, "MINIMAL_VM_OCI_ROOTFS")?;
+        validate_device_path(&oci_rootfs)?;
         let executor = canonical_executable(&executor, "MINIMAL_VM_EXECUTOR")?;
         let workspace = workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -145,7 +164,9 @@ impl VmInputs {
         }
         let nine_p_socket = canonical_unix_socket(&nine_p_socket)?;
         Ok(Self {
-            image,
+            kernel,
+            initrd,
+            oci_rootfs,
             executor,
             workspace,
             nine_p_socket,
@@ -155,21 +176,39 @@ impl VmInputs {
     }
 }
 
+/// Inputs for `ansi-shell prepare-oci KERNEL INITRD STAGED_OCI_DIR DEST_ROOTFS.raw`.
 #[derive(Debug)]
-pub(crate) struct PreparationInputs {
-    pub(crate) source: PathBuf,
+pub(crate) struct OciPreparationInputs {
+    pub(crate) kernel: PathBuf,
+    pub(crate) initrd: PathBuf,
+    pub(crate) oci_dir: PathBuf,
     pub(crate) destination: PathBuf,
+    pub(crate) agent_uid: AgentUid,
 }
 
-impl PreparationInputs {
-    pub(crate) fn new(source: PathBuf, destination: PathBuf) -> io::Result<Self> {
-        let source = canonical_regular_file(&source, "official VM image")?;
-        require_raw_extension(&source, "official VM image")?;
-        validate_device_path(&source)?;
-        require_raw_extension(&destination, "prepared VM image")?;
+impl OciPreparationInputs {
+    pub(crate) fn new(
+        kernel: PathBuf,
+        initrd: PathBuf,
+        oci_dir: PathBuf,
+        destination: PathBuf,
+        agent_uid: AgentUid,
+    ) -> io::Result<Self> {
+        let kernel = canonical_regular_file(&kernel, "VM kernel")?;
+        validate_device_path(&kernel)?;
+        let initrd = canonical_regular_file(&initrd, "VM initrd")?;
+        validate_device_path(&initrd)?;
+        let oci_dir = oci_dir.canonicalize()?;
+        if !oci_dir.is_dir() || !oci_dir.join("layers.txt").is_file() {
+            return Err(invalid_input(
+                "OCI staging directory must be a directory containing layers.txt",
+            ));
+        }
+        validate_device_path(&oci_dir)?;
+        require_raw_extension(&destination, "prepared OCI rootfs image")?;
         let file_name = destination
             .file_name()
-            .ok_or_else(|| invalid_input("prepared VM image must have a file name"))?;
+            .ok_or_else(|| invalid_input("prepared OCI rootfs image must have a file name"))?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -177,22 +216,17 @@ impl PreparationInputs {
             .canonicalize()?;
         if !parent.is_dir() {
             return Err(invalid_input(
-                "prepared VM image parent must be a directory",
+                "prepared OCI rootfs image parent must be a directory",
             ));
         }
         let destination = parent.join(file_name);
         validate_device_path(&destination)?;
-        if source == destination {
-            return Err(invalid_input(
-                "official and prepared VM images must be different paths",
-            ));
-        }
         match fs::symlink_metadata(&destination) {
             Ok(_) => {
                 return Err(io_err(
                     io::ErrorKind::AlreadyExists,
                     format!(
-                        "prepared VM image already exists: {}",
+                        "prepared OCI rootfs image already exists: {}",
                         destination.display()
                     ),
                 ));
@@ -201,53 +235,45 @@ impl PreparationInputs {
             Err(error) => return Err(error),
         }
         Ok(Self {
-            source,
+            kernel,
+            initrd,
+            oci_dir,
             destination,
+            agent_uid,
         })
+    }
+
+    pub(crate) fn needs_network(&self) -> bool {
+        self.oci_dir.join("packages.txt").is_file() || self.oci_dir.join("setup.sh").is_file()
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct SessionPaths {
     pub(crate) root: PathBuf,
-    pub(crate) disk: PathBuf,
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) efi: PathBuf,
     pub(crate) socket: PathBuf,
     pub(crate) nine_p_socket: PathBuf,
     pub(crate) runtime: PathBuf,
     pub(crate) executor: PathBuf,
-    pub(crate) user_data: PathBuf,
-    pub(crate) meta_data: PathBuf,
 }
 
 impl SessionPaths {
     pub(crate) fn create(inputs: &VmInputs) -> io::Result<Self> {
         let parent = std::env::temp_dir().canonicalize()?;
         let root = create_private_child(&parent, "ansi-shell-vm")?;
-
-        let paths = Self::from_root(root);
+        let runtime = root.join("runtime");
+        let paths = Self {
+            socket: root.join("executor.sock"),
+            nine_p_socket: root.join("9p.sock"),
+            executor: runtime.join("executor"),
+            root,
+            runtime,
+        };
         if let Err(error) = paths.initialize(inputs) {
             let _cleanup = fs::remove_dir_all(&paths.root);
             return Err(error);
         }
         Ok(paths)
-    }
-
-    fn from_root(root: PathBuf) -> Self {
-        let runtime = root.join("runtime");
-        Self {
-            disk: root.join("root.raw"),
-            #[cfg(any(test, target_os = "macos"))]
-            efi: root.join("efi-variable-store"),
-            socket: root.join("executor.sock"),
-            nine_p_socket: root.join("9p.sock"),
-            executor: runtime.join("executor"),
-            user_data: root.join("user-data"),
-            meta_data: root.join("meta-data"),
-            root,
-            runtime,
-        }
     }
 
     fn initialize(&self, inputs: &VmInputs) -> io::Result<()> {
@@ -257,9 +283,7 @@ impl SessionPaths {
         copy_private_executable(&inputs.executor, &self.executor)?;
         fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
         fs::write(self.runtime.join("context"), include_str!("context.sh"))?;
-        fs::write(self.runtime.join("toolset.sh"), include_str!("toolset.sh"))?;
-        fs::write(&self.user_data, cloud_init_user_data(inputs.agent_uid))?;
-        write_meta_data(&self.root, &self.meta_data, "agent-vm")
+        Ok(())
     }
 
     pub(crate) fn remove(self) -> io::Result<()> {
@@ -268,25 +292,27 @@ impl SessionPaths {
 }
 
 #[derive(Debug)]
-pub(crate) struct PreparationPaths {
+pub(crate) struct OciPreparationPaths {
     pub(crate) root: PathBuf,
-    pub(crate) disk: PathBuf,
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) efi: PathBuf,
+    pub(crate) oci_disk: PathBuf,
     pub(crate) completion: PathBuf,
     pub(crate) marker: PathBuf,
-    pub(crate) user_data: PathBuf,
-    pub(crate) meta_data: PathBuf,
 }
 
-impl PreparationPaths {
-    pub(crate) fn create(inputs: &PreparationInputs) -> io::Result<Self> {
+impl OciPreparationPaths {
+    pub(crate) fn create(inputs: &OciPreparationInputs) -> io::Result<Self> {
         let parent = inputs
             .destination
             .parent()
-            .ok_or_else(|| invalid_input("prepared VM image has no parent directory"))?;
-        let root = create_private_child(parent, ".ansi-shell-prepare")?;
-        let paths = Self::from_root(root);
+            .ok_or_else(|| invalid_input("prepared OCI rootfs has no parent directory"))?;
+        let root = create_private_child(parent, ".ansi-oci-prepare")?;
+        let completion = root.join("completion");
+        let paths = Self {
+            oci_disk: root.join("oci-rootfs.raw"),
+            marker: completion.join("complete"),
+            completion,
+            root,
+        };
         if let Err(error) = paths.initialize() {
             let _cleanup = fs::remove_dir_all(&paths.root);
             return Err(error);
@@ -294,24 +320,17 @@ impl PreparationPaths {
         Ok(paths)
     }
 
-    fn from_root(root: PathBuf) -> Self {
-        let completion = root.join("completion");
-        Self {
-            disk: root.join("root.raw"),
-            #[cfg(any(test, target_os = "macos"))]
-            efi: root.join("efi-variable-store"),
-            marker: completion.join("complete"),
-            user_data: root.join("user-data"),
-            meta_data: root.join("meta-data"),
-            root,
-            completion,
-        }
-    }
-
     fn initialize(&self) -> io::Result<()> {
         create_private_directory(&self.completion)?;
-        fs::write(&self.user_data, preparation_user_data())?;
-        write_meta_data(&self.root, &self.meta_data, "image-preparation")
+        let oci_file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.oci_disk)?;
+        oci_file.set_len(OCI_ROOTFS_DISK_BYTES)?;
+        let mut perms = oci_file.metadata()?.permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&self.oci_disk, perms)?;
+        Ok(())
     }
 
     pub(crate) fn remove(self) -> io::Result<()> {
@@ -319,14 +338,21 @@ impl PreparationPaths {
     }
 }
 
-fn write_meta_data(root: &Path, destination: &Path, hostname: &str) -> io::Result<()> {
-    let instance = root
-        .file_name()
-        .ok_or_else(|| io::Error::other("VM directory has no name"))?;
-    let mut metadata = OsString::from("instance-id: ");
-    metadata.push(instance);
-    metadata.push(format!("\nlocal-hostname: {hostname}\n"));
-    fs::write(destination, metadata.as_bytes())
+pub(crate) fn publish_oci_image(
+    inputs: &OciPreparationInputs,
+    preparation: &OciPreparationPaths,
+) -> io::Result<()> {
+    let marker = fs::read(&preparation.marker)?;
+    if marker != PREPARATION_MARKER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OCI rootfs preparation did not produce its completion marker",
+        ));
+    }
+    let mut permissions = fs::metadata(&preparation.oci_disk)?.permissions();
+    permissions.set_mode(0o444);
+    fs::set_permissions(&preparation.oci_disk, permissions)?;
+    fs::hard_link(&preparation.oci_disk, &inputs.destination)
 }
 
 fn io_err(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
@@ -473,207 +499,12 @@ fn create_private_child(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     ))
 }
 
-#[derive(Clone, Copy)]
-enum Backend {
-    Vfkit,
-    Qemu,
-}
-
-fn backend() -> Backend {
-    if cfg!(target_os = "linux") {
-        Backend::Qemu
-    } else {
-        Backend::Vfkit
-    }
-}
-
-fn mount_command(backend: Backend, tag: &str, destination: &str, read_only: bool) -> String {
-    match backend {
-        Backend::Vfkit => format!(
-            "mount -t virtiofs {}{tag} {destination}",
-            if read_only { "-o ro " } else { "" }
-        ),
-        Backend::Qemu => format!(
-            "mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,{} {tag} {destination}",
-            if read_only { "ro" } else { "rw" }
-        ),
-    }
-}
-
-fn cloud_init_user_data(uid: AgentUid) -> String {
-    cloud_init_for(uid, backend())
-}
-
-fn cloud_init_for(uid: AgentUid, backend: Backend) -> String {
-    let AgentUid(uid) = uid;
-    let workspace_mount = mount_command(backend, WORKSPACE_MOUNT_TAG, GUEST_WORKSPACE_ROOT, false);
-    let runtime_mount = mount_command(backend, RUNTIME_MOUNT_TAG, "/run/agent-runtime", true);
-    let (devices, adapter, executor) = match backend {
-        Backend::Vfkit => (
-            String::new(),
-            format!("{GUEST_EXECUTOR} --guest-9p-adapter {GUEST_NINE_P_SOCKET}"),
-            format!("{GUEST_EXECUTOR} --guest"),
-        ),
-        Backend::Qemu => (
-            "chown agent:agent /dev/virtio-ports/ansi-executor /dev/virtio-ports/ansi-9p"
-                .to_owned(),
-            format!(
-                "/usr/bin/socat UNIX-LISTEN:{GUEST_NINE_P_SOCKET} FILE:/dev/virtio-ports/ansi-9p"
-            ),
-            format!(
-                "{GUEST_EXECUTOR} --guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
-            ),
-        ),
-    };
-    format!(
-        r#"#cloud-config
-users:
-  - name: agent
-    uid: {uid}
-    lock_passwd: true
-    shell: /bin/bash
-ssh_pwauth: false
-disable_root: true
-runcmd:
-  - |
-      set -eu
-      mkdir -p /workspace {GUEST_WORKSPACE_ROOT} /run/agent-runtime {GUEST_ACTOR_ROOT} /agent
-      install -d -o agent -g agent -m 0700 {GUEST_NINE_P_DIRECTORY}
-      {workspace_mount}
-      {runtime_mount}
-      {devices}
-      /bin/bash /run/agent-runtime/toolset.sh {GUEST_TOOLSET_ROOT} {uid}
-      setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {adapter} &
-      adapter_pid=$!
-      trap 'kill "$adapter_pid" 2>/dev/null || true' EXIT
-      attempts=0
-      while [ ! -S {GUEST_NINE_P_SOCKET} ]; do
-        kill -0 "$adapter_pid"
-        attempts=$((attempts + 1))
-        [ "$attempts" -lt 200 ]
-        sleep 0.05
-      done
-      modprobe 9pnet_fd
-      modprobe 9p
-      mount -t 9p -o version=9p2000.L,trans=unix,rw,cache=none,nodev,nosuid,noexec {GUEST_NINE_P_SOCKET} {GUEST_ACTOR_ROOT}
-      trap - EXIT
-      cd /
-      exec setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i HOME=/home/agent HISTFILE=/dev/null PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash TMPDIR=/tmp {executor}
-"#
-    )
-}
-
-fn preparation_user_data() -> String {
-    preparation_user_data_for(backend(), std::env::consts::ARCH)
-}
-
-fn preparation_user_data_for(backend: Backend, architecture: &str) -> String {
-    let mount = mount_command(
-        backend,
-        PREPARATION_MOUNT_TAG,
-        GUEST_PREPARATION_MOUNT,
-        false,
-    );
-    let (architecture, checksum) = if architecture == "x86_64" {
-        (
-            "x86_64",
-            "f8ac830881339d1edee6b2652f54798c0f4da5a827f2db38a08ee31117783ce8",
-        )
-    } else {
-        (
-            "aarch64",
-            "b39cfbc58da4b869a88b8a4bc57bd5deb0d24541e704cf7c257da7b53ec81c8f",
-        )
-    };
-    format!(
-        r#"#cloud-config
-runcmd:
-  - |
-      set -eu
-      systemctl mask systemd-networkd-wait-online.service
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update
-      apt-get install --yes --no-install-recommends bubblewrap git jq ripgrep fd-find curl ca-certificates unzip socat python3 python3-venv python3-pip patch build-essential pkg-config
-      install -d /usr/local/bin
-      ln -sf /usr/bin/fdfind /usr/local/bin/fd
-      curl --fail --location --retry 3 https://github.com/ast-grep/ast-grep/releases/download/0.45.3/app-{architecture}-unknown-linux-gnu.zip -o /tmp/ast-grep.zip
-      printf '%s  %s\n' {checksum} /tmp/ast-grep.zip | sha256sum -c -
-      unzip -p /tmp/ast-grep.zip ast-grep > /usr/local/bin/ast-grep
-      chmod 0755 /usr/local/bin/ast-grep
-      ln -sf /usr/local/bin/ast-grep /usr/local/bin/sg
-      rm /tmp/ast-grep.zip
-      /usr/bin/bwrap --version
-      git --version
-      jq --version
-      rg --version
-      /usr/local/bin/fd --version
-      /usr/local/bin/ast-grep --version
-      apt-get clean
-      find /var/lib/apt/lists -mindepth 1 -delete
-      mkdir -p {GUEST_PREPARATION_MOUNT}
-      {mount}
-      printf 'prepared\n' > {GUEST_PREPARATION_MOUNT}/complete
-      sync
-      systemctl poweroff
-"#
-    )
-}
-
 #[cfg(any(test, target_os = "macos"))]
 fn prefixed_path(prefix: &str, path: &Path, suffix: &str) -> OsString {
     let mut value = OsString::from(prefix);
     value.push(path);
     value.push(suffix);
     value
-}
-
-async fn clone_raw_disk(source: &Path, destination: &Path, label: &str) -> io::Result<()> {
-    let status = Command::new(COPY_EXECUTABLE)
-        .args(if cfg!(target_os = "linux") {
-            &["--reflink=auto", "--sparse=always"][..]
-        } else {
-            &["-c"][..]
-        })
-        .arg(source)
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .await?;
-    if !status.success() {
-        return Err(io::Error::other(format!("{label} failed with {status}")));
-    }
-    let mut permissions = fs::metadata(destination)?.permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(destination, permissions)
-}
-
-pub(crate) async fn clone_disk(inputs: &VmInputs, session: &SessionPaths) -> io::Result<()> {
-    clone_raw_disk(&inputs.image, &session.disk, "VM disk clone").await
-}
-
-pub(crate) async fn clone_preparation_disk(
-    inputs: &PreparationInputs,
-    preparation: &PreparationPaths,
-) -> io::Result<()> {
-    clone_raw_disk(&inputs.source, &preparation.disk, "VM preparation clone").await
-}
-
-pub(crate) fn publish_prepared_image(
-    inputs: &PreparationInputs,
-    preparation: &PreparationPaths,
-) -> io::Result<()> {
-    let marker = fs::read(&preparation.marker)?;
-    if marker != PREPARATION_MARKER {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "image preparation did not produce its completion marker",
-        ));
-    }
-    let mut permissions = fs::metadata(&preparation.disk)?.permissions();
-    permissions.set_mode(0o444);
-    fs::set_permissions(&preparation.disk, permissions)?;
-    fs::hard_link(&preparation.disk, &inputs.destination)
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -687,25 +518,26 @@ fn virtio_vsock_device(port: u32, socket: &Path) -> OsString {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn vfkit_base_arguments(
+fn vfkit_linux_arguments(
     resources: VmResources,
-    efi: &Path,
-    disk: &Path,
-    user_data: &Path,
-    meta_data: &Path,
+    kernel: &Path,
+    initrd: &Path,
+    cmdline: &str,
     devices: impl IntoIterator<Item = OsString>,
 ) -> Vec<OsString> {
+    let mut bootloader = OsString::from("linux,kernel=");
+    bootloader.push(kernel);
+    bootloader.push(",initrd=");
+    bootloader.push(initrd);
+    bootloader.push(",cmdline=");
+    bootloader.push(cmdline);
     let mut args = vec![
         "--cpus".into(),
         resources.cpus.to_string().into(),
         "--memory".into(),
         resources.memory_mib.to_string().into(),
         "--bootloader".into(),
-        prefixed_path("efi,variable-store=", efi, ",create"),
-        "--device".into(),
-        prefixed_path("virtio-blk,path=", disk, ""),
-        "--cloud-init".into(),
-        prefixed_path("", user_data, &format!(",{}", meta_data.display())),
+        bootloader,
     ];
     for device in devices {
         args.push("--device".into());
@@ -722,13 +554,15 @@ fn vfkit_base_arguments(
 
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<OsString> {
-    vfkit_base_arguments(
+    let AgentUid(uid) = inputs.agent_uid;
+    let cmdline = format!("console=hvc0 rdinit=/init ansi.uid={uid}");
+    vfkit_linux_arguments(
         inputs.resources,
-        &session.efi,
-        &session.disk,
-        &session.user_data,
-        &session.meta_data,
+        &inputs.kernel,
+        &inputs.initrd,
+        &cmdline,
         [
+            prefixed_path("virtio-blk,path=", &inputs.oci_rootfs, ""),
             virtio_fs_device(&inputs.workspace, WORKSPACE_MOUNT_TAG),
             virtio_fs_device(&session.runtime, RUNTIME_MOUNT_TAG),
             virtio_vsock_device(EXECUTOR_PORT, &session.socket),
@@ -738,21 +572,23 @@ pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn preparation_vfkit_arguments(
-    preparation: &PreparationPaths,
+pub(crate) fn oci_preparation_vfkit_arguments(
+    inputs: &OciPreparationInputs,
+    preparation: &OciPreparationPaths,
     resources: VmResources,
 ) -> Vec<OsString> {
-    vfkit_base_arguments(
-        resources,
-        &preparation.efi,
-        &preparation.disk,
-        &preparation.user_data,
-        &preparation.meta_data,
-        [
-            "virtio-net,nat".into(),
-            virtio_fs_device(&preparation.completion, PREPARATION_MOUNT_TAG),
-        ],
-    )
+    let AgentUid(uid) = inputs.agent_uid;
+    let cmdline = format!("console=hvc0 rdinit=/init ansi.mode=prepare-oci ansi.uid={uid}");
+    let mut devices = Vec::new();
+    if inputs.needs_network() {
+        devices.push("virtio-net,nat".into());
+    }
+    devices.extend([
+        prefixed_path("virtio-blk,path=", &preparation.oci_disk, ""),
+        virtio_fs_device(&inputs.oci_dir, OCI_MOUNT_TAG),
+        virtio_fs_device(&preparation.completion, PREPARATION_MOUNT_TAG),
+    ]);
+    vfkit_linux_arguments(resources, &inputs.kernel, &inputs.initrd, &cmdline, devices)
 }
 
 #[cfg(target_os = "macos")]
@@ -773,9 +609,16 @@ pub(crate) fn vfkit_command(inputs: &VmInputs, session: &SessionPaths) -> io::Re
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn preparation_vfkit_command(preparation: &PreparationPaths) -> io::Result<Command> {
+pub(crate) fn oci_preparation_vfkit_command(
+    inputs: &OciPreparationInputs,
+    preparation: &OciPreparationPaths,
+) -> io::Result<Command> {
     let resources = VmResources::from_environment()?;
-    build_vfkit_command(preparation_vfkit_arguments(preparation, resources))
+    build_vfkit_command(oci_preparation_vfkit_arguments(
+        inputs,
+        preparation,
+        resources,
+    ))
 }
 
 pub(crate) async fn launch_command(
@@ -788,11 +631,14 @@ pub(crate) async fn launch_command(
     vfkit_command(inputs, session)
 }
 
-pub(crate) async fn preparation_launch_command(paths: &PreparationPaths) -> io::Result<Command> {
+pub(crate) async fn oci_preparation_launch_command(
+    inputs: &OciPreparationInputs,
+    paths: &OciPreparationPaths,
+) -> io::Result<Command> {
     #[cfg(target_os = "linux")]
-    return crate::qemu::preparation_command(paths).await;
+    return crate::qemu::oci_preparation_command(inputs, paths).await;
     #[cfg(target_os = "macos")]
-    preparation_vfkit_command(paths)
+    oci_preparation_vfkit_command(inputs, paths)
 }
 
 #[cfg(test)]

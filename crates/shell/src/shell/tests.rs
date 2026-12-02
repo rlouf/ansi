@@ -83,11 +83,14 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
             "ALL",
             "--die-with-parent",
             "--ro-bind",
-            "/opt/ansi-toolset",
+            "/opt/ansi-oci-rootfs",
             "/",
             "--ro-bind",
-            "/usr",
-            "/usr",
+            "/opt/ansi-bin/call",
+            "/usr/local/bin/call",
+            "--ro-bind",
+            "/opt/ansi-bin/context",
+            "/usr/local/bin/context",
             "--perms",
             "0755",
             "--size",
@@ -184,6 +187,62 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
     assert!(sandboxed_shell_command(workspace, Path::new("/tmp/p-42")).is_err());
     assert!(
         sandboxed_shell_command(workspace, Path::new("/run/agent-9p-mount/p-42/nested")).is_err()
+    );
+}
+
+#[test]
+fn bubblewrap_oci_rootfs_binds_cached_ext4_and_merges_image_env() {
+    let workspace = Path::new("/run/agent-workspaces/alpha");
+    let actor = Path::new("/run/agent-9p-mount/p-42");
+    let oci_env = vec![
+        ("CARGO_HOME".to_owned(), "/usr/local/cargo".to_owned()),
+        ("RUSTUP_HOME".to_owned(), "/usr/local/rustup".to_owned()),
+        (
+            "PATH".to_owned(),
+            "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                .to_owned(),
+        ),
+    ];
+    let command = sandboxed_shell_command_for_oci(workspace, actor, &oci_env).unwrap();
+    let args: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/opt/ansi-oci-rootfs", "/"]),
+        "{args:?}"
+    );
+    assert!(
+        !args.windows(3).any(|w| w == ["--ro-bind", "/usr", "/usr"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/opt/ansi-bin/call", "/usr/local/bin/call"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--setenv", "CARGO_HOME", "/usr/local/cargo"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--setenv", "CARGO_TARGET_DIR", "/cache/cargo-target"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "PATH" && w[2].starts_with("/usr/local/cargo/bin:")
+        }),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--chdir", "/workspace"]),
+        "{args:?}"
     );
 }
 

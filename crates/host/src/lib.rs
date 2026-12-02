@@ -9,6 +9,7 @@
 mod client;
 mod journal;
 mod namespace;
+pub mod oci;
 pub mod plugins;
 mod project;
 pub mod runtime;
@@ -36,7 +37,7 @@ pub use interactive::{
 pub use journal_read::JournalRead;
 pub use mcp::{McpError, McpPluginClient};
 pub use model::codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
-pub use project_config::ProjectConfig;
+pub use project_config::{ProjectConfig, VmConfig};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
     ProjectRevision, ProjectRevisionStore, routes_from_project,

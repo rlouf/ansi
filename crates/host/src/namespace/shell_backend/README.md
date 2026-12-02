@@ -8,15 +8,20 @@ ansi 'Read /help, then inspect this project'
 
 No environment variables or workspace rearrangement are needed. On macOS, ANSI
 resolves `vfkit` from `ANSI_VFKIT`, `PATH`, or `/opt/homebrew/bin/vfkit` (installing
-it through Homebrew if needed), downloads and verifies a Debian image, and
-prepares it once under `~/Library/Caches/ansi/vm-v1`. Homebrew must already be
-installed when `vfkit` or build dependencies are missing. Source builds also automatically build the controller and Linux
-executor, installing Zig and cargo-zigbuild if needed. Release archives include
-both companions beside ANSI. Setup prints progress and retries safely after a
-failure; concurrent launches serialize image preparation through a file lock.
+it through Homebrew if needed), downloads and verifies the ~15 MB micro-VM
+kernel and initramfs bundle (`vmlinuz` + `initramfs.cpio.gz`), pulls the
+project's OCI image (default `debian:trixie-slim`, or a custom `[vm]` preset in
+`.ansi/config.toml`), and builds a cached read-only ext4 rootfs once under
+`~/Library/Caches/ansi/vm-v1`. Homebrew must already be installed when `vfkit`
+or build dependencies are missing. Source builds also automatically build the
+controller and Linux executor, installing Zig and cargo-zigbuild if needed.
+Release archives include both companions beside ANSI. Setup prints progress and
+retries safely after a failure; concurrent launches serialize preparation
+through a file lock.
 
-Linux uses QEMU/KVM and requires QEMU and `cloud-localds` to be installed first.
-Its image cache lives under `${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH`.
+Linux uses QEMU/KVM and requires QEMU (`qemu-system-x86` or `qemu-system-arm`)
+and `/dev/kvm` access. Its cache lives under
+`${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH`.
 See [Linux launcher setup](../../../crates/shell/LINUX.md) for prerequisites.
 
 Sessions use `~/.ansi/ansi.sqlite` by default; `--session-store` chooses
@@ -28,11 +33,12 @@ Use Ctrl-C to interrupt a running turn, Ctrl-D or `/quit` to exit. Both the
 conversation and persistent Bash session survive between turns. Pipes and
 `--jsonl` remain one-shot.
 
-The prepared image includes `git`, `jq`, `rg` (ripgrep), `fd`, and `ast-grep`
-(also available as `sg`). Debian supplies the first four; ast-grep 0.45.3 comes
-from its pinned official release with SHA-256 verification. Explicit
-`MINIMAL_VM_IMAGE` overrides remain caller-managed. Older cached images without
-`git` continue to work; remove the cached image to re-prepare with `git`.
+The default OCI preset (`debian:trixie-slim`) bakes in `bash`, `git`, `jq`,
+`ripgrep`, `fd-find`, `python3`, `patch`, `build-essential`, `pkg-config`, and
+`ca-certificates` once into a cached read-only ext4 rootfs. Projects can pick
+any OCI image (`rust:1.86-slim`, `node:22-slim`, `python:3.12-slim`, etc.) plus
+extra `packages` and a `setup` script under `[vm]` in `.ansi/config.toml`.
+Explicit `MINIMAL_VM_OCI_ROOTFS` overrides remain caller-managed.
 
 The model stays on the host. Its Bash calls run in a persistent guest session,
 initially at `/`. `/help`, `/self`, `/skills`, `/tools`, and `/agents` are
@@ -65,10 +71,11 @@ Host restart also loses Bash state; journaled conversations and results remain.
 The initial backend retains idle sessions until host shutdown.
 
 For advanced use, `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`,
-`MINIMAL_VM_IMAGE`, and `ANSI_VFKIT` (macOS) override discovery.
+`MINIMAL_VM_KERNEL`, `MINIMAL_VM_INITRD`, `MINIMAL_VM_OCI_ROOTFS`,
+`ANSI_VM_IMAGE`, and `ANSI_VFKIT` (macOS) override discovery.
 `ANSI_SHELL_WORKSPACE_ROOT` sets a single explicit shared host root instead of
 deriving it from each workspace's parent directory. `ANSI_VM_CPUS` (`1`–`64`,
-default `1`) and `ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `1024`) configure
+default `4`) and `ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `4096`) configure
 the VM's vCPU count and memory. These variables also allow an explicitly
 configured `ansi serve` process to use the backend. Backend selection is
 host-wide and read at startup.
@@ -76,16 +83,18 @@ host-wide and read at startup.
 ## Validation
 
 Local tests exercise 9P socket frames, controller replies, path confinement,
-setup retries, and CLI routing. With the prepared image and guest available:
+setup retries, and CLI routing. With the micro-VM boot bundle, cached OCI
+rootfs, and guest available:
 
 ```sh
 cargo test --lib real_vm_reuses_controller -- --ignored --nocapture
 ```
 
-The opt-in test reads `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, and
-`MINIMAL_VM_IMAGE`. It uses two temporary workspaces and one VM, checks actor
-discovery, persistent state, concurrent commands, read-only help, interrupted
-execution, reopening, and shutdown. It needs no model credentials.
+The opt-in test reads `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`,
+`MINIMAL_VM_KERNEL`, `MINIMAL_VM_INITRD`, and `MINIMAL_VM_OCI_ROOTFS`. It uses
+two temporary workspaces and one VM, checks actor discovery, persistent state,
+concurrent commands, read-only help, interrupted execution, reopening, and
+shutdown. It needs no model credentials.
 
 ## Ownership
 

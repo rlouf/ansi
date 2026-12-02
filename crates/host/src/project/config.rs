@@ -41,11 +41,45 @@ impl HttpConfig {
     }
 }
 
+/// Default OCI base image used when `[vm]` declares `packages` or `setup`
+/// without naming an explicit `image`.
+pub const DEFAULT_OCI_IMAGE: &str = "debian:trixie-slim";
+
+/// Optional `[vm]` settings in `ansi.toml` controlling the Plan 9 VM's
+/// OCI rootfs preset and compute sizing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VmConfig {
+    /// Optional OCI image reference (for example `"rust:1.86-slim"` or
+    /// `"ghcr.io/org/dev:latest"`) unpacked read-only as the VM sandbox rootfs.
+    pub image: Option<String>,
+    /// Optional OS packages (installed via `apt-get` or `apk`) baked once into
+    /// the cached read-only ext4 rootfs.
+    pub packages: Vec<String>,
+    /// Optional shell setup command run once inside the rootfs chroot when
+    /// building the cached read-only ext4 disk.
+    pub setup: Option<String>,
+    /// Optional vCPU count override (`1..=64`, default `4`).
+    pub cpus: Option<u32>,
+    /// Optional memory override in MiB (`256..=65536`, default `4096`).
+    pub memory_mib: Option<u32>,
+}
+
+impl VmConfig {
+    /// Reports whether this config requests an OCI rootfs (either explicitly
+    /// via `image` or implicitly via `packages`/`setup`).
+    #[must_use]
+    pub fn uses_oci(&self) -> bool {
+        self.image.is_some() || !self.packages.is_empty() || self.setup.is_some()
+    }
+}
+
 /// Workspace-level runtime configuration read from `<project_root>/ansi.toml`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectConfig {
     /// Optional HTTP/SSE and plugin webhook listener settings.
     pub http: Option<HttpConfig>,
+    /// Optional VM image preset and compute settings.
+    pub vm: Option<VmConfig>,
 }
 
 impl ProjectConfig {
@@ -75,6 +109,7 @@ impl ProjectConfig {
 enum Section {
     Other,
     Http,
+    Vm,
 }
 
 #[derive(Default)]
@@ -87,6 +122,7 @@ struct RawHttp {
 
 pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String> {
     let mut http: Option<RawHttp> = None;
+    let mut vm: Option<VmConfig> = None;
     let mut section = Section::Other;
 
     for (index, source_line) in source.lines().enumerate() {
@@ -99,12 +135,83 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
             if next_section == Section::Http && http.is_none() {
                 http = Some(RawHttp::default());
             }
+            if next_section == Section::Vm && vm.is_none() {
+                vm = Some(VmConfig::default());
+            }
             section = next_section;
             continue;
         }
 
-        if section != Section::Http {
-            continue;
+        match section {
+            Section::Other => continue,
+            Section::Vm => {
+                let Some(cfg) = vm.as_mut() else {
+                    continue;
+                };
+                let (key, raw_value) = split_key_value(line, line_number)?;
+                match key {
+                    "image" => {
+                        let value = parse_string(raw_value, line_number)?;
+                        if value.trim().is_empty() {
+                            return Err(format!("line {line_number}: vm.image must be non-empty"));
+                        }
+                        cfg.image = Some(value);
+                    }
+                    "packages" => {
+                        let packages = parse_string_array(raw_value, line_number, "vm.packages")?;
+                        for pkg in &packages {
+                            if !is_valid_package_name(pkg) {
+                                return Err(format!(
+                                    "line {line_number}: invalid package name {pkg:?} in vm.packages"
+                                ));
+                            }
+                        }
+                        cfg.packages = packages;
+                    }
+                    "setup" => {
+                        let value = parse_string(raw_value, line_number)?;
+                        if value.trim().is_empty() {
+                            return Err(format!("line {line_number}: vm.setup must be non-empty"));
+                        }
+                        cfg.setup = Some(value);
+                    }
+                    "cpus" => {
+                        let parsed = parse_u64(raw_value, line_number, "vm.cpus")?;
+                        let Ok(cpus) = u32::try_from(parsed) else {
+                            return Err(format!(
+                                "line {line_number}: vm.cpus must be between 1 and 64"
+                            ));
+                        };
+                        if !(1..=64).contains(&cpus) {
+                            return Err(format!(
+                                "line {line_number}: vm.cpus must be between 1 and 64"
+                            ));
+                        }
+                        cfg.cpus = Some(cpus);
+                    }
+                    "memory_mib" => {
+                        let parsed = parse_u64(raw_value, line_number, "vm.memory_mib")?;
+                        let Ok(memory_mib) = u32::try_from(parsed) else {
+                            return Err(format!(
+                                "line {line_number}: vm.memory_mib must be between 256 and 65536"
+                            ));
+                        };
+                        if !(256..=65536).contains(&memory_mib) {
+                            return Err(format!(
+                                "line {line_number}: vm.memory_mib must be between 256 and 65536"
+                            ));
+                        }
+                        cfg.memory_mib = Some(memory_mib);
+                    }
+                    unknown => {
+                        return Err(format!(
+                            "line {line_number}: unknown key {unknown:?} in [vm]"
+                        ));
+                    }
+                }
+                continue;
+            }
+            Section::Http => {}
         }
         let Some(cfg) = http.as_mut() else {
             continue;
@@ -173,6 +280,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 
     Ok(ProjectConfig {
         http: compiled_http,
+        vm,
     })
 }
 
@@ -183,6 +291,7 @@ fn parse_section_header(line: &str) -> Option<Section> {
     if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return Some(match inner.trim() {
             "http" => Section::Http,
+            "vm" => Section::Vm,
             _ => Section::Other,
         });
     }
@@ -276,6 +385,75 @@ fn parse_u64(raw: &str, line_number: usize, field: &str) -> Result<u64, String> 
     cleaned
         .parse::<u64>()
         .map_err(|_| format!("line {line_number}: invalid integer for {field}"))
+}
+
+fn parse_string_array(raw: &str, line_number: usize, field: &str) -> Result<Vec<String>, String> {
+    let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(format!(
+            "line {line_number}: {field} must be an array of strings"
+        ));
+    };
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_double {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            ',' => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    items.push(parse_string(trimmed, line_number)?);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_double || in_single {
+        return Err(format!(
+            "line {line_number}: unterminated string in {field}"
+        ));
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        items.push(parse_string(trimmed, line_number)?);
+    }
+    Ok(items)
+}
+
+fn is_valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'=' | b'@')
+        })
 }
 
 #[cfg(test)]

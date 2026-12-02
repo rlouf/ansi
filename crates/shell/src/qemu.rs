@@ -1,8 +1,9 @@
-//! Launches the Linux guest with KVM and private virtio-serial channels.
+//! Launches the Linux micro-VM with KVM, direct kernel+initrd boot, and
+//! private virtio-serial channels.
 
 use crate::vm::VmResources;
 #[cfg(target_os = "linux")]
-use crate::vm::{PreparationPaths, SessionPaths, VmInputs};
+use crate::vm::{AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs};
 use std::{ffi::OsString, io, path::Path};
 #[cfg(target_os = "linux")]
 use std::{fs, process::Stdio};
@@ -22,14 +23,20 @@ fn option_path(prefix: &str, path: &Path) -> io::Result<OsString> {
     Ok(option)
 }
 
-fn base_arguments(
-    architecture: &str,
-    root: &Path,
-    disk: &Path,
+struct BootSpec<'a> {
+    architecture: &'a str,
+    root: &'a Path,
+    kernel: &'a Path,
+    initrd: &'a Path,
+    cmdline: &'a str,
+    disk: &'a Path,
+    disk_readonly: bool,
     network: bool,
     resources: VmResources,
-) -> io::Result<Vec<OsString>> {
-    let machine = match architecture {
+}
+
+fn base_arguments(spec: &BootSpec<'_>) -> io::Result<Vec<OsString>> {
+    let machine = match spec.architecture {
         "x86_64" => "q35",
         "aarch64" => "virt",
         architecture => {
@@ -39,6 +46,11 @@ fn base_arguments(
             ));
         }
     };
+    let drive_prefix = if spec.disk_readonly {
+        "if=virtio,format=raw,readonly=on,file="
+    } else {
+        "if=virtio,format=raw,file="
+    };
     Ok(vec![
         "-machine".into(),
         machine.into(),
@@ -47,27 +59,28 @@ fn base_arguments(
         "-cpu".into(),
         "host".into(),
         "-smp".into(),
-        resources.cpus.to_string().into(),
+        spec.resources.cpus.to_string().into(),
         "-m".into(),
-        resources.memory_mib.to_string().into(),
+        spec.resources.memory_mib.to_string().into(),
         "-display".into(),
         "none".into(),
         "-monitor".into(),
         "none".into(),
         "-no-reboot".into(),
         "-serial".into(),
-        option_path("file:", &root.join("console.log"))?,
+        option_path("file:", &spec.root.join("console.log"))?,
+        "-kernel".into(),
+        spec.kernel.as_os_str().to_os_string(),
+        "-initrd".into(),
+        spec.initrd.as_os_str().to_os_string(),
+        "-append".into(),
+        spec.cmdline.into(),
         "-drive".into(),
-        option_path("if=virtio,format=raw,file=", disk)?,
-        "-drive".into(),
-        option_path(
-            "if=virtio,format=raw,readonly=on,file=",
-            &root.join("seed.img"),
-        )?,
+        option_path(drive_prefix, spec.disk)?,
         "-device".into(),
         "virtio-rng-pci".into(),
         "-nic".into(),
-        if network {
+        if spec.network {
             "user,model=virtio-net-pci".into()
         } else {
             "none".into()
@@ -98,25 +111,7 @@ fn channel(arguments: &mut Vec<OsString>, name: &str, socket: &Path) -> io::Resu
 }
 
 #[cfg(target_os = "linux")]
-async fn seed(root: &Path, user_data: &Path, meta_data: &Path) -> io::Result<()> {
-    let status = Command::new("cloud-localds")
-        .arg(root.join("seed.img"))
-        .arg(user_data)
-        .arg(meta_data)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    if !status.success() {
-        return Err(io::Error::other(format!("cloud-localds failed: {status}")));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn command(mut arguments: Vec<OsString>) -> io::Result<Command> {
+fn command(arguments: Vec<OsString>) -> io::Result<Command> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -127,32 +122,6 @@ fn command(mut arguments: Vec<OsString>) -> io::Result<Command> {
                 format!("KVM access is required (/dev/kvm): {error}"),
             )
         })?;
-    if cfg!(target_arch = "aarch64") {
-        let firmware = match std::env::var_os("ANSI_QEMU_FIRMWARE") {
-            Some(path) => std::path::PathBuf::from(path),
-            None => {
-                let mut firmware = None;
-                for path in [
-                    "/usr/share/AAVMF/AAVMF_CODE.fd",
-                    "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
-                    "/usr/share/edk2/aarch64/QEMU_EFI.fd",
-                ] {
-                    if Path::new(path).is_file() {
-                        firmware = Some(path.into());
-                        break;
-                    }
-                }
-                firmware.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "install AArch64 QEMU EFI firmware or set ANSI_QEMU_FIRMWARE",
-                    )
-                })?
-            }
-        };
-        arguments.push("-bios".into());
-        arguments.push(firmware.canonicalize()?.into_os_string());
-    }
     let mut command = Command::new(format!("qemu-system-{}", std::env::consts::ARCH));
     command
         .args(arguments)
@@ -164,18 +133,32 @@ fn command(mut arguments: Vec<OsString>) -> io::Result<Command> {
 }
 
 #[cfg(target_os = "linux")]
+fn console_device() -> &'static str {
+    if std::env::consts::ARCH == "aarch64" {
+        "ttyAMA0"
+    } else {
+        "ttyS0"
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn session_command(
     inputs: &VmInputs,
     paths: &SessionPaths,
 ) -> io::Result<Command> {
-    seed(&paths.root, &paths.user_data, &paths.meta_data).await?;
-    let mut arguments = base_arguments(
-        std::env::consts::ARCH,
-        &paths.root,
-        &paths.disk,
-        false,
-        inputs.resources,
-    )?;
+    let AgentUid(uid) = inputs.agent_uid;
+    let cmdline = format!("console={} rdinit=/init ansi.uid={uid}", console_device());
+    let mut arguments = base_arguments(&BootSpec {
+        architecture: std::env::consts::ARCH,
+        root: &paths.root,
+        kernel: &inputs.kernel,
+        initrd: &inputs.initrd,
+        cmdline: &cmdline,
+        disk: &inputs.oci_rootfs,
+        disk_readonly: true,
+        network: false,
+        resources: inputs.resources,
+    })?;
     share(&mut arguments, "workspace", &inputs.workspace, false)?;
     share(&mut arguments, "runtime", &paths.runtime, true)?;
     arguments.extend(["-device".into(), "virtio-serial-pci".into()]);
@@ -185,16 +168,28 @@ pub(crate) async fn session_command(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn preparation_command(paths: &PreparationPaths) -> io::Result<Command> {
+pub(crate) async fn oci_preparation_command(
+    inputs: &OciPreparationInputs,
+    paths: &OciPreparationPaths,
+) -> io::Result<Command> {
+    let AgentUid(uid) = inputs.agent_uid;
+    let cmdline = format!(
+        "console={} rdinit=/init ansi.mode=prepare-oci ansi.uid={uid}",
+        console_device()
+    );
     let resources = VmResources::from_environment()?;
-    seed(&paths.root, &paths.user_data, &paths.meta_data).await?;
-    let mut arguments = base_arguments(
-        std::env::consts::ARCH,
-        &paths.root,
-        &paths.disk,
-        true,
+    let mut arguments = base_arguments(&BootSpec {
+        architecture: std::env::consts::ARCH,
+        root: &paths.root,
+        kernel: &inputs.kernel,
+        initrd: &inputs.initrd,
+        cmdline: &cmdline,
+        disk: &paths.oci_disk,
+        disk_readonly: false,
+        network: inputs.needs_network(),
         resources,
-    )?;
+    })?;
+    share(&mut arguments, "oci", &inputs.oci_dir, true)?;
     share(&mut arguments, "preparation", &paths.completion, false)?;
     command(arguments)
 }

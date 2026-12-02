@@ -37,19 +37,16 @@ writes; passive help, identity, and skill files are read-only. A shell starts
 at `/` and keeps its own directory and environment state. The VM receives no
 network device and no host environment.
 
-The shell root is assembled from a curated `/bin` and the shared libraries
-those binaries require. It does not expose the VM's Debian filesystem.
-`src/toolset.sh` selects the commands: Bash, common file/text/archive utilities,
-`git` (when present in the image), `jq`, `rg`, `fd`, `ast-grep`, and `call`. Add
-commands there to extend the toolset; VM startup fails if a required executable
-or linked library is missing.
-`/usr/bin` and `/usr/local/bin` alias the same curated `/bin` for shebang
-compatibility. The generated root is mounted read-only; workspace scripts can
-still execute, and each session keeps private writable scratch directories.
+The shell root is a cached read-only ext4 rootfs built from an OCI image
+(default `debian:trixie-slim`, or a custom `[vm]` image/packages/setup in
+`.ansi/config.toml`), with ANSI's `call` and `context` binaries overlaid at
+`/usr/local/bin`. The rootfs is mounted read-only; workspace scripts can still
+execute, and each session keeps private writable scratch directories (`/tmp`,
+`/run`, `/home/agent`, `/cache`).
 
-ANSI prepares the image, builds or downloads the guest executor, and starts
-the controller itself; nothing below is needed for ordinary use. From the
-repository root:
+ANSI downloads the micro-VM boot bundle, builds or downloads the guest
+executor, pulls and caches the OCI rootfs, and starts the controller itself;
+nothing below is needed for ordinary use. From the repository root:
 
 ```sh
 cargo test -p ansi-shell
@@ -60,12 +57,11 @@ cargo zigbuild -p ansi-shell --release --target aarch64-unknown-linux-musl
 ## Requirements
 
 - Apple Silicon running macOS 13 or newer
-- an APFS volume shared by the image cache and macOS temporary directory
 - [vfkit](https://github.com/crc-org/vfkit)
 - Rust with the `aarch64-unknown-linux-musl` target
 - [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and Zig for the
   static guest build
-- the official Debian 13 generic ARM64 raw image
+- the micro-VM kernel and initramfs bundle (`vmlinuz` + `initramfs.cpio.gz`)
 
 Install the local tooling:
 
@@ -97,21 +93,22 @@ another object, and a 9P flush must cancel or suppress the pending response:
 sending the old response after acknowledging the flush corrupts the Linux
 client's later requests.
 
-The controller creates an owner-only temporary directory, clones the base
-disk, copies the guest executor into a read-only runtime share, supplies
-cloud-init configuration, and starts vfkit (resolved from `ANSI_VFKIT`, `PATH`,
-or `/opt/homebrew/bin/vfkit`) with 1 vCPU and 1 GiB RAM by default
+The controller creates an owner-only temporary directory, copies the guest
+executor into a read-only runtime share, and starts vfkit (resolved from
+`ANSI_VFKIT`, `PATH`, or `/opt/homebrew/bin/vfkit`) with direct Linux kernel
+boot (`--bootloader linux`) and 4 vCPUs / 4 GiB RAM by default
 (`ANSI_VM_CPUS` accepts `1`–`64`, `ANSI_VM_MEMORY_MIB` accepts `256`–`65536`).
-The guest creates a locked, non-sudo `agent` user matching the workspace-root
-owner's numeric UID, mounts the workspace root at a private path and the 9P
-namespace through its own vsock channel, and only then starts the executor
-with an empty environment, `no_new_privs`, and every capability set cleared.
+The micro-VM init mounts the cached OCI ext4 rootfs read-only, mounts the
+workspace root at a private path and the 9P namespace through its own vsock
+channel, and starts the executor with an empty environment, `no_new_privs`, and
+every capability set cleared as the invoking host user's numeric UID.
 Opening another session does not boot another VM.
 
-`ansi-shell prepare-image SOURCE DESTINATION` derives the runtime base from
-the verified official Debian image, installing Bubblewrap, `git`, and the
-curated search utilities while masking the network wait that otherwise costs
-two minutes per boot in a networkless VM.
+`ansi-shell prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw` boots the micro-VM in
+`ansi.mode=prepare-oci`, extracts the staged OCI layers (applying whiteouts)
+into a fresh ext4 image, optionally installs `[vm].packages` and runs
+`[vm].setup` when network is enabled, writes Plan 9 symlinks and minimal
+`/etc/{passwd,group,hosts}`, and powers off cleanly.
 
 ## Executor protocol v1
 
@@ -328,7 +325,7 @@ cargo zigbuild --target aarch64-unknown-linux-musl --tests
 ```
 
 The unit suite covers VM input validation, exact Bubblewrap namespace
-construction, cloud-init generation, two distinct vsock channels, the
+construction, micro-VM direct-boot arguments, two distinct vsock channels, the
 provider-controlled writable per-actor 9P projection, complete actor and
 skill-index selection, one-connection byte-exact relay, external socket
 validation and ownership, absence of a network device, private session paths,

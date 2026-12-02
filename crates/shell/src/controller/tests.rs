@@ -17,28 +17,31 @@ fn invocation_accepts_run_or_one_exact_preparation_command() {
     );
     assert_eq!(
         parse_invocation([
-            OsString::from("prepare-image"),
-            OsString::from("official.raw"),
-            OsString::from("prepared.raw"),
+            OsString::from("prepare-oci"),
+            OsString::from("vmlinuz"),
+            OsString::from("initramfs.cpio.gz"),
+            OsString::from("staged-oci"),
+            OsString::from("rootfs.raw"),
         ])
         .unwrap(),
-        Invocation::PrepareImage {
-            source: PathBuf::from("official.raw"),
-            destination: PathBuf::from("prepared.raw"),
+        Invocation::PrepareOci {
+            kernel: PathBuf::from("vmlinuz"),
+            initrd: PathBuf::from("initramfs.cpio.gz"),
+            oci_dir: PathBuf::from("staged-oci"),
+            destination: PathBuf::from("rootfs.raw"),
         }
     );
 
     for arguments in [
         vec![OsString::from("unknown")],
-        vec![OsString::from("prepare-image")],
+        vec![OsString::from("prepare-oci")],
+        vec![OsString::from("prepare-oci"), OsString::from("vmlinuz")],
         vec![
-            OsString::from("prepare-image"),
-            OsString::from("official.raw"),
-        ],
-        vec![
-            OsString::from("prepare-image"),
-            OsString::from("official.raw"),
-            OsString::from("prepared.raw"),
+            OsString::from("prepare-oci"),
+            OsString::from("vmlinuz"),
+            OsString::from("initramfs.cpio.gz"),
+            OsString::from("staged-oci"),
+            OsString::from("rootfs.raw"),
             OsString::from("extra"),
         ],
     ] {

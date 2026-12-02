@@ -79,9 +79,42 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  microvm:
+    name: Build micro-VM (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+          - os: ubuntu-latest
+            arch: x86_64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Build micro-VM kernel and initramfs
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.21 \
+            /src/scripts/build_microvm_boot.sh "${{ matrix.arch }}" "/src/dist/microvm-${{ matrix.arch }}"
+          tar -C "dist/microvm-${{ matrix.arch }}" -czf "dist/ansi-microvm-${{ matrix.arch }}.tar.gz" vmlinuz initramfs.cpio.gz
+          (cd dist && sha256sum "ansi-microvm-${{ matrix.arch }}.tar.gz" > "ansi-microvm-${{ matrix.arch }}.tar.gz.sha256")
+          rm -rf "dist/microvm-${{ matrix.arch }}"
+      - name: Upload micro-VM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: microvm-${{ matrix.arch }}
+          path: dist/ansi-microvm-${{ matrix.arch }}.tar.gz*
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: build
+    needs: [build, microvm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

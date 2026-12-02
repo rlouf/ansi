@@ -2,7 +2,9 @@
 //! to the guest executor and 9P to the actor views, and always stops the VM,
 //! so no guest outlives the runtime that started it.
 
-use crate::vm::{self, PreparationInputs, PreparationPaths, SessionPaths, VmInputs};
+use crate::vm::{
+    self, AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs,
+};
 use nix::{
     errno::Errno,
     sys::signal::{Signal, kill},
@@ -25,8 +27,10 @@ const SHUTDOWN_LINE: &str = r#"{"type":"shutdown"}"#;
 #[derive(Debug, Eq, PartialEq)]
 enum Invocation {
     Run,
-    PrepareImage {
-        source: PathBuf,
+    PrepareOci {
+        kernel: PathBuf,
+        initrd: PathBuf,
+        oci_dir: PathBuf,
         destination: PathBuf,
     },
 }
@@ -36,34 +40,48 @@ fn parse_invocation(arguments: impl IntoIterator<Item = OsString>) -> io::Result
     let Some(command) = arguments.next() else {
         return Ok(Invocation::Run);
     };
-    if command != "prepare-image" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: ansi-shell [prepare-image OFFICIAL.raw PREPARED.raw]",
-        ));
+    if command == "prepare-oci" {
+        let Some(kernel) = arguments.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepare-oci requires a VM kernel",
+            ));
+        };
+        let Some(initrd) = arguments.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepare-oci requires a VM initrd",
+            ));
+        };
+        let Some(oci_dir) = arguments.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepare-oci requires a staged OCI directory",
+            ));
+        };
+        let Some(destination) = arguments.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepare-oci requires a destination rootfs image",
+            ));
+        };
+        if arguments.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepare-oci accepts exactly four paths",
+            ));
+        }
+        return Ok(Invocation::PrepareOci {
+            kernel: kernel.into(),
+            initrd: initrd.into(),
+            oci_dir: oci_dir.into(),
+            destination: destination.into(),
+        });
     }
-    let Some(source) = arguments.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "prepare-image requires an official source image",
-        ));
-    };
-    let Some(destination) = arguments.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "prepare-image requires a prepared destination image",
-        ));
-    };
-    if arguments.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "prepare-image accepts exactly two paths",
-        ));
-    }
-    Ok(Invocation::PrepareImage {
-        source: source.into(),
-        destination: destination.into(),
-    })
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: ansi-shell [prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw]",
+    ))
 }
 
 type NinePBridge = JoinHandle<io::Result<()>>;
@@ -363,7 +381,6 @@ async fn drive_vm(
 }
 
 async fn run_session(inputs: &VmInputs, session: &SessionPaths) -> io::Result<()> {
-    vm::clone_disk(inputs, session).await?;
     let mut command = vm::launch_command(inputs, session).await?;
     let listener = match UnixListener::bind(&session.socket) {
         Ok(listener) => listener,
@@ -414,22 +431,29 @@ async fn wait_for_preparation(child: &mut Child) -> io::Result<()> {
     }
 }
 
-async fn run_preparation(
-    inputs: &PreparationInputs,
-    preparation: &PreparationPaths,
+async fn run_oci_preparation(
+    inputs: &OciPreparationInputs,
+    preparation: &OciPreparationPaths,
 ) -> io::Result<()> {
-    vm::clone_preparation_disk(inputs, preparation).await?;
-    let mut child = vm::preparation_launch_command(preparation).await?.spawn()?;
+    let mut child = vm::oci_preparation_launch_command(inputs, preparation)
+        .await?
+        .spawn()?;
     let operation = wait_for_preparation(&mut child).await;
     let stop = stop_vm(&mut child).await;
     combine(operation, stop)?;
-    vm::publish_prepared_image(inputs, preparation)
+    vm::publish_oci_image(inputs, preparation)
 }
 
-async fn prepare_image(source: PathBuf, destination: PathBuf) -> io::Result<PathBuf> {
-    let inputs = PreparationInputs::new(source, destination)?;
-    let preparation = PreparationPaths::create(&inputs)?;
-    let operation = run_preparation(&inputs, &preparation).await;
+async fn prepare_oci(
+    kernel: PathBuf,
+    initrd: PathBuf,
+    oci_dir: PathBuf,
+    destination: PathBuf,
+) -> io::Result<PathBuf> {
+    let uid = AgentUid(nix::unistd::geteuid().as_raw());
+    let inputs = OciPreparationInputs::new(kernel, initrd, oci_dir, destination, uid)?;
+    let preparation = OciPreparationPaths::create(&inputs)?;
+    let operation = run_oci_preparation(&inputs, &preparation).await;
     let cleanup = preparation.remove();
     combine(operation, cleanup)?;
     Ok(inputs.destination)
@@ -448,12 +472,14 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
     let invocation = parse_invocation(std::env::args_os().skip(1))?;
     match invocation {
         Invocation::Run => run_agents().await?,
-        Invocation::PrepareImage {
-            source,
+        Invocation::PrepareOci {
+            kernel,
+            initrd,
+            oci_dir,
             destination,
         } => {
-            let destination = prepare_image(source, destination).await?;
-            println!("Prepared image: {}", destination.display());
+            let destination = prepare_oci(kernel, initrd, oci_dir, destination).await?;
+            println!("Prepared OCI rootfs: {}", destination.display());
         }
     }
     Ok(())

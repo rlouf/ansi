@@ -130,7 +130,7 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
 
     doctor_config(&workspace, &mut push);
     doctor_model(&workspace, &mut push);
-    doctor_vm(&mut push);
+    doctor_vm(&workspace, &mut push);
     doctor_agents(&workspace, &mut push);
     doctor_database(&database, &mut push);
 
@@ -204,13 +204,43 @@ fn doctor_model(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
     }
 }
 
-fn doctor_vm(push: &mut impl FnMut(&str, &str, String)) {
+fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
+    let vm_cfg = ProjectConfig::load(workspace).ok().and_then(|cfg| cfg.vm);
+    let oci_image = std::env::var("ANSI_VM_IMAGE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| vm_cfg.as_ref().and_then(|vm| vm.image.clone()))
+        .or_else(|| {
+            vm_cfg
+                .as_ref()
+                .filter(|vm| vm.uses_oci())
+                .map(|_| crate::host::project_config::DEFAULT_OCI_IMAGE.to_owned())
+        });
+    let oci_suffix = match &oci_image {
+        Some(image) => {
+            let mut extras = Vec::new();
+            if let Some(vm) = &vm_cfg {
+                if !vm.packages.is_empty() {
+                    extras.push(format!("{} package(s)", vm.packages.len()));
+                }
+                if vm.setup.is_some() {
+                    extras.push("custom setup".to_owned());
+                }
+            }
+            if extras.is_empty() {
+                format!("; OCI preset={image}")
+            } else {
+                format!("; OCI preset={image} ({})", extras.join(", "))
+            }
+        }
+        None => String::new(),
+    };
     if let Some(controller) = std::env::var_os("ANSI_SHELL_CONTROLLER") {
         push(
             "vm",
             "ok",
             format!(
-                "using ANSI_SHELL_CONTROLLER={}",
+                "using ANSI_SHELL_CONTROLLER={}{oci_suffix}",
                 Path::new(&controller).display()
             ),
         );
@@ -218,25 +248,23 @@ fn doctor_vm(push: &mut impl FnMut(&str, &str, String)) {
     }
     match crate::cli::vm::cache_dir() {
         Ok(cache) => {
-            let image_name = if cfg!(target_os = "macos") {
-                "debian-13.tools-v2.raw"
-            } else {
-                "debian-13.qemu-tools-v2.raw"
-            };
-            let prepared = cache.join(image_name).is_file();
-            if prepared {
+            let bundle = cache.join("microvm-v1");
+            if bundle.join("vmlinuz").is_file() && bundle.join("initramfs.cpio.gz").is_file() {
                 push(
                     "vm",
                     "ok",
-                    format!("VM image ready at {}", cache.join(image_name).display()),
+                    format!(
+                        "micro-VM kernel+initrd ready at {}{oci_suffix}",
+                        bundle.display()
+                    ),
                 );
             } else {
                 push(
                     "vm",
                     "warn",
                     format!(
-                        "VM image {image_name} not prepared yet in {}; will download/prepare on first run",
-                        cache.display()
+                        "micro-VM boot bundle not downloaded yet in {}; will download (~15 MB) on first run{oci_suffix}",
+                        bundle.display()
                     ),
                 );
             }

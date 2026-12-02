@@ -23,8 +23,13 @@ const EXECUTOR_PORT: u32 = 1024;
 const NINE_P_PORT: u32 = 1025;
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_BWRAP: &str = "/usr/bin/bwrap";
-const GUEST_TOOLSET_ROOT: &str = "/opt/ansi-toolset";
+#[cfg(any(test, target_os = "linux"))]
+const GUEST_OCI_ROOTFS: &str = "/opt/ansi-oci-rootfs";
+#[cfg(any(test, target_os = "linux"))]
+const GUEST_ANSI_BIN: &str = "/opt/ansi-bin";
+#[cfg(any(test, target_os = "linux"))]
 const GUEST_WORKSPACE_ROOT: &str = "/run/agent-workspaces";
+#[cfg(any(test, target_os = "linux"))]
 const GUEST_ACTOR_ROOT: &str = "/run/agent-9p-mount";
 
 #[cfg(any(test, target_os = "linux"))]
@@ -58,7 +63,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let Some(mode) = mode else {
         return controller::run().await;
     };
-    if mode == OsStr::new("prepare-image") {
+    if mode == OsStr::new("prepare-oci") {
         return controller::run().await;
     }
     if mode == OsStr::new("--guest-stdio") {
@@ -133,7 +138,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: ansi-shell [prepare-image SOURCE.raw DESTINATION.raw | --guest | --guest-stdio | --guest-9p-adapter PATH]",
+        "usage: ansi-shell [prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw | --guest | --guest-stdio | --guest-9p-adapter PATH]",
     )
     .into())
 }
