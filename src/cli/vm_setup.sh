@@ -61,8 +61,8 @@ if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
 fi
 [ -x "$controller" ] || fail "VM controller missing beside ANSI; reinstall an ANSI build that includes VM support"
 [ -x "$executor" ] || fail "Linux executor missing beside ANSI; reinstall an ANSI build that includes VM support"
-image_name=debian-13.tools-v1.raw
-[ "$platform" = Darwin ] || image_name=debian-13.qemu-tools-v1.raw
+image_name=debian-13.tools-v2.raw
+[ "$platform" = Darwin ] || image_name=debian-13.qemu-tools-v2.raw
 image=${MINIMAL_VM_IMAGE:-$cache/$image_name}
 if [ -n "${MINIMAL_VM_IMAGE:-}" ]; then
     [ -f "$image" ] || fail "VM image does not exist: $image"

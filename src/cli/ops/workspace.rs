@@ -218,15 +218,24 @@ fn doctor_vm(push: &mut impl FnMut(&str, &str, String)) {
     }
     match crate::cli::vm::cache_dir() {
         Ok(cache) => {
-            let prepared = cache.join("debian.img").is_file() || cache.join("image.raw").is_file();
+            let image_name = if cfg!(target_os = "macos") {
+                "debian-13.tools-v2.raw"
+            } else {
+                "debian-13.qemu-tools-v2.raw"
+            };
+            let prepared = cache.join(image_name).is_file();
             if prepared {
-                push("vm", "ok", format!("VM cache ready at {}", cache.display()));
+                push(
+                    "vm",
+                    "ok",
+                    format!("VM image ready at {}", cache.join(image_name).display()),
+                );
             } else {
                 push(
                     "vm",
                     "warn",
                     format!(
-                        "VM image not prepared yet in {}; will download/prepare on first run",
+                        "VM image {image_name} not prepared yet in {}; will download/prepare on first run",
                         cache.display()
                     ),
                 );

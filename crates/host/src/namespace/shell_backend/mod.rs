@@ -334,7 +334,7 @@ impl ShellBackend {
         if interrupted {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "shell session aborted; persistent Bash state was lost; next call starts at /",
+                "shell session aborted; persistent Bash state was lost; next call starts in /workspace",
             ));
         }
         if response.terminal {
@@ -350,7 +350,9 @@ impl ShellBackend {
             return Ok(CommandOutput {
                 status: -1,
                 stdout: String::new(),
-                stderr: format!("{error}; persistent Bash state was lost; next call starts at /"),
+                stderr: format!(
+                    "{error}; persistent Bash state was lost; next call starts in /workspace"
+                ),
                 timed_out: response.code == Some(ErrorCode::TimedOut),
                 duration_ms: begin.elapsed().as_millis() as u64,
             });
@@ -364,7 +366,7 @@ impl ShellBackend {
         })?;
         let stdout = response.output;
         let stderr = if session.reset {
-            "A fresh Bash session was opened at /; prior variables and working-directory state were lost.\n".to_owned()
+            "A fresh Bash session was opened in /workspace; prior variables and working-directory state were lost.\n".to_owned()
         } else {
             String::new()
         };

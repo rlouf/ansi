@@ -58,7 +58,7 @@ The existing opt-in integration test exercises the complete host/guest path:
 ```sh
 ANSI_SHELL_CONTROLLER=target/debug/ansi-shell \
 MINIMAL_VM_EXECUTOR=target/x86_64-unknown-linux-musl/release/ansi-shell \
-MINIMAL_VM_IMAGE=/absolute/path/to/debian-13.qemu-tools-v1.raw \
+MINIMAL_VM_IMAGE=/absolute/path/to/debian-13.qemu-tools-v2.raw \
 cargo test --lib real_vm_reuses_controller -- --ignored --nocapture
 ```
 

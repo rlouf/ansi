@@ -3,49 +3,69 @@ set -euo pipefail
 export LC_ALL=C
 
 destination=$1
-mkdir -p "$destination/bin" "$destination/usr/local"
-for name in agent workspace run tmp home proc dev; do
+agent_uid=${2:-1000}
+
+# Install ANSI's guest helper commands into /usr/local/bin so they are exposed
+# through the read-only /usr bind inside every sandboxed shell.
+install -d -m 0755 /usr/local/bin
+install -m 0755 /run/agent-runtime/call /usr/local/bin/call
+install -m 0755 /run/agent-runtime/context /usr/local/bin/context
+if [ -x /usr/bin/fdfind ] && [ ! -e /usr/local/bin/fd ]; then
+    ln -sf /usr/bin/fdfind /usr/local/bin/fd
+fi
+if [ -x /usr/local/bin/ast-grep ] && [ ! -e /usr/local/bin/sg ]; then
+    ln -sf /usr/local/bin/ast-grep /usr/local/bin/sg
+fi
+
+# Build the minimal read-only root skeleton mounted at / inside bwrap.
+# Only mount-point stubs, Plan 9 namespace symlinks, and curated non-sensitive
+# /etc files live here; /usr is bound read-only at runtime by bwrap, while
+# /boot, /sys, /var, /root, /opt, and /run/agent-* remain absent.
+rm -rf "$destination"
+mkdir -p "$destination"
+for name in agent workspace cache run tmp home proc dev usr etc; do
     mkdir -p "$destination/$name"
 done
-ln -s ../bin "$destination/usr/bin"
-ln -s ../../bin "$destination/usr/local/bin"
 
-install_command() {
-    local name=$1 source=$2 dependencies library
-    test -x "$source"
-    install -m 0755 "$source" "$destination/bin/$name"
-    if dependencies=$(ldd "$source" 2>&1); then
-        if [[ "$dependencies" == *'not found'* ]]; then
-            printf 'Missing dependency for %s: %s\n' "$source" "$dependencies" >&2
-            exit 1
-        fi
-        while IFS= read -r library; do
-            cp --parents --dereference --preserve=mode -- "$library" "$destination"
-        done < <(printf '%s\n' "$dependencies" | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}')
-    elif [[ "$dependencies" != *'statically linked'* && "$dependencies" != *'not a dynamic executable'* ]]; then
-        printf 'Cannot inspect dependencies for %s: %s\n' "$source" "$dependencies" >&2
-        exit 1
-    fi
-}
-
-for name in bash env cat ls cp mv rm mkdir rmdir touch chmod ln readlink realpath \
-    dirname basename pwd stat wc nl head tail cut sort uniq tr tee printf date sleep \
-    mktemp mkfifo timeout id stty find xargs grep sed awk diff cmp od base64 \
-    sha256sum sha512sum tar gzip xz unzip jq rg; do
-    install_command "$name" "$(type -P "$name")"
-done
-install_command fd /usr/bin/fdfind
-install_command ast-grep /usr/local/bin/ast-grep
-if command -v git >/dev/null 2>&1; then
-    install_command git "$(type -P git)"
+ln -s usr/bin "$destination/bin"
+ln -s usr/sbin "$destination/sbin"
+ln -s usr/lib "$destination/lib"
+if [ -L /lib64 ]; then
+    ln -s usr/lib64 "$destination/lib64"
+elif [ -d /lib64 ]; then
+    cp -a /lib64 "$destination/lib64"
 fi
-ln -s bash "$destination/bin/sh"
-ln -s ast-grep "$destination/bin/sg"
-install -m 0755 /run/agent-runtime/call "$destination/bin/call"
-install -m 0755 /run/agent-runtime/context "$destination/bin/context"
 
-for name in help now context self skills tools agents; do
+# Synthetic /etc/passwd, /etc/group, and /etc/hosts with no guest secrets.
+cat > "$destination/etc/passwd" <<EOF
+root:x:0:0:root:/root:/bin/bash
+agent:x:${agent_uid}:${agent_uid}:agent:/home/agent:/bin/bash
+EOF
+cat > "$destination/etc/group" <<EOF
+root:x:0:
+agent:x:${agent_uid}:
+EOF
+cat > "$destination/etc/hosts" <<'EOF'
+127.0.0.1 localhost agent
+::1 localhost agent
+EOF
+
+# Copy safe read-only runtime config from guest /etc (never shadow, ssh, or cloud-init).
+for entry in ld.so.cache ld.so.conf ld.so.conf.d alternatives ssl ca-certificates.conf \
+    nsswitch.conf gitconfig os-release localtime mime.types; do
+    if [ -e "/etc/$entry" ] || [ -L "/etc/$entry" ]; then
+        cp -a "/etc/$entry" "$destination/etc/"
+    fi
+done
+for pydir in /etc/python3*; do
+    if [ -e "$pydir" ]; then
+        cp -a "$pydir" "$destination/etc/"
+    fi
+done
+
+# Plan 9 namespace symlinks at /.
+for name in help now context self skills tools events agents; do
     ln -s "agent/$name" "$destination/$name"
 done
 
-"$destination/bin/bash" --version >/dev/null
+/usr/bin/bash --version >/dev/null

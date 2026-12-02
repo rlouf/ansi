@@ -146,26 +146,25 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .status,
         0
     );
-    assert!(first.stdout.starts_with("/\n"));
+    assert!(first.stdout.starts_with("/workspace\n"));
     let toolset = run(
         "first",
         &a,
         r#"(set -e
-for path in /boot /etc /sys /mnt /media /opt /root /srv /var /lost+found /usr/share /usr/sbin /run/agent-toolset; do
+for path in /boot /sys /mnt /media /opt /root /srv /var /lost+found /etc/shadow /run/agent-toolset; do
     test ! -e "$path"
 done
-for name in bash cat ls jq rg fd ast-grep call; do
-    test -x "/bin/$name"
+for name in bash cat ls jq rg fd ast-grep git python3 patch call context; do
+    command -v "$name" >/dev/null
 done
-for name in apt apt-get bwrap socat curl; do
-    test ! -e "/bin/$name"
-    test ! -e "/usr/bin/$name"
-done
+test "$CARGO_TARGET_DIR" = /cache/cargo-target
+test -w /cache
 printf '{"value":42}' | jq -Mr .value
 printf 'needle\n' | rg --color never needle
 printf 'printf script-ok' > /tmp/toolset-script
 /bin/bash /tmp/toolset-script
 test ! -w /bin/bash
+test ! -w /etc/passwd
 ls -1 /)"#,
     );
     assert_eq!(toolset.status, 0, "{}\n{}", toolset.stdout, toolset.stderr);
@@ -180,7 +179,7 @@ ls -1 /)"#,
         "printf '%s:' \"${TOKEN:-unset}\"; pwd; cat /workspace/proof",
     );
     assert_eq!(shared.status, 0);
-    assert_eq!(shared.stdout, "unset:/\nalpha");
+    assert_eq!(shared.stdout, "unset:/workspace\nalpha");
     assert!(first.stdout.contains("ANSI environment"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
     drop(ansi_dispatch::Dispatch::open(&database).unwrap());

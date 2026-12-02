@@ -2837,7 +2837,11 @@ for line in sys.stdin:
     assert!(output.status.success(), "{}", stderr_of(&output));
     let requests = server.finish(3);
     assert!(requests[0].to_string().contains("/workspace"));
-    assert!(requests[0].to_string().contains("The shell starts at /"));
+    assert!(
+        requests[0]
+            .to_string()
+            .contains("The shell starts in /workspace")
+    );
     assert!(
         !requests[0]
             .to_string()
@@ -3026,7 +3030,11 @@ fn configured_vm_prompt_blocks_until_the_answer_is_ready() {
     assert_eq!(stdout_of(&output), "Completed in the VM session.\n");
     let requests = server.finish(1);
     assert!(requests[0].to_string().contains("/workspace"));
-    assert!(requests[0].to_string().contains("The shell starts at /"));
+    assert!(
+        requests[0]
+            .to_string()
+            .contains("The shell starts in /workspace")
+    );
     assert!(!requests[0].to_string().contains("~result"));
 }
 

@@ -193,11 +193,17 @@ fn cloud_init_runs_the_guest_as_an_unprivileged_user_from_root() {
     assert!(data.contains(
         "mkdir -p /workspace /run/agent-workspaces /run/agent-runtime /run/agent-9p-mount /agent"
     ));
-    assert!(data.contains("/bin/bash /run/agent-runtime/toolset.sh /opt/ansi-toolset"));
+    assert!(data.contains("/bin/bash /run/agent-runtime/toolset.sh /opt/ansi-toolset 501"));
     assert!(!data.contains("ln -s /agent/help /help"));
+    let toolset = include_str!("../toolset.sh");
+    assert!(toolset.contains("for name in help now context self skills tools events agents;"));
+    assert!(toolset.contains("/usr/local/bin/call"));
+    assert!(toolset.contains("/usr/local/bin/context"));
     assert!(
-        include_str!("../toolset.sh")
-            .contains("for name in help now context self skills tools agents;")
+        !toolset
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("shadow"))
     );
     assert!(data.contains("modprobe 9pnet_fd"));
     assert!(data.contains("modprobe 9p"));
@@ -246,9 +252,12 @@ fn qemu_guest_uses_serial_channels_and_preserves_mount_boundaries() {
     );
     assert!(preparation.contains("git"));
     assert!(preparation.contains("git --version"));
+    assert!(preparation.contains("python3"));
+    assert!(preparation.contains("patch"));
+    assert!(preparation.contains("build-essential"));
     assert!(preparation.contains("unzip socat"));
     assert!(preparation.contains("rw preparation /run/image-preparation"));
-    assert!(include_str!("../toolset.sh").contains("install_command git"));
+    assert!(include_str!("../toolset.sh").contains("ln -s usr/bin \"$destination/bin\""));
 }
 
 #[test]
@@ -304,7 +313,7 @@ fn vfkit_arguments_have_no_network_device_and_two_vsock_channels() {
         }
     }
 
-    assert_eq!(&arguments[..4], ["--cpus", "1", "--memory", "1024"]);
+    assert_eq!(&arguments[..4], ["--cpus", "4", "--memory", "4096"]);
     assert!(has_efi);
     assert!(has_workspace);
     assert!(executor_vsock);
@@ -568,8 +577,8 @@ fn vm_resources_validate_bounds_and_apply_to_vfkit_arguments() {
     assert_eq!(
         VmResources::from_values(None, None).unwrap(),
         VmResources {
-            cpus: 1,
-            memory_mib: 1024,
+            cpus: 4,
+            memory_mib: 4096,
         }
     );
     assert_eq!(

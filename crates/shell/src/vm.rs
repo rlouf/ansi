@@ -30,8 +30,8 @@ const GUEST_EXECUTOR: &str = "/run/agent-runtime/executor";
 const GUEST_NINE_P_DIRECTORY: &str = "/run/agent-9p";
 const GUEST_NINE_P_SOCKET: &str = "/run/agent-9p/9p.sock";
 const GUEST_PREPARATION_MOUNT: &str = "/run/image-preparation";
-pub(crate) const DEFAULT_VM_CPUS: u32 = 1;
-pub(crate) const DEFAULT_VM_MEMORY_MIB: u32 = 1024;
+pub(crate) const DEFAULT_VM_CPUS: u32 = 4;
+pub(crate) const DEFAULT_VM_MEMORY_MIB: u32 = 4096;
 const PREPARATION_MARKER: &[u8] = b"prepared\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -542,7 +542,7 @@ runcmd:
       {workspace_mount}
       {runtime_mount}
       {devices}
-      /bin/bash /run/agent-runtime/toolset.sh {GUEST_TOOLSET_ROOT}
+      /bin/bash /run/agent-runtime/toolset.sh {GUEST_TOOLSET_ROOT} {uid}
       setpriv --reuid=agent --regid=agent --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all env -i PATH=/usr/local/bin:/usr/bin:/bin {adapter} &
       adapter_pid=$!
       trap 'kill "$adapter_pid" 2>/dev/null || true' EXIT
@@ -593,7 +593,7 @@ runcmd:
       systemctl mask systemd-networkd-wait-online.service
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install --yes --no-install-recommends bubblewrap git jq ripgrep fd-find curl ca-certificates unzip socat
+      apt-get install --yes --no-install-recommends bubblewrap git jq ripgrep fd-find curl ca-certificates unzip socat python3 python3-venv python3-pip patch build-essential pkg-config
       install -d /usr/local/bin
       ln -sf /usr/bin/fdfind /usr/local/bin/fd
       curl --fail --location --retry 3 https://github.com/ast-grep/ast-grep/releases/download/0.45.3/app-{architecture}-unknown-linux-gnu.zip -o /tmp/ast-grep.zip

@@ -15,7 +15,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "src/cli/vm_setup.sh"
 class SetupTests(unittest.TestCase):
     platform = "Darwin"
     machine = "arm64"
-    prepared = "debian-13.tools-v1.raw"
+    prepared = "debian-13.tools-v2.raw"
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -176,7 +176,7 @@ fi
 class LinuxSetupTests(SetupTests):
     platform = "Linux"
     machine = "x86_64"
-    prepared = "debian-13.qemu-tools-v1.raw"
+    prepared = "debian-13.qemu-tools-v2.raw"
 
 
 class LinuxArmSetupTests(LinuxSetupTests):

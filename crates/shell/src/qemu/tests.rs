@@ -18,8 +18,8 @@ fn session_has_no_network_and_two_private_channels() {
     )
     .unwrap();
     channel(&mut args, "ansi-9p", Path::new("/private vm/9p.sock")).unwrap();
-    assert!(args.windows(2).any(|pair| pair == ["-smp", "1"]));
-    assert!(args.windows(2).any(|pair| pair == ["-m", "1024"]));
+    assert!(args.windows(2).any(|pair| pair == ["-smp", "4"]));
+    assert!(args.windows(2).any(|pair| pair == ["-m", "4096"]));
     assert!(args.windows(2).any(|pair| pair == ["-nic", "none"]));
     assert!(args.windows(2).any(|pair| pair == ["-accel", "kvm"]));
     assert!(args.contains(
