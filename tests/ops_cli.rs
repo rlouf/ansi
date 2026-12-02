@@ -49,6 +49,9 @@ impl TestEnv {
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
             .stdin(Stdio::null());
         command
     }
@@ -300,4 +303,43 @@ fn cli_doctor_reports_workspace_health() {
     );
     let doctor: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
     assert_eq!(doctor["ok"], true);
+    let checks = doctor["checks"].as_array().unwrap();
+    let model_check = checks
+        .iter()
+        .find(|entry| entry["name"] == "model")
+        .expect("model check present");
+    assert_eq!(model_check["status"], "warn");
+    let vm_check = checks
+        .iter()
+        .find(|entry| entry["name"] == "vm")
+        .expect("vm check present");
+    assert_eq!(vm_check["status"], "ok");
+
+    // With ANTHROPIC_API_KEY set, doctor auto-detects the default model profile.
+    let auto_out = env
+        .cmd()
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        auto_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_doctor: Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    let auto_model = auto_doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "model")
+        .expect("model check present");
+    assert_eq!(auto_model["status"], "ok");
+    assert!(
+        auto_model["detail"]
+            .as_str()
+            .unwrap()
+            .contains("auto-detected"),
+        "{auto_model}"
+    );
 }

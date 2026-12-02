@@ -16,6 +16,14 @@ pub enum InterpreterCommand {
     Fork(u64),
     /// Lists the skills the agent sees and the diagnostics of the ones it cannot.
     Skills,
+    /// Displays the active model and configured profiles, or switches to a named profile.
+    Model(Option<String>),
+    /// Displays `git status` and a bounded `git diff` of the current workspace.
+    Diff,
+    /// Asks the agent to compact older conversation turns, with optional focus guidance.
+    Compact(Option<String>),
+    /// Reports cumulative token usage and model calls recorded for the current session.
+    Cost,
 }
 
 impl InterpreterRequest {
@@ -24,7 +32,8 @@ impl InterpreterRequest {
     pub const fn consumes_turn(&self) -> bool {
         match self {
             Self::Text(_text) => true,
-            Self::Command(_command) => false,
+            Self::Command(InterpreterCommand::Compact(_)) => true,
+            Self::Command(_) => false,
         }
     }
 }

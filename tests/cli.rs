@@ -163,6 +163,9 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
             .stdin(Stdio::null());
         command
     }
@@ -3196,4 +3199,124 @@ fn ordinary_sessions_accept_send_wait_and_default_listing() {
         json!([])
     );
     server.finish(2);
+}
+
+#[test]
+fn model_flag_is_accepted_before_spawn_and_ls_all_crosses_workspaces() {
+    let server = FakeServer::new(vec![assistant_stream("FAST"), assistant_stream("OTHER")]);
+    let workspace = Workspace::new(&server);
+    let url = &server.endpoint;
+    fs::write(
+        workspace.path().join("ansi.toml"),
+        format!(
+            "[[models]]\nname = \"default\"\nmodel = \"default-model\"\nurl = \"{url}\"\napi = \"chat-completions\"\ndefault = true\n\n[[models]]\nname = \"fast\"\nmodel = \"fast-model\"\nurl = \"{url}\"\napi = \"chat-completions\"\n"
+        ),
+    )
+    .unwrap();
+
+    // `--model` works before `spawn`, not just after.
+    let spawned = workspace
+        .command()
+        .args(["--model", "fast", "spawn", "--name", "speedy", "ping"])
+        .output()
+        .unwrap();
+    assert!(spawned.status.success(), "{}", stderr_of(&spawned));
+    let waited = workspace
+        .command()
+        .args(["wait", "speedy"])
+        .output()
+        .unwrap();
+    assert!(waited.status.success(), "{}", stderr_of(&waited));
+    assert_eq!(stdout_of(&waited).trim(), "FAST");
+
+    // Create a second workspace sharing the same HOME / default store.
+    let second_root = tempfile::TempDir::new().unwrap();
+    fs::write(
+        second_root.path().join("ansi.toml"),
+        format!(
+            "[[models]]\nname = \"default\"\nmodel = \"other-model\"\nurl = \"{url}\"\napi = \"chat-completions\"\ndefault = true\n"
+        ),
+    )
+    .unwrap();
+    let other = workspace
+        .command()
+        .current_dir(second_root.path())
+        .args(["spawn", "--name", "other", "hello"])
+        .output()
+        .unwrap();
+    assert!(other.status.success(), "{}", stderr_of(&other));
+    let waited_other = workspace
+        .command()
+        .current_dir(second_root.path())
+        .args(["wait", "other"])
+        .output()
+        .unwrap();
+    assert!(
+        waited_other.status.success(),
+        "{}",
+        stderr_of(&waited_other)
+    );
+    assert_eq!(stdout_of(&waited_other).trim(), "OTHER");
+
+    // Default `ansi ls` stays scoped to the current workspace.
+    let scoped = workspace.command().args(["ls", "--json"]).output().unwrap();
+    assert!(scoped.status.success(), "{}", stderr_of(&scoped));
+    let scoped_sessions: Value = serde_json::from_slice(&scoped.stdout).unwrap();
+    assert_eq!(scoped_sessions.as_array().unwrap().len(), 1);
+    assert_eq!(scoped_sessions[0]["name"], "speedy");
+
+    // `ansi ls --all` lists sessions across all workspaces.
+    let all = workspace
+        .command()
+        .args(["ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success(), "{}", stderr_of(&all));
+    let all_sessions: Value = serde_json::from_slice(&all.stdout).unwrap();
+    let names: Vec<&str> = all_sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(names.contains(&"speedy"), "{all_sessions}");
+    assert!(names.contains(&"other"), "{all_sessions}");
+
+    let requests = server.finish(2);
+    assert_eq!(requests[0]["model"], "fast-model");
+    assert_eq!(requests[1]["model"], "other-model");
+}
+
+#[test]
+fn plugins_help_drops_stale_bang_syntax_and_missing_model_fails_before_vm() {
+    let help = command().args(["plugins", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let text = stdout_of(&help);
+    assert!(!text.contains("!!gmail"), "{text}");
+    assert!(text.contains("/tools/<plugin>/"), "{text}");
+
+    // Without any model config or API keys (and without ANSI_SHELL_CONTROLLER),
+    // `ansi` fails fast with an actionable model setup message instead of trying
+    // to download or boot a VM first.
+    let home = tempfile::TempDir::new().unwrap();
+    let root = tempfile::TempDir::new().unwrap();
+    let run = command()
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env_remove("ANSI_SHELL_CONTROLLER")
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .stdin(Stdio::null())
+        .arg("Explain this repository")
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let err = stderr_of(&run);
+    assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+    assert!(err.contains("[[models]]"), "{err}");
 }

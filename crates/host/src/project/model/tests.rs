@@ -299,3 +299,51 @@ fn parses_escaped_quotes_and_hashes_before_trailing_comments() {
         Some("trailing backslash \\")
     );
 }
+
+#[test]
+fn missing_model_message_explains_paths_env_vars_and_toml_snippet() {
+    let project = std::path::PathBuf::from("/tmp/repo/ansi.toml");
+    let local = std::path::PathBuf::from("/tmp/home/.ansi/models.toml");
+    let message = super::missing_model_message(&project, &local);
+    assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+    assert!(message.contains("OPENAI_API_KEY"), "{message}");
+    assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+    assert!(message.contains("Codex"), "{message}");
+    assert!(message.contains("[[models]]"), "{message}");
+    assert!(message.contains("/tmp/repo/ansi.toml"), "{message}");
+    assert!(message.contains("/tmp/home/.ansi/models.toml"), "{message}");
+}
+
+#[test]
+fn list_profiles_returns_project_profiles_in_order() {
+    let project = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        project.path().join("ansi.toml"),
+        concat!(
+            "[[models]]\n",
+            "name = \"primary\"\n",
+            "model = \"claude-sonnet-4-5\"\n",
+            "api = \"anthropic-messages\"\n",
+            "default = true\n",
+            "\n",
+            "[[models]]\n",
+            "name = \"fast\"\n",
+            "model = \"gpt-4.1-mini\"\n",
+            "api = \"chat-completions\"\n",
+        ),
+    )
+    .expect("write ansi.toml");
+
+    let profiles = super::list_profiles(project.path()).expect("list_profiles");
+    let project_profiles: Vec<_> = profiles
+        .iter()
+        .filter(|entry| entry.source == "ansi.toml")
+        .collect();
+    assert_eq!(project_profiles.len(), 2);
+    assert_eq!(project_profiles[0].name, "primary");
+    assert_eq!(project_profiles[0].model, "claude-sonnet-4-5");
+    assert!(project_profiles[0].default);
+    assert_eq!(project_profiles[1].name, "fast");
+    assert_eq!(project_profiles[1].model, "gpt-4.1-mini");
+    assert!(!project_profiles[1].default);
+}

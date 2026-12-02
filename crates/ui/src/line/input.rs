@@ -34,7 +34,10 @@ impl ReplInput {
     pub const fn consumes_turn(&self) -> bool {
         match self {
             Self::Text(_) => true,
-            Self::Action(_) => false,
+            Self::Action(
+                LineAction::Submit(request) | LineAction::NoticeAndSubmit { request, .. },
+            ) => request.consumes_turn(),
+            Self::Action(LineAction::ShowHelp(_) | LineAction::Quit) => false,
         }
     }
 
@@ -71,9 +74,39 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
     let action = if text == "/quit" {
         LineAction::Quit
     } else if text == "/help" {
-        LineAction::ShowHelp("/skills lists skills · /fork TURN forks the conversation · /quit exits\nCtrl-C cancels active output or clears the draft · Ctrl-D exits · Tab completes input, or reveals the full running command".into())
+        LineAction::ShowHelp(
+            "/model [PROFILE] shows or switches model · /diff shows workspace git diff · /compact [FOCUS] compacts history · /cost shows token usage\n\
+             /skills lists skills · /fork TURN forks the conversation · /quit exits\n\
+             Ctrl-C cancels active output or clears the draft · Ctrl-D exits · Tab completes input, or reveals the full running command"
+                .into(),
+        )
     } else if text == "/skills" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Skills))
+    } else if text == "/diff" {
+        LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Diff))
+    } else if text == "/cost" {
+        LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Cost))
+    } else if text == "/model" || text.starts_with("/model ") {
+        let profile = text.strip_prefix("/model").unwrap_or("").trim();
+        let profile = if profile.is_empty() {
+            None
+        } else {
+            if profile.split_whitespace().count() > 1 {
+                return Err(ParseReplInputError(
+                    "use /model or /model PROFILE with a single profile name".into(),
+                ));
+            }
+            Some(profile.to_owned())
+        };
+        LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Model(
+            profile,
+        )))
+    } else if text == "/compact" || text.starts_with("/compact ") {
+        let focus = text.strip_prefix("/compact").unwrap_or("").trim();
+        let focus = (!focus.is_empty()).then(|| focus.to_owned());
+        LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Compact(
+            focus,
+        )))
     } else if text == "/fork" || text.starts_with("/fork ") {
         let turn = text
             .strip_prefix("/fork ")
@@ -94,8 +127,62 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
 pub fn magic_command_completions() -> Vec<String> {
     vec![
         "/help".into(),
+        "/model".into(),
+        "/diff".into(),
+        "/compact".into(),
+        "/cost".into(),
         "/skills".into(),
         "/fork".into(),
         "/quit".into(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_model_diff_compact_and_cost_commands() {
+        assert_eq!(
+            parse_input("/model").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Model(None)),
+            )))
+        );
+        assert_eq!(
+            parse_input("/model fast").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Model(Some("fast".into()))),
+            )))
+        );
+        assert!(parse_input("/model fast extra").is_err());
+
+        let diff = parse_input("/diff").unwrap().unwrap();
+        assert!(!diff.consumes_turn());
+        assert_eq!(
+            diff.into_action(),
+            LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Diff))
+        );
+
+        let cost = parse_input("/cost").unwrap().unwrap();
+        assert!(!cost.consumes_turn());
+        assert_eq!(
+            cost.into_action(),
+            LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Cost))
+        );
+
+        let compact = parse_input("/compact keep failing tests").unwrap().unwrap();
+        assert!(compact.consumes_turn());
+        assert_eq!(
+            compact.into_action(),
+            LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Compact(
+                Some("keep failing tests".into()),
+            )))
+        );
+
+        let completions = magic_command_completions();
+        for cmd in ["/model", "/diff", "/compact", "/cost", "/skills", "/fork"] {
+            assert!(completions.iter().any(|item| item == cmd), "missing {cmd}");
+        }
+    }
 }

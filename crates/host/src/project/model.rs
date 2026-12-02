@@ -24,9 +24,13 @@ const CHAT_API: &str = "chat-completions";
 const ANTHROPIC_API: &str = "anthropic-messages";
 const DEFAULT_CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
+const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_CHAT_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 const VERIFY_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,11 +39,17 @@ const VERIFY_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Carries one host-resolved model request selection.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ModelSelection {
+    /// Model identifier sent to the provider endpoint.
     pub name: String,
+    /// Endpoint URL for model requests.
     pub url: String,
+    /// Wire protocol name (`anthropic-messages`, `chat-completions`, `codex-responses`).
     pub api: String,
+    /// Optional reasoning/thinking effort override.
     pub thinking: Option<String>,
+    /// Resolved bearer token when configured.
     pub bearer_token: Option<String>,
+    /// Additional HTTP headers sent with each request.
     pub headers: BTreeMap<String, String>,
 }
 
@@ -116,6 +126,77 @@ fn is_sensitive_header(name: &str) -> bool {
 enum ProfileSource {
     Project,
     Local,
+    AutoDetected,
+}
+
+/// Summary of one configured or auto-detected model profile for inspection and REPL display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelProfileSummary {
+    /// Profile name used with `--model` or `/model`.
+    pub name: String,
+    /// Underlying model identifier.
+    pub model: String,
+    /// Wire protocol name.
+    pub api: String,
+    /// Whether this profile is the default selection.
+    pub default: bool,
+    /// Where the profile was loaded from (`ansi.toml`, `~/.ansi/models.toml`, or `auto-detected`).
+    pub source: &'static str,
+}
+
+/// Lists all configured model profiles (project `ansi.toml` before `~/.ansi/models.toml`),
+/// appending an auto-detected default profile if neither file defines a default.
+pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut has_default = false;
+    let project_path = project_config_path(project_root);
+    for profile in configured_profiles(&project_path)? {
+        if let Ok(sel) = selection_from_profile(&profile)
+            && let Some(name) = profile.name
+            && seen.insert(name.clone())
+        {
+            has_default |= profile.default;
+            out.push(ModelProfileSummary {
+                name,
+                model: sel.name,
+                api: sel.api,
+                default: profile.default,
+                source: "ansi.toml",
+            });
+        }
+    }
+    if let Ok(local_path) = model_config_path() {
+        for profile in configured_profiles(&local_path)? {
+            if let Ok(sel) = selection_from_profile(&profile)
+                && let Some(name) = profile.name
+                && seen.insert(name.clone())
+            {
+                has_default |= profile.default;
+                out.push(ModelProfileSummary {
+                    name,
+                    model: sel.name,
+                    api: sel.api,
+                    default: profile.default,
+                    source: "~/.ansi/models.toml",
+                });
+            }
+        }
+    }
+    if !has_default
+        && let Some(auto) = auto_detected_profile()
+        && let Ok(sel) = selection_from_profile(&auto)
+        && let Some(name) = auto.name
+    {
+        out.push(ModelProfileSummary {
+            name,
+            model: sel.name,
+            api: sel.api,
+            default: true,
+            source: "auto-detected",
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -127,8 +208,21 @@ struct ResolvedProfile {
 /// Carries a selected model and the profile source that supplied it.
 #[derive(Clone, Debug)]
 pub struct ResolvedModel {
+    /// Host-resolved model selection ready for requests.
     pub selection: ModelSelection,
     source: ProfileSource,
+}
+
+impl ResolvedModel {
+    /// Returns a human-readable label for where this model profile came from.
+    #[must_use]
+    pub const fn source_label(&self) -> &'static str {
+        match self.source {
+            ProfileSource::Project => "ansi.toml",
+            ProfileSource::Local => "~/.ansi/models.toml",
+            ProfileSource::AutoDetected => "auto-detected",
+        }
+    }
 }
 
 /// Resolves an agent model profile or the host default profile, applying any
@@ -328,7 +422,88 @@ fn default_profile(project_root: &Path) -> Result<ResolvedProfile, String> {
             source: ProfileSource::Local,
         });
     }
-    Err("no default model profile is configured; model setup is not available yet".to_owned())
+    if let Some(profile) = auto_detected_profile() {
+        return Ok(ResolvedProfile {
+            profile,
+            source: ProfileSource::AutoDetected,
+        });
+    }
+    Err(missing_model_message(&project_path, &local_path))
+}
+
+fn auto_detected_profile() -> Option<ModelProfile> {
+    if env_var_present(ANTHROPIC_API_KEY_ENV) {
+        return Some(ModelProfile {
+            name: Some("anthropic".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            url: Some(DEFAULT_ANTHROPIC_URL.to_owned()),
+            api: Some(ANTHROPIC_API.to_owned()),
+            api_key_env: Some(ANTHROPIC_API_KEY_ENV.to_owned()),
+            default: true,
+            ..ModelProfile::default()
+        });
+    }
+    if env_var_present(OPENAI_API_KEY_ENV) {
+        return Some(ModelProfile {
+            name: Some("openai".to_owned()),
+            model: Some("gpt-4.1".to_owned()),
+            url: Some(DEFAULT_OPENAI_URL.to_owned()),
+            api: Some(CHAT_API.to_owned()),
+            api_key_env: Some(OPENAI_API_KEY_ENV.to_owned()),
+            default: true,
+            ..ModelProfile::default()
+        });
+    }
+    if env_var_present(OPENROUTER_API_KEY_ENV) {
+        return Some(ModelProfile {
+            name: Some("openrouter".to_owned()),
+            model: Some("anthropic/claude-sonnet-4.5".to_owned()),
+            url: Some(DEFAULT_OPENROUTER_URL.to_owned()),
+            api: Some(CHAT_API.to_owned()),
+            api_key_env: Some(OPENROUTER_API_KEY_ENV.to_owned()),
+            default: true,
+            ..ModelProfile::default()
+        });
+    }
+    if codex_auth_file_present() {
+        return Some(ModelProfile {
+            name: Some("codex".to_owned()),
+            model: Some("gpt-5.3-codex".to_owned()),
+            url: Some(DEFAULT_CODEX_URL.to_owned()),
+            api: Some(CODEX_API.to_owned()),
+            default: true,
+            ..ModelProfile::default()
+        });
+    }
+    None
+}
+
+fn env_var_present(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| !value.trim().is_empty())
+}
+
+fn codex_auth_file_present() -> bool {
+    let Some(home) = env::var_os("HOME") else {
+        return false;
+    };
+    Path::new(&home).join(".codex/auth.json").is_file()
+}
+
+fn missing_model_message(project_path: &Path, local_path: &Path) -> String {
+    format!(
+        "no default model profile is configured in {} or {}.\n\
+Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY (or sign in with Codex), \
+or add a default profile to {}:\n\n\
+[[models]]\n\
+name = \"claude\"\n\
+api = \"anthropic-messages\"\n\
+model = \"claude-sonnet-4-5\"\n\
+api_key_env = \"ANTHROPIC_API_KEY\"\n\
+default = true",
+        project_path.display(),
+        local_path.display(),
+        local_path.display(),
+    )
 }
 
 fn find_profile(profiles: Vec<ModelProfile>, requested: Option<&str>) -> Option<ModelProfile> {
@@ -364,9 +539,7 @@ fn select_profile(
             project_path.display(),
             local_path.display(),
         )),
-        None => Err(
-            "no default model profile is configured; model setup is not available yet".to_owned(),
-        ),
+        None => Err(missing_model_message(project_path, local_path)),
     }
 }
 
@@ -535,6 +708,7 @@ fn required_profile_field<'a>(value: Option<&'a str>, field: &str) -> Result<&'a
         .ok_or_else(|| format!("model profile has no {field}"))
 }
 
+/// Builds HTTP headers (including bearer token and account ID) for a Codex Responses request.
 pub fn codex_headers(session: &str) -> Result<BTreeMap<String, String>, String> {
     let credentials = codex_auth::codex_credentials().map_err(|error| error.to_string())?;
     Ok(ansi_agent::codex_request_headers(&credentials, session))

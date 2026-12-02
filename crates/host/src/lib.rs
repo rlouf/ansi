@@ -21,8 +21,8 @@ pub use journal::{event_types, journal_read, projection, session_index, session_
 use namespace::{environment, shell_backend};
 pub use namespace::{services, terminal};
 pub use plugins::mcp;
-pub use project::{config as project_config, revision as project_revision};
-use project::{model, skills};
+use project::skills;
+pub use project::{config as project_config, model, revision as project_revision};
 pub use runtime::runtime_services;
 use runtime::{builtin_agent, io_runtime};
 use server::{agents, documents};

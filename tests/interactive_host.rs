@@ -1877,3 +1877,119 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     assert!(reported.contains(&session), "{reported}");
     assert!(reported.contains("\"observation\""), "{reported}");
 }
+
+#[test]
+fn slash_model_diff_and_cost_commands_work_end_to_end() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["First reply."]),
+        answer_stream(&["Fast reply."]),
+    ]);
+    let workspace = fixture.workspace();
+    let existing_toml = fs::read_to_string(workspace.join("ansi.toml")).expect("read ansi.toml");
+    let fast_url = existing_toml
+        .lines()
+        .find_map(|line| line.strip_prefix("url = "))
+        .expect("url line")
+        .to_owned();
+    fs::write(
+        workspace.join("ansi.toml"),
+        format!(
+            "{existing_toml}\n[[models]]\nname = \"fast\"\nmodel = \"fast-test-model\"\nurl = {fast_url}\napi = \"chat-completions\"\n"
+        ),
+    )
+    .expect("append fast profile");
+
+    let mut host = fixture.open(None);
+
+    // `/model` lists active model and available profiles.
+    let listed = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Model(None)),
+    );
+    let notice = listed
+        .iter()
+        .find_map(|event| match event {
+            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("model notice");
+    assert!(notice.contains("active model:"), "{notice}");
+    assert!(notice.contains("fast"), "{notice}");
+
+    // First turn uses default profile.
+    text(&mut host, "Hello");
+
+    // `/model fast` switches profile for subsequent turns.
+    let switched = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Model(Some("fast".to_owned()))),
+    );
+    let switch_notice = switched
+        .iter()
+        .find_map(|event| match event {
+            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("switch notice");
+    assert!(switch_notice.contains("fast-test-model"), "{switch_notice}");
+    text(&mut host, "Second turn");
+
+    // `/cost` reports turns and model calls.
+    let cost_events = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Cost),
+    );
+    let cost_notice = cost_events
+        .iter()
+        .find_map(|event| match event {
+            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("cost notice");
+    assert!(cost_notice.contains("turns: 2"), "{cost_notice}");
+    assert!(cost_notice.contains("model calls: 2"), "{cost_notice}");
+
+    // `/diff` reports non-git repo gracefully, then clean and dirty git states.
+    let non_git = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Diff),
+    );
+    let non_git_notice = non_git
+        .iter()
+        .find_map(|event| match event {
+            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("non-git notice");
+    assert!(
+        non_git_notice.contains("not a git repository"),
+        "{non_git_notice}"
+    );
+
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    fs::write(workspace.join("tracked.txt"), "hello\n").expect("write tracked.txt");
+    let dirty = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Diff),
+    );
+    let dirty_notice = dirty
+        .iter()
+        .find_map(|event| match event {
+            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("dirty diff notice");
+    assert!(dirty_notice.contains("tracked.txt"), "{dirty_notice}");
+
+    host.shutdown().expect("clean shutdown");
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["model"], "fast-test-model");
+}

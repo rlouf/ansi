@@ -60,11 +60,16 @@ pub fn run_coding_cli() -> ExitCode {
                 && !delegates(&cli.session)
                 && env::var_os("ANSI_AGENT_EXECUTION").is_none()
         }
-        Some(Command::Acp(_) | Command::Spawn(_) | Command::Serve(_) | Command::Restart) => true,
+        Some(
+            Command::Acp(_)
+            | Command::Spawn(_)
+            | Command::Attach(_)
+            | Command::Serve(_)
+            | Command::Restart,
+        ) => true,
         Some(Command::Learn(args)) => !args.dry_run,
         Some(
             Command::History(_)
-            | Command::Attach(_)
             | Command::Cancel(_)
             | Command::Send(_)
             | Command::Wait(_)
@@ -90,16 +95,74 @@ pub fn run_coding_cli() -> ExitCode {
         {
             return report_result(Err(error));
         }
-        let setup = cli.shared.workspace().and_then(|_workspace| {
-            super::vm::launch(&arguments)?;
-            Ok(())
-        });
-        if let Err(error) = setup {
+        // Fail fast on missing/invalid model configuration before downloading
+        // or building the VM image.
+        if let Err(error) = precheck_model_before_vm(&cli) {
             return report_result(Err(error));
+        }
+        // Skip VM setup/re-exec when a live VM-enabled daemon already serves
+        // the target database (except `serve`/`restart`/`--ephemeral`, which
+        // launch a runtime of their own).
+        let needs_vm_launch = match &cli.command {
+            Some(Command::Serve(_) | Command::Restart) => true,
+            _ if cli.session.persistence.ephemeral => true,
+            _ => !live_daemon_available(&cli.shared),
+        };
+        if needs_vm_launch {
+            let setup = cli.shared.workspace().and_then(|_workspace| {
+                super::vm::launch(&arguments)?;
+                Ok(())
+            });
+            if let Err(error) = setup {
+                return report_result(Err(error));
+            }
         }
     }
     let result = execute(cli, &matches);
     report_result(result)
+}
+
+fn live_daemon_available(shared: &SharedArgs) -> bool {
+    let Ok(database) = shared.database() else {
+        return false;
+    };
+    super::session::served_socket(&database)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn precheck_model_before_vm(cli: &Cli) -> Result<(), CliError> {
+    let (model_name, agent_slug, allow_default_global_agent) = match &cli.command {
+        None => (
+            cli.session.model.as_deref(),
+            cli.session.agent.as_deref(),
+            !cli.session.raw && cli.session.instructions.is_none(),
+        ),
+        Some(Command::Spawn(args)) => (
+            args.model.as_deref().or(cli.session.model.as_deref()),
+            args.agent.as_deref().or(cli.session.agent.as_deref()),
+            true,
+        ),
+        Some(Command::Acp(args)) => (None, args.agent.as_deref(), true),
+        _ => return Ok(()),
+    };
+    if agent_slug.is_some() && model_name.is_none() {
+        // Declared agents may specify their own model profile; let normal load handle it.
+        return Ok(());
+    }
+    if allow_default_global_agent
+        && model_name.is_none()
+        && let Ok(Some(default_agent)) = crate::host::ProjectRevision::load_default_global_agent()
+        && default_agent.spec.model.is_some()
+    {
+        return Ok(());
+    }
+    let workspace = cli.shared.workspace()?;
+    let spec = model_name.map(ansi_manifest::ModelSpec::new);
+    crate::host::model::selection(spec.as_ref(), &workspace)
+        .map(|_| ())
+        .map_err(|message| CliError::Session { message })
 }
 
 fn report_result(result: Result<u8, CliError>) -> ExitCode {
@@ -204,6 +267,19 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
     let Some(command) = command else {
         return run_root(session, shared);
     };
+    if let Command::Spawn(mut args) = command {
+        reject_non_spawn_run_options(matches)?;
+        if args.model.is_none() {
+            args.model = session.model.clone();
+        }
+        if args.agent.is_none() {
+            args.agent = session.agent.clone();
+        }
+        if args.name.is_none() {
+            args.name = session.persistence.name.clone();
+        }
+        return super::session::spawn(args, session, shared);
+    }
     reject_run_options(matches)?;
     match command {
         Command::History(args) => run_history(args, shared),
@@ -217,7 +293,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         Command::Wait(args) => {
             super::session::wait(shared, &args.id, EventEncoding::from_jsonl_flag(args.json))
         }
-        Command::Spawn(args) => super::session::spawn(args, session, shared),
+        Command::Spawn(_) => unreachable!("handled above"),
         Command::Attach(args) => {
             if args.shell {
                 super::terminal::run(args, shared)
@@ -284,6 +360,14 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 /// without being listed here. The hidden `--shell-*` arguments are the
 /// integrated shell's plumbing and ride along with any command.
 pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
+    reject_run_options_except(matches, &[])
+}
+
+fn reject_non_spawn_run_options(matches: &ArgMatches) -> Result<(), CliError> {
+    reject_run_options_except(matches, &["model", "agent", "name"])
+}
+
+fn reject_run_options_except(matches: &ArgMatches, allowed: &[&str]) -> Result<(), CliError> {
     let command = Cli::command();
     let shared = SharedArgs::group_id();
     let shared: Vec<&str> = command
@@ -296,7 +380,7 @@ pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
         .get_arguments()
         .filter(|argument| !argument.is_hide_set())
         .map(|argument| argument.get_id().as_str())
-        .filter(|id| !shared.contains(id))
+        .filter(|id| !shared.contains(id) && !allowed.contains(id))
         .any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
     if given {
         return Err(usage_error(

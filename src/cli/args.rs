@@ -146,7 +146,7 @@ pub(super) enum Command {
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]
     Events(EventsArgs),
-    #[command(about = "Check workspace config, agents, adapters, and journal")]
+    #[command(about = "Check workspace config, models, VM, agents, and journal")]
     Doctor(JsonArgs),
     #[command(
         about = "Review recent sessions and evolve an agent",
@@ -163,8 +163,8 @@ pub(super) enum Command {
     Queue(JsonArgs),
     #[command(
         about = "Install, connect, and inspect external-service plugins",
-        long_about = "Plugins make a service available to the model as a program in its shell, such as `gmail`. Install one, connect an account in the browser once, and the agent can use it. The program is not on your login shell's PATH; from the REPL, `!!gmail search 'is:unread'` runs it and shows the model the result.",
-        after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins list\n  ansi plugins show gmail\n  ansi plugins connect gmail --account other@example.com\n  ansi plugins disconnect gmail\n  ansi plugins remove gmail"
+        long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Install a bundled plugin or local YAML manifest and connect credentials once; agents discover authorized MCP tools under /tools/<plugin>/ and invoke them via `call`.",
+        after_long_help = "Examples:\n  ansi plugins install linear\n  ansi plugins install ./github.yaml\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins connect linear\n  ansi plugins connect github --webhook-secret SECRET\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
     )]
     Plugins(super::plugins::PluginsArgs),
 }

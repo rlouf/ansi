@@ -33,6 +33,8 @@ pub(super) struct RenameArgs {
 /// `ansi ls` output selection.
 #[derive(Debug, Args, Default)]
 pub(super) struct ListArgs {
+    #[arg(short, long, help = "List sessions across all workspaces")]
+    pub(super) all: bool,
     #[arg(
         long,
         value_name = "SESSION",
@@ -139,7 +141,7 @@ pub(super) fn run_ls(list: ListArgs, shared: SharedArgs) -> Result<u8, CliError>
     let dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
     let projection = Projection::new(&dispatch);
-    let all = list.children.is_some();
+    let all = list.all || list.children.is_some();
     let mut sessions = recorded_sessions(
         &projection,
         &revisions,

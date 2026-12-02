@@ -34,6 +34,7 @@ use ansi_interpreter::{
 };
 
 mod activity;
+mod commands;
 use crate::builtin_agent::built_in_agent;
 use crate::session_facts::*;
 use activity::*;
@@ -638,6 +639,14 @@ impl SessionHost for InteractiveHost {
                 self.emit_inspection(InterpreterInspection::Skills(Box::new(inspection)), emit)?;
                 Ok(InterpreterOutcome::Continue)
             }
+            InterpreterRequest::Command(InterpreterCommand::Model(profile)) => {
+                self.handle_model(profile, emit)
+            }
+            InterpreterRequest::Command(InterpreterCommand::Diff) => self.handle_diff(emit),
+            InterpreterRequest::Command(InterpreterCommand::Compact(focus)) => {
+                self.handle_compact(focus, emit)
+            }
+            InterpreterRequest::Command(InterpreterCommand::Cost) => self.handle_cost(emit),
         }
     }
 

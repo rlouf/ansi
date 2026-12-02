@@ -129,6 +129,8 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
     };
 
     doctor_config(&workspace, &mut push);
+    doctor_model(&workspace, &mut push);
+    doctor_vm(&mut push);
     doctor_agents(&workspace, &mut push);
     doctor_database(&database, &mut push);
 
@@ -174,6 +176,63 @@ fn doctor_config(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         Err(error) => {
             push("config", "error", error);
         }
+    }
+}
+
+fn doctor_model(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
+    match crate::host::model::resolve(None, workspace, "ansi-doctor") {
+        Ok(resolved) => {
+            push(
+                "model",
+                "ok",
+                format!(
+                    "{} ({}, {})",
+                    resolved.selection.name,
+                    resolved.selection.api,
+                    resolved.source_label()
+                ),
+            );
+        }
+        Err(error) => {
+            let status = if error.starts_with("no default model profile is configured") {
+                "warn"
+            } else {
+                "error"
+            };
+            push("model", status, error);
+        }
+    }
+}
+
+fn doctor_vm(push: &mut impl FnMut(&str, &str, String)) {
+    if let Some(controller) = std::env::var_os("ANSI_SHELL_CONTROLLER") {
+        push(
+            "vm",
+            "ok",
+            format!(
+                "using ANSI_SHELL_CONTROLLER={}",
+                Path::new(&controller).display()
+            ),
+        );
+        return;
+    }
+    match crate::cli::vm::cache_dir() {
+        Ok(cache) => {
+            let prepared = cache.join("debian.img").is_file() || cache.join("image.raw").is_file();
+            if prepared {
+                push("vm", "ok", format!("VM cache ready at {}", cache.display()));
+            } else {
+                push(
+                    "vm",
+                    "warn",
+                    format!(
+                        "VM image not prepared yet in {}; will download/prepare on first run",
+                        cache.display()
+                    ),
+                );
+            }
+        }
+        Err(error) => push("vm", "warn", error.to_string()),
     }
 }
 

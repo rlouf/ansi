@@ -258,8 +258,11 @@ pub(super) fn submit_interpreter_request(
 
 fn presentation_mode(request: &InterpreterRequest) -> PresentationMode {
     match request {
-        InterpreterRequest::Text(_text) => PresentationMode::CompactAgentTurn,
-        InterpreterRequest::Command(_command) => PresentationMode::Detailed,
+        InterpreterRequest::Text(_)
+        | InterpreterRequest::Command(crate::interpreter::InterpreterCommand::Compact(_)) => {
+            PresentationMode::CompactAgentTurn
+        }
+        InterpreterRequest::Command(_) => PresentationMode::Detailed,
     }
 }
 

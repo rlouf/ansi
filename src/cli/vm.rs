@@ -9,6 +9,19 @@ use std::process::Command;
 
 use super::CliError;
 
+pub(super) fn cache_dir() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
+    let home = PathBuf::from(home);
+    if cfg!(target_os = "linux") {
+        Ok(std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"))
+            .join(format!("ansi/vm-v1/linux-{}", std::env::consts::ARCH)))
+    } else {
+        Ok(home.join("Library/Caches/ansi/vm-v1"))
+    }
+}
+
 pub(super) fn launch(arguments: &[OsString]) -> Result<u8, CliError> {
     if !cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -26,16 +39,7 @@ pub(super) fn launch(arguments: &[OsString]) -> Result<u8, CliError> {
     let directory = executable
         .parent()
         .ok_or_else(|| io::Error::other("missing binary directory"))?;
-    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
-    let home = PathBuf::from(home);
-    let cache = if cfg!(target_os = "linux") {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".cache"))
-            .join(format!("ansi/vm-v1/linux-{}", std::env::consts::ARCH))
-    } else {
-        home.join("Library/Caches/ansi/vm-v1")
-    };
+    let cache = cache_dir()?;
     fs::create_dir_all(&cache)?;
     let lock = OpenOptions::new()
         .create(true)
