@@ -1,17 +1,15 @@
 //! End-to-end integration tests for Phase 4 operational CLI commands and root
 //! `journal/stream` 9P streaming: `ansi events emit/tail/trace/root/descendants/requeue`,
-//! `ansi agents graph`, `ansi blame`, and `ansi doctor`.
+//! `ansi agents graph`, and `ansi doctor`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ansi::host::runtime_services::RuntimePaths;
-use ansi_dispatch::{
-    DeliveryMerged, DeliveryPrepared, Dispatch, QueueItemId, RunId, RuntimeEventIdentity, SessionId,
-};
+use ansi_dispatch::Dispatch;
 use ansi_journal::Event;
 use ansi_ninep::Client;
 use serde_json::{Map, Value};
@@ -107,27 +105,6 @@ impl Drop for RunningServer {
             .output();
         let _waited = self.child.wait();
     }
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@localhost")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@localhost")
-        .output()
-        .expect("git");
-    assert!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 #[test]
@@ -285,25 +262,17 @@ fn cli_events_emit_stream_trace_root_descendants_and_agents_graph() {
 }
 
 #[test]
-fn cli_blame_and_doctor_report_provenance_and_health() {
+fn cli_doctor_reports_workspace_health() {
     let env = TestEnv::new();
     fs::create_dir_all(env.root.path().join("agents")).unwrap();
     fs::create_dir_all(env.root.path().join("docs")).unwrap();
     fs::write(env.root.path().join("docs/guide.md"), "updated by agent\n").unwrap();
     fs::write(
         env.root.path().join("agents/docs.md"),
-        "---\naccepts: docs.sync\nwrites: docs/*.md\n---\nSync docs.\n",
+        "---\naccepts: docs.sync\n---\nSync docs.\n",
     )
     .unwrap();
-    git(env.root.path(), &["init", "-b", "main"]);
-    git(env.root.path(), &["add", "."]);
-    git(
-        env.root.path(),
-        &["commit", "-m", "docs update\n\nAnsi-Delivery: del_docs_1"],
-    );
-    let sha = git(env.root.path(), &["rev-parse", "HEAD"]);
 
-    // Seed dispatch with the matching event + merged delivery.
     let mut dispatch = Dispatch::open(&env.database).unwrap();
     dispatch
         .append_trusted_event(Event {
@@ -320,54 +289,7 @@ fn cli_blame_and_doctor_report_provenance_and_health() {
             cursor: None,
         })
         .unwrap();
-    dispatch
-        .record_delivery_prepared(
-            RuntimeEventIdentity::new("rt_prep_1", 101).unwrap(),
-            &DeliveryPrepared {
-                delivery_id: "del_docs_1".to_owned(),
-                queue_item_id: "qi_evt_docs_1_docs".parse::<QueueItemId>().unwrap(),
-                event_id: "evt_docs_1".to_owned(),
-                target_agent: "docs".to_owned(),
-                session_id: Some("sess_docs_1".parse::<SessionId>().unwrap()),
-                run_id: Some("run_docs_1".parse::<RunId>().unwrap()),
-                stage_id: "0123456789ab".to_owned(),
-                stage_path: "/tmp/stage/work".to_owned(),
-                base_path: env.root.path().display().to_string(),
-                landing_policy: "commit".to_owned(),
-                branch: Some("main".to_owned()),
-            },
-        )
-        .unwrap();
-    dispatch
-        .record_delivery_merged(
-            RuntimeEventIdentity::new("rt_merge_1", 102).unwrap(),
-            &DeliveryMerged {
-                delivery_id: "del_docs_1".to_owned(),
-                commit_sha: Some(sha.clone()),
-                branch: Some("main".to_owned()),
-                files: vec!["docs/guide.md".to_owned()],
-            },
-        )
-        .unwrap();
     drop(dispatch);
-
-    // `ansi blame docs/guide.md --json`
-    let blame_out = env
-        .cmd()
-        .args(["blame", "docs/guide.md", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        blame_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&blame_out.stderr)
-    );
-    let blame: Value = serde_json::from_slice(&blame_out.stdout).unwrap();
-    assert_eq!(blame["deliveries"][0]["delivery_id"], "del_docs_1");
-    assert_eq!(blame["deliveries"][0]["agent"], "docs");
-    assert_eq!(blame["deliveries"][0]["event_type"], "docs.sync");
-    assert_eq!(blame["git_commits"][0]["commit_sha"], sha);
-    assert_eq!(blame["git_commits"][0]["delivery_id"], "del_docs_1");
 
     // `ansi doctor --json` passes cleanly on a valid workspace + verified DB.
     let doctor_out = env.cmd().args(["doctor", "--json"]).output().unwrap();

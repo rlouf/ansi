@@ -12,13 +12,5 @@ pub const ATTEMPT_COMPLETED: &str = "runtime.attempt.completed";
 pub const ATTEMPT_FAILED: &str = "runtime.attempt.failed";
 /// An attempt was cancelled.
 pub const ATTEMPT_CANCELLED: &str = "runtime.attempt.cancelled";
-/// A staged workspace delivery was prepared for an attempt.
-pub const DELIVERY_PREPARED: &str = "runtime.delivery.prepared";
-/// A staged workspace delivery landed cleanly.
-pub const DELIVERY_MERGED: &str = "runtime.delivery.merged";
-/// A staged workspace delivery hit a write-scope violation or merge conflict.
-pub const DELIVERY_CONFLICTED: &str = "runtime.delivery.conflicted";
-/// A staged workspace delivery was aborted after failure, cancellation, or crash recovery.
-pub const DELIVERY_ABORTED: &str = "runtime.delivery.aborted";
 /// An outbound connector effect was planned for delivery.
 pub const EFFECT_PLANNED: &str = "runtime.effect.planned";

@@ -204,38 +204,6 @@ impl Drop for Workspace {
                         .stderr(Stdio::null())
                         .status();
                 }
-                if let Ok(dispatch) = ansi_dispatch::Dispatch::open(&path)
-                    && let Ok(events) = dispatch.list_events(&ansi_journal::EventFilter {
-                        event_type: Some("session.message.requested".to_owned()),
-                        ..ansi_journal::EventFilter::default()
-                    })
-                {
-                    let mut worktrees = std::collections::BTreeSet::new();
-                    for event in events {
-                        if event.payload["context"]["mode"] == "delegated"
-                            && let Some(directory) =
-                                event.payload["context"]["delegation"]["workspace"]["directory"]
-                                    .as_str()
-                        {
-                            worktrees.insert(directory.to_owned());
-                        }
-                    }
-                    for directory in worktrees {
-                        let _removed = Command::new("git")
-                            .args([
-                                "-c",
-                                "core.hooksPath=/dev/null",
-                                "worktree",
-                                "remove",
-                                "--force",
-                                &directory,
-                            ])
-                            .current_dir(self.path())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
             }
         }
     }
@@ -1201,7 +1169,7 @@ fn pre_finish_hook_verifies_staged_writes_workspace_before_landing() {
     fs::create_dir_all(agent_dir.join("hooks")).unwrap();
     fs::write(
         agent_dir.join("AGENT.md"),
-        "---\nname: Reporter\ndescription: Writes a report with pre-finish verification.\nwrites: report.md\nlanding: apply\n---\nWrite report.md.\n",
+        "---\nname: Reporter\ndescription: Writes a report with pre-finish verification.\n---\nWrite report.md.\n",
     )
     .unwrap();
     let hook = agent_dir.join("hooks/pre-finish");
@@ -1229,7 +1197,7 @@ fn pre_finish_hook_verifies_staged_writes_workspace_before_landing() {
 }
 
 #[test]
-fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and_discards() {
+fn ansi_learn_extracts_friction_edits_validates_and_tracks_watermarks() {
     let server = FakeServer::new(vec![
         // 1. Original coder session with a failing bash command.
         tool_call_stream(
@@ -1238,8 +1206,8 @@ fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and
             json!({"command": "echo 'boom' >&2; exit 1"}),
         ),
         assistant_stream("Hit a snag."),
-        // 2. First `ansi learn --agent coder --apply` session: inspects evidence,
-        //    creates an executable bin helper and tunes AGENT.md.
+        // 2. First `ansi learn --agent coder` session: inspects evidence,
+        //    creates an executable bin helper directly in the workspace.
         tool_call_stream(
             "call_learn_1",
             "bash",
@@ -1248,16 +1216,6 @@ fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and
             }),
         ),
         assistant_stream("Added agents/coder/bin/check-helper based on session friction."),
-        // 3. Second `ansi learn --last` (non-interactive without --apply) proposes an edit
-        //    that gets discarded cleanly and recorded in the journal.
-        tool_call_stream(
-            "call_learn_discard",
-            "bash",
-            json!({
-                "command": "printf '\\nExtra unused note.\\n' >> agents/coder/AGENT.md"
-            }),
-        ),
-        assistant_stream("Proposed extra note for coder."),
     ]);
 
     let workspace = Workspace::new(&server);
@@ -1296,15 +1254,15 @@ fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and
         "{dry_json}"
     );
 
-    // Apply learned changes via CoW StagedWorkspace + stagefs Apply.
-    let apply = workspace
+    // Run `ansi learn` directly in the workspace.
+    let learn = workspace
         .command()
-        .args(["learn", "--agent", "coder", "--apply", "--json"])
+        .args(["learn", "--agent", "coder", "--json"])
         .output()
         .unwrap();
-    assert!(apply.status.success(), "stderr: {}", stderr_of(&apply));
-    let apply_json: Value = serde_json::from_slice(&apply.stdout).unwrap();
-    assert_eq!(apply_json["outcome"], json!("applied"));
+    assert!(learn.status.success(), "stderr: {}", stderr_of(&learn));
+    let learn_json: Value = serde_json::from_slice(&learn.stdout).unwrap();
+    assert_eq!(learn_json["outcome"], json!("completed"));
     assert!(
         workspace
             .path()
@@ -1328,23 +1286,7 @@ fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and
         "{after_json}"
     );
 
-    // Non-interactive `--last` without `--apply` discards the stage cleanly
-    // without touching AGENT.md, and preserves the discarded learn session in journal.
-    let discard = workspace
-        .command()
-        .args(["learn", "--last", "--agent", "coder", "--json"])
-        .output()
-        .unwrap();
-    assert!(discard.status.success(), "stderr: {}", stderr_of(&discard));
-    let discard_json: Value = serde_json::from_slice(&discard.stdout).unwrap();
-    assert_eq!(discard_json["outcome"], json!("discarded"));
-    assert!(
-        !fs::read_to_string(agent_dir.join("AGENT.md"))
-            .unwrap()
-            .contains("Extra unused note.")
-    );
-
-    // Next dry-run surfaces the prior discarded learn session from the journal.
+    // `--last --dry-run` surfaces the prior completed learn session from the journal.
     let prior = workspace
         .command()
         .args(["learn", "--last", "--agent", "coder", "--dry-run", "--json"])
@@ -1357,11 +1299,11 @@ fn ansi_learn_extracts_friction_stages_validates_lands_and_tracks_watermarks_and
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["outcome"] == "discarded"),
+            .any(|p| p["outcome"] == "completed"),
         "{prior_json}"
     );
 
-    let _requests = server.finish(6);
+    let _requests = server.finish(4);
 }
 
 #[test]
@@ -2095,7 +2037,7 @@ fn daemon_restart_marks_unknown_child_effects_interrupted_without_replaying_them
 
 #[test]
 #[cfg(unix)]
-fn followups_keep_the_same_child_worktree_and_repeated_waits_do_not_duplicate_joins() {
+fn followups_keep_the_same_child_workspace_and_repeated_waits_do_not_duplicate_joins() {
     let server = FakeServer::new(vec![assistant_stream("FIRST"), assistant_stream("SECOND")]);
     let workspace = Workspace::new(&server);
     workspace.init_git();

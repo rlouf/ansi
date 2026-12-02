@@ -1,10 +1,10 @@
 //! Typed error boundary for `ansi learn` friction extraction, watermarks,
-//! and copy-on-write staging.
+//! and target resolution.
 
 use std::fmt;
 
 /// Failures produced while reading friction traces, persisting watermarks,
-/// or staging/landing learned agent changes.
+/// or resolving target agents.
 #[derive(Debug)]
 pub enum LearnError {
     /// Filesystem I/O failed.
@@ -23,8 +23,6 @@ pub enum LearnError {
     },
     /// Journal query failed.
     Dispatch(ansi_dispatch::DispatchError),
-    /// Copy-on-write staging or landing failed.
-    Worktree(ansi_worktree::WorktreeError),
     /// Caller-supplied selector, slug, or duration is invalid.
     InvalidInput(String),
     /// User-global target requires `HOME`, which is unset.
@@ -53,7 +51,6 @@ impl fmt::Display for LearnError {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Json { context, source } => write!(f, "{context}: {source}"),
             Self::Dispatch(error) => write!(f, "{error}"),
-            Self::Worktree(error) => write!(f, "{error}"),
             Self::InvalidInput(message) => f.write_str(message),
             Self::MissingHome => {
                 f.write_str("HOME is not set; specify --agent to evolve a workspace agent")
@@ -68,7 +65,6 @@ impl std::error::Error for LearnError {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
             Self::Dispatch(error) => Some(error),
-            Self::Worktree(error) => Some(error),
             Self::InvalidInput(_) | Self::MissingHome => None,
         }
     }
@@ -77,11 +73,5 @@ impl std::error::Error for LearnError {
 impl From<ansi_dispatch::DispatchError> for LearnError {
     fn from(error: ansi_dispatch::DispatchError) -> Self {
         Self::Dispatch(error)
-    }
-}
-
-impl From<ansi_worktree::WorktreeError> for LearnError {
-    fn from(error: ansi_worktree::WorktreeError) -> Self {
-        Self::Worktree(error)
     }
 }

@@ -95,19 +95,6 @@ impl AgentEventSink {
             })?
             .map_err(ansi_agent::AgentError::durability)
     }
-
-    pub(in crate::runtime) fn record_delivery(
-        &self,
-        transition: DeliveryTransition,
-    ) -> Result<(), RuntimeError> {
-        let (reply, receiver) = mpsc::channel();
-        self.sender
-            .send(RuntimeCommand::RecordDelivery { transition, reply })
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?;
-        receiver
-            .recv()
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?
-    }
 }
 
 pub(in crate::runtime) struct RuntimeDraftRecorder {

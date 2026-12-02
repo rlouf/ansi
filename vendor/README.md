@@ -44,15 +44,3 @@ Run `cargo test -p ansi-ninep --locked` on macOS and Linux. The crate is exclude
 from ANSI's workspace members so repository-wide formatting does not rewrite
 third-party source. It is shared through a workspace path dependency, requiring
 no access to the former GitHub fork.
-
-## stagefs 0.3.0
-
-Source: local pre-publication `stagefs` repository (`crates/stagefs`).
-
-`stagefs/` provides CoW-cloned staged working trees (`orig/`, `work/`,
-`merged/`), BLAKE3 content-addressed changesets, `assert_read` premises,
-diff3 three-way merges, sharded write-set locks, WAL crash recovery, and
-displaced-content retention. Its `Cargo.toml` aligns `blake3`, `serde`,
-`serde_json`, and `tempfile` with ANSI's workspace versions. It is excluded
-from workspace members and consumed via a workspace path dependency by
-`crates/worktree`.

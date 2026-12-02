@@ -5,7 +5,6 @@
 
 mod attempt;
 mod cancellation;
-mod delivery;
 mod effect;
 mod queue;
 mod resource;
@@ -18,9 +17,6 @@ pub use self::attempt::{
 pub use self::cancellation::{
     CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
     CancellationStatus,
-};
-pub use self::delivery::{
-    Delivery, DeliveryAborted, DeliveryConflicted, DeliveryMerged, DeliveryPrepared, DeliveryStatus,
 };
 pub use self::effect::{Effect, EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim};
 pub use self::queue::{LockLease, QueueClaim, QueueItem, RoutingOutcome};

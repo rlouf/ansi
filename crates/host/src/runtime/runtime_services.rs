@@ -10,7 +10,8 @@
 
 mod delegation;
 pub use delegation::{
-    Delegation, TreeLimits, delegation_of, delegations, incomplete_delegations, session_status,
+    ChildWorkspace, Delegation, TreeLimits, delegation_of, delegations, incomplete_delegations,
+    session_status,
 };
 pub(crate) use delegation::{child_questions, delegated_session_status};
 

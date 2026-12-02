@@ -141,87 +141,6 @@ pub struct JobsSpec {
     pub max_executing: Option<u64>,
 }
 
-/// Declares the repository-relative path scope an isolated agent may modify.
-///
-/// This is strictly a path-scope constraint; how accepted changes land in Git
-/// is governed separately by [`LandingPolicySpec`].
-///
-/// # Examples
-///
-/// ```
-/// let spec = ansi_manifest::parse_agent(
-///     "docs",
-///     b"---\nwrites: docs/*.md\n---\nUpdate docs.\n",
-/// )?;
-/// assert_eq!(
-///     spec.writes,
-///     Some(ansi_manifest::WritesSpec::Paths(vec!["docs/*.md".to_owned()]))
-/// );
-/// # Ok::<(), ansi_manifest::AgentSpecError>(())
-/// ```
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WritesSpec {
-    /// Forbids all workspace modifications (`writes: none`).
-    None,
-    /// Permits modifications only to paths matching these repository-relative globs.
-    Paths(Vec<String>),
-}
-
-/// Declares an optional per-agent override for how an isolated worktree lands.
-///
-/// When omitted, the project's workspace landing policy applies.
-///
-/// # Examples
-///
-/// ```
-/// let spec = ansi_manifest::parse_agent(
-///     "reports",
-///     b"---\nwrites: reports/*.md\nlanding:\n  mode: branch\n  branch: reports/weekly\n---\nWrite report.\n",
-/// )?;
-/// assert_eq!(
-///     spec.landing,
-///     Some(ansi_manifest::LandingPolicySpec::Branch {
-///         branch: "reports/weekly".to_owned(),
-///         commit_message: None,
-///         push: false,
-///     })
-/// );
-/// # Ok::<(), ansi_manifest::AgentSpecError>(())
-/// ```
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum LandingPolicySpec {
-    /// Keep the isolated stage/worktree for human review or a downstream agent.
-    Worktree,
-    /// Land directly into the live workspace via `stagefs` three-way merge
-    /// (works on both Git and non-Git workspaces).
-    Apply,
-    /// Squash and cherry-pick onto the target branch (optionally pushing).
-    Commit {
-        /// Overrides the project's default target branch when present.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_branch: Option<String>,
-        /// Optional commit message template.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit_message: Option<String>,
-        /// Whether to push the target branch to `origin` after cherry-picking.
-        #[serde(default)]
-        push: bool,
-    },
-    /// Squash and publish to a named branch (optionally pushing).
-    Branch {
-        /// Named branch to create or update.
-        branch: String,
-        /// Optional commit message template.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit_message: Option<String>,
-        /// Whether to push `branch` to `origin`.
-        #[serde(default)]
-        push: bool,
-    },
-}
-
 /// Selects a model profile and optional sampling/reasoning parameters for an
 /// authored agent.
 ///
@@ -605,12 +524,6 @@ pub struct AgentSpec {
     /// Bounds model calls per invocation when authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_calls: Option<u64>,
-    /// Restricts which workspace paths an isolated agent may modify when authored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writes: Option<WritesSpec>,
-    /// Overrides the project's workspace landing policy when authored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landing: Option<LandingPolicySpec>,
     /// Inherits configuration and instructions from another agent slug when authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extends: Option<String>,

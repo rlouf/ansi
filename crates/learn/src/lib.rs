@@ -1,8 +1,7 @@
 #![warn(missing_docs)]
 //! Self-evolution engine behind `ansi learn`: deterministic read-only
-//! friction extraction from the journal, CoW staging via
-//! [`ansi_worktree::StagedWorkspace`] + [`ansi_worktree::WriteScope`],
-//! static validation, and per-`(workspace, agent)` cursor watermarks.
+//! friction extraction from the journal, static agent validation, and
+//! per-`(workspace, agent)` cursor watermarks.
 
 pub mod error;
 pub mod friction;
@@ -24,8 +23,8 @@ pub use friction::{
     EvidenceBundle, FrictionItem, FrictionKind, FrictionReport, LearnFilter, PriorLearnSession,
     SessionDigest, extract_friction, parse_since_duration, write_evidence_bundle,
 };
-pub use stage::{LearnDiff, LearnStage, LearnTarget, resolve_learn_target};
-pub use validate::{ValidationReport, validate_staged_changes};
+pub use stage::{LearnTarget, resolve_learn_target};
+pub use validate::{ValidationReport, validate_agent_target};
 
 /// Session name prefix used by `ansi learn` sessions so subsequent runs can
 /// exclude them from target friction and surface prior discarded proposals.
@@ -130,29 +129,25 @@ fn watermark_key(workspace: Option<&Path>, agent: &str) -> String {
 pub fn build_learn_instructions(target: &LearnTarget, evidence_fallback_dir: &Path) -> String {
     let slug = &target.slug;
     let scope_note = if target.is_global {
-        format!(
-            "You are evolving the user-global agent `{slug}` inside a copy-on-write stage of `~/.ansi/`."
-        )
+        format!("You are evolving the user-global agent `{slug}` in `~/.ansi/`.")
     } else {
-        format!(
-            "You are evolving the workspace agent `{slug}` inside a copy-on-write stage of the repository."
-        )
+        format!("You are evolving the workspace agent `{slug}` in the project workspace.")
     };
     format!(
-        "You are `ansi learn`, an agent-evolution engineer running inside an isolated copy-on-write stage.\n\n\
+        "You are `ansi learn`, an agent-evolution engineer.\n\n\
          {scope_note}\n\n\
-         Allowed write scope (enforced strictly before landing):\n\
+         Target files to evolve:\n\
          - `agents/{slug}/**` (create `agents/{slug}/AGENT.md` if migrating from `agents/{slug}.md` or creating a new agent)\n\
          - `agents/{slug}.md` (only if keeping single-file form; never keep both `agents/{slug}.md` and `agents/{slug}/AGENT.md`)\n\
          - `skills/**`\n\
-         Do NOT edit any files outside this scope (never edit `ansi.toml`, source code, or other agents).\n\n\
+         Do NOT edit files outside this scope (never edit `ansi.toml`, source code, or other agents).\n\n\
          Evidence bundle (read-only):\n\
          - Primary path inside VM: `/agent/evidence/friction.json` and `/agent/evidence/sessions/<id>.jsonl`\n\
          - Fallback path (when `/agent/evidence` is not mounted): `{}/friction.json` and `{}/sessions/<id>.jsonl`\n\n\
          Evolution hierarchy — strongly prefer structural upgrades over prompt bloat:\n\
          1. Forge deterministic executable helpers in `agents/{slug}/bin/<name>` (`chmod +x`, `#!/bin/sh` or `#!/bin/bash`) or situational playbooks in `skills/<name>/SKILL.md` (+ optional `bin/`).\n\
          2. Add or refine VM lifecycle hooks in `agents/{slug}/hooks/` (`pre-command`, `post-command`, `pre-finish`; must be `chmod +x` with a `#!` shebang).\n\
-         3. Tune grouped YAML options in `agents/{slug}/AGENT.md` (`model:`, `context:`, `limits:`, `writes:`, `landing:`).\n\
+         3. Tune grouped YAML options in `agents/{slug}/AGENT.md` (`model:`, `context:`, `limits:`).\n\
          4. Make minimal, surgical edits to `AGENT.md` instructions — prune or replace redundant lines rather than appending paragraphs.\n\n\
          Verification requirements before finishing:\n\
          - Inspect the friction digest and cited raw session traces before proposing edits.\n\
@@ -198,7 +193,7 @@ pub fn build_learn_prompt(report: &FrictionReport, target: &LearnTarget) -> Stri
         }
     }
     prompt.push_str(
-        "\nInspect the full evidence bundle (`friction.json` and `sessions/*.jsonl`), implement grounded structural upgrades in the staged workspace, test every new script/hook, and summarize your changes with cited sessions.",
+        "\nInspect the full evidence bundle (`friction.json` and `sessions/*.jsonl`), implement grounded structural upgrades, test every new script/hook, and summarize your changes with cited sessions.",
     );
     prompt
 }

@@ -104,23 +104,6 @@ pub(super) fn extract_session_friction(
                     Some(truncate_snippet(detail, MAX_SNIPPET_CHARS)),
                 ));
             }
-            dispatch_events::DELIVERY_CONFLICTED => {
-                classify_delivery_conflict(session_id, event, items);
-            }
-            dispatch_events::DELIVERY_ABORTED => {
-                let reason = event
-                    .payload
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("delivery aborted");
-                items.push(item(
-                    FrictionKind::DeliveryFailure,
-                    session_id,
-                    event,
-                    format!("delivery aborted: {}", truncate_snippet(reason, 120)),
-                    Some(truncate_snippet(reason, MAX_SNIPPET_CHARS)),
-                ));
-            }
             event_types::TOOL_CALL_FAILED | event_types::TOOL_CALL_COMPLETED => {
                 classify_tool_call(session_id, event, items, command_counts);
             }
@@ -159,37 +142,6 @@ fn is_acknowledgement(message: &str) -> bool {
         lower.as_str(),
         "ok" | "okay" | "thanks" | "thank you" | "lgtm" | "looks good" | "great" | "nice" | "done"
     )
-}
-
-fn classify_delivery_conflict(session_id: &str, event: &Event, items: &mut Vec<FrictionItem>) {
-    let err = event
-        .payload
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("delivery conflicted");
-    let paths = event
-        .payload
-        .get("conflict_paths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    let summary = if paths.is_empty() {
-        format!("delivery conflicted: {}", truncate_snippet(err, 120))
-    } else {
-        format!("delivery conflicted on [{paths}]")
-    };
-    items.push(item(
-        FrictionKind::DeliveryFailure,
-        session_id,
-        event,
-        summary,
-        Some(truncate_snippet(err, MAX_SNIPPET_CHARS)),
-    ));
 }
 
 fn classify_tool_call(

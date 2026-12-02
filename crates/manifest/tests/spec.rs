@@ -4,10 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_manifest::{
-    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, LandingPolicySpec,
-    ManifestErrorKind, ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec,
-    SpecErrorKind, WritesSpec, agent_accepts_event, load_agent, parse_agent, parse_skill,
-    render_prompt, scheduled_event_type, validate_prompt,
+    AgentSpec, EgressBinding, EventRegistry, ExecutorSpec, IngressBinding, ManifestErrorKind,
+    ModelSpec, RetrySpec, ScheduleEntry, SkillResource, SkillSpec, SpecErrorKind,
+    agent_accepts_event, load_agent, parse_agent, parse_skill, render_prompt, scheduled_event_type,
+    validate_prompt,
 };
 use serde_json::{Map, Value, json};
 
@@ -44,11 +44,6 @@ retry:
   max_attempts: 3
   backoff_seconds: 1.5
 base_dir: /srv/ansi
-writes:
-  paths: [docs/**.md]
-landing:
-  mode: branch
-  branch: docs-updates
 custom_ext:
   flag: true
 ---
@@ -96,8 +91,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         plugins,
         jobs,
         max_model_calls,
-        writes,
-        landing,
         extends,
         context,
         limits,
@@ -175,18 +168,6 @@ fn complete_agent_matches_python_declaration_behavior() {
         }]
     );
     assert!(locks.is_empty());
-    assert_eq!(
-        writes,
-        Some(WritesSpec::Paths(vec!["docs/**.md".to_owned()]))
-    );
-    assert_eq!(
-        landing,
-        Some(LandingPolicySpec::Branch {
-            branch: "docs-updates".to_owned(),
-            commit_message: None,
-            push: false,
-        })
-    );
     assert_eq!(extensions, object(json!({"custom_ext": {"flag": true}})));
 }
 
@@ -670,14 +651,6 @@ fn every_core_declaration_rejects_the_wrong_shape() {
             "schedules:\n  - cron: '* * * * *'\n    catchup: all\n",
             "schedules",
         ),
-        ("writes: /etc/passwd\n", "writes"),
-        ("writes: ../escape.md\n", "writes"),
-        (
-            "writes:\n  paths: [docs/*.md]\n  git: {mode: commit}\n",
-            "writes",
-        ),
-        ("landing: invalid\n", "landing"),
-        ("landing:\n  mode: branch\n", "landing"),
         ("retry: always\n", "retry"),
         ("retry:\n  max_attempts: true\n", "retry"),
         ("retry:\n  backoff_seconds: -1\n", "retry"),
@@ -856,7 +829,7 @@ fn event_registry_iteration_is_sorted_and_scheduled_events_describe_occurrences(
 fn simplified_authoring_defaults_and_shorthands_work() {
     let spec = parse_agent(
         "docs-updater",
-        b"---\naccepts: github.push\npublishes: docs.updated\nschedules: '0 9 * * 1'\nwrites: docs/*.md\nlanding: commit\n---\nRefresh docs.\n",
+        b"---\naccepts: github.push\npublishes: docs.updated\nschedules: '0 9 * * 1'\n---\nRefresh docs.\n",
     )
     .unwrap();
 
@@ -880,27 +853,7 @@ fn simplified_authoring_defaults_and_shorthands_work() {
             catchup: None,
         }]
     );
-    assert_eq!(
-        spec.writes,
-        Some(WritesSpec::Paths(vec!["docs/*.md".to_owned()]))
-    );
-    assert_eq!(
-        spec.landing,
-        Some(LandingPolicySpec::Commit {
-            target_branch: None,
-            commit_message: None,
-            push: false,
-        })
-    );
     assert!(spec.extensions.is_empty());
-
-    let readonly = parse_agent(
-        "auditor",
-        b"---\nwrites: none\nlanding: worktree\n---\nAudit only.\n",
-    )
-    .unwrap();
-    assert_eq!(readonly.writes, Some(WritesSpec::None));
-    assert_eq!(readonly.landing, Some(LandingPolicySpec::Worktree));
 }
 
 #[test]

@@ -87,11 +87,7 @@ gone if the reader falls behind, which is what transient means.
 ## The runtime
 
 The **runtime** (`host/runtime.rs`) is a handle to one actor thread and a
-few worker threads. Copy-on-write staged workspaces (backed by vendored
-`vendor/stagefs`, with 3-way merge and WAL recovery so workspaces need not be
-Git repositories), Git worktree export, write-scope glob validation, and
-landing policies live in the **worktree** crate (`crates/worktree`), shared by
-delegated child snapshots and event-driven daemon runs. The actor
+few worker threads. The actor
 (`runtime/actor.rs`) owns the writing
 database connection and a mailbox. Every command that changes durable
 state passes through that mailbox in order, and the actor drains the
@@ -168,12 +164,10 @@ session's own view, skills, optional read-only `/agent/bin` executables
 (`host/services/bins.rs`, mounted only when an agent or permitted skill
 supplies `bin/` helpers), optional read-only `/agent/evidence` digests during
 `ansi learn` sessions (`host/services/evidence.rs`, driven by `crates/learn`
-and `cli/learn.rs` over `StagedWorkspace` + `WriteScope`), mounted tools including MCP servers
+and `cli/learn.rs`), mounted tools including MCP servers
 (`host/mcp`) and installed plugins (`crates/plugin`, `host/plugins`),
 `/events/` (`host/services/events.rs`) for inspecting the triggering event and
-staging downstream events, waits, and cancellations atomically with workspace
-landing (`runtime/agent_execution/workspace.rs`, backed by `runtime.delivery.*`
-facts and startup crash recovery in `crates/dispatch`), and
+staging downstream events, waits, and cancellations, and
 the session's children (`host/agents`). The model reads a file to learn
 and writes a file to act. `/agents` lists its children; a JSON line written
 to `/agents/new` admits one, with the same tree limits and lineage the CLI

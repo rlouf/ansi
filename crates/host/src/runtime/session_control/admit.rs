@@ -176,52 +176,16 @@ pub(super) fn admit_child(
         None => completed_parent_brief(dispatch, parent)?,
     };
     let id = format!("session-{}", Uuid::new_v4());
-    let repository = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()?;
-    if !repository.status.success() {
-        return Err(RuntimeError::new(
-            "delegation requires a Git repository; foreground human turns still work here",
-        ));
-    }
-    let repository = String::from_utf8(repository.stdout)?;
-    let repository = Path::new(repository.strip_suffix('\n').unwrap_or(&repository));
-    let directory = repository
-        .parent()
-        .ok_or_else(|| RuntimeError::new("the repository has no parent directory"))?
-        .join(".ansi-sessions")
-        .join(&id);
-    let branch = format!("ansi/{id}");
+    let directory = if cwd.starts_with(revision.project_root()) {
+        revision.project_root().to_path_buf()
+    } else {
+        cwd.to_path_buf()
+    };
+    let workspace = crate::runtime_services::ChildWorkspace {
+        directory,
+        cwd: cwd.to_path_buf(),
+    };
     let now = current_time_ms()?;
-    append_child_fact(
-        dispatch,
-        "preparing",
-        &id,
-        parent,
-        serde_json::json!({
-            "id": id, "key": key, "directory": directory, "branch": branch,
-        }),
-        Some(format!("job-prepare:{parent}:{key}")),
-    )?;
-    std::fs::create_dir_all(directory.parent().expect("job destination has a parent"))?;
-    let workspace =
-        match crate::project_revision::ChildWorkspace::snapshot(cwd, &directory, &branch) {
-            Ok(workspace) => workspace,
-            Err(error) => {
-                append_child_fact(
-                    dispatch,
-                    "setup_failed",
-                    &id,
-                    parent,
-                    serde_json::json!({
-                        "id": id, "error": error.to_string(), "directory": directory,
-                    }),
-                    None,
-                )?;
-                return Err(RuntimeError::from(error));
-            }
-        };
     let child = Delegation {
         session_id: id.clone(),
         key: key.to_owned(),

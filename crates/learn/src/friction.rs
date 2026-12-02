@@ -1,7 +1,7 @@
 //! Deterministic, read-only friction extractor over the runtime SQLite journal.
 //!
 //! Scans selected sessions without making any model calls, surfaces high-signal
-//! failure, retry, truncation, delivery-conflict, correction, and recurring-tool
+//! failure, retry, truncation, correction, and recurring-tool
 //! patterns, and materializes an inspectable `/evidence` bundle.
 
 mod classify;
@@ -52,8 +52,6 @@ pub struct LearnFilter {
 pub enum FrictionKind {
     /// Turn abort, `MaxModelCalls`, command timeout, or `pre-finish` rejection.
     MechanicalFailure,
-    /// Isolated workspace write-scope violation, merge conflict, or delivery abort.
-    DeliveryFailure,
     /// Failed tool call, blocked `pre-command`, or non-zero shell exit.
     ToolRetry,
     /// Truncated command stdout/stderr that may warrant filtering or a helper.
@@ -70,7 +68,6 @@ impl FrictionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MechanicalFailure => "mechanical_failure",
-            Self::DeliveryFailure => "delivery_failure",
             Self::ToolRetry => "tool_retry",
             Self::OutputTruncation => "output_truncation",
             Self::UserCorrection => "user_correction",
@@ -441,6 +438,7 @@ fn summarize_prior_learn(
     })?;
     let mut outcome = match session_name {
         Some(name) if name.contains("-discarded-") => "discarded".to_owned(),
+        Some(name) if name.contains("-completed-") => "completed".to_owned(),
         Some(name) if name.contains("-applied-") => "applied".to_owned(),
         Some(name) if name.contains("-invalid-") => "invalid".to_owned(),
         _ => "recorded".to_owned(),

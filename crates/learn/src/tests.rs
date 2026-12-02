@@ -6,16 +6,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use ansi_dispatch::{
-    DeliveryAborted, DeliveryConflicted, DeliveryPrepared, Dispatch, RuntimeEventIdentity,
-    SessionMessageIdentities, SessionMessageRequest,
+    Dispatch, RuntimeEventIdentity, SessionMessageIdentities, SessionMessageRequest,
 };
 use ansi_journal::Event;
 use serde_json::{Map, json};
 use tempfile::TempDir;
 
 use super::{
-    FrictionKind, LearnFilter, LearnStage, LearnTarget, LearnWatermarkStore, extract_friction,
-    parse_since_duration, validate_staged_changes,
+    FrictionKind, LearnFilter, LearnWatermarkStore, extract_friction, parse_since_duration,
+    validate_agent_target,
 };
 use ansi_host::ProjectRevisionStore;
 
@@ -93,7 +92,7 @@ fn extracts_mechanical_delivery_retry_truncation_correction_and_recurring_fricti
         "rev-1",
         "run-1".parse().unwrap(),
     );
-    let submitted = dispatch
+    let _submitted = dispatch
         .submit_session_message(
             &request,
             SessionMessageIdentities::new(
@@ -164,64 +163,6 @@ fn extracts_mechanical_delivery_retry_truncation_correction_and_recurring_fricti
             .unwrap();
     }
 
-    // Delivery conflict and delivery abort signals (from daemon/writes runs).
-    let qi = submitted.queue_item_id().clone();
-    dispatch
-        .record_delivery_prepared(
-            RuntimeEventIdentity::new("evt-del-p1", 1_050).unwrap(),
-            &DeliveryPrepared {
-                delivery_id: "del-1".to_owned(),
-                queue_item_id: qi.clone(),
-                event_id: submitted.event_id().to_owned(),
-                target_agent: "coder".to_owned(),
-                session_id: Some(session_id.parse().unwrap()),
-                run_id: Some("run-1".parse().unwrap()),
-                stage_id: "stage1".to_owned(),
-                stage_path: "/tmp/stage1".to_owned(),
-                base_path: dir.path().display().to_string(),
-                landing_policy: "apply".to_owned(),
-                branch: None,
-            },
-        )
-        .unwrap();
-    dispatch
-        .record_delivery_conflicted(
-            RuntimeEventIdentity::new("evt-del-c1", 1_060).unwrap(),
-            &DeliveryConflicted {
-                delivery_id: "del-1".to_owned(),
-                conflict_paths: vec!["src/main.rs".to_owned()],
-                error: "path src/main.rs is outside writes scope".to_owned(),
-            },
-        )
-        .unwrap();
-    dispatch
-        .record_delivery_prepared(
-            RuntimeEventIdentity::new("evt-del-p2", 1_070).unwrap(),
-            &DeliveryPrepared {
-                delivery_id: "del-2".to_owned(),
-                queue_item_id: qi,
-                event_id: submitted.event_id().to_owned(),
-                target_agent: "coder".to_owned(),
-                session_id: Some(session_id.parse().unwrap()),
-                run_id: Some("run-2".parse().unwrap()),
-                stage_id: "stage2".to_owned(),
-                stage_path: "/tmp/stage2".to_owned(),
-                base_path: dir.path().display().to_string(),
-                landing_policy: "apply".to_owned(),
-                branch: None,
-            },
-        )
-        .unwrap();
-    dispatch
-        .record_delivery_aborted(
-            RuntimeEventIdentity::new("evt-del-a2", 1_080).unwrap(),
-            &DeliveryAborted {
-                delivery_id: "del-2".to_owned(),
-                reason: "cancelled by user".to_owned(),
-            },
-        )
-        .unwrap();
-
     let report = extract_friction(&dispatch, &revisions, &LearnFilter::default()).unwrap();
     assert_eq!(report.sessions.len(), 1);
     assert_eq!(report.inferred_agent.as_deref(), Some("coder"));
@@ -230,7 +171,6 @@ fn extracts_mechanical_delivery_retry_truncation_correction_and_recurring_fricti
         kinds.contains(&FrictionKind::MechanicalFailure),
         "{kinds:?}"
     );
-    assert!(kinds.contains(&FrictionKind::DeliveryFailure), "{kinds:?}");
     assert!(kinds.contains(&FrictionKind::ToolRetry), "{kinds:?}");
     assert!(kinds.contains(&FrictionKind::OutputTruncation), "{kinds:?}");
     assert!(kinds.contains(&FrictionKind::UserCorrection), "{kinds:?}");
@@ -238,47 +178,22 @@ fn extracts_mechanical_delivery_retry_truncation_correction_and_recurring_fricti
 }
 
 #[test]
-fn learn_stage_enforces_write_scope_and_static_validation_catches_errors() {
+fn static_validation_catches_non_executable_hooks_and_passes_when_fixed() {
     let dir = TempDir::new().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     fs::create_dir_all(root.join("agents/coder/hooks")).unwrap();
     fs::write(root.join("agents/coder/AGENT.md"), "---\n---\nBase.\n").unwrap();
-    fs::write(root.join("ansi.toml"), "[[models]]\n").unwrap();
-
-    let stage = LearnStage::begin(LearnTarget {
-        root: root.clone(),
-        slug: "coder".to_owned(),
-        is_global: false,
-    })
-    .unwrap();
-
-    // Out-of-scope edit to ansi.toml must be rejected by WriteScope.
-    fs::write(stage.work_path().join("ansi.toml"), "malicious = true\n").unwrap();
-    assert!(stage.diff().is_err());
-    // Revert ansi.toml and edit in-scope agent files instead.
-    fs::write(stage.work_path().join("ansi.toml"), "[[models]]\n").unwrap();
 
     // Non-executable hook triggers static validation error.
-    let hook = stage.work_path().join("agents/coder/hooks/pre-finish");
+    let hook = root.join("agents/coder/hooks/pre-finish");
     fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
-    let diff = stage.diff().unwrap();
-    let report =
-        validate_staged_changes(&stage.work_path(), "coder", &diff.files, &diff.unified_diff);
+    let report = validate_agent_target(&root, "coder");
     assert!(!report.is_ok(), "{report:?}");
     assert!(report.errors.iter().any(|e| e.contains("not executable")));
 
-    // Making hook executable passes validation and lands cleanly via stagefs Apply.
+    // Making hook executable passes validation cleanly.
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    let diff = stage.diff().unwrap();
-    let report =
-        validate_staged_changes(&stage.work_path(), "coder", &diff.files, &diff.unified_diff);
+    let report = validate_agent_target(&root, "coder");
     assert!(report.is_ok(), "{report:?}");
-
-    let _outcome = stage.land_apply().unwrap();
-    assert!(root.join("agents/coder/hooks/pre-finish").is_file());
-    assert_eq!(
-        fs::read_to_string(root.join("ansi.toml")).unwrap(),
-        "[[models]]\n"
-    );
 }

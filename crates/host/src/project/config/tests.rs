@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn parses_adapters_webhooks_and_workspace_alongside_models() {
+fn parses_adapters_and_webhooks_alongside_models() {
     let toml = r#"
 [[models]]
 name = "default"
@@ -10,11 +10,6 @@ default = true
 
 [models.headers]
 X-Custom = "ok"
-
-[workspace]
-landing = "commit"
-branch = "main"
-push = true
 
 [webhooks]
 bind = "127.0.0.1:8080"
@@ -31,9 +26,6 @@ id = "github"
 command = ['npx', '-y', '@ansi-ai/adapter-github']
 "#;
     let config = parse_project_config(toml).unwrap();
-    assert_eq!(config.workspace.landing, "commit");
-    assert_eq!(config.workspace.branch, "main");
-    assert!(config.workspace.push);
     let hooks = config.webhooks.unwrap();
     assert_eq!(hooks.bind, "127.0.0.1:8080");
     assert_eq!(hooks.route_prefix, "/hooks");
@@ -56,9 +48,8 @@ command = ['npx', '-y', '@ansi-ai/adapter-github']
 }
 
 #[test]
-fn rejects_invalid_adapter_webhook_and_workspace_fields() {
+fn rejects_invalid_adapter_and_webhook_fields() {
     assert!(parse_project_config("[[adapters]]\ncommand = [\"x\"]\n").is_err());
     assert!(parse_project_config("[[adapters]]\nid = \"a\"\ncommand = []\n").is_err());
     assert!(parse_project_config("[webhooks]\nroute_prefix = \"hooks\"\n").is_err());
-    assert!(parse_project_config("[workspace]\nlanding = \"magic\"\n").is_err());
 }

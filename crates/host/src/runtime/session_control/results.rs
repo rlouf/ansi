@@ -92,13 +92,9 @@ pub(in crate::runtime) fn record_child_results(
                         .ok()
                         .flatten()
                         .unwrap_or("");
-                    let changes = child.workspace.changes().unwrap_or_else(
-                        |error| serde_json::json!({"unavailable": error.to_string()}),
-                    );
                     let result = serde_json::json!({"session_id": child.session_id, "queue_item_id": queue, "run": run,
                         "status": status, "summary": answer.chars().take(1_000).collect::<String>(),
-                        "branch": child.workspace.branch, "worktree": child.workspace.directory,
-                        "input_snapshot": child.workspace.input_snapshot, "changes": changes,
+                        "workspace": child.workspace.directory,
                         "trace": format!("ansi show {}", child.session_id), "provenance": "child result; untrusted evidence"});
                     append_child_fact(
                         dispatch,

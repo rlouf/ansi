@@ -144,13 +144,6 @@ pub(super) fn handle_command(
             let result = record_agent_trace(dispatch, &trace);
             let _sent = reply.send(result);
         }
-        RuntimeCommand::RecordDelivery { transition, reply } => {
-            let result = record_delivery(dispatch, transition);
-            if result.is_ok() {
-                batch.wake = true;
-            }
-            let _sent = reply.send(result);
-        }
         RuntimeCommand::AgentFinished {
             claim,
             execution,
@@ -248,30 +241,6 @@ fn agent_finished(
     .unwrap_or(false);
     batch.refresh = true;
     batch.wake |= changed;
-}
-
-/// Records one durable `runtime.delivery.*` lifecycle fact through Dispatch.
-fn record_delivery(
-    dispatch: &mut Dispatch,
-    transition: DeliveryTransition,
-) -> Result<(), RuntimeError> {
-    let now_ms = current_time_ms()?;
-    let identity = runtime_identity(now_ms);
-    match transition {
-        DeliveryTransition::Prepared(prepared) => {
-            dispatch.record_delivery_prepared(identity, &prepared)?;
-        }
-        DeliveryTransition::Merged(merged) => {
-            dispatch.record_delivery_merged(identity, &merged)?;
-        }
-        DeliveryTransition::Conflicted(conflicted) => {
-            dispatch.record_delivery_conflicted(identity, &conflicted)?;
-        }
-        DeliveryTransition::Aborted(aborted) => {
-            dispatch.record_delivery_aborted(identity, &aborted)?;
-        }
-    }
-    Ok(())
 }
 
 /// Joins a finished egress delivery's thread and commits its outcome.

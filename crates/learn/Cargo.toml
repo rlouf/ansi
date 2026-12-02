@@ -1,6 +1,6 @@
 [package]
 name = "ansi-learn"
-description = "Friction extraction, classification, evidence synthesis, and staged workspace validation for ansi learn."
+description = "Friction extraction, classification, evidence synthesis, and upgrade validation for ansi learn."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,6 @@ ansi-dispatch = { path = "../dispatch" }
 ansi-host = { path = "../host" }
 ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }
-ansi-worktree = { path = "../worktree" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

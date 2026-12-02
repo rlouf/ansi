@@ -1,5 +1,4 @@
-//! Static safety and syntax validator run on staged `ansi learn` edits before
-//! presenting the diff or landing changes.
+//! Static safety and syntax validator run on `ansi learn` target agent files.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -11,12 +10,11 @@ use serde::{Deserialize, Serialize};
 
 const MAX_INSTRUCTIONS_WARN_CHARS: usize = 8_000;
 const MAX_INSTRUCTIONS_ERROR_CHARS: usize = 32_000;
-const MAX_DIFF_WARN_LINES: usize = 500;
 
-/// Validation findings for a staged `ansi learn` changeset.
+/// Validation findings for a target agent after an `ansi learn` turn.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ValidationReport {
-    /// Blocking problems that prevent landing.
+    /// Blocking problems found in the agent's manifest or scripts.
     pub errors: Vec<String>,
     /// Non-blocking advisories shown during review.
     pub warnings: Vec<String>,
@@ -30,18 +28,13 @@ impl ValidationReport {
     }
 }
 
-/// Validates staged agent and skill modifications inside `stage_root`.
+/// Validates agent and skill files for `slug` under `root`.
 #[must_use]
-pub fn validate_staged_changes(
-    stage_root: &Path,
-    slug: &str,
-    touched_files: &[String],
-    unified_diff: &str,
-) -> ValidationReport {
+pub fn validate_agent_target(root: &Path, slug: &str) -> ValidationReport {
     let mut report = ValidationReport::default();
 
-    let single_file = stage_root.join("agents").join(format!("{slug}.md"));
-    let dir_path = stage_root.join("agents").join(slug);
+    let single_file = root.join("agents").join(format!("{slug}.md"));
+    let dir_path = root.join("agents").join(slug);
     let dir_manifest = dir_path.join("AGENT.md");
 
     let has_single = single_file.exists();
@@ -86,18 +79,15 @@ pub fn validate_staged_changes(
         }
     }
 
-    for rel in touched_files {
-        let full = stage_root.join(rel);
+    let mut files = Vec::new();
+    collect_relative_files(root, &dir_path, &mut files);
+    collect_relative_files(root, &root.join("skills"), &mut files);
+
+    for rel in &files {
+        let full = root.join(rel);
         let Ok(meta) = fs::symlink_metadata(&full) else {
-            // Deleted file — nothing to validate on disk.
             continue;
         };
-        if meta.file_type().is_symlink() {
-            report
-                .errors
-                .push(format!("staged symlink is not allowed: {rel}"));
-            continue;
-        }
         if !meta.is_file() {
             continue;
         }
@@ -140,13 +130,27 @@ pub fn validate_staged_changes(
         }
     }
 
-    let diff_lines = unified_diff.lines().count();
-    if diff_lines > MAX_DIFF_WARN_LINES {
-        report.warnings.push(format!(
-            "staged diff is {diff_lines} lines (advisory cap {MAX_DIFF_WARN_LINES})"
-        ));
-    }
     report
+}
+
+fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_relative_files(root, &path, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+            && let Some(rel) = rel.to_str()
+        {
+            out.push(rel.replace('\\', "/"));
+        }
+    }
 }
 
 fn is_executable_asset_path(slug: &str, rel: &str) -> bool {

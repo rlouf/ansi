@@ -123,8 +123,8 @@ fn child_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
         first["id"]
     );
     assert_eq!(
-        messages[0].payload["context"]["delegation"]["workspace"]["input_snapshot"],
-        first["workspace"]["input_snapshot"]
+        messages[0].payload["context"]["delegation"]["workspace"]["directory"],
+        first["workspace"]["directory"]
     );
     let mut forged = request.as_object().unwrap().clone();
     forged.insert("key".to_owned(), Value::String("request-2".to_owned()));
@@ -140,7 +140,7 @@ fn child_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
 }
 
 #[test]
-fn admission_refuses_depth_and_outstanding_limits_before_creating_worktrees() {
+fn admission_refuses_depth_and_outstanding_limits() {
     let (_temporary, runtime, request) = child_runtime();
     runtime.mutate(|dispatch| append_child_fact(dispatch, "limits", "parent", "parent",
         serde_json::json!({"limits": {"max_depth": 1, "max_outstanding": 1, "max_executing": 1}}),
@@ -190,14 +190,29 @@ fn admission_refuses_depth_and_outstanding_limits_before_creating_worktrees() {
 #[test]
 fn interrupted_setup_remains_inspectable_and_the_same_key_cannot_replay_it() {
     let (temporary, runtime, request) = child_runtime();
-    let merge = temporary.path().join("repository/.git/MERGE_HEAD");
-    fs::write(&merge, "unfinished").unwrap();
-    assert!(
-        runtime
-            .session_control(request.as_object().unwrap().clone())
-            .is_err()
-    );
-    fs::remove_file(merge).unwrap();
+    let failed_id = "session-setup-failed";
+    let directory = temporary.path().join("repository");
+    runtime
+        .mutate(move |dispatch| {
+            append_child_fact(
+                dispatch,
+                "preparing",
+                failed_id,
+                "parent",
+                serde_json::json!({"id": failed_id, "key": "request-1", "directory": directory}),
+                Some("job-prepare:parent:request-1".to_owned()),
+            )?;
+            append_child_fact(
+                dispatch,
+                "setup_failed",
+                failed_id,
+                "parent",
+                serde_json::json!({"id": failed_id, "error": "interrupted", "directory": directory}),
+                None,
+            )
+        })
+        .unwrap()
+        .unwrap();
     assert!(
         runtime
             .session_control(request.as_object().unwrap().clone())

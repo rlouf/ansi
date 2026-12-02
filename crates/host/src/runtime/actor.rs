@@ -62,10 +62,6 @@ pub(super) enum RuntimeCommand {
         trace: ansi_agent::TraceBatch,
         reply: mpsc::Sender<Result<(), String>>,
     },
-    RecordDelivery {
-        transition: DeliveryTransition,
-        reply: mpsc::Sender<Result<(), RuntimeError>>,
-    },
     AgentFinished {
         claim: QueueClaim,
         execution: AgentExecution,

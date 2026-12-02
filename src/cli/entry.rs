@@ -13,7 +13,7 @@ use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::learn::run_learn;
-use super::ops::{run_agents, run_blame, run_doctor, run_events};
+use super::ops::{run_agents, run_doctor, run_events};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
@@ -76,7 +76,6 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Rename(_)
             | Command::Agents(_)
             | Command::Events(_)
-            | Command::Blame(_)
             | Command::Doctor(_)
             | Command::Journal(_)
             | Command::Queue(_)
@@ -251,7 +250,6 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         }
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),
-        Command::Blame(args) => run_blame(args, shared),
         Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),
         Command::Learn(args) => run_learn(args, shared),
         Command::Journal(args) => run_journal(args, shared),

@@ -50,6 +50,15 @@ impl TreeLimits {
     }
 }
 
+/// Identifies the workspace directory and working directory a delegated child runs in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChildWorkspace {
+    /// Workspace root directory mounted for the child.
+    pub directory: PathBuf,
+    /// Initial working directory inside the workspace.
+    pub cwd: PathBuf,
+}
+
 /// Keeps delegation lineage separate from transcript forks and process identities.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Delegation {
@@ -76,8 +85,8 @@ pub struct Delegation {
     pub revision_id: String,
     /// Retains the selected agent for attachment and follow-up.
     pub agent: String,
-    /// Preserves the exact execution baseline and its isolated destination.
-    pub workspace: crate::project_revision::ChildWorkspace,
+    /// Identifies the workspace directory the child runs in.
+    pub workspace: ChildWorkspace,
     /// Wakes the originating shell's conditional history import.
     pub history_notice: Option<PathBuf>,
     /// Prevents a pipeline filter from silently switching to interactive input.

@@ -10,7 +10,6 @@ mod invocation;
 mod plugins;
 mod shell;
 mod sink;
-mod workspace;
 
 use hooks::*;
 pub(crate) use invocation::agent_base_directory;
@@ -21,7 +20,6 @@ pub(crate) use sink::AgentEventSink;
 pub(super) use sink::{
     RuntimeAgentObserver, RuntimeContextStateProvider, RuntimeDraftRecorder, RuntimeModelGateway,
 };
-pub(super) use workspace::*;
 
 /// Carries one claimed agent invocation outside the Dispatch actor.
 #[derive(Clone, Debug)]
@@ -38,7 +36,6 @@ pub(super) struct AgentTask {
     pub run_id: String,
     pub retry_policy: RetryPolicy,
     pub event_schemas: BTreeMap<String, Option<Map<String, Value>>>,
-    pub workspace_config: crate::project_config::WorkspaceConfig,
     pub event_sink: Option<AgentEventSink>,
     pub plugins: Option<Arc<LazyPluginService>>,
 }
@@ -63,7 +60,6 @@ pub struct AgentProgress {
 pub(super) struct AgentExecutionError {
     pub(super) detail: String,
     pub(super) code: AttemptFailureCode,
-    pub(super) non_retryable: bool,
 }
 
 impl AgentExecutionError {
@@ -71,15 +67,6 @@ impl AgentExecutionError {
         Self {
             detail: detail.into(),
             code,
-            non_retryable: false,
-        }
-    }
-
-    pub(super) fn non_retryable(detail: impl Into<String>, code: AttemptFailureCode) -> Self {
-        Self {
-            detail: detail.into(),
-            code,
-            non_retryable: true,
         }
     }
 }
@@ -132,53 +119,19 @@ impl AgentExecutor {
             ))
         })?;
         let base_directory = task.invocation.cwd().to_path_buf();
-        let mut prepared_stage = prepare_stage(task, &base_directory)?;
-        let abort_if_staged = |stage: &mut Option<PreparedStage>, detail: &str| {
-            if let Some(stage) = stage.take() {
-                abort_stage(stage, task, detail);
-            }
+        let Some(workspace_utf8) = base_directory.to_str() else {
+            return Err(execution_failed(
+                "the agent base directory is not valid UTF-8",
+            ));
         };
-
-        let effective_workspace = prepared_stage
-            .as_ref()
-            .map(|stage| stage.stage.path())
-            .unwrap_or_else(|| base_directory.clone());
-        let Some(workspace_utf8) = effective_workspace.to_str() else {
-            let msg = "the agent base directory is not valid UTF-8";
-            abort_if_staged(&mut prepared_stage, msg);
-            return Err(execution_failed(msg));
-        };
-        let mut gateway = match model_gateway(task, &model) {
-            Ok(gateway) => gateway,
-            Err(error) => {
-                abort_if_staged(&mut prepared_stage, &error.detail);
-                return Err(error);
-            }
-        };
+        let mut gateway = model_gateway(task, &model)?;
         let capabilities = vec![ansi_agent::bash_capability()];
-        let web_search = match web_search_config(task, &model) {
-            Ok(web_search) => web_search,
-            Err(error) => {
-                abort_if_staged(&mut prepared_stage, &error.detail);
-                return Err(error);
-            }
-        };
-        let invocation = match agent_invocation(task, model, workspace_utf8) {
-            Ok(invocation) => invocation,
-            Err(error) => {
-                abort_if_staged(&mut prepared_stage, &error.detail);
-                return Err(error);
-            }
-        };
+        let web_search = web_search_config(task, &model)?;
+        let invocation = agent_invocation(task, model, workspace_utf8)?;
         let Ok(runtime) = crate::io_runtime::io_runtime() else {
-            let msg = "the native agent runtime cannot start";
-            abort_if_staged(&mut prepared_stage, msg);
-            return Err(execution_failed(msg));
+            return Err(execution_failed("the native agent runtime cannot start"));
         };
-        if let Err(error) = self.mount_tools(task, web_search) {
-            abort_if_staged(&mut prepared_stage, &error.detail);
-            return Err(error);
-        }
+        self.mount_tools(task, web_search)?;
         let queue_item_id = task
             .queue_item_id
             .parse::<QueueItemId>()
@@ -191,15 +144,11 @@ impl AgentExecutor {
             publishable: task.event_schemas.clone(),
             allow_publish: !matches!(task.invocation, InvocationContext::Delegated { .. }),
         };
-        if let Err(error) = self
-            .environment
+        self.environment
             .begin_events(&task.session_id, event_config)
-        {
-            abort_if_staged(&mut prepared_stage, &error.to_string());
-            return Err(execution_failed(format!(
-                "cannot mount /events namespace: {error}"
-            )));
-        }
+            .map_err(|error| {
+                execution_failed(format!("cannot mount /events namespace: {error}"))
+            })?;
         let context_meta = crate::services::context::ContextRunMeta {
             run_id: Some(task.run_id.clone()),
             turn_id: task.event.turn_id.clone(),
@@ -210,7 +159,6 @@ impl AgentExecutor {
             context_meta,
         ) {
             let _cleared = self.environment.clear_events(&task.session_id);
-            abort_if_staged(&mut prepared_stage, &error.to_string());
             return Err(execution_failed(format!(
                 "cannot initialize /context namespace: {error}"
             )));
@@ -225,7 +173,6 @@ impl AgentExecutor {
             Ok(bins) => bins,
             Err(error) => {
                 let _cleared = self.environment.clear_events(&task.session_id);
-                abort_if_staged(&mut prepared_stage, &error);
                 return Err(execution_failed(error));
             }
         };
@@ -233,7 +180,6 @@ impl AgentExecutor {
             Ok(hooks) => hooks,
             Err(error) => {
                 let _cleared = self.environment.clear_events(&task.session_id);
-                abort_if_staged(&mut prepared_stage, &error);
                 return Err(execution_failed(error));
             }
         };
@@ -244,7 +190,7 @@ impl AgentExecutor {
             session: task.session_id.clone(),
             run: task.run_id.clone(),
             sink: task.event_sink.clone(),
-            workspace: effective_workspace.clone(),
+            workspace: base_directory.clone(),
             path_prelude: path_prelude.clone(),
         };
         let bash_limits = agent_bash_limits(&task.agent);
@@ -252,7 +198,7 @@ impl AgentExecutor {
         let command_hooks = VmCommandHooks {
             environment: Arc::clone(&self.environment),
             session: task.session_id.clone(),
-            workspace: effective_workspace.clone(),
+            workspace: base_directory.clone(),
             agent_slug: task.agent.slug.clone(),
             pre_command: prepared_hooks.pre_command,
             post_command: prepared_hooks.post_command,
@@ -277,7 +223,7 @@ impl AgentExecutor {
         let mut pre_finish = VmPreFinishCheck {
             environment: Arc::clone(&self.environment),
             session: task.session_id.clone(),
-            workspace: effective_workspace,
+            workspace: base_directory,
             agent_slug: task.agent.slug.clone(),
             scripts: prepared_hooks.pre_finish,
             timeout: hook_timeout,
@@ -309,31 +255,19 @@ impl AgentExecutor {
             Ok(result) => result,
             Err(error) => {
                 let _cleared = self.environment.clear_events(&task.session_id);
-                abort_if_staged(&mut prepared_stage, &error);
                 return Err(execution_failed(error));
             }
         };
         if ansi_agent::AbortSignal::reason(cancellation).is_some() {
             let _cleared = self.environment.clear_events(&task.session_id);
-            abort_if_staged(&mut prepared_stage, "agent run was cancelled");
             return attempt_completion(format_timestamp_now(), &result)
                 .map_err(|error| execution_failed(error.to_string()));
         }
-        let delivery_metadata = match prepared_stage {
-            Some(stage) => match land_stage(stage, task) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    let _cleared = self.environment.clear_events(&task.session_id);
-                    return Err(error);
-                }
-            },
-            None => Map::new(),
-        };
         let staged_controls = self
             .environment
             .take_staged_events(&task.session_id)
             .map_err(|error| execution_failed(format!("cannot read staged events: {error}")))?;
-        finalize_completion(&result, delivery_metadata, staged_controls)
+        finalize_completion(&result, staged_controls)
     }
 
     fn mount_tools(
@@ -376,13 +310,11 @@ impl AgentExecutor {
 
 fn finalize_completion(
     result: &ansi_agent::AgentRunResult,
-    delivery_metadata: Map<String, Value>,
     staged_controls: Vec<ansi_dispatch::AttemptControl>,
 ) -> Result<AttemptCompletion, AgentExecutionError> {
     let base_completion = attempt_completion(format_timestamp_now(), result)
         .map_err(|error| execution_failed(error.to_string()))?;
-    let mut metadata = base_completion.metadata().clone();
-    metadata.extend(delivery_metadata);
+    let metadata = base_completion.metadata().clone();
     let mut controls = base_completion.controls().to_vec();
     let offset = controls
         .iter()

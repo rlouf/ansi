@@ -10,7 +10,7 @@ use super::CliError;
 use super::acp::AcpArgs;
 use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
 use super::learn::LearnArgs;
-use super::ops::{AgentsArgs, BlameArgs, EventsArgs};
+use super::ops::{AgentsArgs, EventsArgs};
 use super::serve::ServeArgs;
 
 #[derive(Debug, Parser)]
@@ -146,14 +146,12 @@ pub(super) enum Command {
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]
     Events(EventsArgs),
-    #[command(about = "Trace which agent delivery, event, and session modified a file")]
-    Blame(BlameArgs),
-    #[command(about = "Check workspace config, agents, adapters, journal, and deliveries")]
+    #[command(about = "Check workspace config, agents, adapters, and journal")]
     Doctor(JsonArgs),
     #[command(
-        about = "Review recent sessions and evolve an agent inside a copy-on-write stage",
-        long_about = "Analyze unreviewed sessions in the runtime database for friction (failures, retries, truncations, delivery conflicts, corrections, recurring commands), stage the target agent via copy-on-write, and run a steerable session to build, test, and diff upgrades before landing.",
-        after_long_help = "Examples:\n  ansi learn\n  ansi learn --last\n  ansi learn --agent coder --apply\n  ansi learn --since 7d --dry-run\n  ansi learn --session tests --branch evolve-coder"
+        about = "Review recent sessions and evolve an agent",
+        long_about = "Analyze unreviewed sessions in the runtime database for friction (failures, retries, truncations, corrections, recurring commands), and run a steerable session in the target workspace to build, test, and validate upgrades.",
+        after_long_help = "Examples:\n  ansi learn\n  ansi learn --last\n  ansi learn --agent coder\n  ansi learn --since 7d --dry-run\n  ansi learn --session tests"
     )]
     Learn(LearnArgs),
     #[command(

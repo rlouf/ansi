@@ -43,17 +43,16 @@ available in the guest.
 
 One controller and one VM are shared across agent sessions that share a host
 mount root. By default, when `ANSI_SHELL_WORKSPACE_ROOT` is unset, each
-workspace's share root is its parent directory (or the grandparent when the
-workspace is a delegated worktree under `.ansi-sessions/`), so sibling projects
-and delegated worktrees reuse one VM without exposing `/` or unrelated host
+workspace's share root is its parent directory, so sibling projects
+reuse one VM without exposing `/` or unrelated host
 directories. Different sessions can execute concurrently, while each has its
 own Bash state and selected workspace. VM startup is lazy, on the first Bash
 call. The current runner accepts at most 16 sessions per VM; several may share
 one workspace.
 
 The trusted guest executor receives that shared host root through VirtioFS on
-macOS or 9P over virtio on Linux so it can select sibling projects and
-delegated worktrees without restarting the VM. Each Bash sandbox sees only its
+macOS or 9P over virtio on Linux so it can select sibling projects
+without restarting the VM. Each Bash sandbox sees only its
 selected project at `/workspace`; the executor's host tree is hidden. The guest
 runs as the invoking host user's UID. Relative selectors reject traversal, and
 resolved workspaces must remain beneath the executor's root. The guest executor

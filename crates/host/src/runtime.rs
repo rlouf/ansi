@@ -167,7 +167,6 @@ runtime_error_from!(
     ansi_dispatch::RuntimeIdParseError,
     ansi_dispatch::SessionError,
     ansi_substrate::CanonicalJsonError,
-    ansi_worktree::WorktreeError,
     crate::plugins::PluginStoreError,
     crate::plugins::ServiceError,
     crate::project_revision::ProjectError,
@@ -423,7 +422,6 @@ impl Runtime {
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
         recover_interrupted_children(&mut dispatch)?;
         recover_open_calls(&mut dispatch)?;
-        let _recovered_deliveries = recover_prepared_deliveries(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
         let plugins = Arc::new(LazyPluginService::new(plugins));

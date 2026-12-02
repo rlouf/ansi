@@ -15,7 +15,6 @@ use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use ansi_worktree::ChildWorkspace;
 pub mod agents;
 pub mod assets;
 mod executors;
@@ -72,11 +71,7 @@ macro_rules! projecterror_from {
     )*};
 }
 
-projecterror_from!(
-    std::io::Error,
-    std::path::StripPrefixError,
-    ansi_worktree::WorktreeError
-);
+projecterror_from!(std::io::Error, std::path::StripPrefixError);
 
 /// Locates the editable source directory for one project.
 #[derive(Clone, Debug)]

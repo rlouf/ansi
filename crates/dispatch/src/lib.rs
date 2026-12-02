@@ -10,8 +10,7 @@ mod state;
 pub use dispatch::{
     Attempt, AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
-    CancellationStatus, DeferredPublication, DeferredPublicationStatus, Delivery, DeliveryAborted,
-    DeliveryConflicted, DeliveryMerged, DeliveryPrepared, DeliveryStatus, Effect,
+    CancellationStatus, DeferredPublication, DeferredPublicationStatus, Effect,
     EffectDeliverySemantics, EffectStatus, EgressDeliveryClaim, LockLease, QueueClaim, QueueItem,
     ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind, RoutingOutcome,
     RuntimeEventIdentity, Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,

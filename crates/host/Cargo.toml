@@ -19,7 +19,6 @@ ansi-ninep = { path = "../ninep" }
 ansi-plugin = { path = "../plugin" }
 ansi-shell-protocol = { path = "../shell-protocol" }
 ansi-substrate = { path = "../substrate" }
-ansi-worktree = { path = "../worktree" }
 async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true

@@ -1,21 +1,19 @@
-//! Workspace operational subcommands: `agents graph`, `blame`, and `doctor`.
+//! Workspace operational subcommands: `agents graph` and `doctor`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::process::Command as ProcessCommand;
 
-use ansi_dispatch::{DeliveryStatus, Dispatch, QueueItemStatus};
+use ansi_dispatch::{Dispatch, QueueItemStatus};
 use ansi_journal::HeadExpectation;
 use serde_json::{Value, json};
 
 use crate::cli::args::SharedArgs;
-use crate::cli::inspect::open_dispatch;
-use crate::cli::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
+use crate::cli::{CliError, OutputFormat, io_error, session_backend_error};
 use crate::host::project_config::ProjectConfig;
 use crate::host::{Project, ProjectRevision};
 
-use super::{AgentsArgs, AgentsCommand, AgentsGraphArgs, BlameArgs};
+use super::{AgentsArgs, AgentsCommand, AgentsGraphArgs};
 
 pub(in crate::cli) fn run_agents(args: AgentsArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if let Some(AgentsCommand::Graph(graph)) = args.command {
@@ -143,151 +141,6 @@ fn run_agents_graph(args: AgentsGraphArgs, shared: SharedArgs) -> Result<u8, Cli
     Ok(0)
 }
 
-pub(in crate::cli) fn run_blame(args: BlameArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    let workspace = shared.workspace()?;
-    let database = shared.database()?;
-    let rel_path = normalize_relative_path(&workspace, &args.file)?;
-
-    let mut delivery_matches = Vec::new();
-    if database.exists() {
-        let dispatch = open_dispatch(&database)?;
-        for delivery in dispatch.list_deliveries().map_err(session_backend_error)? {
-            let touched = delivery.files().iter().any(|path| path == &rel_path)
-                || delivery
-                    .conflict_paths()
-                    .iter()
-                    .any(|path| path == &rel_path);
-            if !touched {
-                continue;
-            }
-            let event = dispatch
-                .get_event(delivery.event_id())
-                .map_err(session_backend_error)?;
-            let root = dispatch
-                .causal_root(delivery.event_id())
-                .map_err(session_backend_error)?;
-            delivery_matches.push(json!({
-                "delivery_id": delivery.delivery_id(),
-                "status": delivery.status().to_string(),
-                "agent": delivery.target_agent(),
-                "session_id": delivery.session_id().map(ToString::to_string),
-                "run_id": delivery.run_id().map(ToString::to_string),
-                "event_id": delivery.event_id(),
-                "event_type": event.as_ref().map(|e| e.event_type.as_str()),
-                "event_source": event.as_ref().map(|e| e.source.as_str()),
-                "causal_root": root.as_ref().map(|e| json!({"id": e.id, "type": e.event_type, "source": e.source})),
-                "commit_sha": delivery.commit_sha(),
-                "branch": delivery.branch(),
-                "stage_path": delivery.stage_path(),
-                "updated_at": delivery.updated_at(),
-            }));
-        }
-    }
-
-    let git_matches = git_blame_deliveries(&workspace, &rel_path);
-
-    if args.json {
-        let doc = json!({
-            "file": rel_path,
-            "deliveries": delivery_matches,
-            "git_commits": git_matches,
-        });
-        println!("{}", serde_json::to_string(&doc).map_err(io_error)?);
-        return Ok(0);
-    }
-
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "file {rel_path}")?;
-    if delivery_matches.is_empty() && git_matches.is_empty() {
-        writeln!(stdout, "no recorded ansi deliveries or git commits found")?;
-        return Ok(0);
-    }
-    for entry in &delivery_matches {
-        writeln!(
-            stdout,
-            "delivery {}  status={}  agent={}  event={} ({})  session={}  commit={}",
-            entry["delivery_id"].as_str().unwrap_or_default(),
-            entry["status"].as_str().unwrap_or_default(),
-            entry["agent"].as_str().unwrap_or_default(),
-            entry["event_id"].as_str().unwrap_or_default(),
-            entry["event_type"].as_str().unwrap_or("-"),
-            entry["session_id"].as_str().unwrap_or("-"),
-            entry["commit_sha"].as_str().unwrap_or("-"),
-        )?;
-    }
-    for commit in &git_matches {
-        writeln!(
-            stdout,
-            "git {}  delivery={}  {}",
-            commit["commit_sha"].as_str().unwrap_or_default(),
-            commit["delivery_id"].as_str().unwrap_or("-"),
-            commit["subject"].as_str().unwrap_or_default(),
-        )?;
-    }
-    Ok(0)
-}
-
-fn normalize_relative_path(workspace: &Path, input: &Path) -> Result<String, CliError> {
-    let relative = if input.is_absolute() {
-        input
-            .strip_prefix(workspace)
-            .map_err(|_err| {
-                usage_error(format!(
-                    "path '{}' is outside workspace '{}'",
-                    input.display(),
-                    workspace.display()
-                ))
-            })?
-            .to_path_buf()
-    } else {
-        input.to_path_buf()
-    };
-    let normalized = relative
-        .to_string_lossy()
-        .trim_start_matches("./")
-        .replace('\\', "/");
-    if normalized.is_empty() {
-        return Err(usage_error("file path must not be empty"));
-    }
-    Ok(normalized)
-}
-
-fn git_blame_deliveries(workspace: &Path, rel_path: &str) -> Vec<Value> {
-    let output = ProcessCommand::new("git")
-        .args([
-            "log",
-            "-n",
-            "20",
-            "--format=%H%x1f%aI%x1f%s%x1f%(trailers:key=Ansi-Delivery,valueonly,separator=)",
-            "--",
-            rel_path,
-        ])
-        .current_dir(workspace)
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut commits = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() < 4 {
-            continue;
-        }
-        let delivery = parts[3].trim();
-        commits.push(json!({
-            "commit_sha": parts[0].trim(),
-            "date": parts[1].trim(),
-            "subject": parts[2].trim(),
-            "delivery_id": (!delivery.is_empty()).then_some(delivery),
-        }));
-    }
-    commits
-}
-
 pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
     let workspace = shared.workspace()?;
     let database = shared.database()?;
@@ -345,14 +198,13 @@ fn doctor_config(
                 "config",
                 "ok",
                 format!(
-                    "ansi.toml valid (adapters={}, webhooks={}, landing={})",
+                    "ansi.toml valid (adapters={}, webhooks={})",
                     config.adapters.len(),
                     if config.webhooks.is_some() {
                         "enabled"
                     } else {
                         "off"
-                    },
-                    config.workspace.landing
+                    }
                 ),
             );
             Some(config)
@@ -452,27 +304,6 @@ fn doctor_database(database: &Path, push: &mut impl FnMut(&str, &str, String)) {
             format!("verified {} journal event(s)", report.entries_checked),
         ),
         Err(error) => push("journal", "error", error.to_string()),
-    }
-    match dispatch.list_deliveries_by_status(DeliveryStatus::Conflicted) {
-        Ok(conflicted) if conflicted.is_empty() => {
-            push("deliveries", "ok", "no conflicted deliveries".to_owned());
-        }
-        Ok(conflicted) => {
-            let summary: Vec<String> = conflicted
-                .iter()
-                .map(|d| format!("{} ({})", d.delivery_id(), d.stage_path()))
-                .collect();
-            push(
-                "deliveries",
-                "warn",
-                format!(
-                    "{} conflicted delivery(ies): {}",
-                    conflicted.len(),
-                    summary.join(", ")
-                ),
-            );
-        }
-        Err(error) => push("deliveries", "error", error.to_string()),
     }
     match dispatch.list_queue_items() {
         Ok(items) => {

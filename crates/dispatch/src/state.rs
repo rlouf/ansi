@@ -253,13 +253,6 @@ pub struct StateParseError {
 }
 
 impl StateParseError {
-    pub(crate) fn new(resource: &'static str, value: impl Into<String>) -> Self {
-        Self {
-            resource,
-            value: value.into(),
-        }
-    }
-
     /// Returns the state-machine resource whose value was unknown.
     pub fn resource(&self) -> &'static str {
         self.resource

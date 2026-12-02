@@ -267,9 +267,6 @@ pub(in crate::runtime) fn build_agent_task(
             .cloned();
         event_schemas.insert(event_type.clone(), schema);
     }
-    let workspace_config = crate::project_config::ProjectConfig::load(revision.project_root())
-        .map(|config| config.workspace)
-        .unwrap_or_default();
     let agent_assets = revision
         .agent_assets(&agent.slug)
         .cloned()
@@ -287,7 +284,6 @@ pub(in crate::runtime) fn build_agent_task(
         run_id,
         retry_policy,
         event_schemas,
-        workspace_config,
         event_sink: None,
         plugins: None,
     })
@@ -313,18 +309,7 @@ pub(in crate::runtime) fn commit_agent_execution(
             Ok(!events.is_empty() || routed > 0)
         }
         AgentExecution::Failed(error) => {
-            let effective_policy = if error.non_retryable {
-                RetryPolicy::new(1, 0.0, 1.0, 0.0).unwrap_or(retry_policy)
-            } else {
-                retry_policy
-            };
-            fail_claimed_agent_with_code(
-                dispatch,
-                claim,
-                effective_policy,
-                error.detail,
-                error.code,
-            )
+            fail_claimed_agent_with_code(dispatch, claim, retry_policy, error.detail, error.code)
         }
     }
 }

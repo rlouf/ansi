@@ -8,7 +8,7 @@ publish = false
 
 [workspace]
 members = ["crates/*"]
-exclude = ["vendor/rs9p", "vendor/stagefs"]
+exclude = ["vendor/rs9p"]
 resolver = "2"
 
 [workspace.package]
@@ -24,7 +24,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.dependencies]
 rs9p = { path = "vendor/rs9p" }
-stagefs = { path = "vendor/stagefs" }
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = { version = "1.8.6", features = ["mmap"] }
@@ -74,7 +73,6 @@ ansi-ninep = { path = "crates/ninep" }
 ansi-plugin = { path = "crates/plugin" }
 ansi-shell-protocol = { path = "crates/shell-protocol" }
 ansi-ui = { path = "crates/ui", optional = true }
-ansi-worktree = { path = "crates/worktree" }
 blake3.workspace = true
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }

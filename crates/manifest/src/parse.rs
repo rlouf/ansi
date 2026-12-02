@@ -17,11 +17,10 @@ mod prompt;
 mod skill;
 
 use agent_config::{take_context, take_extends, take_limits, take_model};
-pub(crate) use fields::validate_write_pattern;
 use fields::{
     invalid_field, reject_unknown_fields, take_accepts, take_base_dir, take_bool, take_description,
-    take_executor, take_landing, take_locks, take_name, take_plugins, take_publishes, take_retry,
-    take_schedules, take_session, take_string_list, take_writes,
+    take_executor, take_locks, take_name, take_plugins, take_publishes, take_retry, take_schedules,
+    take_session, take_string_list,
 };
 pub use merge::merge_agent_specs;
 pub use prompt::{render_prompt, validate_prompt};
@@ -105,8 +104,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let plugins = take_plugins(&mut frontmatter)?;
     let jobs = take_jobs(&mut frontmatter)?;
     let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
-    let writes = take_writes(&mut frontmatter)?;
-    let landing = take_landing(&mut frontmatter)?;
     let context = take_context(&mut frontmatter)?;
     let limits = take_limits(&mut frontmatter)?;
 
@@ -148,8 +145,6 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         plugins,
         jobs,
         max_model_calls,
-        writes,
-        landing,
         extends,
         context,
         limits,

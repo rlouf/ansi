@@ -1,5 +1,5 @@
 //! Operational CLI subcommands for inspecting and steering an event-driven
-//! `ansi` workspace: `events`, `agents`, `blame <file>`, and `doctor`.
+//! `ansi` workspace: `events`, `agents`, and `doctor`.
 //!
 //! Read-only commands open Dispatch read-only so they work even when no
 //! runtime is serving; mutating commands (`emit`, `requeue`) and live
@@ -8,15 +8,13 @@
 mod events;
 mod workspace;
 
-use std::path::PathBuf;
-
 use clap::{Args, Subcommand};
 
 use super::args::SharedArgs;
 use super::{CliError, session_backend_error};
 
 pub(super) use events::run_events;
-pub(super) use workspace::{run_agents, run_blame, run_doctor};
+pub(super) use workspace::{run_agents, run_doctor};
 
 /// `ansi events`: list, emit, tail, trace, or requeue journal events.
 #[derive(Debug, Args)]
@@ -170,18 +168,6 @@ pub(super) struct AgentsGraphArgs {
         help = "Emit Graphviz DOT instead of plain text"
     )]
     pub(super) dot: bool,
-    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
-}
-
-/// `ansi blame <FILE>`: trace which agent delivery, event, and session modified a file.
-#[derive(Debug, Args)]
-pub(super) struct BlameArgs {
-    #[arg(
-        value_name = "FILE",
-        help = "Path to inspect relative to the workspace"
-    )]
-    pub(super) file: PathBuf,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
     pub(super) json: bool,
 }

@@ -7,7 +7,6 @@ use ansi_journal::{Event, HeadExpectation, verify};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::attempts::index_attempt;
-use super::deliveries::index_delivery;
 use super::effects::index_effect;
 use super::journal::load_entries;
 use super::resources::{index_deferred_publication, index_wait};
@@ -48,9 +47,6 @@ impl Dispatch {
 }
 
 pub(super) fn index_event(connection: &Connection, event: &Event) -> Result<(), DispatchError> {
-    if event.event_type.starts_with("runtime.delivery.") {
-        return index_delivery(connection, event);
-    }
     if event.event_type.starts_with("runtime.effect.") {
         return index_effect(connection, event);
     }

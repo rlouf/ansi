@@ -161,7 +161,7 @@ When the current turn spawns subagents, the live display shows their count and
 how many are running, queued, completed, failed, or cancelled.
 Use `--continue` or `--resume SESSION` for a follow-up; ordinary invocations
 start a fresh conversation. `spawn` always starts a new background session in
-the selected workspace, without creating a separate Git worktree.
+the selected workspace.
 
 Agent commands execute automatically in the VM. There is no host command staging,
 YOLO flag, command injection, or agent history import into your login shell.
@@ -226,9 +226,8 @@ to list direct children across workspaces. Delegation creates child sessions
 with `session-…` IDs; historical `job-…` IDs remain valid. Each request adds a
 turn to its session, and cancelling a turn leaves the session available.
 
-Delegated sessions retain their own Git worktrees and can be inspected with
-`ansi show SESSION`. Child changes remain in those worktrees until
-explicitly applied. A successful exit means the turn completed, not that the
+Delegated sessions run in the selected workspace and can be inspected with
+`ansi show SESSION`. A successful exit means the turn completed, not that the
 requested outcome was independently verified.
 
 
@@ -308,8 +307,8 @@ Refresh MAP.md so it describes every top-level directory.
 Frontmatter accepts `name` (defaults to filename slug), `description`,
 `enabled`, `session` (defaults to `per-event`), `model`, `executor`,
 `accepts`, `publishes`, `skills`, `schedules`, `retry`, `base_dir`, `locks`,
-`plugins`, `jobs`, `max_model_calls`, `writes`, and `landing`. `accepts`,
-`publishes`, `schedules`, and `writes` accept a single string or list
+`plugins`, `jobs`, and `max_model_calls`. `accepts`,
+`publishes`, and `schedules` accept a single string or list
 shorthand. Optional payload JSON Schemas live under `events/<event_type>.json`.
 Any other key is an error when the workspace loads. There is no `tools` key:
 every agent has the same Bash tool, and service access follows the agent's
@@ -494,8 +493,8 @@ image after; on macOS it uses `vfkit` (auto-resolved from `PATH` or Homebrew,
 overridable with `ANSI_VFKIT`), and on Linux QEMU with KVM (see
 [the Linux launcher notes](crates/shell/LINUX.md)). One VM serves every
 session in the runtime. By default the VM scopes its host share to the invoking
-workspace's parent directory, sharing one VM across sibling projects and
-delegated worktrees without exposing `/` or unrelated home directories
+workspace's parent directory, sharing one VM across sibling projects
+without exposing `/` or unrelated home directories
 (`ANSI_SHELL_WORKSPACE_ROOT` overrides it). Each session has its own persistent
 Bash that starts at `/`, where `/help`, `/self`, `/skills`, `/tools`, and
 `/agents` describe the environment, with the invoking workspace mounted

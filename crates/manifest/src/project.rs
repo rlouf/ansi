@@ -476,22 +476,6 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             ));
         }
     }
-    if let Some(crate::spec::WritesSpec::Paths(patterns)) = &spec.writes {
-        for pattern in patterns {
-            if let Err(error) = crate::parse::validate_write_pattern(pattern) {
-                return Err(invalid_agent(spec, Some("writes"), error.to_string()));
-            }
-        }
-    }
-    if let Some(crate::spec::LandingPolicySpec::Branch { branch, .. }) = &spec.landing
-        && branch.trim().is_empty()
-    {
-        return Err(invalid_agent(
-            spec,
-            Some("landing"),
-            "landing branch must be non-empty",
-        ));
-    }
     Ok(())
 }
 

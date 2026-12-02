@@ -220,7 +220,7 @@ fn opt_in_event_schemas_load_from_events_directory_and_affect_revision_id() {
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\naccepts: docs.requested\npublishes: docs.updated\nwrites: docs/*.md\n---\nWork.\n",
+        "---\naccepts: docs.requested\npublishes: docs.updated\n---\nWork.\n",
     )
     .expect("agent source");
 

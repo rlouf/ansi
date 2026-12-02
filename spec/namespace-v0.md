@@ -153,10 +153,9 @@ through Bash without separate model-side control tools.
 | `cancel` | control | `{"handle":HANDLE,"reason"?:…}` stages cancellation of an existing wait or deferred publication |
 | `pending` | file | the proposals currently staged for this turn, one document per line |
 
-Staged proposals are NOT durable until the turn completes and any declared
-workspace landing succeeds, at which point Dispatch commits them atomically.
-On turn failure, cancellation, write-scope violation, or landing conflict,
-staged proposals are dropped. Delegated child sessions are refused writes to
+Staged proposals are NOT durable until the turn completes, at which point
+Dispatch commits them atomically. On turn failure or cancellation, staged
+proposals are dropped. Delegated child sessions are refused writes to
 `publish` and `wait`.
 
 ### 4.5 The context directory
