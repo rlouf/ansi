@@ -65,11 +65,48 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut arguments = std::env::args_os();
     let program = arguments.next();
+    if program
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        == Some(OsStr::new("ansi-invoke"))
+    {
+        let argv: Vec<String> = arguments
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let root = std::env::var_os("ANSI_INVOKE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/agent"));
+        let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
+        let code = ansi_ninep::invoke::run_invoke(
+            &transport,
+            &argv,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
+        std::process::exit(i32::from(code));
+    }
     let mode = arguments.next();
-    drop(program);
     let Some(mode) = mode else {
         return controller::run().await;
     };
+    if mode == OsStr::new("--invoke") {
+        let argv: Vec<String> = arguments
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let root = std::env::var_os("ANSI_INVOKE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/agent"));
+        let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
+        let code = ansi_ninep::invoke::run_invoke(
+            &transport,
+            &argv,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
+        std::process::exit(i32::from(code));
+    }
     if mode == OsStr::new("prepare-oci") {
         return controller::run().await;
     }

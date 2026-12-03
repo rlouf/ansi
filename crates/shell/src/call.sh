@@ -4,7 +4,13 @@ umask 077
 export LC_ALL=C
 
 service_read() {
-    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs read "$1"; else cat -- "$1"; fi
+    if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then
+        ansi-fs read "$1"
+    elif [ -e "$1" ]; then
+        cat -- "$1"
+    else
+        cat -- "/agent$1"
+    fi
 }
 usage() {
     printf '%s\n' 'usage: call [-o FILE] [--force] [--key KEY] [--no-wait] SERVICE [JSON]' '       call SERVICE --help|--schema' '       call --list' '       call status|wait|cancel INVOCATION [-o FILE] [--force]'
@@ -87,10 +93,15 @@ done
 if [ "$discovery" = list ]; then
     [ "${#positional[@]}" -eq 0 ] && [ -z "$output" ] && [ -z "$key" ] && [ "$no_wait" = false ] && [ "$force" = false ] || fail 2 'list does not accept execution options'
     if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs list; else
-        for path in /tools/*/*/call; do
+        for path in /tools/*/*; do
             [ -e "$path" ] || continue
-            [ "$(cat "${path%/call}/input.schema.json")" != false ] || continue
-            printf '%s\n' "${path%/call}"
+            if [ -d "$path" ]; then
+                [ -e "$path/call" ] || continue
+                [ "$(cat "$path/input.schema.json")" != false ] || continue
+                printf '%s\n' "$path"
+            elif [ -x "$path" ]; then
+                printf '%s\n' "$path"
+            fi
         done
     fi
     exit $?
@@ -117,7 +128,16 @@ else
 fi
 if [ -n "$discovery" ]; then
     [ "$#" -eq 0 ] && [ -z "$output" ] && [ -z "$key" ] && [ "$force" = false ] && [ "$no_wait" = false ] || fail 2 'discovery does not accept input or execution options'
-    service_read "$service/$discovery" || fail 3 "$service: cannot read $discovery"
+    if [ "${ANSI_CALL_TRANSPORT:-}" != host ] && [ -f "$service" ] && [ ! -d "$service" ]; then
+        action_dir="/agent/.actions/${service#/tools/}"
+        if [ "$discovery" = input.schema.json ]; then
+            jq -c '.input_schema' "$action_dir/action.json" || fail 3 "$service: cannot read action schema"
+        else
+            /run/ansi-invoke "$service" --ansi-help || fail 3 "$service: cannot read help"
+        fi
+    else
+        service_read "$service/$discovery" || fail 3 "$service: cannot read $discovery"
+    fi
     exit 0
 fi
 [ "$force" = false ] || [ -n "$output" ] || fail 2 '--force requires --output'
@@ -128,7 +148,13 @@ case "$action" in
         if [ "$action" = status ]; then
             service_read "$service/status" || fail 3 "$service: cannot read status"
         else
-            if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then ansi-fs write "$service/ctl" $'cancel\n'; else printf 'cancel\n' > "$service/ctl"; fi || fail 3 "$service: cannot request cancellation"
+            if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then
+                ansi-fs write "$service/ctl" $'cancel\n'
+            elif [ -e "$service/ctl" ]; then
+                printf 'cancel\n' > "$service/ctl"
+            else
+                printf 'cancel\n' > "/agent$service/ctl"
+            fi || fail 3 "$service: cannot request cancellation"
         fi
         exit 0 ;;
 esac
@@ -200,6 +226,30 @@ if [ "$action" = call ]; then
     if [ "${ANSI_CALL_TRANSPORT:-}" = host ]; then
         submitted=true
         invocation=$(ansi-fs submit "$service" "$(cat "$scratch/frame")"$'\n') || fail 3 "$service: submission failed"
+    elif [ -f "$service" ] && [ ! -d "$service" ]; then
+        action_call="/agent/.actions/${service#/tools/}/call"
+        exec 3<> "$action_call" || fail 3 "$service: cannot open action call"
+        submitted=true
+        run cat "$scratch/frame" >&3 || fail 3 "$service: submission failed"
+        IFS= read -r reply <&3 || fail 3 "$service: cannot read action reply"
+        exec 3>&-
+        if [ "$(printf '%s\n' "$reply" | jq -r '.ok')" != true ]; then
+            msg=$(printf '%s\n' "$reply" | jq -r '.error.message // "action refused"')
+            fail 3 "$service: $msg"
+        fi
+        mode=$(printf '%s\n' "$reply" | jq -r '.mode')
+        if [ "$mode" = sync ] || [ "$mode" = staged ]; then
+            printf '%s\n' "$reply" | jq -c '.result' > "$scratch/result"
+            if [ -n "$output" ]; then
+                run cat "$scratch/result" > "$staged" || fail 3 "$output: cannot write output"
+                if [ "$force" = true ]; then mv -fT -- "$staged" "$output"; else ln -T -- "$staged" "$output" && rm -f -- "$staged"; fi || fail 3 "$output: cannot publish output"
+                staged=
+            else
+                cat "$scratch/result"
+            fi
+            exit 0
+        fi
+        invocation=$(printf '%s\n' "$reply" | jq -r '.resource_path')
     else
     exec 3<> "$service/call" || fail 3 "$service: cannot open call"
     submitted=true

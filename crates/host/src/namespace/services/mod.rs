@@ -73,6 +73,7 @@ impl JournaledService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn configure(&self, context: Option<(Context, Arc<dyn Operation>)>) {
         *self
             .context

@@ -746,7 +746,7 @@ fn report_connection(
     if let Some((tool, _policies)) = manifest.tools.iter().next() {
         writeln!(
             stdout,
-            "  Try in ansi: call /tools/{}/{} --schema",
+            "  Try in ansi: /tools/{}/{} --help",
             manifest.name, tool
         )?;
     }

@@ -62,6 +62,7 @@ yaml_serde = "0.10"
 
 [dependencies]
 ansi-acp = { path = "crates/acp", optional = true }
+ansi-action = { path = "crates/action" }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-host = { path = "crates/host" }
 ansi-interpreter = { path = "crates/interpreter" }

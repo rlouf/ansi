@@ -211,6 +211,7 @@ pub struct Invocation {
     input: Vec<u8>,
     status: Mutex<Vec<u8>>,
     result: watch::Sender<Option<Arc<Vec<u8>>>>,
+    wake: Wake,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -229,6 +230,7 @@ impl Invocation {
             input: document(&input),
             status: Mutex::new(document(&json!({"state":"running"}))),
             result: watch::channel(None).0,
+            wake: Wake::new(),
             cancelled: Arc::default(),
         }
     }
@@ -250,6 +252,19 @@ impl Invocation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = document(&json!({"state":state}));
         self.result.send_replace(Some(Arc::new(document(&result))));
+        self.wake.wake();
+    }
+
+    /// Requests cancellation of this invocation.
+    pub fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns a 9P directory entry exposing `input`, `status`, blocking
+    /// `result`, and `ctl` for this invocation.
+    #[must_use]
+    pub fn as_entry(self: &Arc<Self>) -> Entry {
+        crate::action::invocation_entry(Arc::clone(self))
     }
 
     pub(crate) fn input(&self) -> Vec<u8> {
@@ -263,6 +278,12 @@ impl Invocation {
     }
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+    }
+    pub(crate) fn current_result(&self) -> Option<Arc<Vec<u8>>> {
+        self.result.borrow().clone()
+    }
+    pub(crate) fn wake(&self) -> Wake {
+        self.wake.clone()
     }
     pub(crate) async fn result(&self) -> io::Result<Arc<Vec<u8>>> {
         let mut receiver = self.result.subscribe();

@@ -39,6 +39,7 @@ name = "ansi"
 version = "0.5.0"
 dependencies = [
  "ansi-acp",
+ "ansi-action",
  "ansi-agent",
  "ansi-dispatch",
  "ansi-host",
@@ -80,6 +81,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ansi-action"
+version = "0.5.0"
+dependencies = [
+ "ansi-substrate",
+ "jsonschema",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -127,6 +138,7 @@ dependencies = [
 name = "ansi-host"
 version = "0.5.0"
 dependencies = [
+ "ansi-action",
  "ansi-agent",
  "ansi-dispatch",
  "ansi-executor",
@@ -192,18 +204,21 @@ dependencies = [
 name = "ansi-ninep"
 version = "0.5.0"
 dependencies = [
+ "ansi-action",
  "async-trait",
  "rs9p",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "ansi-plugin"
 version = "0.5.0"
 dependencies = [
+ "ansi-action",
  "ansi-substrate",
  "jsonschema",
  "serde",
@@ -215,6 +230,8 @@ dependencies = [
 name = "ansi-shell"
 version = "0.5.0"
 dependencies = [
+ "ansi-action",
+ "ansi-ninep",
  "ansi-shell-protocol",
  "nix",
  "rustix",

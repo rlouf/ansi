@@ -1,10 +1,8 @@
 //! Selects filesystem operations from installed manifests and session grants.
 
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::services::{Operation, mcp::McpTool};
-use ansi_plugin::{Decision, decide};
+use ansi_plugin::{Decision, Permission, decide};
 
 /// Names one authorized operation in a session's tool namespace.
 pub struct MountedTool {
@@ -12,6 +10,8 @@ pub struct MountedTool {
     pub server: String,
     /// Names the remote MCP tool.
     pub tool: String,
+    /// Host-declared permission class from the plugin manifest.
+    pub permission: Permission,
     /// Executes through the shared authenticated connection.
     pub operation: Arc<dyn Operation>,
 }
@@ -50,12 +50,12 @@ impl PluginService {
                     let Some(grants) = grants.get(manifest.name.as_str()) else {
                         continue;
                     };
-                    let mut allowed: BTreeSet<String> = BTreeSet::new();
+                    let mut allowed: BTreeMap<String, Permission> = BTreeMap::new();
                     for (name, &permission) in &manifest.tools {
                         match decide(permission, grants, source) {
                             Decision::Denied | Decision::ApprovalRequired => continue,
                             Decision::Allowed => {
-                                allowed.insert(name.clone());
+                                allowed.insert(name.clone(), permission);
                             }
                         }
                     }
@@ -89,9 +89,9 @@ impl PluginService {
                     };
                     for tool in tools {
                         let name = tool.name.to_string();
-                        if !allowed.remove(&name) {
+                        let Some(permission) = allowed.remove(&name) else {
                             continue;
-                        }
+                        };
                         let operation = McpTool::shared(
                             tool,
                             Arc::clone(&client),
@@ -101,6 +101,7 @@ impl PluginService {
                         mounted.push(MountedTool {
                             server: manifest.name.to_string(),
                             tool: name,
+                            permission,
                             operation: Arc::new(operation),
                         });
                     }

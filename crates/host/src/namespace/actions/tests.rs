@@ -1,0 +1,203 @@
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use ansi_action::{
+    ActionId, ActionReply, ActionRequest, DeliverySemantics, Effect, InvocationState,
+};
+use ansi_dispatch::Dispatch;
+use ansi_ninep::Entry;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::ActionCatalog;
+use super::tool_adapter::OperationAction;
+use crate::broker::{ActionBroker, ActionContext, ActionHandler};
+use crate::namespace::services::{Operation, Outcome};
+
+struct FakeGmailSearchOp;
+
+impl Operation for FakeGmailSearchOp {
+    fn help(&self) -> String {
+        "Search Gmail threads.\n".to_owned()
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query"],
+            "properties": {
+                "query": { "type": "string", "minLength": 1 }
+            }
+        })
+    }
+
+    fn validate(&self, input: &Value) -> io::Result<()> {
+        ansi_action::validate_input(&self.schema(), input)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
+    }
+
+    fn execute(&self, input: Value, _cancelled: Arc<AtomicBool>) -> io::Result<Outcome> {
+        Ok(Outcome::Succeeded(json!({
+            "threads": [{ "id": "t-42", "query": input["query"] }]
+        })))
+    }
+}
+
+#[test]
+fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("ansi.sqlite");
+    let _ = Dispatch::open(&db).unwrap();
+    let broker = Arc::new(ActionBroker::new());
+    let catalog = Arc::new(ActionCatalog::new());
+
+    let id = ActionId::new("gmail", "search_threads").unwrap();
+    let handler: Arc<dyn ActionHandler> = Arc::new(OperationAction::new(
+        id.clone(),
+        Arc::new(FakeGmailSearchOp),
+        vec![Effect::external_observe()],
+        DeliverySemantics::IdempotentWithKey,
+    ));
+    let ctx = ActionContext {
+        actor: "p-actor".to_owned(),
+        session: "sess-gmail".to_owned(),
+        run: "run-1".to_owned(),
+        database: db,
+        sink: None,
+    };
+    catalog.register(id.clone(), broker.wrap_action(ctx, handler));
+
+    // Executable stub under /tools/gmail/search_threads
+    let Entry::Directory(tools) = catalog.executable_tools_directory() else {
+        unreachable!()
+    };
+    let Entry::Directory(gmail_tools) = tools.lookup("gmail").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let Entry::Executable(stub) = gmail_tools.lookup("search_threads").unwrap().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(ansi_action::cli::parse_stub_action_id(&stub), Some(id));
+
+    // Invoke via /.actions/gmail/search_threads/call
+    let Entry::Directory(actions_root) = catalog.actions_directory() else {
+        unreachable!()
+    };
+    let Entry::Directory(gmail_actions) = actions_root.lookup("gmail").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let Entry::Directory(search_dir) = gmail_actions.lookup("search_threads").unwrap().unwrap()
+    else {
+        unreachable!()
+    };
+    let Entry::Control(call_ctl) = search_dir.lookup("call").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let mut frame = serde_json::to_vec(&ActionRequest {
+        key: Some("k-search".to_owned()),
+        input: json!({"query": "is:unread"}),
+    })
+    .unwrap();
+    frame.push(b'\n');
+    let reply_bytes = call_ctl.write(&frame).unwrap();
+    let reply: ActionReply = serde_json::from_slice(&reply_bytes).unwrap();
+    let (inv_id, resource_path) = match reply {
+        ActionReply::Async {
+            invocation_id,
+            resource_path,
+            state,
+            ..
+        } => {
+            assert_eq!(state, InvocationState::Running);
+            (invocation_id, resource_path)
+        }
+        other => panic!("expected async reply, got {other:?}"),
+    };
+    assert_eq!(
+        resource_path,
+        format!("/.actions/gmail/search_threads/{inv_id}")
+    );
+
+    // Re-lookup through a fresh directory walk finds the broker-retained invocation.
+    let Entry::Directory(fresh_gmail) = actions_root.lookup("gmail").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let Entry::Directory(fresh_search) = fresh_gmail.lookup("search_threads").unwrap().unwrap()
+    else {
+        unreachable!()
+    };
+    let Entry::Directory(inv_dir) = fresh_search.lookup(&inv_id).unwrap().unwrap() else {
+        unreachable!()
+    };
+    let mut final_result = None;
+    for _ in 0..200 {
+        let Entry::View(status_view) = inv_dir.lookup("status").unwrap().unwrap() else {
+            unreachable!()
+        };
+        let status: Value = serde_json::from_slice(&status_view.read().unwrap()).unwrap();
+        if status["state"] == "succeeded" {
+            let Entry::Stream(res_stream) = inv_dir.lookup("result").unwrap().unwrap() else {
+                unreachable!()
+            };
+            let mut reader = res_stream.open().unwrap();
+            let bytes = reader.read(0, 65536).unwrap().unwrap();
+            final_result = Some(serde_json::from_slice::<Value>(&bytes).unwrap());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let result = final_result.expect("worker finished");
+    assert_eq!(result["threads"][0]["id"], "t-42");
+    assert_eq!(result["threads"][0]["query"], "is:unread");
+}
+
+#[test]
+fn empty_catalog_matches_v1_namespace_vector() {
+    let vector_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../spec/vectors/namespace/tree.json"
+    );
+    let vector: Value = serde_json::from_str(&std::fs::read_to_string(vector_path).unwrap())
+        .expect("valid namespace tree vector");
+    assert_eq!(vector["version"], "ansi-namespace-v1");
+
+    let catalog = Arc::new(ActionCatalog::new());
+    let Entry::Directory(actions_dir) = catalog.actions_directory() else {
+        unreachable!()
+    };
+    assert!(actions_dir.entries().unwrap().is_empty());
+
+    let Entry::Directory(tools_dir) = catalog.executable_tools_directory() else {
+        unreachable!()
+    };
+    let tool_names: Vec<String> = tools_dir
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(tool_names, vec!["help"]);
+
+    let session_entries: Vec<(&str, &str)> = vector["session"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
+        .collect();
+    assert!(session_entries.contains(&(".actions", "directory")));
+    assert!(session_entries.contains(&("tools", "directory")));
+    assert!(session_entries.contains(&("tools/help", "file")));
+    assert!(!session_entries.iter().any(|(p, _)| *p == "resources"));
+    assert!(!session_entries.iter().any(|(p, _)| *p == "actions"));
+
+    let root_entries: Vec<(&str, &str)> = vector["root"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
+        .collect();
+    assert!(!root_entries.iter().any(|(p, _)| *p == "actions"));
+    assert!(!root_entries.iter().any(|(p, _)| *p == "tools"));
+}

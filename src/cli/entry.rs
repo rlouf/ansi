@@ -192,7 +192,7 @@ fn report_result(result: Result<u8, CliError>) -> ExitCode {
 fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
     let program = arguments.first()?;
     let program = std::path::Path::new(program).file_name()?.to_str()?;
-    if program == "ansi-fs" {
+    if program == "ansi-fs" || program == "ansi-invoke" {
         return Some(program.to_owned());
     }
     if program == "ansi" || program.starts_with("ansi-") {

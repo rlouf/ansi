@@ -119,6 +119,10 @@ impl Operation for McpTool {
                 "MCP arguments must be a JSON object",
             ));
         }
+        let schema = self.schema();
+        if let Err(error) = ansi_action::validate_input(&schema, input) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, error.message));
+        }
         Ok(())
     }
 

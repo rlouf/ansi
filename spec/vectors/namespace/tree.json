@@ -1,5 +1,5 @@
 {
-  "version": "ansi-namespace-v0",
+  "version": "ansi-namespace-v1",
   "root": [
     [
       "consumers",
@@ -187,6 +187,10 @@
     ]
   ],
   "session": [
+    [
+      ".actions",
+      "directory"
+    ],
     [
       "agents",
       "directory"
