@@ -563,6 +563,7 @@
             }
           ],
           "usage": {
+            "cache_read_input_tokens": 21,
             "completion_tokens": 13,
             "prompt_tokens": 34,
             "total_tokens": 47

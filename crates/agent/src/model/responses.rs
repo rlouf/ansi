@@ -521,6 +521,19 @@ fn responses_usage(usage: &Map<String, Value>) -> Map<String, Value> {
         };
         output.insert(target.to_owned(), value.clone());
     }
+    let cached = usage
+        .get("cache_read_input_tokens")
+        .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| {
+            usage
+                .get("input_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("cached_tokens"))
+        })
+        .filter(|value| value.is_i64() || value.is_u64());
+    if let Some(value) = cached {
+        output.insert("cache_read_input_tokens".to_owned(), value.clone());
+    }
     output
 }
 

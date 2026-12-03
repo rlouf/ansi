@@ -197,8 +197,13 @@ fn agent_prompt_transform(agent: &AgentSpec) -> ansi_agent::PromptTransform {
     ansi_agent::PromptTransform::None
 }
 
+const NATIVE_DEFAULT_MAX_OUTPUT_CHARS: usize = 48_000;
+
 pub(super) fn agent_bash_limits(agent: &AgentSpec) -> ansi_agent::BashLimits {
-    let mut limits = ansi_agent::BashLimits::default();
+    let mut limits = ansi_agent::BashLimits {
+        max_output_chars: NATIVE_DEFAULT_MAX_OUTPUT_CHARS,
+        ..ansi_agent::BashLimits::default()
+    };
     if let Some(timeout) = agent
         .limits
         .as_ref()

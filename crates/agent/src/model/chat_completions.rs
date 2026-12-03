@@ -348,6 +348,19 @@ fn normalized_usage(value: &Value) -> Option<Map<String, Value>> {
         };
         usage.insert(key.to_owned(), tokens.clone());
     }
+    let cached = value
+        .get("cache_read_input_tokens")
+        .or_else(|| value.get("cached_tokens"))
+        .or_else(|| {
+            value
+                .get("prompt_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("cached_tokens"))
+        })
+        .filter(|tokens| tokens.is_i64() || tokens.is_u64());
+    if let Some(tokens) = cached {
+        usage.insert("cache_read_input_tokens".to_owned(), tokens.clone());
+    }
     if usage.is_empty() {
         return None;
     }
