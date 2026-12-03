@@ -486,6 +486,78 @@ impl<'de> Deserialize<'de> for SubscriptionSpec {
     }
 }
 
+/// Access mode for one mounted logical resource in an agent's Plan 9 namespace.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountMode {
+    /// Read-only access.
+    Ro,
+    /// Read-write access.
+    Rw,
+}
+
+impl MountMode {
+    /// Returns the canonical YAML/display mode name (`ro` or `rw`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+        }
+    }
+}
+
+/// Logical resource of another agent mounted under `/agents/<slug>/<resource>`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMountResource {
+    /// Read-only journal projection of the target agent's sessions (`/agents/<slug>/sessions`).
+    Sessions,
+    /// The target agent's `AGENT.md` file (`/agents/<slug>/AGENT.md`).
+    #[serde(rename = "AGENT.md")]
+    AgentMd,
+    /// The target agent's `bin/` directory (`/agents/<slug>/bin`).
+    Bin,
+    /// The target agent's `hooks/` directory (`/agents/<slug>/hooks`).
+    Hooks,
+    /// The target agent's private `skills/` directory (`/agents/<slug>/skills`).
+    Skills,
+}
+
+impl AgentMountResource {
+    /// Returns the path segment under `/agents/<slug>/`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sessions => "sessions",
+            Self::AgentMd => "AGENT.md",
+            Self::Bin => "bin",
+            Self::Hooks => "hooks",
+            Self::Skills => "skills",
+        }
+    }
+}
+
+/// One declared mount in an agent's Plan 9 namespace.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountSpec {
+    /// Target agent slug.
+    pub agent: String,
+    /// Logical resource mounted from `agent`.
+    pub resource: AgentMountResource,
+    /// Access mode (`ro` or `rw`).
+    pub mode: MountMode,
+}
+
+impl MountSpec {
+    /// Returns the canonical guest mount path, e.g. `/agents/coder/AGENT.md`.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("/agents/{}/{}", self.agent, self.resource.as_str())
+    }
+}
+
 /// Declares an opt-in structured JSON output contract for an agent's final turn.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -558,6 +630,9 @@ pub struct AgentSpec {
     /// agent may run: `read`, `write`. Absent means no plugin at all.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, Vec<String>>,
+    /// Declares Plan 9 namespace mounts over other agents' sessions and assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountSpec>,
     /// Bounds the delegated job tree rooted at this agent when authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<JobsSpec>,

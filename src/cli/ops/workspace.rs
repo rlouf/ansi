@@ -248,7 +248,7 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
     }
     match crate::cli::vm::cache_dir() {
         Ok(cache) => {
-            let bundle = cache.join("microvm-v1");
+            let bundle = cache.join("microvm-v2");
             if bundle.join("vmlinuz").is_file() && bundle.join("initramfs.cpio.gz").is_file() {
                 push(
                     "vm",

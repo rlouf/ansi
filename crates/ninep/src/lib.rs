@@ -18,7 +18,10 @@ pub use client::{Client, Fid, Interrupter};
 mod filesystem;
 mod server;
 mod service;
-pub use service::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View, Wake};
+pub use service::{
+    Control, Entry, Invocation, Listing, MutableDirectory, MutableFile, Reader, Service, Stream,
+    View, Wake,
+};
 
 use std::io;
 use std::path::{Path, PathBuf};

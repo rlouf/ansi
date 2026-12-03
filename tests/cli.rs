@@ -1200,113 +1200,57 @@ fn pre_finish_hook_verifies_staged_writes_workspace_before_landing() {
 }
 
 #[test]
-fn ansi_learn_extracts_friction_edits_validates_and_tracks_watermarks() {
+fn coach_agent_with_mounts_receives_declared_agent_mount_surface() {
     let server = FakeServer::new(vec![
-        // 1. Original coder session with a failing bash command.
-        tool_call_stream(
-            "call_fail",
-            "bash",
-            json!({"command": "echo 'boom' >&2; exit 1"}),
-        ),
-        assistant_stream("Hit a snag."),
-        // 2. First `ansi learn --agent coder` session: inspects evidence,
-        //    creates an executable bin helper directly in the workspace.
-        tool_call_stream(
-            "call_learn_1",
-            "bash",
-            json!({
-                "command": "mkdir -p agents/coder/bin && printf '#!/bin/sh\\necho LEARNED_HELPER\\n' > agents/coder/bin/check-helper && chmod +x agents/coder/bin/check-helper && check-helper || agents/coder/bin/check-helper"
-            }),
-        ),
-        assistant_stream("Added agents/coder/bin/check-helper based on session friction."),
+        assistant_stream("Coder completed."),
+        assistant_stream("Coach reviewed /agents/coder/sessions and updated coder."),
     ]);
 
     let workspace = Workspace::new(&server);
-    let agent_dir = workspace.path().join("agents/coder");
-    fs::create_dir_all(&agent_dir).unwrap();
+    let coder_dir = workspace.path().join("agents/coder");
+    fs::create_dir_all(&coder_dir).unwrap();
     fs::write(
-        agent_dir.join("AGENT.md"),
+        coder_dir.join("AGENT.md"),
         "---\nname: Coder\ndescription: Codes carefully.\n---\nInitial rule.\n",
     )
     .unwrap();
+    let coach_dir = workspace.path().join("agents/coach");
+    fs::create_dir_all(&coach_dir).unwrap();
+    fs::write(
+        coach_dir.join("AGENT.md"),
+        "---\nname: Coach\ndescription: Reviews and improves coder.\nmounts:\n  - /agents/coder/sessions: ro\n  - /agents/coder/AGENT.md: rw\n  - /agents/coder/bin: rw\n  - /agents/coder/hooks: rw\n  - /agents/coder/skills: rw\n---\nInspect /agents/coder/sessions and improve coder.\n",
+    )
+    .unwrap();
 
-    // Run a durable (non-ephemeral) session so friction lands in ansi.sqlite.
-    let run = workspace
+    let coder_run = workspace
         .command()
-        .args(["--agent", "coder", "run failing check"])
+        .args(["--agent", "coder", "hello coder"])
         .output()
         .unwrap();
-    assert!(run.status.success(), "stderr: {}", stderr_of(&run));
-
-    // Dry-run extracts the tool failure deterministically.
-    let dry = workspace
-        .command()
-        .args(["learn", "--agent", "coder", "--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(dry.status.success(), "stderr: {}", stderr_of(&dry));
-    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(dry_json["target_agent"], json!("coder"));
-    assert_eq!(dry_json["report"]["sessions"].as_array().unwrap().len(), 1);
     assert!(
-        dry_json["report"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["kind"] == "tool_retry"),
-        "{dry_json}"
+        coder_run.status.success(),
+        "stderr: {}",
+        stderr_of(&coder_run)
     );
 
-    // Run `ansi learn` directly in the workspace.
-    let learn = workspace
+    let coach_run = workspace
         .command()
-        .args(["learn", "--agent", "coder", "--json"])
+        .args(["--agent", "coach", "review coder"])
         .output()
         .unwrap();
-    assert!(learn.status.success(), "stderr: {}", stderr_of(&learn));
-    let learn_json: Value = serde_json::from_slice(&learn.stdout).unwrap();
-    assert_eq!(learn_json["outcome"], json!("completed"));
     assert!(
-        workspace
-            .path()
-            .join("agents/coder/bin/check-helper")
-            .is_file()
+        coach_run.status.success(),
+        "stderr: {}",
+        stderr_of(&coach_run)
     );
 
-    // Watermark advanced: another plain dry-run now sees 0 unreviewed sessions.
-    let after = workspace
-        .command()
-        .args(["learn", "--agent", "coder", "--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(after.status.success(), "stderr: {}", stderr_of(&after));
-    let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
-    assert!(
-        after_json["report"]["sessions"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "{after_json}"
-    );
-
-    // `--last --dry-run` surfaces the prior completed learn session from the journal.
-    let prior = workspace
-        .command()
-        .args(["learn", "--last", "--agent", "coder", "--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(prior.status.success(), "stderr: {}", stderr_of(&prior));
-    let prior_json: Value = serde_json::from_slice(&prior.stdout).unwrap();
-    assert!(
-        prior_json["report"]["prior_learn_sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["outcome"] == "completed"),
-        "{prior_json}"
-    );
-
-    let _requests = server.finish(4);
+    let requests = server.finish(2);
+    let coach_request = requests[1].to_string();
+    assert!(coach_request.contains("/agents/coder/sessions (ro)"));
+    assert!(coach_request.contains("/agents/coder/AGENT.md (rw)"));
+    assert!(coach_request.contains("/agents/coder/bin (rw)"));
+    assert!(coach_request.contains("/agents/coder/hooks (rw)"));
+    assert!(coach_request.contains("/agents/coder/skills (rw)"));
 }
 
 #[test]

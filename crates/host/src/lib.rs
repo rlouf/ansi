@@ -30,7 +30,7 @@ use server::{agents, documents};
 
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use builtin_agent::INTERACTIVE_AGENT;
-pub use environment::{configure_session_evidence, namespace_actor, namespace_socket};
+pub use environment::{namespace_actor, namespace_socket};
 pub use interactive::{
     FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
 };

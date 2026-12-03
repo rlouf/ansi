@@ -43,9 +43,9 @@ pub(crate) struct Streams {
 /// Sends one session-control request to the runtime actor.
 pub(crate) type SessionControl =
     Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
-const HELP: &str = "/agents holds this session at self and its children beside it, one \
+const HELP: &str = "/sessions holds this session at self and its children beside it, one \
 directory per child, named by the child's name or session id.\n\n\
-Create a child by writing one JSON line to /agents/new: {\"objective\":\"...\"} with an \
+Create a child by writing one JSON line to /sessions/new: {\"objective\":\"...\"} with an \
 optional \"name\" and \"key\"; the reply is the child's path. The child starts on its \
 objective at once and inherits this session's agent, revision, and workspace unless the \
 record names agent, revision_id, and cwd of its own.\n\n\
@@ -55,7 +55,7 @@ answer exists, status is queued, running, completed, cancelled, or failed, progr
 what the turn reports while it runs, item.json and attempts are the runtime's records. \
 To wait for a child's answer, read turns/N/answer. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
-record, questions what its runs asked, and agents/ its own children.\n\n\
+record, questions what its runs asked, and sessions/ its own children.\n\n\
 events is the session's journal, one event per line with its cursor, and the source \
 the other files are computed from. The offset of the first read is the cursor to \
 start after, 0 for the beginning; read on from there and a read at the end waits \
@@ -80,7 +80,7 @@ pub(crate) struct Agents {
     readers: Arc<SharedReaders>,
     control: SessionControl,
     pub(super) streams: Streams,
-    /// The `/agents` of other sessions reached through this one's children.
+    /// The `/sessions` of other sessions reached through this one's children.
     siblings: Mutex<BTreeMap<String, Arc<Agents>>>,
 }
 
@@ -224,7 +224,7 @@ impl Directories {
         }))
     }
 
-    /// The `/agents` entry mounted in `session`'s actor.
+    /// The `/sessions` entry mounted in `session`'s actor.
     pub(crate) fn mount(&self, session: &str) -> Entry {
         Entry::Directory(Arc::new(AgentsListing {
             agents: self.agents(session),
@@ -359,7 +359,7 @@ impl Control for New {
                 .to_params(),
             )?;
         }
-        Ok(format!("/agents/{}\n", name.unwrap_or(id)).into_bytes())
+        Ok(format!("/sessions/{}\n", name.unwrap_or(id)).into_bytes())
     }
 }
 

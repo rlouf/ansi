@@ -84,6 +84,7 @@ fn complete_agent_matches_python_declaration_behavior() {
         base_dir,
         locks,
         plugins,
+        mounts,
         jobs,
         max_model_calls,
         extends,
@@ -93,6 +94,7 @@ fn complete_agent_matches_python_declaration_behavior() {
         extensions,
     } = spec;
     assert!(plugins.is_empty());
+    assert!(mounts.is_empty());
     assert_eq!(jobs, None);
     assert_eq!(max_model_calls, None);
     assert_eq!(extends, None);

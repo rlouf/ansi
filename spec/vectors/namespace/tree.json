@@ -102,18 +102,6 @@
       "directory"
     ],
     [
-      "sessions/{session}/agents",
-      "directory"
-    ],
-    [
-      "sessions/{session}/agents/help",
-      "file"
-    ],
-    [
-      "sessions/{session}/agents/new",
-      "control"
-    ],
-    [
       "sessions/{session}/config.json",
       "file"
     ],
@@ -136,6 +124,18 @@
     [
       "sessions/{session}/session.json",
       "file"
+    ],
+    [
+      "sessions/{session}/sessions",
+      "directory"
+    ],
+    [
+      "sessions/{session}/sessions/help",
+      "file"
+    ],
+    [
+      "sessions/{session}/sessions/new",
+      "control"
     ],
     [
       "sessions/{session}/status",
@@ -190,90 +190,6 @@
     [
       "agents",
       "directory"
-    ],
-    [
-      "agents/help",
-      "file"
-    ],
-    [
-      "agents/new",
-      "control"
-    ],
-    [
-      "agents/self",
-      "directory"
-    ],
-    [
-      "agents/self/agents",
-      "directory"
-    ],
-    [
-      "agents/self/agents/help",
-      "file"
-    ],
-    [
-      "agents/self/agents/new",
-      "control"
-    ],
-    [
-      "agents/self/config.json",
-      "file"
-    ],
-    [
-      "agents/self/ctl",
-      "control"
-    ],
-    [
-      "agents/self/events",
-      "file"
-    ],
-    [
-      "agents/self/progress",
-      "file"
-    ],
-    [
-      "agents/self/questions",
-      "file"
-    ],
-    [
-      "agents/self/session.json",
-      "file"
-    ],
-    [
-      "agents/self/status",
-      "file"
-    ],
-    [
-      "agents/self/turns",
-      "directory"
-    ],
-    [
-      "agents/self/turns/{turn}",
-      "directory"
-    ],
-    [
-      "agents/self/turns/{turn}/answer",
-      "file"
-    ],
-    [
-      "agents/self/turns/{turn}/attempts",
-      "file"
-    ],
-    [
-      "agents/self/turns/{turn}/input",
-      "file"
-    ],
-    [
-      "agents/self/turns/{turn}/item.json",
-      "file"
-    ],
-    [
-      "agents/self/turns/{turn}/progress",
-      "file"
-    ],
-    [
-      "agents/self/turns/{turn}/status",
-      "file"
     ],
     [
       "context",
@@ -341,6 +257,94 @@
     ],
     [
       "self",
+      "file"
+    ],
+    [
+      "sessions",
+      "directory"
+    ],
+    [
+      "sessions/help",
+      "file"
+    ],
+    [
+      "sessions/new",
+      "control"
+    ],
+    [
+      "sessions/self",
+      "directory"
+    ],
+    [
+      "sessions/self/config.json",
+      "file"
+    ],
+    [
+      "sessions/self/ctl",
+      "control"
+    ],
+    [
+      "sessions/self/events",
+      "file"
+    ],
+    [
+      "sessions/self/progress",
+      "file"
+    ],
+    [
+      "sessions/self/questions",
+      "file"
+    ],
+    [
+      "sessions/self/session.json",
+      "file"
+    ],
+    [
+      "sessions/self/sessions",
+      "directory"
+    ],
+    [
+      "sessions/self/sessions/help",
+      "file"
+    ],
+    [
+      "sessions/self/sessions/new",
+      "control"
+    ],
+    [
+      "sessions/self/status",
+      "file"
+    ],
+    [
+      "sessions/self/turns",
+      "directory"
+    ],
+    [
+      "sessions/self/turns/{turn}",
+      "directory"
+    ],
+    [
+      "sessions/self/turns/{turn}/answer",
+      "file"
+    ],
+    [
+      "sessions/self/turns/{turn}/attempts",
+      "file"
+    ],
+    [
+      "sessions/self/turns/{turn}/input",
+      "file"
+    ],
+    [
+      "sessions/self/turns/{turn}/item.json",
+      "file"
+    ],
+    [
+      "sessions/self/turns/{turn}/progress",
+      "file"
+    ],
+    [
+      "sessions/self/turns/{turn}/status",
       "file"
     ],
     [

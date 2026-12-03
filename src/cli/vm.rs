@@ -256,7 +256,7 @@ fn prepare_oci_rootfs(
 
 fn oci_build_cache_key(digest_hex: &str, packages: &[String], setup: Option<&str>) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ansi-oci-rootfs-v1\0");
+    hasher.update(b"ansi-oci-rootfs-v2\0");
     hasher.update(digest_hex.as_bytes());
     hasher.update(b"\0packages\0");
     for pkg in packages {

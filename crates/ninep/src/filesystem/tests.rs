@@ -67,7 +67,7 @@ async fn writable_control_anchors_reply_reads_at_first_nonzero_offset() {
         "{{\"op\":\"compact\",\"summary\":\"{}\"}}\n",
         "x".repeat(200)
     );
-    fs.rwrite(Arc::clone(&fid), Data(request.as_bytes().to_vec()))
+    fs.rwrite(Arc::clone(&fid), 0, Data(request.as_bytes().to_vec()))
         .await
         .unwrap();
 
@@ -86,4 +86,162 @@ async fn writable_control_anchors_reply_reads_at_first_nonzero_offset() {
     };
     assert_eq!([first, second].concat(), b"{\"ok\":true}\n");
     assert!(eof.is_empty());
+}
+
+#[tokio::test]
+async fn mutable_files_and_directories_support_create_write_fsync_mkdir_and_unlink() {
+    struct MemFile {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        mode: Arc<Mutex<u32>>,
+    }
+    impl MutableFile for MemFile {
+        fn read(&self) -> io::Result<Vec<u8>> {
+            Ok(self.bytes.lock().unwrap().clone())
+        }
+        fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+            *self.bytes.lock().unwrap() = bytes.to_vec();
+            Ok(())
+        }
+        fn mode(&self) -> u32 {
+            *self.mode.lock().unwrap()
+        }
+        fn set_mode(&self, mode: u32) -> io::Result<()> {
+            *self.mode.lock().unwrap() = mode;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemDir {
+        files: Mutex<BTreeMap<String, Arc<MemFile>>>,
+        dirs: Mutex<BTreeMap<String, Arc<MemDir>>>,
+    }
+    impl Listing for MemDir {
+        fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+            let mut out = Vec::new();
+            for (k, v) in self.files.lock().unwrap().iter() {
+                out.push((
+                    k.clone(),
+                    Entry::MutableFile(Arc::clone(v) as Arc<dyn MutableFile>),
+                ));
+            }
+            for (k, v) in self.dirs.lock().unwrap().iter() {
+                out.push((
+                    k.clone(),
+                    Entry::MutableDirectory(Arc::clone(v) as Arc<dyn MutableDirectory>),
+                ));
+            }
+            Ok(out)
+        }
+        fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+            if let Some(f) = self.files.lock().unwrap().get(name) {
+                return Ok(Some(Entry::MutableFile(
+                    Arc::clone(f) as Arc<dyn MutableFile>
+                )));
+            }
+            if let Some(d) = self.dirs.lock().unwrap().get(name) {
+                return Ok(Some(Entry::MutableDirectory(
+                    Arc::clone(d) as Arc<dyn MutableDirectory>
+                )));
+            }
+            Ok(None)
+        }
+    }
+    impl MutableDirectory for MemDir {
+        fn create_file(&self, name: &str, mode: u32) -> io::Result<Arc<dyn MutableFile>> {
+            let file = Arc::new(MemFile {
+                bytes: Arc::new(Mutex::new(Vec::new())),
+                mode: Arc::new(Mutex::new(mode)),
+            });
+            self.files
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), Arc::clone(&file));
+            Ok(file)
+        }
+        fn create_dir(&self, name: &str) -> io::Result<Arc<dyn MutableDirectory>> {
+            let sub = Arc::new(MemDir::default());
+            self.dirs
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), Arc::clone(&sub));
+            Ok(sub)
+        }
+        fn unlink(&self, name: &str, is_dir: bool) -> io::Result<()> {
+            if is_dir {
+                self.dirs
+                    .lock()
+                    .unwrap()
+                    .remove(name)
+                    .map(|_| ())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            } else {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .remove(name)
+                    .map(|_| ())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+    }
+
+    let mut tree = Tree::new();
+    tree.add_actor("a", "help\n").unwrap();
+    let dir = Arc::new(MemDir::default());
+    tree.mount(
+        "a",
+        "work",
+        Entry::MutableDirectory(Arc::clone(&dir) as Arc<dyn MutableDirectory>),
+    )
+    .unwrap();
+    let fs = ActorFilesystem {
+        tree: Arc::new(Mutex::new(tree)),
+        admissions: Arc::new(tokio::sync::Semaphore::new(4)),
+        resolver: None,
+    };
+
+    let root = Handle::default();
+    let work = Arc::new(Handle::default());
+    fs.rwalk(&root, &work, &["a".into(), "work".into()])
+        .await
+        .unwrap();
+
+    // Create file via TlCreate, write in two chunks, fsync, clunk.
+    let created = Arc::new(Handle::default());
+    fs.rwalk(&work, &created, &[]).await.unwrap();
+    fs.rlcreate(Arc::clone(&created), "note.txt".into(), 2, 0o644)
+        .await
+        .unwrap();
+    fs.rwrite(Arc::clone(&created), 0, Data(b"hello ".to_vec()))
+        .await
+        .unwrap();
+    fs.rwrite(Arc::clone(&created), 6, Data(b"plan9\n".to_vec()))
+        .await
+        .unwrap();
+    fs.rfsync(Arc::clone(&created)).await.unwrap();
+    fs.rclunk(created).await.unwrap();
+
+    // Read back via fresh walk.
+    let reader = Arc::new(Handle::default());
+    fs.rwalk(&work, &reader, &["note.txt".into()])
+        .await
+        .unwrap();
+    fs.rlopen(&reader, 0).await.unwrap();
+    match fs.rread(&reader, 0, 64).await.unwrap() {
+        FCall::RRead { data } => assert_eq!(data.0, b"hello plan9\n"),
+        _ => panic!("expected RRead"),
+    }
+
+    // Create subdir and unlink both file and dir.
+    fs.rmkdir(Arc::clone(&work), "sub".into()).await.unwrap();
+    assert!(dir.dirs.lock().unwrap().contains_key("sub"));
+    fs.runlinkat(Arc::clone(&work), "note.txt".into(), 0)
+        .await
+        .unwrap();
+    fs.runlinkat(Arc::clone(&work), "sub".into(), 0x200)
+        .await
+        .unwrap();
+    assert!(dir.files.lock().unwrap().is_empty());
+    assert!(dir.dirs.lock().unwrap().is_empty());
 }

@@ -60,7 +60,7 @@ impl Listing for Agent {
             "turns",
             "events",
             "progress",
-            "agents",
+            "sessions",
         ]
         .into_iter()
         .filter_map(|name| {
@@ -104,7 +104,7 @@ impl Listing for Agent {
                 turn: None,
             }))),
             // The session's own children, this same listing one level down.
-            "agents" => Some(Entry::Directory(Arc::new(AgentsListing {
+            "sessions" => Some(Entry::Directory(Arc::new(AgentsListing {
                 agents: self.agents.for_session(&self.session),
                 with_self: false,
             }))),

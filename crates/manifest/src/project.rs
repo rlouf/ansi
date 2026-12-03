@@ -182,6 +182,7 @@ pub fn compile_project(input: AgentProjectInput) -> Result<AgentProject, Manifes
         };
         validate_agent(agent, &context)?;
     }
+    validate_mount_graph(&agents_by_slug)?;
 
     Ok(AgentProject {
         agents: agents_by_slug,
@@ -437,6 +438,114 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             ));
         }
     }
+    let mut seen_mounts = BTreeSet::new();
+    for mount in &spec.mounts {
+        if mount.agent.is_empty()
+            || !mount.agent.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+            })
+            || matches!(mount.agent.as_str(), "help" | "new" | "self")
+        {
+            return Err(invalid_agent(
+                spec,
+                Some("mounts"),
+                format!("mount targets invalid agent slug {:?}", mount.agent),
+            ));
+        }
+        if mount.resource == crate::spec::AgentMountResource::Sessions
+            && mount.mode == crate::spec::MountMode::Rw
+        {
+            return Err(invalid_agent(
+                spec,
+                Some("mounts"),
+                format!("mount {:?} cannot be writable", mount.path()),
+            ));
+        }
+        if mount.agent == spec.slug && mount.mode == crate::spec::MountMode::Rw {
+            return Err(invalid_agent(
+                spec,
+                Some("mounts"),
+                format!(
+                    "mount {:?} cannot grant read-write access to the agent itself",
+                    mount.path()
+                ),
+            ));
+        }
+        if !seen_mounts.insert((mount.agent.as_str(), mount.resource)) {
+            return Err(invalid_agent(
+                spec,
+                Some("mounts"),
+                format!("duplicate mount {:?}", mount.path()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mount_graph(agents: &BTreeMap<String, AgentSpec>) -> Result<(), ManifestError> {
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (slug, spec) in agents {
+        for mount in &spec.mounts {
+            if !agents.contains_key(&mount.agent) {
+                return Err(invalid_agent(
+                    spec,
+                    Some("mounts"),
+                    format!(
+                        "mount {:?} references unknown agent {:?}",
+                        mount.path(),
+                        mount.agent
+                    ),
+                ));
+            }
+            if mount.mode == crate::spec::MountMode::Rw {
+                edges
+                    .entry(slug.as_str())
+                    .or_default()
+                    .insert(mount.agent.as_str());
+            }
+        }
+    }
+
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for &start in edges.keys() {
+        if state.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        check_mount_cycle(start, &edges, &mut state, &mut stack)?;
+    }
+    Ok(())
+}
+
+fn check_mount_cycle<'a>(
+    node: &'a str,
+    edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    state: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+) -> Result<(), ManifestError> {
+    state.insert(node, 1);
+    stack.push(node);
+    if let Some(neighbors) = edges.get(node) {
+        for &next in neighbors {
+            match state.get(next).copied().unwrap_or(0) {
+                1 => {
+                    let pos = stack.iter().position(|&n| n == next).unwrap_or(0);
+                    let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                    cycle.push(next);
+                    return Err(ManifestError::new(
+                        ManifestErrorKind::InvalidAgent,
+                        Some(node),
+                        Some("mounts"),
+                        format!("read-write mount cycle detected: {}", cycle.join(" -> ")),
+                    ));
+                }
+                0 => check_mount_cycle(next, edges, state, stack)?,
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    state.insert(node, 2);
     Ok(())
 }
 

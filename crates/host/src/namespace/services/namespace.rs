@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /agents/help to create and steer child sessions through files. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v0.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -50,38 +50,28 @@ pub(crate) struct Actor {
     mcp_services: BTreeSet<(String, String)>,
     context: Arc<super::context::ContextView>,
     events: Arc<super::events::EventsView>,
+    agent_mounts: Arc<super::agent_mounts::AgentMountsDirectory>,
     bins: Option<Arc<super::bins::BinDirectory>>,
-    evidence: Option<Arc<super::evidence::EvidenceDirectory>>,
 }
 
 impl Namespace {
-    /// Mounts or updates a session's optional read-only `/agent/evidence`
-    /// directory used by `ansi learn`. Leaves default sessions untouched.
-    pub(crate) fn configure_evidence(
+    /// Updates the mounted authored-agent directories visible under `/agents/<slug>`.
+    pub(crate) fn configure_agent_mounts(
         &self,
         id: &str,
-        files: BTreeMap<String, Arc<[u8]>>,
+        mounts: BTreeMap<String, ansi_ninep::Entry>,
     ) -> io::Result<()> {
         let mut actors = self.actors.lock().map_err(poison)?;
-        if files.is_empty() {
-            if let Some(dir) = actors.get(id).and_then(|actor| actor.evidence.as_ref()) {
-                dir.replace(BTreeMap::new())?;
+        if mounts.is_empty() {
+            if let Some(actor) = actors.get(id) {
+                actor.agent_mounts.replace(BTreeMap::new())?;
             }
             return Ok(());
         }
         let actor = self.actor(&mut actors, id)?;
-        if let Some(dir) = &actor.evidence {
-            return dir.replace(files);
-        }
-        let dir = Arc::new(super::evidence::EvidenceDirectory::new(files));
-        self.server.mount(
-            &actor.binding,
-            "evidence",
-            ansi_ninep::Entry::Directory(dir.clone()),
-        )?;
-        actor.evidence = Some(dir);
-        Ok(())
+        actor.agent_mounts.replace(mounts)
     }
+
     /// Mounts or updates a session's optional read-only `/agent/bin` directory.
     ///
     /// Leaves the actor untouched when `entries` is empty and no `bin` mount
@@ -331,6 +321,12 @@ impl Namespace {
                 "events",
                 ansi_ninep::Entry::Directory(events.clone()),
             )?;
+            let agent_mounts = Arc::new(super::agent_mounts::AgentMountsDirectory::default());
+            self.server.mount(
+                &binding,
+                "agents",
+                ansi_ninep::Entry::Directory(agent_mounts.clone()),
+            )?;
             self.server
                 .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
             self.server.mount(
@@ -352,8 +348,8 @@ impl Namespace {
                     mcp_services: BTreeSet::new(),
                     context,
                     events,
+                    agent_mounts,
                     bins: None,
-                    evidence: None,
                 },
             );
         }

@@ -105,7 +105,7 @@ fi
     def test_downloads_once_and_reuses_cache(self):
         first = self.run_setup()
         self.assertEqual(first.returncode, 0, first.stderr)
-        bundle = self.cache / "microvm-v1"
+        bundle = self.cache / "microvm-v2"
         self.assertEqual((bundle / "vmlinuz").read_text(), "kernel")
         self.assertEqual((bundle / "initramfs.cpio.gz").read_text(), "initrd")
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\n")
@@ -143,12 +143,12 @@ fi
         )
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertNotIn("brew-should-not-run", valid.stderr)
-        self.assertEqual((self.cache / "microvm-v1/vmlinuz").read_text(), "kernel")
+        self.assertEqual((self.cache / "microvm-v2/vmlinuz").read_text(), "kernel")
 
     def test_bad_checksum_never_publishes(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 64)
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.cache / "microvm-v1/vmlinuz").exists())
+        self.assertFalse((self.cache / "microvm-v2/vmlinuz").exists())
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_missing_explicit_kernel_or_initrd_fails_without_download(self):

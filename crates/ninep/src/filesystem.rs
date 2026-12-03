@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Control, Entry, Invocation, Listing, Reader, Service, Stream, View};
+use crate::{
+    Control, Entry, Invocation, Listing, MutableDirectory, MutableFile, Reader, Service, Stream,
+    View,
+};
 use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QIdType};
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,11 +26,14 @@ pub(crate) struct Handle {
 struct HandleState {
     node: usize,
     opened: Option<u32>,
+    append: bool,
     input: Vec<u8>,
     reply: Option<Vec<u8>>,
     read_base: Option<u64>,
     snapshot: Option<Arc<Vec<u8>>>,
     reader: Option<Arc<Mutex<Box<dyn Reader>>>>,
+    file_buffer: Option<Vec<u8>>,
+    file_dirty: bool,
 }
 
 #[derive(Clone)]
@@ -57,7 +63,12 @@ enum Content {
         listing: Arc<dyn Listing>,
         children: BTreeMap<String, usize>,
     },
+    MutableListing {
+        dir: Arc<dyn MutableDirectory>,
+        children: BTreeMap<String, usize>,
+    },
     View(Arc<dyn View>),
+    MutableFile(Arc<dyn MutableFile>),
     Executable(Arc<[u8]>),
     Stream(Arc<dyn Stream>),
     Writable(Arc<dyn Control>),
@@ -69,7 +80,12 @@ fn content_of(entry: Entry) -> Content {
             listing,
             children: BTreeMap::new(),
         },
+        Entry::MutableDirectory(dir) => Content::MutableListing {
+            dir,
+            children: BTreeMap::new(),
+        },
         Entry::View(view) => Content::View(view),
+        Entry::MutableFile(file) => Content::MutableFile(file),
         Entry::Executable(bytes) => Content::Executable(bytes),
         Entry::Stream(stream) => Content::Stream(stream),
         Entry::Control(control) => Content::Writable(control),
@@ -162,10 +178,15 @@ impl ActorFilesystem {
             .nodes[fid.node()]
         .content
         .clone();
+        let is_mutable_file = matches!(content, Content::MutableFile(_));
         let writable = match content {
-            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => true,
+            Content::Call { .. }
+            | Content::Control(_)
+            | Content::Writable(_)
+            | Content::MutableFile(_) => true,
             Content::Directory(_)
             | Content::Listing { .. }
+            | Content::MutableListing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
@@ -176,7 +197,7 @@ impl ActorFilesystem {
             | Content::Executable(_)
             | Content::Stream(_) => false,
         };
-        if flags & 3 == 3 || flags & 0o2000 != 0 {
+        if flags & 3 == 3 || (!is_mutable_file && flags & 0o2000 != 0) {
             return Err(Error::No(rs9p::errno::EINVAL));
         }
         if !writable && flags & (3 | 0o100 | 0o1000) != 0 {
@@ -189,6 +210,13 @@ impl ActorFilesystem {
         if let Content::Stream(stream) = &content {
             let reader = stream.open().map_err(service_error)?;
             state.reader = Some(Arc::new(Mutex::new(reader)));
+        }
+        if is_mutable_file {
+            state.append = flags & 0o2000 != 0;
+            if flags & 0o1000 != 0 {
+                state.file_buffer = Some(Vec::new());
+                state.file_dirty = true;
+            }
         }
         state.opened = Some(flags & 3);
         drop(state);
@@ -225,11 +253,33 @@ impl ActorFilesystem {
             return Err(Error::No(rs9p::errno::EBADF));
         }
         let bytes = match content {
-            Content::Directory(_) | Content::Listing { .. } => {
+            Content::Directory(_) | Content::Listing { .. } | Content::MutableListing { .. } => {
                 return Err(Error::No(rs9p::errno::EISDIR));
             }
             Content::File(bytes) => Arc::new(bytes),
             Content::Executable(bytes) => Arc::new(bytes.to_vec()),
+            Content::MutableFile(file) => {
+                let buffered = fid
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .file_buffer
+                    .clone();
+                if let Some(buf) = buffered {
+                    return Ok(FCall::RRead {
+                        data: slice(&buf, offset, count),
+                    });
+                }
+                match snapshot {
+                    Some(bytes) => bytes,
+                    None => Arc::new(
+                        tokio::task::spawn_blocking(move || file.read())
+                            .await
+                            .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                            .map_err(service_error)?,
+                    ),
+                }
+            }
             Content::View(view) => match snapshot {
                 Some(bytes) => bytes,
                 // The host computes the document, and may read a database
@@ -317,10 +367,76 @@ impl ActorFilesystem {
 
     pub(crate) async fn rsetattr(
         &self,
-        fid: &Handle,
+        fid: Arc<Handle>,
         valid: rs9p::SetAttrMask,
         stat: rs9p::SetAttr,
     ) -> rs9p::Result<FCall> {
+        let content = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes[fid.node()]
+        .content
+        .clone();
+        if let Content::MutableFile(file) = content {
+            let allowed = rs9p::SetAttrMask::SIZE
+                | rs9p::SetAttrMask::MODE
+                | rs9p::SetAttrMask::ATIME
+                | rs9p::SetAttrMask::ATIME_SET
+                | rs9p::SetAttrMask::MTIME
+                | rs9p::SetAttrMask::MTIME_SET
+                | rs9p::SetAttrMask::CTIME;
+            if !(valid - allowed).is_empty() {
+                return Err(Error::No(rs9p::errno::EINVAL));
+            }
+            if valid.contains(rs9p::SetAttrMask::MODE) {
+                let mode = stat.mode & 0o777;
+                let file = Arc::clone(&file);
+                tokio::task::spawn_blocking(move || file.set_mode(mode))
+                    .await
+                    .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                    .map_err(service_error)?;
+            }
+            if valid.contains(rs9p::SetAttrMask::SIZE) {
+                let target_size = usize::try_from(stat.size)
+                    .map_err(|_overflow| Error::No(rs9p::errno::EFBIG))?;
+                if target_size > MAX_LINE {
+                    return Err(Error::No(rs9p::errno::EFBIG));
+                }
+                let (opened_for_write, existing) = {
+                    let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let opened_for_write = state.opened == Some(1) || state.opened == Some(2);
+                    let existing = if target_size == 0 {
+                        Some(Vec::new())
+                    } else {
+                        state.file_buffer.take()
+                    };
+                    (opened_for_write, existing)
+                };
+                let mut buf = match existing {
+                    Some(buf) => buf,
+                    None => {
+                        let f = Arc::clone(&file);
+                        tokio::task::spawn_blocking(move || f.read())
+                            .await
+                            .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                            .map_err(service_error)?
+                    }
+                };
+                buf.resize(target_size, 0);
+                if opened_for_write {
+                    let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.file_buffer = Some(buf);
+                    state.file_dirty = true;
+                } else {
+                    tokio::task::spawn_blocking(move || file.write_all(&buf))
+                        .await
+                        .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                        .map_err(service_error)?;
+                }
+            }
+            return Ok(FCall::RSetAttr);
+        }
         let allowed = rs9p::SetAttrMask::SIZE | rs9p::SetAttrMask::MTIME | rs9p::SetAttrMask::CTIME;
         if !valid.contains(rs9p::SetAttrMask::SIZE)
             || !(valid - allowed).is_empty()
@@ -328,13 +444,13 @@ impl ActorFilesystem {
         {
             return Err(Error::No(rs9p::errno::EROFS));
         }
-        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        match &tree.nodes[fid.node()].content {
+        match content {
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => {
                 Ok(FCall::RSetAttr)
             }
             Content::Directory(_)
             | Content::Listing { .. }
+            | Content::MutableListing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
@@ -342,12 +458,18 @@ impl ActorFilesystem {
             | Content::Status(_)
             | Content::Result(_)
             | Content::View(_)
+            | Content::MutableFile(_)
             | Content::Executable(_)
             | Content::Stream(_) => Err(Error::No(rs9p::errno::EROFS)),
         }
     }
 
-    pub(crate) async fn rwrite(&self, fid: Arc<Handle>, data: Data) -> rs9p::Result<FCall> {
+    pub(crate) async fn rwrite(
+        &self,
+        fid: Arc<Handle>,
+        offset: u64,
+        data: Data,
+    ) -> rs9p::Result<FCall> {
         let operation = Arc::clone(&fid.operation).lock_owned().await;
         let permit = Arc::clone(&self.admissions)
             .acquire_owned()
@@ -357,13 +479,13 @@ impl ActorFilesystem {
         tokio::task::spawn_blocking(move || {
             let _operation = operation;
             let _permit = permit;
-            filesystem.write(&fid, &data)
+            filesystem.write(&fid, offset, &data)
         })
         .await
         .map_err(|_error| Error::No(rs9p::errno::EIO))?
     }
 
-    fn write(&self, fid: &Handle, data: &Data) -> rs9p::Result<FCall> {
+    fn write(&self, fid: &Handle, offset: u64, data: &Data) -> rs9p::Result<FCall> {
         let content = self
             .tree
             .lock()
@@ -374,6 +496,32 @@ impl ActorFilesystem {
         let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.opened != Some(1) && state.opened != Some(2) {
             return Err(Error::No(rs9p::errno::EBADF));
+        }
+        if let Content::MutableFile(file) = content {
+            if state.file_buffer.is_none() {
+                state.file_buffer = Some(file.read().map_err(service_error)?);
+            }
+            let append = state.append;
+            let buf = state.file_buffer.as_mut().expect("initialized above");
+            let start = if append {
+                buf.len()
+            } else {
+                usize::try_from(offset).map_err(|_overflow| Error::No(rs9p::errno::EFBIG))?
+            };
+            let end = start
+                .checked_add(data.0.len())
+                .ok_or(Error::No(rs9p::errno::EFBIG))?;
+            if end > MAX_LINE {
+                return Err(Error::No(rs9p::errno::EFBIG));
+            }
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(&data.0);
+            state.file_dirty = true;
+            return Ok(FCall::RWrite {
+                count: data.0.len() as u32,
+            });
         }
         if state.reply.is_some() {
             return Err(Error::No(rs9p::errno::EBUSY));
@@ -441,6 +589,7 @@ impl ActorFilesystem {
             }
             Content::Directory(_)
             | Content::Listing { .. }
+            | Content::MutableListing { .. }
             | Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
@@ -448,12 +597,147 @@ impl ActorFilesystem {
             | Content::Status(_)
             | Content::Result(_)
             | Content::View(_)
+            | Content::MutableFile(_)
             | Content::Executable(_)
             | Content::Stream(_) => return Err(Error::No(rs9p::errno::EROFS)),
         }
         Ok(FCall::RWrite {
             count: data.0.len() as u32,
         })
+    }
+
+    async fn flush_mutable_file(&self, fid: &Handle) -> rs9p::Result<()> {
+        let content = self
+            .tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes[fid.node()]
+        .content
+        .clone();
+        let Content::MutableFile(file) = content else {
+            return Ok(());
+        };
+        let payload = {
+            let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.file_dirty {
+                return Ok(());
+            }
+            state.file_dirty = false;
+            state.file_buffer.clone().unwrap_or_default()
+        };
+        tokio::task::spawn_blocking(move || file.write_all(&payload))
+            .await
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?
+            .map_err(service_error)
+    }
+
+    pub(crate) async fn rfsync(&self, fid: Arc<Handle>) -> rs9p::Result<FCall> {
+        let _operation = fid.operation.lock().await;
+        self.flush_mutable_file(&fid).await?;
+        Ok(FCall::RFSync)
+    }
+
+    pub(crate) async fn rlcreate(
+        &self,
+        fid: Arc<Handle>,
+        name: String,
+        flags: u32,
+        mode: u32,
+    ) -> rs9p::Result<FCall> {
+        let _operation = fid.operation.lock().await;
+        let parent_node = fid.node();
+        let dir = {
+            let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            match &tree.nodes[parent_node].content {
+                Content::MutableListing { dir, .. } => Arc::clone(dir),
+                Content::Directory(_) | Content::Listing { .. } => {
+                    return Err(Error::No(rs9p::errno::EROFS));
+                }
+                _ => return Err(Error::No(rs9p::errno::ENOTDIR)),
+            }
+        };
+        let created_name = name.clone();
+        let file =
+            tokio::task::spawn_blocking(move || dir.create_file(&created_name, mode & 0o777))
+                .await
+                .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                .map_err(service_error)?;
+        let (child_node, qid) = {
+            let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            let child = tree.upsert_child(parent_node, &name, Content::MutableFile(file));
+            (child, tree.qid(child))
+        };
+        let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.node = child_node;
+        state.opened = Some(flags & 3);
+        state.append = flags & 0o2000 != 0;
+        state.file_buffer = Some(Vec::new());
+        state.file_dirty = true;
+        Ok(FCall::RlCreate { qid, iounit: 0 })
+    }
+
+    pub(crate) async fn rmkdir(&self, dfid: Arc<Handle>, name: String) -> rs9p::Result<FCall> {
+        let _operation = dfid.operation.lock().await;
+        let parent_node = dfid.node();
+        let dir = {
+            let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            match &tree.nodes[parent_node].content {
+                Content::MutableListing { dir, .. } => Arc::clone(dir),
+                Content::Directory(_) | Content::Listing { .. } => {
+                    return Err(Error::No(rs9p::errno::EROFS));
+                }
+                _ => return Err(Error::No(rs9p::errno::ENOTDIR)),
+            }
+        };
+        let created_name = name.clone();
+        let sub = tokio::task::spawn_blocking(move || dir.create_dir(&created_name))
+            .await
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?
+            .map_err(service_error)?;
+        let qid = {
+            let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            let child = tree.upsert_child(
+                parent_node,
+                &name,
+                Content::MutableListing {
+                    dir: sub,
+                    children: BTreeMap::new(),
+                },
+            );
+            tree.qid(child)
+        };
+        Ok(FCall::RMkDir { qid })
+    }
+
+    pub(crate) async fn runlinkat(
+        &self,
+        dirfd: Arc<Handle>,
+        name: String,
+        flags: u32,
+    ) -> rs9p::Result<FCall> {
+        let _operation = dirfd.operation.lock().await;
+        let parent_node = dirfd.node();
+        let dir = {
+            let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            match &tree.nodes[parent_node].content {
+                Content::MutableListing { dir, .. } => Arc::clone(dir),
+                Content::Directory(_) | Content::Listing { .. } => {
+                    return Err(Error::No(rs9p::errno::EROFS));
+                }
+                _ => return Err(Error::No(rs9p::errno::ENOTDIR)),
+            }
+        };
+        let is_dir = (flags & 0x200) != 0;
+        let removed_name = name.clone();
+        tokio::task::spawn_blocking(move || dir.unlink(&removed_name, is_dir))
+            .await
+            .map_err(|_error| Error::No(rs9p::errno::EIO))?
+            .map_err(service_error)?;
+        self.tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_child(parent_node, &name);
+        Ok(FCall::RUnlinkAt)
     }
 
     pub(crate) async fn rgetattr(
@@ -488,7 +772,7 @@ impl ActorFilesystem {
                 .iter()
                 .map(|(name, child)| (name.clone(), *child))
                 .collect(),
-            Content::Listing { .. } => tree.list(node)?,
+            Content::Listing { .. } | Content::MutableListing { .. } => tree.list(node)?,
             _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
         let mut entries = vec![
@@ -503,7 +787,9 @@ impl ActorFilesystem {
                 continue;
             }
             let typ = match &tree.nodes[child].content {
-                Content::Directory(_) | Content::Listing { .. } => 4,
+                Content::Directory(_)
+                | Content::Listing { .. }
+                | Content::MutableListing { .. } => 4,
                 Content::File(_)
                 | Content::Help(_)
                 | Content::Schema(_)
@@ -513,6 +799,7 @@ impl ActorFilesystem {
                 | Content::Result(_)
                 | Content::Control(_)
                 | Content::View(_)
+                | Content::MutableFile(_)
                 | Content::Executable(_)
                 | Content::Stream(_)
                 | Content::Writable(_) => 8,
@@ -531,7 +818,9 @@ impl ActorFilesystem {
         Ok(FCall::RReadDir { data })
     }
 
-    pub(crate) async fn rclunk(&self, _fid: &Handle) -> rs9p::Result<FCall> {
+    pub(crate) async fn rclunk(&self, fid: Arc<Handle>) -> rs9p::Result<FCall> {
+        let _operation = fid.operation.lock().await;
+        self.flush_mutable_file(&fid).await?;
         Ok(FCall::RClunk)
     }
 
@@ -569,7 +858,7 @@ impl ActorFilesystem {
                 .iter()
                 .map(|(name, child)| (name.clone(), *child))
                 .collect(),
-            Content::Listing { .. } => tree.list(node)?,
+            Content::Listing { .. } | Content::MutableListing { .. } => tree.list(node)?,
             _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
         let mut position = 0_u64;
@@ -684,6 +973,12 @@ fn service_error(error: io::Error) -> Error {
         rs9p::errno::EEXIST
     } else if kind == io::ErrorKind::NotFound {
         rs9p::errno::ENOENT
+    } else if kind == io::ErrorKind::DirectoryNotEmpty {
+        rs9p::errno::ENOTEMPTY
+    } else if kind == io::ErrorKind::IsADirectory {
+        rs9p::errno::EISDIR
+    } else if kind == io::ErrorKind::NotADirectory {
+        rs9p::errno::ENOTDIR
     } else {
         rs9p::errno::EIO
     };

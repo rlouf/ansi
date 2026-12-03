@@ -404,7 +404,7 @@ EOF
     : > /mnt/oci/usr/local/bin/call
     : > /mnt/oci/usr/local/bin/context
     chmod 0755 /mnt/oci/usr/local/bin/call /mnt/oci/usr/local/bin/context
-    for name in help now context self skills tools events agents; do
+    for name in help now context self skills tools events agents sessions; do
         ln -sfn "agent/$name" "/mnt/oci/$name"
     done
     cp /run/agent-oci/env /mnt/oci/.ansi-oci-env

@@ -69,6 +69,3 @@ pub const JOB_RUN_CANCELLED: &str = "ansi.job.run_cancelled";
 pub const JOB_RESULT: &str = "ansi.job.result";
 /// Recorded when a finished child's result is joined into its parent.
 pub const JOB_JOINED: &str = "ansi.job.joined";
-
-/// Recorded when an `ansi learn` run lands or discards staged improvements.
-pub const LEARN_OUTCOME: &str = "ansi.learn.outcome";

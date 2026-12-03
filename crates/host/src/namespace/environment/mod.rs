@@ -15,6 +15,14 @@ pub(crate) struct Environment {
     namespace: Arc<Namespace>,
 }
 impl Environment {
+    /// Configures mounted authored-agent directories visible under `id`'s `/agents/`.
+    pub(crate) fn configure_agent_mounts(
+        &self,
+        id: &str,
+        mounts: std::collections::BTreeMap<String, ansi_ninep::Entry>,
+    ) -> io::Result<()> {
+        self.namespace.configure_agent_mounts(id, mounts)
+    }
     /// Mounts or updates the session's optional read-only `/agent/bin` executables.
     pub(crate) fn configure_bins(
         &self,
@@ -186,20 +194,6 @@ pub fn mount_root(database: &Path, entries: Vec<(String, ansi_ninep::Entry)>) ->
         namespace.server.mount_root(&name, entry)?;
     }
     Ok(())
-}
-
-/// Mounts read-only `/agent/evidence` files on one session's actor in this
-/// database's shared 9P namespace (used by `ansi learn`).
-///
-/// # Errors
-///
-/// Returns an error when the namespace cannot be opened or mounted.
-pub fn configure_session_evidence(
-    database: &Path,
-    session: &str,
-    files: std::collections::BTreeMap<String, Arc<[u8]>>,
-) -> io::Result<()> {
-    Namespace::shared(database)?.configure_evidence(session, files)
 }
 
 /// The actor name a session attaches as in this database's 9P namespace.

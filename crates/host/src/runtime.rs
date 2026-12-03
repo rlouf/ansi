@@ -339,9 +339,9 @@ impl Runtime {
         let directories = self.session_directories(database);
         environment
             .mount_for_sessions(Arc::new(move |session: &str| {
-                vec![("agents".to_owned(), directories.mount(session))]
+                vec![("sessions".to_owned(), directories.mount(session))]
             }))
-            .map_err(|error| RuntimeError::new(format!("cannot mount /agents: {error}")))
+            .map_err(|error| RuntimeError::new(format!("cannot mount /sessions: {error}")))
     }
 
     /// Connects every session's `/context/` control and object views to this

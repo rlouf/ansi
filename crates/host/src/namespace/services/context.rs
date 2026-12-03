@@ -191,7 +191,7 @@ impl ContextView {
             "selected_start_index": start,
             "excluded_prefix_events": &history[..start],
             "projection": "Selected events are projected to messages; unmatched tool exchanges and non-message events may be omitted. Component event_index values are relative to the selected history or the current run, as indicated by historical.",
-            "retrieval": "/agents/self/turns/",
+            "retrieval": "/sessions/self/turns/",
         });
         let transform =
             serde_json::to_value(&invocation.prompt_transform).map_err(io::Error::other)?;

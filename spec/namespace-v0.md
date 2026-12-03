@@ -96,14 +96,15 @@ session's VM sees at `/`.
 | `skills/help` | file | the skills the session's agent may use |
 | `tools/help` | file | the tool services mounted for the session |
 | `tools/{group}/{name}/` | directory | one tool service (§4.3), mounted while the session's agent may use it |
-| `agents/help` | file | how to work with sessions through files |
-| `agents/new` | control | `{"objective":…}` with optional `name` and `key` admits a child; the reply is its path |
-| `agents/self/` | directory | this session (§4.2) |
-| `agents/{child}/` | directory | each child it admitted, by name or id, in the same shape |
+| `agents/` | directory | authored agents mounted via `mounts:` (`agents/{slug}/{AGENT.md,bin,hooks,skills,sessions}`); empty when no mounts are declared |
+| `sessions/help` | file | how to work with live sessions through files |
+| `sessions/new` | control | `{"objective":…}` with optional `name` and `key` admits a child; the reply is its path (`/sessions/…`) |
+| `sessions/self/` | directory | this session (§4.2) |
+| `sessions/{child}/` | directory | each child it admitted, by name or id, in the same shape |
 
 ### 4.2 A session directory
 
-The shape of `agents/self/`, each child under `agents/`, and each
+The shape of `sessions/self/`, each child under `sessions/`, and each
 `sessions/{session}/` at the root. `events` is the source; every other file
 is computed from the journal when it is opened.
 
@@ -116,7 +117,7 @@ is computed from the journal when it is opened.
 | `events` | stream | the session's journal, one event per line with its cursor. The offset of the first read is the cursor to start after. While open, observations a running turn reports and the journal does not keep are interleaved as lines without a cursor; `{"gap":true}` means some were missed |
 | `progress` | stream | those observations alone, from when the file was opened |
 | `ctl` | control | one `{"op":…}` per line: `send`, `cancel`, `answer`, `claim_input`, `wait_on`, `wait_off`, `history_notice`, and, from a frontend only, `name`, `fork`, `bind`, `command`. A session's first `send`, to its own `ctl`, also names `agent`, `revision_id`, and `context` |
-| `agents/` | directory | its children, with `help` and `new` as in §4.1 |
+| `sessions/` | directory | its children, with `help` and `new` as in §4.1 |
 | `turns/{turn}/` | directory | one turn, numbered from 1 |
 | `turns/{turn}/input` | file | the prompt |
 | `turns/{turn}/status` | file | `queued`, `running`, `completed`, `cancelled`, or `failed` |

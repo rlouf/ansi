@@ -124,13 +124,77 @@ pub trait Control: Send + Sync {
     fn write(&self, line: &[u8]) -> io::Result<Vec<u8>>;
 }
 
+/// A readable and writable regular file whose writes are validated and
+/// committed atomically by the host on flush or close.
+pub trait MutableFile: Send + Sync {
+    /// Returns the file's current bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read.
+    fn read(&self) -> io::Result<Vec<u8>>;
+
+    /// Validates and commits the complete new file contents atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation fails or the file cannot be written.
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Returns the Unix permission bits (`0o644` by default).
+    fn mode(&self) -> u32 {
+        0o644
+    }
+
+    /// Updates Unix permission bits when requested via `chmod`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mode change is rejected or fails.
+    fn set_mode(&self, _mode: u32) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A dynamic directory that also supports creating files, creating
+/// subdirectories, and removing entries.
+pub trait MutableDirectory: Listing {
+    /// Creates a new empty file in this directory and returns its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is invalid, creation is forbidden, or
+    /// the entry cannot be created.
+    fn create_file(&self, name: &str, mode: u32) -> io::Result<Arc<dyn MutableFile>>;
+
+    /// Creates a new subdirectory in this directory and returns its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when subdirectories are forbidden, the name is invalid,
+    /// or the directory cannot be created.
+    fn create_dir(&self, name: &str) -> io::Result<Arc<dyn MutableDirectory>>;
+
+    /// Removes a file or empty directory from this directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the entry does not exist, is not removable, or is
+    /// a non-empty directory.
+    fn unlink(&self, name: &str, is_dir: bool) -> io::Result<()>;
+}
+
 /// One entry a [`Listing`] may name.
 #[derive(Clone)]
 pub enum Entry {
     /// A directory whose children are named on demand.
     Directory(Arc<dyn Listing>),
+    /// A mutable directory whose children can be created or removed.
+    MutableDirectory(Arc<dyn MutableDirectory>),
     /// A read-only file computed on open.
     View(Arc<dyn View>),
+    /// A readable and writable file committed atomically on flush or close.
+    MutableFile(Arc<dyn MutableFile>),
     /// A read-only executable file (`0o555`) with fixed bytes.
     Executable(Arc<[u8]>),
     /// A growing file whose reads may wait at its end.

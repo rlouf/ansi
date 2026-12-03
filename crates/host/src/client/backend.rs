@@ -286,7 +286,7 @@ impl Backend {
         let events = follow(
             &self.namespace,
             session,
-            "agents/self/events",
+            "sessions/self/events",
             latest,
             true,
             parse_line,
@@ -314,7 +314,7 @@ impl Backend {
         let (_session, client) = held
             .as_mut()
             .expect("a control connection was just attached");
-        let reply = match client.call("agents/self/ctl", format!("{record}\n").as_bytes()) {
+        let reply = match client.call("sessions/self/ctl", format!("{record}\n").as_bytes()) {
             Ok(reply) => reply,
             Err(error) => {
                 // A connection that failed is not trusted with the next line.
@@ -594,7 +594,7 @@ impl Backend {
             match follow(
                 &self.namespace,
                 session.as_str(),
-                "agents/self/events",
+                "sessions/self/events",
                 item.input_cursor(),
                 true,
                 parse_line,

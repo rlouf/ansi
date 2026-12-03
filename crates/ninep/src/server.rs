@@ -278,18 +278,35 @@ async fn dispatch(
         }
         return fs.rread(&handle, offset, count.min(msize - 24)).await;
     }
-    if let FCall::TWrite {
+    if let FCall::TlCreate {
         fid,
-        offset: _offset,
-        data,
+        name,
+        flags,
+        mode,
+        gid: _gid,
     } = body
     {
-        return fs.rwrite(get(&handles, fid).await?, data).await;
+        return fs
+            .rlcreate(get(&handles, fid).await?, name, flags, mode)
+            .await;
+    }
+    if let FCall::TMkDir {
+        dfid,
+        name,
+        mode: _mode,
+        gid: _gid,
+    } = body
+    {
+        return fs.rmkdir(get(&handles, dfid).await?, name).await;
+    }
+    if let FCall::TUnlinkAt { dirfd, name, flags } = body {
+        return fs.runlinkat(get(&handles, dirfd).await?, name, flags).await;
+    }
+    if let FCall::TWrite { fid, offset, data } = body {
+        return fs.rwrite(get(&handles, fid).await?, offset, data).await;
     }
     if let FCall::TSetAttr { fid, valid, stat } = body {
-        return fs
-            .rsetattr(get(&handles, fid).await?.as_ref(), valid, stat)
-            .await;
+        return fs.rsetattr(get(&handles, fid).await?, valid, stat).await;
     }
     if let FCall::TGetAttr { fid, req_mask } = body {
         return fs
@@ -311,11 +328,10 @@ async fn dispatch(
             .await
             .remove(&fid)
             .ok_or(rs9p::Error::No(rs9p::errno::EBADF))?;
-        return fs.rclunk(&handle).await;
+        return fs.rclunk(handle).await;
     }
     if let FCall::TFSync { fid } = body {
-        get(&handles, fid).await?;
-        return Ok(FCall::RFSync);
+        return fs.rfsync(get(&handles, fid).await?).await;
     }
     Err(rs9p::Error::No(rs9p::errno::EOPNOTSUPP))
 }
@@ -324,6 +340,9 @@ fn linux_errno(error: &rs9p::Error) -> u32 {
     let errno = error.errno();
     if errno == rs9p::errno::EAGAIN {
         return 11;
+    }
+    if errno == rs9p::errno::ENOTEMPTY {
+        return 39;
     }
     if errno == rs9p::errno::EOPNOTSUPP {
         return 95;

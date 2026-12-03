@@ -177,6 +177,22 @@ impl AgentExecutor {
                 return Err(execution_failed(error));
             }
         };
+        let mounted_agents = crate::services::agent_mounts::build_agent_mounts(
+            &task.agent.mounts,
+            &task.project_root,
+            Arc::new(crate::journal_read::SharedReaders::new(
+                self.database.clone(),
+            )),
+        );
+        if let Err(error) = self
+            .environment
+            .configure_agent_mounts(&task.session_id, mounted_agents)
+        {
+            let _cleared = self.environment.clear_events(&task.session_id);
+            return Err(execution_failed(format!(
+                "cannot mount /agents resources: {error}"
+            )));
+        }
         let prepared_hooks = match PreparedHooks::load(&task.agent_assets) {
             Ok(hooks) => hooks,
             Err(error) => {

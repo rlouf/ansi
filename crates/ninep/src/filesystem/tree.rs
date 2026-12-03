@@ -206,7 +206,7 @@ impl Tree {
         self.insert(actor, name, content_of(entry));
         Ok(())
     }
-    fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
+    pub(super) fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
         let id = self.nodes.len();
         self.nodes.push(Node {
             parent,
@@ -214,26 +214,65 @@ impl Tree {
             content,
         });
         match &mut self.nodes[parent].content {
-            Content::Directory(children) | Content::Listing { children, .. } => {
+            Content::Directory(children)
+            | Content::Listing { children, .. }
+            | Content::MutableListing { children, .. } => {
                 children.insert(name.to_owned(), id);
             }
             _not_a_directory => unreachable!(),
         }
         id
     }
+
+    pub(super) fn upsert_child(&mut self, parent: usize, name: &str, content: Content) -> usize {
+        let existing = match &self.nodes[parent].content {
+            Content::Directory(children)
+            | Content::Listing { children, .. }
+            | Content::MutableListing { children, .. } => children.get(name).copied(),
+            _not_a_directory => None,
+        };
+        match existing {
+            Some(child) => {
+                self.refresh(child, content);
+                child
+            }
+            None => self.insert(parent, name, content),
+        }
+    }
+
+    pub(super) fn remove_child(&mut self, parent: usize, name: &str) {
+        if let Content::Directory(children)
+        | Content::Listing { children, .. }
+        | Content::MutableListing { children, .. } = &mut self.nodes[parent].content
+        {
+            children.remove(name);
+        }
+    }
+
     /// Walks one name, materializing a listing's child on the way.
     pub(super) fn walk_mut(&mut self, node: usize, name: &str) -> rs9p::Result<usize> {
         if name == "." || name == ".." {
             return self.walk(node, name);
         }
-        let Content::Listing { listing, children } = &self.nodes[node].content else {
-            return self.walk(node, name);
+        let (entry, known) = match &self.nodes[node].content {
+            Content::Listing { listing, children } => {
+                let listing = Arc::clone(listing);
+                let known = children.get(name).copied();
+                let entry = listing
+                    .lookup(name)
+                    .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+                (entry, known)
+            }
+            Content::MutableListing { dir, children } => {
+                let dir = Arc::clone(dir);
+                let known = children.get(name).copied();
+                let entry = dir
+                    .lookup(name)
+                    .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+                (entry, known)
+            }
+            _ => return self.walk(node, name),
         };
-        let listing = Arc::clone(listing);
-        let known = children.get(name).copied();
-        let entry = listing
-            .lookup(name)
-            .map_err(|_error| Error::No(rs9p::errno::EIO))?;
         match (entry, known) {
             (Some(entry), Some(child)) => {
                 self.refresh(child, content_of(entry));
@@ -241,9 +280,7 @@ impl Tree {
             }
             (Some(entry), None) => Ok(self.insert(node, name, content_of(entry))),
             (None, Some(child)) => {
-                if let Content::Listing { children, .. } = &mut self.nodes[node].content {
-                    children.remove(name);
-                }
+                self.remove_child(node, name);
                 let _stale = child;
                 Err(Error::No(rs9p::errno::ENOENT))
             }
@@ -263,32 +300,38 @@ impl Tree {
                 listing,
                 children: known.clone(),
             },
+            (
+                Content::MutableListing { dir, .. },
+                Content::MutableListing {
+                    children: known, ..
+                },
+            ) => Content::MutableListing {
+                dir,
+                children: known.clone(),
+            },
             (content, _previous) => content,
         };
         self.nodes[node].content = content;
     }
     /// Every child of a listing, materialized, in listing order.
     pub(super) fn list(&mut self, node: usize) -> rs9p::Result<Vec<(String, usize)>> {
-        let Content::Listing { listing, .. } = &self.nodes[node].content else {
-            return Err(Error::No(rs9p::errno::ENOTDIR));
+        let entries = match &self.nodes[node].content {
+            Content::Listing { listing, .. } => {
+                let listing = Arc::clone(listing);
+                listing
+                    .entries()
+                    .map_err(|_error| Error::No(rs9p::errno::EIO))?
+            }
+            Content::MutableListing { dir, .. } => {
+                let dir = Arc::clone(dir);
+                dir.entries()
+                    .map_err(|_error| Error::No(rs9p::errno::EIO))?
+            }
+            _ => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
-        let listing = Arc::clone(listing);
-        let entries = listing
-            .entries()
-            .map_err(|_error| Error::No(rs9p::errno::EIO))?;
         let mut result = Vec::new();
         for (name, entry) in entries {
-            let known = match &self.nodes[node].content {
-                Content::Listing { children, .. } => children.get(&name).copied(),
-                _not_a_listing => None,
-            };
-            let child = match known {
-                Some(child) => {
-                    self.refresh(child, content_of(entry));
-                    child
-                }
-                None => self.insert(node, &name, content_of(entry)),
-            };
+            let child = self.upsert_child(node, &name, content_of(entry));
             result.push((name, child));
         }
         Ok(result)
@@ -301,7 +344,9 @@ impl Tree {
             content,
         } = &self.nodes[node];
         let children = match content {
-            Content::Directory(children) | Content::Listing { children, .. } => children,
+            Content::Directory(children)
+            | Content::Listing { children, .. }
+            | Content::MutableListing { children, .. } => children,
             _not_a_directory => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };
         if name == "." {
@@ -323,7 +368,9 @@ impl Tree {
         }
         let parent = self.nodes[node].parent;
         match &self.nodes[parent].content {
-            Content::Directory(children) | Content::Listing { children, .. } => children
+            Content::Directory(children)
+            | Content::Listing { children, .. }
+            | Content::MutableListing { children, .. } => children
                 .iter()
                 .find(|(_name, child)| **child == node)
                 .map(|(name, _child)| name.clone())
@@ -357,7 +404,9 @@ impl Tree {
 
     pub(super) fn qid(&self, id: usize) -> QId {
         let typ = match &self.nodes[id].content {
-            Content::Directory(_) | Content::Listing { .. } => QIdType::DIR,
+            Content::Directory(_) | Content::Listing { .. } | Content::MutableListing { .. } => {
+                QIdType::DIR
+            }
             Content::File(_)
             | Content::Help(_)
             | Content::Schema(_)
@@ -367,6 +416,7 @@ impl Tree {
             | Content::Result(_)
             | Content::Control(_)
             | Content::View(_)
+            | Content::MutableFile(_)
             | Content::Executable(_)
             | Content::Stream(_)
             | Content::Writable(_) => QIdType::FILE,
@@ -381,8 +431,14 @@ impl Tree {
     pub(super) fn stat(&self, id: usize) -> Stat {
         let (mode, nlink, size) = match &self.nodes[id].content {
             Content::Directory(_) | Content::Listing { .. } => (0o040555, 2, 0),
+            Content::MutableListing { .. } => (0o040755, 2, 0),
             Content::File(bytes) => (0o100444, 1, bytes.len() as u64),
             Content::Executable(bytes) => (0o100555, 1, bytes.len() as u64),
+            Content::MutableFile(file) => (
+                0o100000 | (file.mode() & 0o777),
+                1,
+                file.read().map(|bytes| bytes.len() as u64).unwrap_or(0),
+            ),
             Content::Call { .. } | Content::Control(_) | Content::Writable(_) => (0o100666, 1, 0),
             Content::Input(call) => (0o100444, 1, call.input().len() as u64),
             Content::Help(_)

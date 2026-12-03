@@ -17,7 +17,6 @@
 mod cli;
 pub use ansi_host as host;
 pub use ansi_interpreter as interpreter;
-pub use ansi_learn as learn;
 #[cfg(feature = "tui")]
 pub use ansi_ui as ui;
 

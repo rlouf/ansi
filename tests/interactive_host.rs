@@ -1613,26 +1613,26 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         thread::sleep(Duration::from_millis(300));
         let mut client = Client::connect(&socket, &actor).expect("a 9P client attaches");
 
-        let help = String::from_utf8(client.read("agents/help").expect("help")).expect("utf-8");
-        assert!(help.contains("/agents/new"), "{help}");
+        let help = String::from_utf8(client.read("sessions/help").expect("help")).expect("utf-8");
+        assert!(help.contains("/sessions/new"), "{help}");
         assert_eq!(
-            client.list("agents").expect("list"),
+            client.list("sessions").expect("list"),
             ["help", "new", "self"]
         );
 
         let receipt = client
             .call(
-                "agents/new",
+                "sessions/new",
                 b"{\"name\":\"reviewer\",\"objective\":\"Review the code.\"}\n",
             )
             .expect("a child is created");
-        assert_eq!(receipt, b"/agents/reviewer\n");
+        assert_eq!(receipt, b"/sessions/reviewer\n");
         assert_eq!(
-            client.list("agents").expect("list"),
+            client.list("sessions").expect("list"),
             ["help", "new", "self", "reviewer"]
         );
         assert_eq!(
-            client.list("agents/reviewer").expect("child listing"),
+            client.list("sessions/reviewer").expect("child listing"),
             [
                 "config.json",
                 "session.json",
@@ -1642,11 +1642,15 @@ fn a_session_creates_and_steers_children_through_agents_files() {
                 "turns",
                 "events",
                 "progress",
-                "agents"
+                "sessions"
             ]
         );
-        let config = String::from_utf8(client.read("agents/reviewer/config.json").expect("config"))
-            .expect("utf-8");
+        let config = String::from_utf8(
+            client
+                .read("sessions/reviewer/config.json")
+                .expect("config"),
+        )
+        .expect("utf-8");
         assert!(
             config.contains("\"objective\": \"Review the code.\""),
             "{config}"
@@ -1657,41 +1661,48 @@ fn a_session_creates_and_steers_children_through_agents_files() {
             "the child never completed",
             || {
                 let status =
-                    String::from_utf8(client.read("agents/reviewer/status").expect("status"))
+                    String::from_utf8(client.read("sessions/reviewer/status").expect("status"))
                         .expect("utf-8");
                 status.contains("\"completed\"").then_some(status)
             },
         );
         assert!(status.contains("\"id\""), "{status}");
-        assert_eq!(client.list("agents/reviewer/turns").expect("turns"), ["1"]);
+        assert_eq!(
+            client.list("sessions/reviewer/turns").expect("turns"),
+            ["1"]
+        );
         // A child's input is the brief its parent's request became, with
         // the objective inside it.
-        let brief = String::from_utf8(client.read("agents/reviewer/turns/1/input").expect("input"))
-            .expect("utf-8");
+        let brief = String::from_utf8(
+            client
+                .read("sessions/reviewer/turns/1/input")
+                .expect("input"),
+        )
+        .expect("utf-8");
         assert!(brief.contains("Review the code."), "{brief}");
         assert_eq!(
             client
-                .read("agents/reviewer/turns/1/answer")
+                .read("sessions/reviewer/turns/1/answer")
                 .expect("answer"),
             b"Done.\n"
         );
         assert_eq!(
             client
-                .read("agents/reviewer/turns/1/status")
+                .read("sessions/reviewer/turns/1/status")
                 .expect("status"),
             b"completed\n"
         );
 
         let reply = String::from_utf8(
             client
-                .call("agents/reviewer/ctl", b"{\"op\":\"cancel\"}\n")
+                .call("sessions/reviewer/ctl", b"{\"op\":\"cancel\"}\n")
                 .expect("cancel answers"),
         )
         .expect("utf-8");
         assert!(reply.contains("\"status\""), "{reply}");
         assert!(
             client
-                .call("agents/reviewer/ctl", b"{\"op\":\"dance\"}\n")
+                .call("sessions/reviewer/ctl", b"{\"op\":\"dance\"}\n")
                 .is_err(),
             "an unknown op is refused"
         );
@@ -1705,7 +1716,7 @@ fn a_session_creates_and_steers_children_through_agents_files() {
 }
 
 #[test]
-fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
+fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
     use ansi::host::runtime_services::RuntimePaths;
     use ansi_ninep::Client;
 
@@ -1724,12 +1735,12 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     // intent; attaching still lands in a directory of the right shape.
     let mut client = Client::attach(&socket, &session).expect("a frontend attaches by session id");
     assert_eq!(
-        client.list("agents").expect("list"),
+        client.list("sessions").expect("list"),
         ["help", "new", "self"]
     );
     assert_eq!(
         client
-            .list("agents/self")
+            .list("sessions/self")
             .expect("the session's own directory"),
         [
             "config.json",
@@ -1740,14 +1751,14 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
             "turns",
             "events",
             "progress",
-            "agents"
+            "sessions"
         ]
     );
-    let config =
-        String::from_utf8(client.read("agents/self/config.json").expect("config")).expect("utf-8");
+    let config = String::from_utf8(client.read("sessions/self/config.json").expect("config"))
+        .expect("utf-8");
     assert!(config.contains(&session), "{config}");
     assert_eq!(
-        client.list("agents/self/turns").expect("no turns yet"),
+        client.list("sessions/self/turns").expect("no turns yet"),
         Vec::<String>::new(),
         "an unstarted session has no turns"
     );
@@ -1759,7 +1770,7 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
         let mut client = Client::attach(&waiting_socket, &waiting_session).expect("attach");
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            match client.read("agents/self/turns/1/answer") {
+            match client.read("sessions/self/turns/1/answer") {
                 Ok(answer) => return answer,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     assert!(std::time::Instant::now() < deadline, "no turn appeared");
@@ -1779,22 +1790,25 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     );
     let messages = format!(
         "{}{}",
-        String::from_utf8(client.read("agents/self/turns/1/input").expect("input")).expect("utf-8"),
-        String::from_utf8(client.read("agents/self/turns/1/answer").expect("answer"))
+        String::from_utf8(client.read("sessions/self/turns/1/input").expect("input"))
+            .expect("utf-8"),
+        String::from_utf8(client.read("sessions/self/turns/1/answer").expect("answer"))
             .expect("utf-8")
     );
     assert!(messages.contains("Hello\n"), "{messages}");
     assert!(messages.contains("Hello back.\n"), "{messages}");
     let status =
-        String::from_utf8(client.read("agents/self/status").expect("status")).expect("utf-8");
+        String::from_utf8(client.read("sessions/self/status").expect("status")).expect("utf-8");
     assert!(status.contains("\"completed\""), "{status}");
     assert_eq!(
-        client.list("agents/self/turns").expect("turns"),
+        client.list("sessions/self/turns").expect("turns"),
         ["1"],
         "one turn so far, numbered from one"
     );
     assert_eq!(
-        client.list("agents/self/turns/1").expect("a turn's files"),
+        client
+            .list("sessions/self/turns/1")
+            .expect("a turn's files"),
         [
             "input",
             "status",
@@ -1804,16 +1818,19 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
             "attempts"
         ]
     );
-    let item: Value =
-        serde_json::from_slice(&client.read("agents/self/turns/1/item.json").expect("item"))
-            .expect("the queue item is JSON");
+    let item: Value = serde_json::from_slice(
+        &client
+            .read("sessions/self/turns/1/item.json")
+            .expect("item"),
+    )
+    .expect("the queue item is JSON");
     assert_eq!(item["status"], "completed", "{item}");
     let record: Value =
-        serde_json::from_slice(&client.read("agents/self/session.json").expect("record"))
+        serde_json::from_slice(&client.read("sessions/self/session.json").expect("record"))
             .expect("the session record is JSON");
     assert_eq!(record["session_id"], session, "{record}");
     assert_eq!(
-        client.read("agents/self/questions").expect("questions"),
+        client.read("sessions/self/questions").expect("questions"),
         b"[]\n",
         "nothing was asked"
     );
@@ -1824,8 +1841,8 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
 
     // events from the beginning is the whole journal of the session, one
     // event per line, each carrying its cursor.
-    let journal =
-        String::from_utf8(client.read_at("agents/self/events", 0).expect("events")).expect("utf-8");
+    let journal = String::from_utf8(client.read_at("sessions/self/events", 0).expect("events"))
+        .expect("utf-8");
     assert!(
         journal.contains("\"type\":\"ansi.model_call.completed\""),
         "{journal}"
@@ -1843,14 +1860,14 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_agents_self() {
     let events = thread::spawn(move || {
         let mut client = Client::attach(&events_socket, &events_session).expect("attach");
         client
-            .read_at("agents/self/events", last_cursor)
+            .read_at("sessions/self/events", last_cursor)
             .expect("the parked read completes")
     });
     let (progress_socket, progress_session) = (socket.clone(), session.clone());
     let progress = thread::spawn(move || {
         let mut client = Client::attach(&progress_socket, &progress_session).expect("attach");
         client
-            .read_at("agents/self/progress", 0)
+            .read_at("sessions/self/progress", 0)
             .expect("the parked read completes")
     });
     thread::sleep(Duration::from_millis(300));

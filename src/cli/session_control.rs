@@ -89,13 +89,13 @@ impl SessionControlClient {
                 let receipt = self
                     .client
                     .call_raw(
-                        &format!("sessions/{}/agents/new", admission.parent),
+                        &format!("sessions/{}/sessions/new", admission.parent),
                         &lease(params),
                     )
                     .map_err(session_backend_error)?;
                 let child = String::from_utf8_lossy(&receipt)
                     .trim()
-                    .trim_start_matches("/agents/")
+                    .trim_start_matches("/sessions/")
                     .to_owned();
                 self.status(&child)
             }

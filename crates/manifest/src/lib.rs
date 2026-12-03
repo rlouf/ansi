@@ -24,13 +24,14 @@ pub use parse::{
     render_prompt, validate_prompt,
 };
 pub use spec::{
-    AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext, BashOutputSpec,
-    BashTruncationSpec, CapabilityId, CapabilitySpec, ContextSpec, DeliverySemantics,
-    EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, EventRegistry, ExecutionManifest,
-    ExecutionManifestId, ExecutorProviderSpec, ExecutorSpec, ImplementationFingerprint, JobsSpec,
-    LimitsSpec, ModelSelectionSpec, ModelSpec, OutputSpec, PROJECT_MANIFEST_SCHEMA,
-    PROJECT_MANIFEST_VERSION, ProjectManifest, ProjectRevisionId, RetrySpec, ScheduleEntry,
-    SubscriptionSpec, agent_subscribes_to, compile_project, execution_manifest, project_manifest,
-    restore_execution_manifest, restore_project_manifest, scheduled_event_type, validate_agent,
-    verify_execution_manifest, verify_project_manifest,
+    AgentMountResource, AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext,
+    BashOutputSpec, BashTruncationSpec, CapabilityId, CapabilitySpec, ContextSpec,
+    DeliverySemantics, EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, EventRegistry,
+    ExecutionManifest, ExecutionManifestId, ExecutorProviderSpec, ExecutorSpec,
+    ImplementationFingerprint, JobsSpec, LimitsSpec, ModelSelectionSpec, ModelSpec, MountMode,
+    MountSpec, OutputSpec, PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION, ProjectManifest,
+    ProjectRevisionId, RetrySpec, ScheduleEntry, SubscriptionSpec, agent_subscribes_to,
+    compile_project, execution_manifest, project_manifest, restore_execution_manifest,
+    restore_project_manifest, scheduled_event_type, validate_agent, verify_execution_manifest,
+    verify_project_manifest,
 };

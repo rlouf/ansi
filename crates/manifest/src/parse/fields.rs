@@ -1,13 +1,16 @@
 //! Takes typed fields out of an agent's frontmatter map, one reader per field,
 //! and rejects any field the format does not define.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
 use crate::error::{AgentSpecError, SpecErrorKind};
-use crate::spec::{ExecutorSpec, RetrySpec, ScheduleEntry, SubscriptionSpec};
+use crate::spec::{
+    AgentMountResource, ExecutorSpec, MountMode, MountSpec, RetrySpec, ScheduleEntry,
+    SubscriptionSpec,
+};
 
 pub(super) fn take_name(
     values: &mut Map<String, Value>,
@@ -576,6 +579,162 @@ pub(super) fn take_locks(values: &mut Map<String, Value>) -> Result<Vec<String>,
         }
     }
     Ok(locks)
+}
+
+pub(super) fn take_mounts(
+    values: &mut Map<String, Value>,
+    self_slug: &str,
+) -> Result<Vec<MountSpec>, AgentSpecError> {
+    let Some(value) = values.remove("mounts") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                let Value::Object(map) = item else {
+                    return Err(invalid_field(
+                        "mounts",
+                        "each mount entry must be a single `/agents/<slug>/<resource>: ro|rw` mapping",
+                    ));
+                };
+                if map.len() != 1 {
+                    return Err(invalid_field(
+                        "mounts",
+                        "each mount entry must have exactly one `/agents/<slug>/<resource>` key",
+                    ));
+                }
+                let (path, mode) = map.into_iter().next().expect("checked len == 1");
+                let Some(mode) = mode.as_str() else {
+                    return Err(invalid_field(
+                        "mounts",
+                        format!("mount {path:?} mode must be \"ro\" or \"rw\""),
+                    ));
+                };
+                pairs.push((path, mode.to_owned()));
+            }
+        }
+        Value::Object(map) => {
+            for (path, mode) in map {
+                let Some(mode) = mode.as_str() else {
+                    return Err(invalid_field(
+                        "mounts",
+                        format!("mount {path:?} mode must be \"ro\" or \"rw\""),
+                    ));
+                };
+                pairs.push((path, mode.to_owned()));
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            return Err(invalid_field(
+                "mounts",
+                "expected a list or mapping of `/agents/<slug>/<resource>: ro|rw` entries",
+            ));
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut mounts = Vec::with_capacity(pairs.len());
+    for (path, mode_raw) in pairs {
+        let mode = match mode_raw.as_str() {
+            "ro" => MountMode::Ro,
+            "rw" => MountMode::Rw,
+            other => {
+                return Err(invalid_field(
+                    "mounts",
+                    format!(
+                        "mount {path:?} has unsupported mode {other:?}; expected \"ro\" or \"rw\""
+                    ),
+                ));
+            }
+        };
+        let (agent, resource) = parse_agent_mount_path(&path)?;
+        if resource == AgentMountResource::Sessions && mode == MountMode::Rw {
+            return Err(invalid_field(
+                "mounts",
+                format!("mount {path:?} cannot be writable; sessions are read-only"),
+            ));
+        }
+        if agent == self_slug && mode == MountMode::Rw {
+            return Err(invalid_field(
+                "mounts",
+                format!("mount {path:?} cannot grant read-write access to the agent itself"),
+            ));
+        }
+        if !seen.insert((agent.clone(), resource)) {
+            return Err(invalid_field(
+                "mounts",
+                format!("duplicate mount for {path:?}"),
+            ));
+        }
+        mounts.push(MountSpec {
+            agent,
+            resource,
+            mode,
+        });
+    }
+    mounts.sort();
+    Ok(mounts)
+}
+
+fn parse_agent_mount_path(path: &str) -> Result<(String, AgentMountResource), AgentSpecError> {
+    let trimmed = path.strip_prefix("/agents/").ok_or_else(|| {
+        invalid_field(
+            "mounts",
+            format!("unsupported mount path {path:?}; expected `/agents/<slug>/<resource>`"),
+        )
+    })?;
+    let mut parts = trimmed.split('/');
+    let Some(agent) = parts.next() else {
+        return Err(invalid_field(
+            "mounts",
+            format!("mount path {path:?} is missing an agent slug"),
+        ));
+    };
+    let Some(resource_raw) = parts.next() else {
+        return Err(invalid_field(
+            "mounts",
+            format!(
+                "mount path {path:?} is missing a resource (sessions, AGENT.md, bin, hooks, skills)"
+            ),
+        ));
+    };
+    if parts.next().is_some() {
+        return Err(invalid_field(
+            "mounts",
+            format!("mount path {path:?} must have the form `/agents/<slug>/<resource>`"),
+        ));
+    }
+    if agent.is_empty()
+        || !agent.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+        || matches!(agent, "help" | "new" | "self")
+    {
+        return Err(invalid_field(
+            "mounts",
+            format!("mount path {path:?} has invalid target agent slug {agent:?}"),
+        ));
+    }
+    let resource = match resource_raw {
+        "sessions" => AgentMountResource::Sessions,
+        "AGENT.md" => AgentMountResource::AgentMd,
+        "bin" => AgentMountResource::Bin,
+        "hooks" => AgentMountResource::Hooks,
+        "skills" => AgentMountResource::Skills,
+        other => {
+            return Err(invalid_field(
+                "mounts",
+                format!(
+                    "mount path {path:?} has unsupported resource {other:?}; expected one of sessions, AGENT.md, bin, hooks, skills"
+                ),
+            ));
+        }
+    };
+    Ok((agent.to_owned(), resource))
 }
 
 pub(super) fn reject_unknown_fields(
