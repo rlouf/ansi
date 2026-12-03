@@ -343,3 +343,235 @@ fn cli_doctor_reports_workspace_health() {
         "{auto_model}"
     );
 }
+
+#[test]
+fn cli_9p_ls_read_write_ctl_and_follow_work_over_root_env_and_session_sockets() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let env = TestEnv::new();
+    fs::write(
+        env.root.path().join("ansi.toml"),
+        "[[models]]\nname = \"absent\"\nmodel = \"absent\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\ndefault = true\n",
+    )
+    .unwrap();
+
+    // Without a serving runtime, `ansi 9p` fails clearly without spawning a daemon.
+    let offline = env.cmd().args(["9p", "ls"]).output().unwrap();
+    assert!(!offline.status.success());
+    assert!(
+        String::from_utf8_lossy(&offline.stderr).contains("no runtime is serving"),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+
+    let _server = env.start_server();
+    let socket = env.socket();
+
+    // `ansi 9p ls` and `ansi 9p ls -l` against the active runtime socket.
+    let ls_out = env.cmd().args(["9p", "ls"]).output().unwrap();
+    assert!(
+        ls_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let root_entries: Vec<&str> = std::str::from_utf8(&ls_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(root_entries.contains(&"version"), "{root_entries:?}");
+    assert!(root_entries.contains(&"journal"), "{root_entries:?}");
+    assert!(root_entries.contains(&"consumers"), "{root_entries:?}");
+
+    let lsl_out = env
+        .cmd()
+        .args(["9p", "ls", "-l", "journal"])
+        .output()
+        .unwrap();
+    assert!(lsl_out.status.success());
+    let lsl_text = String::from_utf8(lsl_out.stdout).unwrap();
+    assert!(lsl_text.contains("publish"), "{lsl_text}");
+    assert!(lsl_text.contains("-rw-rw-rw-"), "{lsl_text}");
+
+    // Pure `ANSI_9P_SOCKET` resolution (as local plugin listeners run, with no --session-store).
+    let version_out = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_9P_SOCKET", &socket)
+        .env_remove("ANSI_SESSION_STORE")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN")
+        .args(["9p", "read", "version"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        version_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&version_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(version_out.stdout).unwrap().trim(),
+        "ansi-namespace-v0"
+    );
+
+    // `ansi 9p ctl` with inline payload and with stdin payload (consumers + journal/publish).
+    let ctl_inline = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_9P_SOCKET", &socket)
+        .args(["9p", "ctl", "consumers/slack/ctl", "42"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        ctl_inline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ctl_inline.stderr)
+    );
+    let cursor_reply: Value = serde_json::from_slice(&ctl_inline.stdout).unwrap();
+    assert_eq!(cursor_reply["cursor"], 42);
+
+    let cursor_read = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_9P_SOCKET", &socket)
+        .args(["9p", "read", "consumers/slack/cursor"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(cursor_read.status.success());
+    let cursor_doc: Value = serde_json::from_slice(&cursor_read.stdout).unwrap();
+    assert_eq!(cursor_doc["cursor"], 42);
+
+    // Start `ansi 9p follow` on `journal/stream`, then publish an event over stdin `ctl`.
+    let mut follower = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_9P_SOCKET", &socket)
+        .args(["9p", "follow", "--after", "0", "journal/stream"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let follower_stdout = follower.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_thread = thread::spawn(move || {
+        let mut reader = BufReader::new(follower_stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("ninep.cli.ping") {
+                let _ = tx.send(line);
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    let mut pub_child = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_9P_SOCKET", &socket)
+        .args(["9p", "ctl", "journal/publish"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pub_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"type":"ninep.cli.ping","source":"test","payload":{"ok":true}}"#)
+        .unwrap();
+    let pub_out = pub_child.wait_with_output().unwrap();
+    assert!(
+        pub_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let streamed_line = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ansi 9p follow should stream published event");
+    let streamed_event: Value = serde_json::from_str(streamed_line.trim()).unwrap();
+    assert_eq!(streamed_event["type"], "ninep.cli.ping");
+    assert_eq!(streamed_event["payload"]["ok"], true);
+    let _ = follower.kill();
+    let _ = follower.wait();
+    let _ = reader_thread.join();
+
+    // Session attach (`--session`) inspects the session's namespace, and read-only write fails.
+    let session_ls = env
+        .cmd()
+        .args(["9p", "--session", "session-ninep-test", "ls"])
+        .output()
+        .unwrap();
+    assert!(
+        session_ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&session_ls.stderr)
+    );
+    let session_entries: Vec<&str> = std::str::from_utf8(&session_ls.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(session_entries.contains(&"skills"), "{session_entries:?}");
+    assert!(session_entries.contains(&"context"), "{session_entries:?}");
+    assert!(session_entries.contains(&"events"), "{session_entries:?}");
+
+    let ro_write = env
+        .cmd()
+        .args([
+            "9p",
+            "--session",
+            "session-ninep-test",
+            "write",
+            "skills/help",
+            "tamper",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ro_write.status.success());
+
+    // Private actor access via --actor/--socket and ANSI_PLUGIN_SOCKET+ANSI_PLUGIN_TOKEN.
+    let leased_dir = TempDir::new().unwrap();
+    let leased_sock = leased_dir.path().join("private.sock");
+    let leased_server = ansi_ninep::Server::bind(&leased_sock).unwrap();
+    leased_server
+        .add_actor("p-lease-actor", "leased-ok\n")
+        .unwrap();
+    leased_server
+        .link_actor("tok-secret", "p-lease-actor")
+        .unwrap();
+
+    let actor_read = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env_remove("ANSI_9P_SOCKET")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN")
+        .args([
+            "9p",
+            "--socket",
+            leased_sock.to_str().unwrap(),
+            "--actor",
+            "p-lease-actor",
+            "read",
+            "help",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        actor_read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actor_read.stderr)
+    );
+    assert_eq!(String::from_utf8(actor_read.stdout).unwrap(), "leased-ok\n");
+
+    let leased_read = Command::new(env!("CARGO_BIN_EXE_ansi"))
+        .env("ANSI_PLUGIN_SOCKET", &leased_sock)
+        .env("ANSI_PLUGIN_TOKEN", "tok-secret")
+        .env_remove("ANSI_9P_SOCKET")
+        .args(["9p", "read", "help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        leased_read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&leased_read.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(leased_read.stdout).unwrap(),
+        "leased-ok\n"
+    );
+}

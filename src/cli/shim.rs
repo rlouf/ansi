@@ -120,17 +120,7 @@ fn filesystem(socket: &str, token: &str, argv: &[String]) -> io::Result<()> {
                 }
             }
         }
-        ["read", path] => {
-            let mut offset = 0_u64;
-            loop {
-                let bytes = client.read_at(path, offset)?;
-                if bytes.is_empty() {
-                    break;
-                }
-                stdout.write_all(&bytes)?;
-                offset += bytes.len() as u64;
-            }
-        }
+        ["read", path] => super::ninep::stream_read(&mut client, path, &mut stdout)?,
         ["write", path, data] => client.write(path, data.as_bytes())?,
         ["submit", service, frame] => {
             let receipt = client.submit(service, frame.as_bytes())?;

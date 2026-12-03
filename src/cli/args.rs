@@ -9,6 +9,7 @@ use clap_complete::Shell;
 use super::CliError;
 use super::acp::AcpArgs;
 use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
+use super::ninep::NinePArgs;
 use super::ops::{AgentsArgs, EventsArgs};
 use super::serve::ServeArgs;
 
@@ -154,6 +155,11 @@ pub(super) enum Command {
     Journal(JournalArgs),
     #[command(about = "List queue items and their status")]
     Queue(JsonArgs),
+    #[command(
+        name = "9p",
+        about = "List, read, write, control, or follow files in the runtime's 9P namespace"
+    )]
+    NineP(NinePArgs),
     #[command(
         about = "Install, connect, and inspect external-service plugins",
         long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Install a bundled plugin or local YAML manifest and connect credentials once; agents discover authorized MCP tools under /tools/<plugin>/ and invoke them via `call`.",

@@ -239,15 +239,18 @@ impl Client {
         self.clunk(fid);
         bytes
     }
-    /// Writes a file, including invocation control files.
+    /// Writes a file, including invocation control files and mutable files.
+    ///
+    /// Opens with `O_WRONLY | O_TRUNC` so overwriting a mutable file replaces
+    /// its full contents and surfaces any validation error raised on clunk.
     ///
     /// # Errors
-    /// Returns path, transport, or service errors.
+    /// Returns path, transport, validation, or service errors.
     pub fn write(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let fid = self.open(path, 1)?;
+        let fid = self.open(path, 1 | 0o1000)?;
         let written = self.write_fid(fid, bytes);
-        self.clunk(fid);
-        written
+        let closed = self.exchange(FCall::TClunk { fid }).map(|_| ());
+        written.and(closed)
     }
     /// Writes one complete line to a control file and returns its reply.
     ///
@@ -284,6 +287,15 @@ impl Client {
     /// Returns path or transport errors.
     pub fn size(&mut self, path: &str) -> io::Result<u64> {
         Ok(self.getattr(path, GetAttrMask::SIZE)?.size)
+    }
+
+    /// Returns the mode bits and reported byte size of `path` in one RPC.
+    ///
+    /// # Errors
+    /// Returns path or transport errors.
+    pub fn mode_and_size(&mut self, path: &str) -> io::Result<(u32, u64)> {
+        let stat = self.getattr(path, GetAttrMask::MODE | GetAttrMask::SIZE)?;
+        Ok((stat.mode, stat.size))
     }
 
     fn getattr(&mut self, path: &str, req_mask: GetAttrMask) -> io::Result<rs9p::Stat> {

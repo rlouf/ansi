@@ -8,6 +8,7 @@ mod args;
 mod delegation;
 mod entry;
 mod inspect;
+mod ninep;
 mod observer;
 mod ops;
 mod output;
