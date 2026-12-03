@@ -382,10 +382,11 @@ async fn run_flow(
     }
     let _flushed = prompt.flush();
     let expected_state = state.clone();
-    let code =
-        tokio::task::spawn_blocking(move || wait_for_code(&listener, &expected_state)).await??;
+    let callback =
+        tokio::task::spawn_blocking(move || wait_for_callback(&listener, &expected_state))
+            .await??;
     manager
-        .exchange_code_for_token(&code, &state)
+        .exchange_code_for_token_with_issuer(&callback.code, &state, callback.issuer.as_deref())
         .await
         .map_err(|error| OAuthError::new(format!("the code exchange failed: {error}")))?;
     let Some(credentials) = pending.take() else {
@@ -488,9 +489,37 @@ pub fn open_in_browser(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parameters returned on the OAuth loopback redirect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedirectCallback {
+    /// The authorization code.
+    pub code: String,
+    /// The RFC 9207 authorization server issuer (`iss`), when present.
+    pub issuer: Option<String>,
+}
+
 /// Blocks on the loopback listener until the redirect carrying the code for
 /// `state` arrives, answering the browser on the way.
+///
+/// # Errors
+///
+/// Returns [`OAuthError`] when the wait times out, the provider reports an
+/// error, the state mismatches, or the redirect carries no code.
 pub fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, OAuthError> {
+    wait_for_callback(listener, state).map(|callback| callback.code)
+}
+
+/// Blocks on the loopback listener until the redirect for `state` arrives,
+/// preserving the optional RFC 9207 `iss` parameter.
+///
+/// # Errors
+///
+/// Returns [`OAuthError`] when the wait times out, the provider reports an
+/// error, the state mismatches, or the redirect carries no code.
+pub fn wait_for_callback(
+    listener: &TcpListener,
+    state: &str,
+) -> Result<RedirectCallback, OAuthError> {
     let deadline = SystemTime::now() + CALLBACK_TIMEOUT;
     loop {
         if SystemTime::now() > deadline {
@@ -503,14 +532,17 @@ pub fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, OAut
         };
         let _timeout = stream.set_read_timeout(Some(Duration::from_secs(10)));
         match handle_redirect(stream, state) {
-            Ok(Some(code)) => return Ok(code),
+            Ok(Some(callback)) => return Ok(callback),
             Ok(None) => continue,
             Err(error) => return Err(error),
         }
     }
 }
 
-fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>, OAuthError> {
+fn handle_redirect(
+    mut stream: TcpStream,
+    state: &str,
+) -> Result<Option<RedirectCallback>, OAuthError> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     let _read = reader.read_line(&mut request_line);
@@ -530,11 +562,13 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>,
     }
     let mut code = None;
     let mut received_state = None;
+    let mut issuer = None;
     let mut error = None;
     for (key, value) in parse_query(query) {
         match key.as_str() {
             "code" => code = Some(value),
             "state" => received_state = Some(value),
+            "iss" => issuer = Some(value),
             "error" => error = Some(value),
             _ => {}
         }
@@ -564,7 +598,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>,
         200,
         "Connected. You can close this tab and return to the terminal.",
     );
-    Ok(Some(code))
+    Ok(Some(RedirectCallback { code, issuer }))
 }
 
 fn respond(stream: &mut TcpStream, status: u16, text: &str) {
