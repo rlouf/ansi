@@ -680,7 +680,7 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
     assert_eq!(
         &proxied_args[sep + 1..],
         [
-            OsStr::new("/usr/local/bin/ansi-guest-exec"),
+            OsStr::new("/run/ansi-guest-exec"),
             OsStr::new("--sandbox-llm-proxy"),
             OsStr::new("/run/ansi-llm.sock"),
             OsStr::new("--"),

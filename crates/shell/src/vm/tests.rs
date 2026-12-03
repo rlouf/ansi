@@ -149,7 +149,7 @@ fn vfkit_arguments_boot_direct_linux_kernel_with_no_network_and_two_vsock_channe
     );
     assert!(
         args.iter()
-            .any(|arg| arg.starts_with("virtio-blk,path=") && arg.ends_with("rust.raw")),
+            .any(|arg| arg.starts_with("virtio-blk,path=") && arg.ends_with("rust.raw,readonly")),
         "{args:?}"
     );
     assert!(

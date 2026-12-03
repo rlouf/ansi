@@ -50,9 +50,20 @@ pub(crate) async fn run_sandbox_llm_proxy(
         }
     });
 
+    let expanded_args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg.contains(LLM_PROXY_PLACEHOLDER) {
+                arg.replace(LLM_PROXY_PLACEHOLDER, &proxy_url)
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+
     let mut child_cmd = Command::new(program);
     child_cmd
-        .args(args)
+        .args(&expanded_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

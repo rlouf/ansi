@@ -178,10 +178,9 @@ fn claude_and_codex_commands_include_proxy_wiring_and_resume_flags() {
     let codex_task = sample_task(temp.path(), "runner: codex\nmodel: o3\n", "Fix the bug");
     let codex_turn1 = build_codex_command(&codex_task, None, None, "Fix the bug", "System note");
     assert!(codex_turn1.contains("OPENAI_BASE_URL=\"${ANSI_LLM_PROXY_URL}/"));
-    assert!(
-        codex_turn1
-            .contains("'codex' 'exec' '--json' '--dangerously-bypass-approvals-and-sandbox'")
-    );
+    assert!(codex_turn1.contains("model_provider=\"ansi\""));
+    assert!(codex_turn1.contains("supports_websockets=false"));
+    assert!(codex_turn1.contains("'exec' '--json' '--dangerously-bypass-approvals-and-sandbox'"));
     assert!(codex_turn1.contains("'--model' 'o3'"));
 
     let codex_turn2 = build_codex_command(
@@ -191,7 +190,7 @@ fn claude_and_codex_commands_include_proxy_wiring_and_resume_flags() {
         "Run tests",
         "System note",
     );
-    assert!(codex_turn2.contains("'codex' 'exec' 'resume' 'thread_abc123' '--json'"));
+    assert!(codex_turn2.contains("'exec' 'resume' 'thread_abc123' '--json'"));
 }
 
 #[test]

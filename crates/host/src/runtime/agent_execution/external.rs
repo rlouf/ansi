@@ -519,8 +519,9 @@ fn build_codex_command(
     } else {
         format!("{instructions}\n\n---\n\n{objective}")
     };
-    let mut argv = if let Some(custom) = custom_command(task) {
-        let mut cmd = custom;
+    let custom = custom_command(task);
+    let is_custom = custom.is_some();
+    let mut tail_argv = if let Some(mut cmd) = custom {
         if let Some(ext_id) = resume_id {
             cmd.push("--resume".to_owned());
             cmd.push(ext_id.to_owned());
@@ -528,7 +529,6 @@ fn build_codex_command(
         cmd
     } else if let Some(ext_id) = resume_id {
         vec![
-            "codex".to_owned(),
             "exec".to_owned(),
             "resume".to_owned(),
             ext_id.to_owned(),
@@ -537,7 +537,6 @@ fn build_codex_command(
         ]
     } else {
         vec![
-            "codex".to_owned(),
             "exec".to_owned(),
             "--json".to_owned(),
             "--dangerously-bypass-approvals-and-sandbox".to_owned(),
@@ -550,10 +549,10 @@ fn build_codex_command(
         .and_then(|spec| spec.profile.as_deref())
         && !model_name.trim().is_empty()
     {
-        argv.push("--model".to_owned());
-        argv.push(model_name.to_owned());
+        tail_argv.push("--model".to_owned());
+        tail_argv.push(model_name.to_owned());
     }
-    argv.push(prompt);
+    tail_argv.push(prompt);
 
     let proxy_prefix = crate::llm_proxy::preferred_codex_proxy_prefix();
     let mut script = String::new();
@@ -567,7 +566,18 @@ fn build_codex_command(
          fi; "
     ));
     append_runner_env_exports(&mut script, objective, instructions, resume_id);
-    script.push_str(&join_shell_argv(&argv));
+    if is_custom {
+        script.push_str(&join_shell_argv(&tail_argv));
+    } else {
+        script.push_str(&format!(
+            "if [ -n \"${{ANSI_LLM_PROXY_URL:-}}\" ]; then \
+             codex -c 'model_provider=\"ansi\"' \
+             -c \"model_providers.ansi={{name=\\\"ANSI\\\",base_url=\\\"${{ANSI_LLM_PROXY_URL}}{proxy_prefix}\\\",wire_api=\\\"responses\\\",supports_websockets=false,env_key=\\\"OPENAI_API_KEY\\\"}}\" {}; \
+             else codex {}; fi",
+            join_shell_argv(&tail_argv),
+            join_shell_argv(&tail_argv),
+        ));
+    }
     script
 }
 

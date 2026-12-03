@@ -316,6 +316,7 @@ pub(crate) struct OciPreparationPaths {
     pub(crate) oci_disk: PathBuf,
     pub(crate) completion: PathBuf,
     pub(crate) marker: PathBuf,
+    pub(crate) console_log: PathBuf,
 }
 
 impl OciPreparationPaths {
@@ -329,6 +330,7 @@ impl OciPreparationPaths {
         let paths = Self {
             oci_disk: root.join("oci-rootfs.raw"),
             marker: completion.join("complete"),
+            console_log: root.join("console.log"),
             completion,
             root,
         };
@@ -361,7 +363,28 @@ pub(crate) fn publish_oci_image(
     inputs: &OciPreparationInputs,
     preparation: &OciPreparationPaths,
 ) -> io::Result<()> {
-    let marker = fs::read(&preparation.marker)?;
+    let marker = fs::read(&preparation.marker).map_err(|error| {
+        let tail = fs::read_to_string(&preparation.console_log)
+            .ok()
+            .map(|log| {
+                let lines: Vec<&str> = log.lines().collect();
+                let start = lines.len().saturating_sub(40);
+                lines[start..].join("\n")
+            })
+            .filter(|tail| !tail.trim().is_empty());
+        match tail {
+            Some(tail) => io::Error::new(
+                error.kind(),
+                format!(
+                    "OCI rootfs preparation did not produce its completion marker ({error}); guest console tail:\n{tail}"
+                ),
+            ),
+            None => io::Error::new(
+                error.kind(),
+                format!("OCI rootfs preparation did not produce its completion marker ({error})"),
+            ),
+        }
+    })?;
     if marker != PREPARATION_MARKER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -580,7 +603,7 @@ pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<
     let AgentUid(uid) = inputs.agent_uid;
     let cmdline = format!("console=hvc0 rdinit=/init ansi.uid={uid}");
     let mut devices = vec![
-        prefixed_path("virtio-blk,path=", &inputs.oci_rootfs, ""),
+        prefixed_path("virtio-blk,path=", &inputs.oci_rootfs, ",readonly"),
         virtio_fs_device(&inputs.workspace, WORKSPACE_MOUNT_TAG),
         virtio_fs_device(&session.runtime, RUNTIME_MOUNT_TAG),
         virtio_vsock_device(EXECUTOR_PORT, &session.socket),
@@ -614,6 +637,7 @@ pub(crate) fn oci_preparation_vfkit_arguments(
         prefixed_path("virtio-blk,path=", &preparation.oci_disk, ""),
         virtio_fs_device(&inputs.oci_dir, OCI_MOUNT_TAG),
         virtio_fs_device(&preparation.completion, PREPARATION_MOUNT_TAG),
+        prefixed_path("virtio-serial,logFilePath=", &preparation.console_log, ""),
     ]);
     vfkit_linux_arguments(resources, &inputs.kernel, &inputs.initrd, &cmdline, devices)
 }

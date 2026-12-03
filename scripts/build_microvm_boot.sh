@@ -106,7 +106,7 @@ fi
 # Populate minimal initramfs with static busybox + userspace tools and shared libs.
 cp /bin/busybox.static "$ROOTFS/bin/busybox"
 chmod 0755 "$ROOTFS/bin/busybox"
-for cmd in sh ash mount umount mkdir chmod chown cp mv rm ln cat ls sleep kill \
+for cmd in sh ash env switch_root mount umount mkdir chmod chown cp mv rm ln cat ls sleep kill \
     poweroff ip udhcpc grep find basename dirname chroot sync tr sed test '['; do
     ln -sf busybox "$ROOTFS/bin/$cmd"
 done
@@ -169,8 +169,11 @@ copy_module_rel() {
 
 # Copy each needed virtio/9p/vsock/ext4 module together with all transitive
 # dependencies listed in modules.dep so modprobe succeeds cleanly offline.
+# Include crc32c crypto drivers explicitly because ext4 requests crc32c
+# dynamically via the kernel crypto API (not listed in modules.dep).
 for mod in virtiofs virtio_blk virtio_net virtio_console virtio_pci virtio_mmio \
-    9p 9pnet 9pnet_fd 9pnet_virtio vsock vmw_vsock_virtio_transport ext4; do
+    af_packet 9p 9pnet 9pnet_fd 9pnet_virtio vsock vmw_vsock_virtio_transport \
+    libcrc32c crc32c_generic crc32c-intel crc32-arm64-ce crc32_generic ext4; do
     find "$MOD_SRC" -name "${mod}.ko*" -print > "$WORK/mods.txt"
     while IFS= read -r modfile; do
         [ -n "$modfile" ] || continue
@@ -221,9 +224,24 @@ cat > "$ROOTFS/init" <<'INIT'
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# Bubblewrap calls pivot_root(2), which the Linux kernel rejects when `/` is
+# the initial initramfs rootfs. Pivot once onto a RAM tmpfs before mounting.
+if [ ! -f /.ansi-tmpfs-root ]; then
+    mkdir -p /newroot
+    mount -t tmpfs tmpfs /newroot
+    for entry in bin sbin usr lib etc init; do
+        [ -e "/$entry" ] && cp -a "/$entry" "/newroot/$entry"
+    done
+    mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/tmp /newroot/mnt /newroot/opt /newroot/workspace /newroot/agent
+    : > /newroot/.ansi-tmpfs-root
+    exec /bin/switch_root /newroot /init
+fi
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts -o mode=620,ptmxmode=666
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 
@@ -238,7 +256,8 @@ for arg in $cmdline; do
 done
 
 for mod in virtio_pci virtio_mmio virtiofs virtio_blk virtio_net virtio_console \
-    9pnet 9pnet_fd 9pnet_virtio 9p vmw_vsock_virtio_transport ext4; do
+    af_packet 9pnet 9pnet_fd 9pnet_virtio 9p vmw_vsock_virtio_transport \
+    libcrc32c crc32c_generic crc32c-intel crc32-arm64-ce ext4; do
     modprobe "$mod" 2>/dev/null || true
 done
 

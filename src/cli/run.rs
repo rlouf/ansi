@@ -79,8 +79,22 @@ fn build_interactive_launch(
                 format!("{LLM_PROXY_PLACEHOLDER}{prefix}"),
             );
             env.insert("OPENAI_API_KEY".to_owned(), "ansi-host-managed".to_owned());
+            let provider_cfg = format!(
+                "model_providers.ansi={{name=\"ANSI\",base_url=\"{LLM_PROXY_PLACEHOLDER}{prefix}\",wire_api=\"responses\",supports_websockets=false,env_key=\"OPENAI_API_KEY\"}}"
+            );
+            let dev_instructions = format!(
+                "developer_instructions={}",
+                serde_json::to_string(crate::host::PLAN9_RUNNER_GUIDE)
+                    .unwrap_or_else(|_| "\"\"".to_owned())
+            );
             vec![
                 "codex".to_owned(),
+                "-c".to_owned(),
+                "model_provider=\"ansi\"".to_owned(),
+                "-c".to_owned(),
+                provider_cfg,
+                "-c".to_owned(),
+                dev_instructions,
                 "--dangerously-bypass-approvals-and-sandbox".to_owned(),
             ]
         }
@@ -126,10 +140,14 @@ mod tests {
     #[test]
     fn builds_codex_and_bash_interactive_launches() {
         let (codex_cmd, codex_env) = build_interactive_launch(InteractiveRunner::Codex, &[]);
-        assert_eq!(
-            codex_cmd,
-            vec!["codex", "--dangerously-bypass-approvals-and-sandbox"]
+        assert_eq!(codex_cmd[0], "codex");
+        assert!(codex_cmd.contains(&"model_provider=\"ansi\"".to_owned()));
+        assert!(
+            codex_cmd.iter().any(
+                |arg| arg.contains("supports_websockets=false") && arg.contains("{llm_proxy}/")
+            )
         );
+        assert!(codex_cmd.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
         assert!(
             codex_env
                 .get("OPENAI_BASE_URL")

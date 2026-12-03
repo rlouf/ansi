@@ -265,7 +265,7 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
             .args([
                 "--ro-bind",
                 crate::GUEST_EXECUTOR_BIN,
-                "/usr/local/bin/ansi-guest-exec",
+                "/run/ansi-guest-exec",
                 "--bind",
             ])
             .arg(proxy_socket)
@@ -274,7 +274,7 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
     command.args(["--chdir", "/workspace", "--"]);
     if llm_proxy_socket.is_some() {
         command.args([
-            "/usr/local/bin/ansi-guest-exec",
+            "/run/ansi-guest-exec",
             "--sandbox-llm-proxy",
             "/run/ansi-llm.sock",
             "--",
