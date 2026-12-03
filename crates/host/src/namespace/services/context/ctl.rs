@@ -115,7 +115,8 @@ fn handle_compact(
         inner,
         Some("context is not prepared yet; wait for a model prompt before compacting"),
     )?;
-    let prepared = prepare_compaction(&snap.components, &snap.state, target_ids, summary)
+    let resolved_ids = resolve_component_selectors(&snap.components, target_ids)?;
+    let prepared = prepare_compaction(&snap.components, &snap.state, &resolved_ids, summary)
         .map_err(validation_io_error)?;
 
     let mut payload = serde_json::Map::new();
@@ -212,7 +213,8 @@ fn handle_compact(
 
 fn handle_restore(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Vec<u8>> {
     let snap = CtlSnapshot::capture(inner, None)?;
-    let compaction = validate_restore(&snap.state, object_id).map_err(validation_io_error)?;
+    let resolved_id = resolve_restore_selector(&snap.state, object_id)?;
+    let compaction = validate_restore(&snap.state, &resolved_id).map_err(validation_io_error)?;
     let payload = serde_json::json!({
         "object_id": compaction.object_id,
         "restored_object_ids": compaction.replaced_object_ids,
@@ -289,7 +291,8 @@ fn handle_pin(
         inner,
         Some("context is not prepared yet; wait for a model prompt before pinning"),
     )?;
-    let pin = validate_pin(&snap.components, object_id, reason).map_err(validation_io_error)?;
+    let resolved_id = resolve_single_selector(&snap.components, object_id)?;
+    let pin = validate_pin(&snap.components, &resolved_id, reason).map_err(validation_io_error)?;
     let mut payload = serde_json::Map::new();
     payload.insert("object_id".to_owned(), Value::String(pin.object_id.clone()));
     if let Some(match_key) = &pin.match_key {
@@ -328,8 +331,10 @@ fn handle_pin(
 
 fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Vec<u8>> {
     let snap = CtlSnapshot::capture(inner, None)?;
+    let resolved_id = resolve_single_selector(&snap.components, object_id)
+        .unwrap_or_else(|_| object_id.to_owned());
     let removed =
-        validate_unpin(&snap.components, &snap.state, object_id).map_err(validation_io_error)?;
+        validate_unpin(&snap.components, &snap.state, &resolved_id).map_err(validation_io_error)?;
     let payload = serde_json::json!({
         "object_id": removed.object_id,
     })
@@ -356,8 +361,132 @@ fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result
     Ok(crate::documents::line(&json!({
         "ok": true,
         "op": "unpin",
-        "object_id": object_id,
+        "object_id": removed.object_id,
     })))
+}
+
+/// Resolves component selectors for `compact`: full `b3:...` IDs, unique `b3:`
+/// prefixes, 0-based indices (`"3"`), or inclusive ranges (`"2..5"` / `"2..=5"`).
+fn resolve_component_selectors(
+    components: &[PromptComponent],
+    selectors: &[String],
+) -> io::Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in selectors {
+        let selector = raw.trim();
+        if let Some((start_str, end_str)) = parse_index_range(selector) {
+            let start = start_str.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid component range start in {selector:?}"),
+                )
+            })?;
+            let end = end_str.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid component range end in {selector:?}"),
+                )
+            })?;
+            if start > end || end >= components.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "component range {selector:?} is out of bounds (0..{})",
+                        components.len()
+                    ),
+                ));
+            }
+            for index in start..=end {
+                let id = component_id_at(components, index)?;
+                if seen.insert(id.clone()) {
+                    resolved.push(id);
+                }
+            }
+            continue;
+        }
+        let id = resolve_single_selector(components, selector)?;
+        if seen.insert(id.clone()) {
+            resolved.push(id);
+        }
+    }
+    Ok(resolved)
+}
+
+fn parse_index_range(selector: &str) -> Option<(&str, &str)> {
+    if let Some((start, end)) = selector.split_once("..=") {
+        return Some((start, end));
+    }
+    selector.split_once("..")
+}
+
+fn component_id_at(components: &[PromptComponent], index: usize) -> io::Result<String> {
+    let component = components.get(index).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "component index {index} is out of bounds (0..{})",
+                components.len()
+            ),
+        )
+    })?;
+    component.object_id.clone().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("component at index {index} has no object_id"),
+        )
+    })
+}
+
+fn resolve_single_selector(components: &[PromptComponent], selector: &str) -> io::Result<String> {
+    let trimmed = selector.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let index = trimmed.parse::<usize>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid component index {trimmed:?}"),
+            )
+        })?;
+        return component_id_at(components, index);
+    }
+    if trimmed.starts_with("b3:") && trimmed.len() < 67 {
+        let mut matches = components
+            .iter()
+            .filter_map(|component| component.object_id.as_deref())
+            .filter(|id| id.starts_with(trimmed));
+        let first = matches.next();
+        if let Some(id) = first {
+            if matches.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("component prefix {trimmed:?} is ambiguous"),
+                ));
+            }
+            return Ok(id.to_owned());
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_restore_selector(state: &ContextState, selector: &str) -> io::Result<String> {
+    let trimmed = selector.trim();
+    if trimmed.starts_with("b3:") && trimmed.len() < 67 {
+        let mut matches = state
+            .compactions
+            .iter()
+            .map(|compaction| compaction.object_id.as_str())
+            .filter(|id| id.starts_with(trimmed));
+        if let Some(id) = matches.next() {
+            if matches.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("compaction prefix {trimmed:?} is ambiguous"),
+                ));
+            }
+            return Ok(id.to_owned());
+        }
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn record_context_event(

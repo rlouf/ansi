@@ -973,7 +973,7 @@ fn directory_agent_extends_and_applies_grouped_model_knobs() {
     .unwrap();
     let output = workspace
         .command()
-        .args(["--ephemeral", "--agent", "child", "run"])
+        .args(["--ephemeral", "--agent", "child", "--", "run"])
         .output()
         .unwrap();
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));

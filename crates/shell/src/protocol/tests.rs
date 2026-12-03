@@ -51,7 +51,7 @@ async fn protocol_v1_happy_path_matches_the_canonical_vector() {
                 "max_request_bytes": 262144,
                 "max_output_bytes": 4194304,
                 "default_timeout_ms": 300000,
-                "max_timeout_ms": 900000
+                "max_timeout_ms": 86400000
             }
         }),
         serde_json::json!({"type": "opened", "id": "1", "session": "agent"}),

@@ -39,6 +39,7 @@ impl<'a> AgentRunner<'a> {
         position: usize,
         assistant_event_id: Option<&str>,
         model_telemetry: Map<String, Value>,
+        meter_line: Option<String>,
         result: &mut AgentRunResult,
         projection: &mut TraceProjection,
     ) -> Result<ToolOutcome, AgentRunError> {
@@ -123,11 +124,15 @@ impl<'a> AgentRunner<'a> {
             status: status.to_owned(),
             result: execution.tool_result.clone(),
         });
+        let mut tool_result = execution.tool_result;
+        if let Some(meter) = meter_line {
+            append_meter_content(&mut tool_result, meter);
+        }
         let mut result_payload = object(json!({
             "tool_call_id": parsed.call_id,
             "status": status,
             "name": parsed.name,
-            "result": execution.tool_result,
+            "result": tool_result,
             "_timeline_type": "tool_result",
         }));
         if let Some(capability_id) = execution.capability_id {
@@ -480,5 +485,15 @@ impl<'a> AgentRunner<'a> {
         self.draft_recorder
             .record_trace(&result.trace)
             .map_err(AgentRunError::Failed)
+    }
+}
+
+fn append_meter_content(result: &mut Map<String, Value>, meter: String) {
+    let block = json!({"type": "text", "text": meter});
+    match result.get_mut("content") {
+        Some(Value::Array(items)) => items.push(block),
+        _ => {
+            result.insert("content".to_owned(), Value::Array(vec![block]));
+        }
     }
 }

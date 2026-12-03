@@ -117,7 +117,7 @@ fn rejects_invalid_grouped_config_and_conflicts() {
         ("context:\n  bash_output: middle 1000\n", "context"),
         ("max_model_calls: 10\nlimits:\n  steps: 20\n", "limits"),
         ("limits:\n  command_timeout: 0.5s\n", "limits"),
-        ("limits:\n  command_timeout: 900s\n", "limits"),
+        ("limits:\n  command_timeout: 86401s\n", "limits"),
         ("limits:\n  hook_retries: 99\n", "limits"),
     ];
     for (frontmatter, expected_field) in bad_cases {

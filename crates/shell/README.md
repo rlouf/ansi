@@ -126,7 +126,7 @@ The first frame must negotiate version 1:
 The executor replies with its effective limits:
 
 ```json
-{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":900000}}
+{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":86400000}}
 ```
 
 A missing, repeated, malformed, or unsupported handshake returns one `error`
@@ -162,7 +162,7 @@ Client frames:
 Executor frames:
 
 ```json
-{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":900000}}
+{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":86400000}}
 {"type":"opened","id":"1","session":"agent"}
 {"type":"result","id":"2","session":"agent","exit_code":0,"output":"42"}
 {"type":"closed","id":"3","session":"agent"}
@@ -188,7 +188,7 @@ Client frames:
 Executor frames:
 
 ```json
-{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":900000}}
+{"type":"ready","version":1,"limits":{"max_sessions":16,"max_queued_commands_per_session":4,"max_request_bytes":262144,"max_output_bytes":4194304,"default_timeout_ms":300000,"max_timeout_ms":86400000}}
 {"type":"opened","id":"open","session":"agent"}
 {"type":"result","id":"active","session":"agent","error":"session aborted","terminal":true}
 {"type":"result","id":"queued","session":"agent","error":"session aborted","terminal":true}

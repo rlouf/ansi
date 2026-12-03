@@ -636,6 +636,10 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
             OsStr::new("--dangerously-skip-permissions")
         ]
     );
+    assert!(
+        args.windows(2)
+            .any(|window| window == [OsStr::new("--chdir"), OsStr::new("/")])
+    );
     assert!(args.windows(3).any(|window| {
         window
             == [

@@ -45,6 +45,7 @@ pub struct AgentRunner<'a> {
     pre_finish: Option<(&'a mut dyn PreFinishCheck, usize)>,
     context_state: Option<&'a mut dyn ContextStateProvider>,
     steer_inbox: Option<&'a mut dyn SteerInbox>,
+    usage_meter: bool,
 }
 
 impl<'a> AgentRunner<'a> {
@@ -72,7 +73,16 @@ impl<'a> AgentRunner<'a> {
             pre_finish: None,
             context_state: None,
             steer_inbox: None,
+            usage_meter: false,
         }
+    }
+
+    /// Appends a concise one-line usage meter (`[meter] step ... | context ... | total ... | elapsed`)
+    /// to the final tool result of each model step so the model can judge context pressure
+    /// and spend without polling a separate status tool.
+    pub fn with_usage_meter(mut self, enabled: bool) -> Self {
+        self.usage_meter = enabled;
+        self
     }
 
     /// Attaches an optional pre-finish gate evaluated before accepting a
@@ -116,6 +126,11 @@ impl<'a> AgentRunner<'a> {
         let mut result = AgentRunResult::default();
         let mut state = RunState {
             next_model_caused_by: invocation.caused_by.clone(),
+            started_ms: if self.usage_meter {
+                self.clock.now_millis()
+            } else {
+                0
+            },
             ..RunState::default()
         };
         loop {
@@ -161,6 +176,7 @@ impl<'a> AgentRunner<'a> {
         state: &mut RunState,
     ) -> Result<RunLoopControl, AgentRunError> {
         let tool_calls = std::mem::take(&mut state.pending_tool_calls);
+        let batch_len = tool_calls.len();
         let model_telemetry = std::mem::take(&mut state.pending_model_telemetry);
         let assistant_event_id = state.pending_tool_parent_id.take();
         for (index, tool_call) in tool_calls.into_iter().enumerate() {
@@ -186,6 +202,16 @@ impl<'a> AgentRunner<'a> {
             } else {
                 Map::new()
             };
+            let meter_line = if self.usage_meter && index + 1 == batch_len {
+                let elapsed_ms = self
+                    .clock
+                    .now_millis()
+                    .saturating_sub(state.started_ms)
+                    .max(0);
+                Some(state.meter.format_line(state.model_calls, elapsed_ms))
+            } else {
+                None
+            };
             let outcome = self
                 .process_tool_call(
                     invocation,
@@ -195,6 +221,7 @@ impl<'a> AgentRunner<'a> {
                     position,
                     assistant_event_id.as_deref(),
                     telemetry,
+                    meter_line,
                     result,
                     &mut state.projection,
                 )
@@ -301,6 +328,7 @@ impl<'a> AgentRunner<'a> {
         };
         result.steps.push(StepName::RecordAssistant);
         if !output.telemetry.is_empty() {
+            state.meter.record(&output.telemetry);
             result.telemetry = output.telemetry.clone();
             result.model_telemetry_calls.push(output.telemetry.clone());
         }
@@ -551,7 +579,72 @@ struct RunState {
     pre_finish_rejections: usize,
     output_schema_rejections: usize,
     next_tool_position: usize,
+    started_ms: i64,
+    meter: UsageMeter,
     projection: TraceProjection,
+}
+
+#[derive(Default)]
+struct UsageMeter {
+    latest_context_tokens: Option<u64>,
+    total_input_tokens: u64,
+    total_cached_tokens: u64,
+    total_output_tokens: u64,
+}
+
+impl UsageMeter {
+    fn record(&mut self, telemetry: &Map<String, Value>) {
+        let usage = telemetry
+            .get("usage")
+            .and_then(Value::as_object)
+            .unwrap_or(telemetry);
+        let input = usage
+            .get("input_tokens")
+            .or_else(|| usage.get("prompt_tokens"))
+            .and_then(Value::as_u64);
+        let cached = usage
+            .get("cached_tokens")
+            .or_else(|| usage.get("cache_read_input_tokens"))
+            .or_else(|| {
+                usage
+                    .get("input_tokens_details")
+                    .and_then(|details| details.get("cached_tokens"))
+            })
+            .or_else(|| {
+                usage
+                    .get("prompt_tokens_details")
+                    .and_then(|details| details.get("cached_tokens"))
+            })
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = usage
+            .get("output_tokens")
+            .or_else(|| usage.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(input_tokens) = input {
+            self.latest_context_tokens = Some(input_tokens);
+            self.total_input_tokens = self.total_input_tokens.saturating_add(input_tokens);
+        }
+        self.total_cached_tokens = self.total_cached_tokens.saturating_add(cached);
+        self.total_output_tokens = self.total_output_tokens.saturating_add(output);
+    }
+
+    fn format_line(&self, step: usize, elapsed_ms: i64) -> String {
+        let elapsed_secs = elapsed_ms as f64 / 1000.0;
+        let elapsed = if elapsed_secs >= 60.0 {
+            format!("{:.1}m", elapsed_secs / 60.0)
+        } else {
+            format!("{elapsed_secs:.1}s")
+        };
+        match self.latest_context_tokens {
+            Some(ctx) => format!(
+                "[meter] step {step} | context {ctx} tok | total in {} (cached {}) out {} | {elapsed} elapsed",
+                self.total_input_tokens, self.total_cached_tokens, self.total_output_tokens
+            ),
+            None => format!("[meter] step {step} | {elapsed} elapsed"),
+        }
+    }
 }
 
 fn validate_structured_output(raw: &str, schema: &Map<String, Value>) -> Result<Value, String> {

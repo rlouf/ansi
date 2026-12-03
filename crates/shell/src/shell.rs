@@ -271,7 +271,12 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
             .arg(proxy_socket)
             .arg("/run/ansi-llm.sock");
     }
-    command.args(["--chdir", "/workspace", "--"]);
+    let start_dir = if options.is_direct_pty() {
+        "/"
+    } else {
+        "/workspace"
+    };
+    command.args(["--chdir", start_dir, "--"]);
     if llm_proxy_socket.is_some() {
         command.args([
             "/run/ansi-guest-exec",

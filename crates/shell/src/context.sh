@@ -34,10 +34,12 @@ Inspect and manage this session's working memory through /context/.
   pins                                      List active harness and agent-authored pins.
   show <object_id>                          Print /context/objects/<object_id> (immutable trace JSON).
   compact <id>... --summary TEXT|-          Compact completed non-pinned components into a derived summary.
+                                            Each <id> may be a 0-based index (3), inclusive range (2..6),
+                                            unique b3: prefix, or full b3:... object_id.
                                             Pass --summary - to read the summary text from stdin.
-  restore <object_id>                       Uncompact a derived compaction by its b3:... object_id.
-  pin <object_id> [--reason TEXT]           Pin a component against automatic trimming or eviction.
-  unpin <object_id>                         Remove an agent-authored pin (harness pins cannot be unpinned).
+  restore <object_id>                       Uncompact a derived compaction by its b3:... object_id or unique prefix.
+  pin <id> [--reason TEXT]                  Pin a component (index, prefix, or object_id) against automatic trimming or eviction.
+  unpin <id>                                Remove an agent-authored pin (harness pins cannot be unpinned).
   -h, --help                                Show this help message.
 
 All commands speak directly to /context/current.json, /context/pins.json,
@@ -104,18 +106,19 @@ cmd_status() {
         else
             ($pins[0].pins // [] | map({key: .component_object_id, value: .created_by}) | from_entries) as $pinmap |
             "prompt: \(.prompt_object_id)  est_tokens: \(.tokens.estimated_input // "unknown")  compactions: \((.compactions // []) | length)",
-            "OBJECT_ID\tKIND\t~TOK\tPIN\tPREVIEW",
-            ((.components // [])[] |
-                (.object_id // "-") as $id |
-                (.kind // "-") as $kind |
-                ((.estimated_tokens // 0) | tostring) as $tok |
+            "IDX\tOBJECT_ID\tKIND\t~TOK\tPIN\tPREVIEW",
+            ((.components // []) | to_entries[] |
+                (.value.index // .key | tostring) as $idx |
+                (.value.object_id // "-") as $id |
+                (.value.kind // "-") as $kind |
+                ((.value.estimated_tokens // 0) | tostring) as $tok |
                 ($pinmap[$id] // "-") as $pin |
-                ((.message.content // .data.summary // .data.content // .representation // "")
+                ((.value.message.content // .value.data.summary // .value.data.content // .value.representation // "")
                     | tostring
                     | gsub("[\r\n\t]+"; " ")
                     | if length > 72 then .[0:69] + "..." else . end
                 ) as $preview |
-                "\($id)\t\($kind)\t\($tok)\t\($pin)\t\($preview)"
+                "\($idx)\t\($id)\t\($kind)\t\($tok)\t\($pin)\t\($preview)"
             )
         end
     ' "$current" || fail 3 'cannot format context status'

@@ -9,7 +9,7 @@ use ansi_interpreter::{InterpreterError, StepBudget};
 
 /// Names the built-in agent every plain `ansi` session runs.
 pub const INTERACTIVE_AGENT: &str = "interactive";
-const DEFAULT_INSTRUCTIONS: &str = "You are an expert coding assistant working inside ansi, an interactive session in the user's workspace. Use the tools to read, search, edit, and run things rather than guessing. Read a file before editing it. Keep working until the task is complete, then finish with a concise summary and the checks you ran.";
+const DEFAULT_INSTRUCTIONS: &str = "You are a coding agent running inside an ANSI Plan 9 OS session. Nothing about how you approach the task or manage your working memory is prescribed for you; choose the most effective approach and finish with a concise final answer when done.";
 
 /// Builds the built-in interactive agent. Skills are not part of its
 /// instructions: every agent gets its skill catalog at invocation time, see

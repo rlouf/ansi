@@ -177,3 +177,161 @@ fn shell_executor_applies_custom_bash_limits_and_truncation_modes() {
     assert!(text.contains("... 6 characters truncated ...\n6789"));
     assert_eq!(result["metadata"]["stdout_truncated"], json!(true));
 }
+
+#[test]
+fn bash_capability_with_max_timeout_allows_long_waits_and_clamps_ceiling() {
+    let long_bash = ansi_agent::bash_capability_with_max_timeout(86_400.0);
+    assert_eq!(
+        long_bash.input_schema["properties"]["timeout"]["maximum"],
+        json!(86_400.0)
+    );
+    let clamped = ansi_agent::bash_capability_with_max_timeout(1_000_000.0);
+    assert_eq!(
+        clamped.input_schema["properties"]["timeout"]["maximum"],
+        json!(86_400.0)
+    );
+}
+
+#[test]
+fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct SeqGateway {
+        turns: Vec<ansi_agent::ModelOutput>,
+    }
+    impl ansi_agent::ModelGateway for SeqGateway {
+        fn generate<'a>(
+            &'a mut self,
+            _input: &'a ansi_agent::ModelInput,
+            _request: &'a ansi_agent::ModelRequest,
+            _observer: &'a mut dyn ansi_agent::AgentObserver,
+            _abort: &'a dyn ansi_agent::AbortSignal,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<ansi_agent::ModelOutput, ansi_agent::AgentError>,
+                    > + 'a,
+            >,
+        > {
+            let next = self.turns.remove(0);
+            Box::pin(async move { Ok(next) })
+        }
+    }
+    struct NoopObserver;
+    impl ansi_agent::AgentObserver for NoopObserver {
+        fn observe(&mut self, _observation: ansi_agent::Observation) {}
+    }
+    struct NoopRecorder;
+    impl ansi_agent::DraftRecorder for NoopRecorder {
+        fn record(
+            &mut self,
+            event_id: &str,
+            _draft: &ansi_journal::DraftEvent,
+        ) -> Result<String, ansi_agent::AgentError> {
+            Ok(event_id.to_owned())
+        }
+    }
+    struct SeqIds(usize);
+    impl ansi_agent::IdSource for SeqIds {
+        fn next_id(&mut self) -> Result<String, ansi_agent::AgentError> {
+            self.0 += 1;
+            Ok(format!("id-{}", self.0))
+        }
+    }
+    struct StepClock(AtomicI64);
+    impl ansi_agent::Clock for StepClock {
+        fn now_millis(&self) -> i64 {
+            self.0.fetch_add(1_500, Ordering::SeqCst)
+        }
+    }
+
+    let mut gateway = SeqGateway {
+        turns: vec![
+            ansi_agent::ModelOutput {
+                message: object(json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"echo hi\"}"}
+                    }]
+                })),
+                telemetry: object(json!({
+                    "usage": {
+                        "input_tokens": 1200,
+                        "cache_read_input_tokens": 800,
+                        "output_tokens": 50
+                    }
+                })),
+                streamed_content: false,
+            },
+            ansi_agent::ModelOutput {
+                message: object(json!({"role": "assistant", "content": "Done."})),
+                telemetry: Map::new(),
+                streamed_content: false,
+            },
+        ],
+    };
+    let mut executor = ShellExecutor::new(StubRunner {
+        stdout: "hi\n".to_owned(),
+        seen_timeout: None,
+    });
+    let capabilities = vec![ansi_agent::bash_capability_with_max_timeout(86_400.0)];
+    let mut observer = NoopObserver;
+    let mut recorder = NoopRecorder;
+    let mut ids = SeqIds(0);
+    let clock = StepClock(AtomicI64::new(10_000));
+    let invocation = ansi_agent::AgentInvocation {
+        objective: "Say hi".to_owned(),
+        system_prompt: Some("Test".to_owned()),
+        model_name: Some("test-model".to_owned()),
+        model_api: Some("chat-completions".to_owned()),
+        max_tokens: 512,
+        max_model_calls: 4,
+        allowed_capabilities: vec![capabilities[0].id.clone()],
+        session_id: Some("sess-meter".to_owned()),
+        run_id: Some("run-meter".to_owned()),
+        environment: PromptEnvironment {
+            working_directory: "/workspace".to_owned(),
+            calendar_date: "2026-12-03".to_owned(),
+        },
+        ..ansi_agent::AgentInvocation::default()
+    };
+
+    let run = block_on(
+        ansi_agent::AgentRunner::new(
+            &capabilities,
+            &mut gateway,
+            &mut executor,
+            &mut observer,
+            &mut recorder,
+            &mut ids,
+            &NeverAbort,
+            &clock,
+        )
+        .with_usage_meter(true)
+        .run(&invocation),
+    )
+    .expect("run succeeds");
+    assert_eq!(run.final_answer, "Done.");
+
+    let tool_result = run
+        .events
+        .iter()
+        .find(|ev| ev.event_type == "ansi.tool_call.completed")
+        .expect("tool_call.completed event");
+    let content = tool_result.payload["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 2);
+    assert!(content[0]["text"].as_str().unwrap().contains("hi"));
+    assert!(!content[0]["text"].as_str().unwrap().contains("[meter]"));
+    let meter = content[1]["text"].as_str().unwrap();
+    assert!(
+        meter
+            .starts_with("[meter] step 1 | context 1200 tok | total in 1200 (cached 800) out 50 |"),
+        "unexpected meter line: {meter}"
+    );
+}
