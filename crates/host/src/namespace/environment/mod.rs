@@ -7,13 +7,18 @@ use crate::shell_backend::ShellBackend;
 use ansi_executor::{AbortSignal, CommandOutput};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Prepares a session's 9P namespace (`/tools`, `/skills`, `/context`) before
+/// opening a direct interactive PTY session via the terminal socket.
+pub(crate) type DirectSessionPreparer = Arc<dyn Fn(&str, &Path) -> io::Result<()> + Send + Sync>;
 
 pub(crate) struct Environment {
     shell: Arc<ShellBackend>,
     namespace: Arc<Namespace>,
     _llm_proxy: Option<crate::llm_proxy::LlmProxy>,
+    direct_session_preparer: Mutex<Option<DirectSessionPreparer>>,
 }
 impl Environment {
     /// Configures mounted authored-agent directories visible under `id`'s `/agents/`.
@@ -132,6 +137,7 @@ impl Environment {
             shell,
             namespace,
             _llm_proxy: llm_proxy,
+            direct_session_preparer: Mutex::new(None),
         }))
     }
     #[cfg(test)]
@@ -145,6 +151,7 @@ impl Environment {
             shell,
             namespace,
             _llm_proxy: None,
+            direct_session_preparer: Mutex::new(None),
         })
     }
     /// Gives every session's actor the entries `mounts` names, such as `/agents`.
@@ -158,9 +165,38 @@ impl Environment {
         Ok((Arc::clone(&self.shell), self.namespace.resolve(id)?))
     }
 
+    /// Registers a callback that prepares `/tools`, `/skills`, and `/context`
+    /// for direct interactive PTY sessions opened via the terminal server.
+    pub(crate) fn set_direct_session_preparer(
+        &self,
+        preparer: DirectSessionPreparer,
+    ) -> io::Result<()> {
+        let mut slot = self
+            .direct_session_preparer
+            .lock()
+            .map_err(|_| io::Error::other("direct session preparer lock poisoned"))?;
+        *slot = Some(preparer);
+        Ok(())
+    }
+
+    /// Prepares the session namespace for a direct interactive PTY session.
+    pub(crate) fn prepare_direct_session(&self, id: &str, workspace: &Path) -> io::Result<()> {
+        let preparer = {
+            let slot = self
+                .direct_session_preparer
+                .lock()
+                .map_err(|_| io::Error::other("direct session preparer lock poisoned"))?;
+            slot.clone()
+        };
+        if let Some(preparer) = preparer {
+            preparer(id, workspace)
+        } else {
+            self.configure_context(id, false)
+        }
+    }
+
     /// Opens a direct PTY (or pre-warmed Bash) session in the VM for `id` with
     /// optional command and environment overrides, returning its actor binding.
-    #[allow(dead_code)]
     pub(crate) fn open_pty(
         &self,
         id: &str,
@@ -173,7 +209,6 @@ impl Environment {
     }
 
     /// Closes an open VM session for `id` when present.
-    #[allow(dead_code)]
     pub(crate) fn close_pty(&self, id: &str) -> io::Result<()> {
         let Ok(binding) = self.namespace.resolve(id) else {
             return Ok(());

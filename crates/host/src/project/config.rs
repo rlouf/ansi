@@ -55,6 +55,9 @@ pub struct VmConfig {
     /// Optional OS packages (installed via `apt-get` or `apk`) baked once into
     /// the cached read-only ext4 rootfs.
     pub packages: Vec<String>,
+    /// Optional external agent harnesses (`"claude"`, `"codex"`) baked once
+    /// into the cached read-only ext4 rootfs.
+    pub runners: Vec<String>,
     /// Optional shell setup command run once inside the rootfs chroot when
     /// building the cached read-only ext4 disk.
     pub setup: Option<String>,
@@ -66,10 +69,13 @@ pub struct VmConfig {
 
 impl VmConfig {
     /// Reports whether this config requests an OCI rootfs (either explicitly
-    /// via `image` or implicitly via `packages`/`setup`).
+    /// via `image` or implicitly via `packages`, `runners`, or `setup`).
     #[must_use]
     pub fn uses_oci(&self) -> bool {
-        self.image.is_some() || !self.packages.is_empty() || self.setup.is_some()
+        self.image.is_some()
+            || !self.packages.is_empty()
+            || !self.runners.is_empty()
+            || self.setup.is_some()
     }
 }
 
@@ -167,6 +173,21 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
                             }
                         }
                         cfg.packages = packages;
+                    }
+                    "runners" => {
+                        let runners = parse_string_array(raw_value, line_number, "vm.runners")?;
+                        let mut deduped = Vec::with_capacity(runners.len());
+                        for runner in runners {
+                            if !matches!(runner.as_str(), "claude" | "codex") {
+                                return Err(format!(
+                                    "line {line_number}: unsupported runner {runner:?} in vm.runners; expected \"claude\" or \"codex\""
+                                ));
+                            }
+                            if !deduped.contains(&runner) {
+                                deduped.push(runner);
+                            }
+                        }
+                        cfg.runners = deduped;
                     }
                     "setup" => {
                         let value = parse_string(raw_value, line_number)?;

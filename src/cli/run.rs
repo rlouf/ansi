@@ -1,0 +1,144 @@
+//! Launches Claude Code, Codex, or Bash interactively inside the sandboxed
+//! Plan 9 micro-VM PTY with unified `/tools`, `/skills`, `/sessions`, and
+//! host-side LLM credential proxying.
+
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal as _};
+
+use serde_json::json;
+use uuid::Uuid;
+
+use super::CliError;
+use super::args::{InteractiveRunner, RunArgs, SharedArgs};
+use super::terminal::{attach_terminal_session, terminal_size};
+
+const LLM_PROXY_PLACEHOLDER: &str = "{llm_proxy}";
+
+pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("ansi run requires an interactive terminal").into());
+    }
+    let workspace = shared.workspace()?;
+    let database = shared.database()?;
+    // Ensure a durable VM-backed runtime serves this database so the terminal
+    // socket, 9P namespace, plugin service, and host LLM proxy are live.
+    let _runtime_socket = super::ensure_runtime_socket(&shared)?;
+    let terminal_socket = crate::host::terminal::socket_path(&database)?;
+
+    let session_id = args
+        .session
+        .unwrap_or_else(|| format!("run-{}-{}", args.runner.as_str(), Uuid::new_v4()));
+    let (command, env) = build_interactive_launch(args.runner, &args.args);
+    let (rows, columns) = terminal_size();
+    let initial = json!({
+        "action": "attach",
+        "session": session_id,
+        "workspace": workspace.to_string_lossy(),
+        "command": command,
+        "env": env,
+        "rows": rows,
+        "columns": columns,
+    });
+    let banner = format!(
+        "ansi · launching {} inside sandboxed VM (Ctrl-] to detach)",
+        args.runner.as_str()
+    );
+    attach_terminal_session(&terminal_socket, initial, &banner, true)
+}
+
+fn build_interactive_launch(
+    runner: InteractiveRunner,
+    extra_args: &[String],
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut env = BTreeMap::new();
+    let mut command = match runner {
+        InteractiveRunner::Claude => {
+            env.insert(
+                "ANTHROPIC_BASE_URL".to_owned(),
+                format!("{LLM_PROXY_PLACEHOLDER}/anthropic"),
+            );
+            env.insert(
+                "ANTHROPIC_API_KEY".to_owned(),
+                "ansi-host-managed".to_owned(),
+            );
+            env.insert(
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
+                "1".to_owned(),
+            );
+            vec![
+                "claude".to_owned(),
+                "--dangerously-skip-permissions".to_owned(),
+                "--append-system-prompt".to_owned(),
+                crate::host::PLAN9_RUNNER_GUIDE.to_owned(),
+            ]
+        }
+        InteractiveRunner::Codex => {
+            let prefix = crate::host::llm_proxy::preferred_codex_proxy_prefix();
+            env.insert(
+                "OPENAI_BASE_URL".to_owned(),
+                format!("{LLM_PROXY_PLACEHOLDER}{prefix}"),
+            );
+            env.insert("OPENAI_API_KEY".to_owned(), "ansi-host-managed".to_owned());
+            vec![
+                "codex".to_owned(),
+                "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+            ]
+        }
+        InteractiveRunner::Bash => {
+            vec![
+                "/bin/bash".to_owned(),
+                "--noprofile".to_owned(),
+                "--norc".to_owned(),
+            ]
+        }
+    };
+    command.extend(extra_args.iter().cloned());
+    (command, env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_claude_interactive_launch_with_proxy_placeholder() {
+        let (cmd, env) = build_interactive_launch(
+            InteractiveRunner::Claude,
+            &["--model".to_owned(), "sonnet".to_owned()],
+        );
+        assert_eq!(cmd[0], "claude");
+        assert!(cmd.contains(&"--dangerously-skip-permissions".to_owned()));
+        assert!(cmd.contains(&"--append-system-prompt".to_owned()));
+        assert_eq!(
+            &cmd[cmd.len() - 2..],
+            &["--model".to_owned(), "sonnet".to_owned()]
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("{llm_proxy}/anthropic")
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("ansi-host-managed")
+        );
+    }
+
+    #[test]
+    fn builds_codex_and_bash_interactive_launches() {
+        let (codex_cmd, codex_env) = build_interactive_launch(InteractiveRunner::Codex, &[]);
+        assert_eq!(
+            codex_cmd,
+            vec!["codex", "--dangerously-bypass-approvals-and-sandbox"]
+        );
+        assert!(
+            codex_env
+                .get("OPENAI_BASE_URL")
+                .is_some_and(|v| v.starts_with("{llm_proxy}/"))
+        );
+
+        let (bash_cmd, bash_env) =
+            build_interactive_launch(InteractiveRunner::Bash, &["-i".to_owned()]);
+        assert_eq!(bash_cmd, vec!["/bin/bash", "--noprofile", "--norc", "-i"]);
+        assert!(bash_env.is_empty());
+    }
+}

@@ -2,6 +2,7 @@
 
 use crate::shell_backend::terminal::{Action, Connection, Input, Reply, Request};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -32,6 +33,16 @@ pub struct Frame {
     /// Terminal viewport width in columns.
     #[serde(default = "columns")]
     pub columns: u16,
+    /// Optional host workspace directory for launching a direct PTY session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Optional direct command argv to launch in the VM PTY instead of
+    /// attaching to an already-open persistent Bash session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Optional extra environment variables injected into a direct PTY session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 fn rows() -> u16 {
     24
@@ -180,8 +191,29 @@ fn serve(
     let environment = environment
         .upgrade()
         .ok_or_else(|| io::Error::other("runtime stopped"))?;
-    let (shell, binding) = environment.terminal_binding(&frame.session)?;
     let input = frame.input()?;
+    if !frame.command.is_empty() {
+        let workspace_str = frame
+            .workspace
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| io::Error::other("direct PTY launch requires a workspace path"))?;
+        let workspace = Path::new(workspace_str);
+        environment.prepare_direct_session(&frame.session, workspace)?;
+        let binding = environment.open_pty(
+            &frame.session,
+            workspace,
+            crate::shell_backend::PtyLaunch {
+                command: frame.command.clone(),
+                env: frame.env.clone(),
+            },
+        )?;
+        let (shell, _) = environment.terminal_binding(&frame.session)?;
+        let result = shell.attach(&binding, input, &mut SocketConnection(connection));
+        let _closed = environment.close_pty(&frame.session);
+        return result;
+    }
+    let (shell, binding) = environment.terminal_binding(&frame.session)?;
     shell.attach(&binding, input, &mut SocketConnection(connection))
 }
 /// Reads one JSON-line terminal frame from a socket connection.
@@ -328,6 +360,41 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap(),
             serde_json::json!({"attached":true,"generation":4,"frontend":"one","data":[65]})
+        );
+    }
+
+    #[test]
+    fn frame_supports_direct_pty_launch_fields_and_legacy_attach() {
+        let legacy: Frame = serde_json::from_value(serde_json::json!({
+            "action": "attach",
+            "session": "sess-1",
+            "rows": 30,
+            "columns": 120
+        }))
+        .unwrap();
+        assert_eq!(legacy.session, "sess-1");
+        assert!(legacy.workspace.is_none());
+        assert!(legacy.command.is_empty());
+        assert!(legacy.env.is_empty());
+
+        let direct: Frame = serde_json::from_value(serde_json::json!({
+            "action": "attach",
+            "session": "run-1",
+            "workspace": "/tmp/ws",
+            "command": ["claude", "--dangerously-skip-permissions"],
+            "env": {
+                "ANTHROPIC_BASE_URL": "{llm_proxy}/anthropic"
+            }
+        }))
+        .unwrap();
+        assert_eq!(direct.workspace.as_deref(), Some("/tmp/ws"));
+        assert_eq!(
+            direct.command,
+            vec!["claude", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            direct.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("{llm_proxy}/anthropic")
         );
     }
 }

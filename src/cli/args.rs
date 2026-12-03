@@ -95,6 +95,12 @@ pub(super) enum Command {
     History(HistoryArgs),
     #[command(about = "Attach to a session’s conversation, or its VM shell with --shell")]
     Attach(AttachArgs),
+    #[command(
+        about = "Run Claude Code, Codex, or Bash interactively inside the sandboxed Plan 9 VM",
+        long_about = "Launch Claude Code, Codex, or Bash directly inside the sandboxed Linux VM PTY with /workspace mounted read/write, unified /tools (MCP plugins), /skills, /sessions, and host-side LLM credential proxying (zero general network inside the VM).",
+        after_long_help = "Examples:\n  ansi run claude\n  ansi run codex\n  ansi run bash\n  ansi run claude -- --model claude-sonnet-4-5"
+    )]
+    Run(RunArgs),
     #[command(about = "Start a new background agent session and print its ID")]
     Spawn(SpawnArgs),
     #[command(about = "Cancel active turns; use --cascade to include descendants")]
@@ -205,6 +211,47 @@ pub(super) struct AttachArgs {
     pub(super) session: String,
     #[arg(long, help = "Attach to the session's VM shell")]
     pub(super) shell: bool,
+}
+
+/// Interactive harness supported by `ansi run`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum InteractiveRunner {
+    Claude,
+    Codex,
+    Bash,
+}
+
+impl InteractiveRunner {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Bash => "bash",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(super) struct RunArgs {
+    #[arg(
+        value_enum,
+        value_name = "RUNNER",
+        help = "Interactive harness to run in the VM PTY"
+    )]
+    pub(super) runner: InteractiveRunner,
+    #[arg(
+        long,
+        value_name = "SESSION",
+        help = "Optional session ID to bind in the 9P namespace"
+    )]
+    pub(super) session: Option<String>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS",
+        help = "Extra arguments passed through to the runner command"
+    )]
+    pub(super) args: Vec<String>,
 }
 
 #[derive(Debug, Args)]

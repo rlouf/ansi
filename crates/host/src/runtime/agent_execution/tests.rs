@@ -238,3 +238,12 @@ fn unregistered_external_runner_fails_explicitly() {
         error.detail
     );
 }
+
+#[test]
+fn default_registry_registers_native_claude_and_codex_but_not_acp() {
+    let registry = RunnerRegistry::with_defaults();
+    assert!(registry.resolve(RunnerKind::Native).is_ok());
+    assert!(registry.resolve(RunnerKind::Claude).is_ok());
+    assert!(registry.resolve(RunnerKind::Codex).is_ok());
+    assert!(registry.resolve(RunnerKind::Acp).is_err());
+}

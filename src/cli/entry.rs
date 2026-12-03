@@ -64,6 +64,7 @@ pub fn run_coding_cli() -> ExitCode {
             Command::Acp(_)
             | Command::Spawn(_)
             | Command::Attach(_)
+            | Command::Run(_)
             | Command::Serve(_)
             | Command::Restart,
         ) => true,
@@ -109,8 +110,16 @@ pub fn run_coding_cli() -> ExitCode {
             _ => !live_daemon_available(&cli.shared),
         };
         if needs_vm_launch {
+            let extra_runners: &[&str] = match &cli.command {
+                Some(Command::Run(args)) => match args.runner {
+                    super::args::InteractiveRunner::Claude => &["claude"],
+                    super::args::InteractiveRunner::Codex => &["codex"],
+                    super::args::InteractiveRunner::Bash => &[],
+                },
+                _ => &[],
+            };
             let setup = cli.shared.workspace().and_then(|workspace| {
-                super::vm::launch(&workspace, &arguments)?;
+                super::vm::launch(&workspace, &arguments, extra_runners)?;
                 Ok(())
             });
             if let Err(error) = setup {
@@ -301,6 +310,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
                 super::repl::attach(args, shared)
             }
         }
+        Command::Run(args) => super::run::run(args, shared),
         Command::Completions(args) => {
             reject_shared_options(&shared, "completions")?;
             let completion = completion_script(args.shell);

@@ -138,6 +138,22 @@ fn codex_login_exists() -> bool {
     codex_home.is_some_and(|dir| dir.join("auth.json").is_file())
 }
 
+/// Selects the host LLM proxy prefix (`/openai` or `/codex`) that matches
+/// the host's configured OpenAI / Codex credentials.
+#[must_use]
+pub fn preferred_codex_proxy_prefix() -> &'static str {
+    if std::env::var("OPENAI_API_KEY")
+        .ok()
+        .is_some_and(|key| !key.trim().is_empty())
+    {
+        return "/openai";
+    }
+    if codex_login_exists() {
+        return "/codex";
+    }
+    "/openai"
+}
+
 /// A running host-side allowlisted LLM reverse proxy on a private Unix socket.
 pub struct LlmProxy {
     _directory: tempfile::TempDir,

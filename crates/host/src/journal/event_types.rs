@@ -34,6 +34,8 @@ pub const SESSION_NAMED: &str = "ansi.session.named";
 pub const SHELL_BOUND: &str = "ansi.shell.bound";
 /// Recorded when a bound shell executes a command.
 pub const SHELL_COMMAND: &str = "ansi.shell.command";
+/// Recorded when an external runner binds a durable session/thread identifier.
+pub const EXTERNAL_SESSION_BOUND: &str = "ansi.runner.external_session";
 
 /// Prefix shared by delegated child job lifecycle events.
 pub const JOB_PREFIX: &str = "ansi.job.";

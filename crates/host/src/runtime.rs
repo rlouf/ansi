@@ -54,9 +54,9 @@ mod actor;
 use actor::*;
 pub use actor::{ExecutorView, ExecutorViews, Lanes};
 mod agent_execution;
-pub use agent_execution::AgentProgress;
 use agent_execution::*;
 pub(super) use agent_execution::{AgentEventSink, agent_base_directory};
+pub use agent_execution::{AgentProgress, PLAN9_RUNNER_GUIDE};
 mod session_control;
 #[cfg(test)]
 mod tests;
@@ -302,6 +302,7 @@ impl Runtime {
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
         runtime.configure_context(&environment, database_path.as_ref())?;
+        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
 
@@ -325,6 +326,7 @@ impl Runtime {
         )?;
         runtime.mount_agents(&environment, database_path.as_ref())?;
         runtime.configure_context(&environment, database_path.as_ref())?;
+        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
 
@@ -362,6 +364,72 @@ impl Runtime {
         environment
             .set_context_backend(backend)
             .map_err(|error| RuntimeError::new(format!("cannot configure /context: {error}")))
+    }
+
+    /// Wires direct interactive PTY sessions (`ansi run <claude|codex|bash>`) so
+    /// each session receives `/skills` and authorized `/tools` (MCP plugins)
+    /// without mounting `/context/`.
+    fn configure_direct_sessions(
+        &self,
+        environment: &Arc<crate::environment::Environment>,
+        database: &Path,
+    ) -> Result<(), RuntimeError> {
+        let env_weak = Arc::downgrade(environment);
+        let plugins = Arc::clone(&self.plugins);
+        let sink = AgentEventSink {
+            sender: self.sender.clone(),
+        };
+        let database = database.to_path_buf();
+        environment
+            .set_direct_session_preparer(Arc::new(move |session_id: &str, workspace: &Path| {
+                let Some(environment) = env_weak.upgrade() else {
+                    return Err(std::io::Error::other("runtime stopped"));
+                };
+                environment.configure_context(session_id, false)?;
+                let interactive_agent = crate::builtin_agent::built_in_agent(
+                    None,
+                    ansi_interpreter::StepBudget::Unlimited,
+                )
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                let mounted_skills =
+                    crate::skills::collect_mounted_skills(&interactive_agent, workspace, &[])
+                        .map_err(std::io::Error::other)?;
+                environment.configure_skills(session_id, mounted_skills)?;
+
+                let context = crate::services::Context {
+                    session: session_id.to_owned(),
+                    run: format!("run-{}", Uuid::new_v4()),
+                    database: database.clone(),
+                    sink: Some(sink.clone()),
+                };
+                environment.configure_tool("web", "search", context.clone(), None)?;
+                let mut mounted_tools = Vec::new();
+                if let Ok(installed) = plugins.installed()
+                    && !installed.is_empty()
+                    && let Ok(service) = plugins.service()
+                {
+                    for plugin in installed {
+                        let mut grants = BTreeMap::new();
+                        grants.insert(
+                            plugin.manifest.name.as_str().to_owned(),
+                            ansi_plugin::Grants::new([
+                                ansi_plugin::Permission::Read,
+                                ansi_plugin::Permission::Write,
+                            ]),
+                        );
+                        if let Ok(tools) =
+                            service.filesystem_tools(&grants, ansi_plugin::Source::Human)
+                        {
+                            mounted_tools.extend(tools);
+                        }
+                    }
+                }
+                environment.configure_mcp(context, mounted_tools)?;
+                Ok(())
+            }))
+            .map_err(|error| {
+                RuntimeError::new(format!("cannot configure direct PTY sessions: {error}"))
+            })
     }
 
     /// The directories of this runtime's sessions, as `/agents` shows them:

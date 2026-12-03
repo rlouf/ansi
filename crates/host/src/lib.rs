@@ -44,8 +44,8 @@ pub use project_revision::{
 };
 pub use projection::Projection;
 pub use runtime::{
-    AgentProgress, CompletionHandoffError, CompletionHandoffErrorKind, IngressResult, Runtime,
-    RuntimeError, RuntimeStatus, RuntimeWake, attempt_completion,
+    AgentProgress, CompletionHandoffError, CompletionHandoffErrorKind, IngressResult,
+    PLAN9_RUNNER_GUIDE, Runtime, RuntimeError, RuntimeStatus, RuntimeWake, attempt_completion,
 };
 pub use runtime_services::{
     CancellationToken, ExecutorSelection, InvocationInputs, PrepareAgentError,
@@ -70,7 +70,7 @@ pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<Stri
         revision.project_root(),
         revision
             .agents()
-            .filter(|agent| agent.enabled)
+            .filter(|agent| agent.enabled && agent.runner_kind().is_native())
             .map(|agent| (agent.slug.as_str(), agent.model.as_ref())),
     )
     .await

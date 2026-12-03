@@ -1,4 +1,4 @@
-//! Attaches a human terminal to the live VM shell without starting a model turn.
+//! Attaches a human terminal to a live VM shell or direct VM PTY process.
 use super::{
     CliError,
     args::{AttachArgs, SharedArgs},
@@ -8,6 +8,7 @@ use nix::sys::termios::{self, SetArg, Termios};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 struct Restore(Termios);
@@ -16,10 +17,12 @@ impl Drop for Restore {
         let _restored = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0);
     }
 }
-fn size() -> (u16, u16) {
+
+pub(super) fn terminal_size() -> (u16, u16) {
     let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     (rows.max(1), columns.max(1))
 }
+
 fn exchange(connection: &mut BufReader<UnixStream>, request: Value) -> io::Result<Value> {
     crate::host::terminal::send(connection, &request)?;
     let mut line = String::new();
@@ -38,6 +41,7 @@ fn exchange(connection: &mut BufReader<UnixStream>, request: Value) -> io::Resul
     }
     Ok(response)
 }
+
 pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("ansi attach --shell requires a terminal").into());
@@ -50,6 +54,29 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
     let session = host.session_name().to_owned();
     drop(host);
     let socket = crate::host::terminal::socket_path(&database)?;
+    let (rows, columns) = terminal_size();
+    let initial = json!({
+        "action": "attach",
+        "session": session,
+        "rows": rows,
+        "columns": columns
+    });
+    attach_terminal_session(
+        &socket,
+        initial,
+        "Waiting for shell control · Ctrl-] returns control at the next command boundary",
+        false,
+    )
+}
+
+/// Connects to the host terminal socket, sends `initial` attach frame, switches
+/// stdin to raw mode, and forwards PTY I/O until the session detaches or exits.
+pub(super) fn attach_terminal_session(
+    socket: &Path,
+    initial: Value,
+    banner: &str,
+    direct: bool,
+) -> Result<u8, CliError> {
     let stream = UnixStream::connect(socket).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -59,12 +86,19 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
     stream.set_read_timeout(Some(Duration::from_secs(910)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut connection = BufReader::new(stream);
-    eprintln!("Waiting for shell control · Ctrl-] returns control at the next command boundary");
-    let (rows, columns) = size();
-    let attached = exchange(
-        &mut connection,
-        json!({"action":"attach","session":session,"rows":rows,"columns":columns}),
-    )?;
+    if !banner.is_empty() {
+        eprintln!("{banner}");
+    }
+    let attached = match exchange(&mut connection, initial) {
+        Ok(value) => value,
+        Err(error) if direct => {
+            if let Some(code) = direct_exit_code(&error) {
+                return Ok(code);
+            }
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let generation = attached["generation"]
         .as_u64()
         .ok_or_else(|| io::Error::other("missing shell generation"))?;
@@ -113,25 +147,58 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
         }
         if bytes[..count].contains(&0x1d) {
             detaching = true;
-            io::stderr().write_all(
-                b"\r\nReturning control when the command finishes; Ctrl-C interrupts.\r\n",
-            )?;
+            if !direct {
+                io::stderr().write_all(
+                    b"\r\nReturning control when the command finishes; Ctrl-C interrupts.\r\n",
+                )?;
+            }
         }
-        if detaching && bytes[..count].contains(&3) {
+        if detaching && !direct && bytes[..count].contains(&3) {
             exchange(
                 &mut connection,
                 json!({"action":"poll","generation":generation,"data":[3]}),
             )?;
         }
-        let (rows, columns) = size();
+        let (rows, columns) = terminal_size();
         let data = if detaching { &[][..] } else { &bytes[..count] };
-        let response = exchange(
+        let response = match exchange(
             &mut connection,
-            json!({"action":if detaching { "detach" } else { "poll" },"generation":generation,"data":data,"rows":rows,"columns":columns}),
-        )?;
+            json!({
+                "action": if detaching { "detach" } else { "poll" },
+                "generation": generation,
+                "data": data,
+                "rows": rows,
+                "columns": columns
+            }),
+        ) {
+            Ok(response) => response,
+            Err(error) if direct => {
+                if let Some(code) = direct_exit_code(&error) {
+                    return Ok(code);
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         if response["detached"].as_bool() == Some(true) {
-            io::stdout().write_all(b"\r\nDetached.\r\n")?;
+            if !direct {
+                io::stdout().write_all(b"\r\nDetached.\r\n")?;
+            }
             return Ok(0);
         }
     }
+}
+
+fn direct_exit_code(error: &io::Error) -> Option<u8> {
+    let message = error.to_string();
+    if !message.contains("direct PTY process exited") {
+        return None;
+    }
+    if let Some((_, rest)) = message.split_once("exit status: ")
+        && let Some(digits) = rest.split(|ch: char| !ch.is_ascii_digit()).next()
+        && let Ok(code) = digits.parse::<u8>()
+    {
+        return Some(code);
+    }
+    Some(0)
 }

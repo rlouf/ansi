@@ -9,6 +9,7 @@
 
 use super::*;
 
+mod external;
 mod hooks;
 mod invocation;
 mod native;
@@ -19,6 +20,7 @@ mod sink;
 #[cfg(test)]
 mod tests;
 
+pub use external::PLAN9_RUNNER_GUIDE;
 use hooks::PreparedBins;
 pub(crate) use invocation::agent_base_directory;
 use invocation::execution_failed;
@@ -198,6 +200,7 @@ impl AgentExecutor {
 
         let turn = RunnerTurn {
             task,
+            database: &self.database,
             environment: &self.environment,
             workspace: &base_directory,
             path_prelude: prepared_bins.path_prelude(),
@@ -374,7 +377,7 @@ pub(super) fn built_in_agent_runner(
         _terminal: Some(terminal),
         database,
         environment,
-        runners: RunnerRegistry::with_native(),
+        runners: RunnerRegistry::with_defaults(),
     };
     Ok((
         Arc::new(move |task, cancellation| executor.execute(task, cancellation)),

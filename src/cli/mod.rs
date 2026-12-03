@@ -14,6 +14,7 @@ mod ops;
 mod output;
 mod plugins;
 mod repl;
+mod run;
 mod serve;
 mod session;
 mod session_control;

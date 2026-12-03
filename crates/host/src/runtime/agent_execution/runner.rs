@@ -41,6 +41,7 @@ pub(super) struct ExtraTool {
 /// Shared kernel-prepared turn inputs passed to a [`SessionRunner`].
 pub(super) struct RunnerTurn<'a> {
     pub(super) task: &'a AgentTask,
+    pub(super) database: &'a Path,
     pub(super) environment: &'a Arc<crate::environment::Environment>,
     pub(super) workspace: &'a Path,
     pub(super) path_prelude: Option<&'a str>,
@@ -79,10 +80,21 @@ pub(in crate::runtime) struct RunnerRegistry {
 }
 
 impl RunnerRegistry {
-    /// Creates a registry pre-populated with the built-in native runner.
+    /// Creates a registry pre-populated with only the built-in native runner.
+    #[cfg(test)]
     pub(in crate::runtime) fn with_native() -> Self {
         let mut registry = Self::default();
         registry.register(Arc::new(super::native::NativeRunner));
+        registry
+    }
+
+    /// Creates a registry populated with all built-in session runners
+    /// (`native`, `claude`, and `codex`).
+    pub(in crate::runtime) fn with_defaults() -> Self {
+        let mut registry = Self::default();
+        registry.register(Arc::new(super::native::NativeRunner));
+        registry.register(Arc::new(super::external::ClaudeRunner));
+        registry.register(Arc::new(super::external::CodexRunner));
         registry
     }
 

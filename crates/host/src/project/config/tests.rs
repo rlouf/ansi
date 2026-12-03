@@ -71,3 +71,15 @@ memory_mib = 8192
     assert!(parse_project_config("[vm]\nmemory_mib = 128\n").is_err());
     assert!(parse_project_config("[vm]\nunknown = \"x\"\n").is_err());
 }
+
+#[test]
+fn parses_and_validates_vm_runners_preset() {
+    let config =
+        parse_project_config("[vm]\nrunners = [\"claude\", \"codex\", \"claude\"]\n").unwrap();
+    let vm = config.vm.unwrap();
+    assert_eq!(vm.runners, ["claude", "codex"]);
+    assert!(vm.uses_oci());
+
+    assert!(parse_project_config("[vm]\nrunners = [\"unknown\"]\n").is_err());
+    assert!(parse_project_config("[vm]\nrunners = \"claude\"\n").is_err());
+}

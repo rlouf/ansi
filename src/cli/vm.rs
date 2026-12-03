@@ -42,7 +42,11 @@ pub(super) fn cache_dir() -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn launch(workspace: &Path, arguments: &[OsString]) -> Result<u8, CliError> {
+pub(super) fn launch(
+    workspace: &Path,
+    arguments: &[OsString],
+    extra_runners: &[&str],
+) -> Result<u8, CliError> {
     if !cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(
@@ -62,34 +66,20 @@ pub(super) fn launch(workspace: &Path, arguments: &[OsString]) -> Result<u8, Cli
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| vm_config.as_ref().and_then(|vm| vm.image.clone()));
-    let (oci_image_ref, packages, setup) = match explicit_image {
-        Some(image) => (
-            image,
-            vm_config
-                .as_ref()
-                .map(|vm| vm.packages.clone())
-                .unwrap_or_default(),
-            vm_config.as_ref().and_then(|vm| vm.setup.clone()),
-        ),
-        None => {
-            let mut pkgs: Vec<String> = DEFAULT_DEV_PACKAGES
-                .iter()
-                .map(|pkg| (*pkg).to_owned())
-                .collect();
-            if let Some(vm) = &vm_config {
-                for pkg in &vm.packages {
-                    if !pkgs.contains(pkg) {
-                        pkgs.push(pkg.clone());
-                    }
-                }
+    let mut required_runners: Vec<String> = extra_runners
+        .iter()
+        .map(|runner| (*runner).to_owned())
+        .collect();
+    if let Ok(revision) = crate::host::ProjectRevision::load(workspace) {
+        for agent in revision.agents().filter(|agent| agent.enabled) {
+            let name = agent.runner_kind().as_str();
+            if matches!(name, "claude" | "codex") && !required_runners.iter().any(|r| r == name) {
+                required_runners.push(name.to_owned());
             }
-            (
-                DEFAULT_OCI_IMAGE.to_owned(),
-                pkgs,
-                vm_config.as_ref().and_then(|vm| vm.setup.clone()),
-            )
         }
-    };
+    }
+    let (oci_image_ref, packages, setup) =
+        resolve_vm_spec(vm_config.as_ref(), explicit_image, &required_runners);
 
     let executable = std::env::current_exe()?;
     let directory = executable
@@ -297,4 +287,121 @@ fn stage_customized_oci_dir(
         fs::write(dest.join("setup.sh"), content)?;
     }
     Ok(())
+}
+
+/// Resolves the OCI image, OS packages, and chroot setup script from `[vm]`
+/// configuration plus any runners required by the current command or workspace
+/// agents (`claude`, `codex`).
+fn resolve_vm_spec(
+    vm_config: Option<&VmConfig>,
+    explicit_image: Option<String>,
+    extra_runners: &[String],
+) -> (String, Vec<String>, Option<String>) {
+    let mut runners: Vec<String> = Vec::new();
+    if let Some(vm) = vm_config {
+        for runner in &vm.runners {
+            if matches!(runner.as_str(), "claude" | "codex") && !runners.contains(runner) {
+                runners.push(runner.clone());
+            }
+        }
+    }
+    for runner in extra_runners {
+        if matches!(runner.as_str(), "claude" | "codex") && !runners.contains(runner) {
+            runners.push(runner.clone());
+        }
+    }
+
+    let (image, packages) = match explicit_image {
+        Some(image) => (
+            image,
+            vm_config.map(|vm| vm.packages.clone()).unwrap_or_default(),
+        ),
+        None => {
+            let mut pkgs: Vec<String> = DEFAULT_DEV_PACKAGES
+                .iter()
+                .map(|pkg| (*pkg).to_owned())
+                .collect();
+            if let Some(vm) = vm_config {
+                for pkg in &vm.packages {
+                    if !pkgs.contains(pkg) {
+                        pkgs.push(pkg.clone());
+                    }
+                }
+            }
+            if !runners.is_empty() {
+                for pkg in ["nodejs", "npm"] {
+                    let owned = pkg.to_owned();
+                    if !pkgs.contains(&owned) {
+                        pkgs.push(owned);
+                    }
+                }
+            }
+            (DEFAULT_OCI_IMAGE.to_owned(), pkgs)
+        }
+    };
+
+    let mut setup_parts = Vec::new();
+    if !runners.is_empty() {
+        setup_parts.push(
+            "command -v npm >/dev/null 2>&1 || { echo 'npm is required to install external runners; add nodejs and npm to [vm].packages or use a Node base image' >&2; exit 1; }".to_owned(),
+        );
+        for runner in &runners {
+            match runner.as_str() {
+                "claude" => setup_parts.push(
+                    "command -v claude >/dev/null 2>&1 || npm install -g @anthropic-ai/claude-code"
+                        .to_owned(),
+                ),
+                "codex" => setup_parts.push(
+                    "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex".to_owned(),
+                ),
+                _ => {}
+            }
+        }
+    }
+    if let Some(user_setup) = vm_config.and_then(|vm| vm.setup.clone()) {
+        setup_parts.push(user_setup);
+    }
+    let setup = if setup_parts.is_empty() {
+        None
+    } else {
+        Some(setup_parts.join("\n"))
+    };
+    (image, packages, setup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_vm_spec_bakes_requested_runners_into_default_image() {
+        let vm = VmConfig {
+            runners: vec!["claude".to_owned()],
+            setup: Some("echo ready".to_owned()),
+            ..VmConfig::default()
+        };
+        let (image, packages, setup) =
+            resolve_vm_spec(Some(&vm), None, &["codex".to_owned(), "claude".to_owned()]);
+        assert_eq!(image, DEFAULT_OCI_IMAGE);
+        assert!(packages.contains(&"nodejs".to_owned()));
+        assert!(packages.contains(&"npm".to_owned()));
+        let setup = setup.expect("runner setup");
+        assert!(setup.contains("@anthropic-ai/claude-code"));
+        assert!(setup.contains("@openai/codex"));
+        assert!(setup.ends_with("echo ready"));
+    }
+
+    #[test]
+    fn resolve_vm_spec_does_not_force_apt_nodejs_on_explicit_custom_image() {
+        let vm = VmConfig {
+            image: Some("node:22-slim".to_owned()),
+            runners: vec!["claude".to_owned()],
+            ..VmConfig::default()
+        };
+        let (image, packages, setup) =
+            resolve_vm_spec(Some(&vm), Some("node:22-slim".to_owned()), &[]);
+        assert_eq!(image, "node:22-slim");
+        assert!(packages.is_empty());
+        assert!(setup.unwrap().contains("@anthropic-ai/claude-code"));
+    }
 }
