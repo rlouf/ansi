@@ -182,6 +182,10 @@ fn empty_catalog_matches_v1_namespace_vector() {
         .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
         .collect();
     assert!(session_entries.contains(&(".actions", "directory")));
+    assert!(session_entries.contains(&("context/compact", "file")));
+    assert!(session_entries.contains(&("context/status", "file")));
+    assert!(session_entries.contains(&("events/publish", "file")));
+    assert!(session_entries.contains(&("sessions/spawn", "file")));
     assert!(session_entries.contains(&("tools", "directory")));
     assert!(session_entries.contains(&("tools/help", "file")));
     assert!(!session_entries.iter().any(|(p, _)| *p == "resources"));
@@ -195,4 +199,68 @@ fn empty_catalog_matches_v1_namespace_vector() {
         .collect();
     assert!(!root_entries.iter().any(|(p, _)| *p == "actions"));
     assert!(!root_entries.iter().any(|(p, _)| *p == "tools"));
+}
+
+struct FakeBuiltinSyncAction;
+
+impl ansi_ninep::Action for FakeBuiltinSyncAction {
+    fn spec(&self) -> ansi_ninep::ActionSpec {
+        ansi_ninep::ActionSpec {
+            schema_version: ansi_ninep::ACTION_SPEC_VERSION,
+            id: ActionId::new("context", "compact").unwrap(),
+            description: "Compact context components.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            command_path: Some("/context/compact".to_owned()),
+            permission: None,
+        }
+    }
+
+    fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ansi_ninep::ActionOutcome> {
+        Ok(ansi_ninep::ActionOutcome::Sync(
+            json!({"echo": input, "ok": true}),
+        ))
+    }
+}
+
+#[test]
+fn builtin_sync_actions_stay_out_of_tools_and_can_unregister_by_group() {
+    let catalog = Arc::new(ActionCatalog::new());
+    let id = ActionId::new("context", "compact").unwrap();
+    catalog.register_action(id.clone(), Arc::new(FakeBuiltinSyncAction));
+
+    // Built-in actions are hidden from /tools/ and list_ids().
+    assert!(catalog.list_ids().is_empty());
+    let Entry::Directory(tools) = catalog.executable_tools_directory() else {
+        unreachable!()
+    };
+    assert!(tools.lookup("context").unwrap().is_none());
+
+    // They are mounted under /.actions/<group>/<name>/ and reply synchronously.
+    let Entry::Directory(actions_root) = catalog.actions_directory() else {
+        unreachable!()
+    };
+    let Entry::Directory(ctx_dir) = actions_root.lookup("context").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let Entry::Directory(compact_dir) = ctx_dir.lookup("compact").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let Entry::Control(call_ctl) = compact_dir.lookup("call").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let mut frame = serde_json::to_vec(&ActionRequest {
+        key: None,
+        input: json!({"summary": "ok"}),
+    })
+    .unwrap();
+    frame.push(b'\n');
+    let reply: ActionReply = serde_json::from_slice(&call_ctl.write(&frame).unwrap()).unwrap();
+    assert!(matches!(
+        reply,
+        ActionReply::Sync { ok: true, ref result } if result["echo"]["summary"] == "ok"
+    ));
+
+    // unregister_group removes the entire namespace cleanly.
+    catalog.unregister_group("context");
+    assert!(actions_root.lookup("context").unwrap().is_none());
 }

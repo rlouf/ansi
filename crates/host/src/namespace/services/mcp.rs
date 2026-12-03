@@ -101,11 +101,10 @@ impl McpTool {
 
 impl Operation for McpTool {
     fn help(&self) -> String {
-        format!(
-            "{}\n\n{}\n\nRead input.schema.json for arguments. Submit JSON through call. The result preserves the complete MCP response, including content, structuredContent, and isError.\n",
-            self.tool.name,
-            self.tool.description.as_deref().unwrap_or_default()
-        )
+        match self.tool.description.as_deref() {
+            Some(desc) if !desc.trim().is_empty() => format!("{}\n", desc.trim()),
+            _ => format!("{}\n", self.tool.name),
+        }
     }
 
     fn schema(&self) -> Value {

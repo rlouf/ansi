@@ -312,6 +312,7 @@ fn build_spec(id: &ActionId, permission: Option<&str>, operation: &dyn Operation
         id: id.clone(),
         description,
         input_schema: operation.schema(),
+        command_path: None,
         permission: permission.map(str::to_owned),
     }
 }

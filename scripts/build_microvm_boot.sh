@@ -34,7 +34,6 @@ mkdir -p \
     "$ROOTFS/run" \
     "$ROOTFS/tmp" \
     "$ROOTFS/mnt" \
-    "$ROOTFS/opt/ansi-bin" \
     "$ROOTFS/opt/ansi-oci-rootfs" \
     "$ROOTFS/workspace" \
     "$ROOTFS/agent"
@@ -420,9 +419,6 @@ EOF
 127.0.0.1 localhost agent
 ::1 localhost agent
 EOF
-    : > /mnt/oci/usr/local/bin/call
-    : > /mnt/oci/usr/local/bin/context
-    chmod 0755 /mnt/oci/usr/local/bin/call /mnt/oci/usr/local/bin/context
     for name in help now context self skills tools events agents sessions; do
         ln -sfn "agent/$name" "/mnt/oci/$name"
     done
@@ -441,7 +437,7 @@ fi
 
 trap 'sync; poweroff -f' EXIT
 
-mkdir -p /workspace /run/agent-workspaces /run/agent-runtime /run/agent-9p-mount /run/agent-9p /agent /opt/ansi-bin /opt/ansi-oci-rootfs
+mkdir -p /workspace /run/agent-workspaces /run/agent-runtime /run/agent-9p-mount /run/agent-9p /agent /opt/ansi-oci-rootfs
 chown "${AGENT_UID}:${AGENT_UID}" /run/agent-9p
 chmod 0700 /run/agent-9p
 
@@ -465,10 +461,6 @@ else
     ADAPTER="/usr/bin/socat UNIX-LISTEN:/run/agent-9p/9p.sock FILE:/dev/virtio-ports/ansi-9p"
     EXECUTOR="/run/agent-runtime/executor --guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
 fi
-
-cp /run/agent-runtime/call /opt/ansi-bin/call
-cp /run/agent-runtime/context /opt/ansi-bin/context
-chmod 0755 /opt/ansi-bin/call /opt/ansi-bin/context
 
 oci_dev=""
 attempts=0

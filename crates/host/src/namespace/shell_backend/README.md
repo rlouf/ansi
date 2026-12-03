@@ -114,7 +114,8 @@ write enters that pool, flushing its response does not undo admission; its
 receipt remains recoverable with the same key. The global admission bound is
 32, and its permits remain held until the actual writes finish.
 
-### Calling filesystem tools
+### Calling namespace tools
 
-The guest's `call` command is documented once, in
-[the command contract](../../../crates/shell/CALL.md).
+Executable stubs under `/tools/`, `/context/`, `/sessions/`, and `/events/`
+use `/run/ansi-invoke` and follow
+[spec/namespace-v1.md](../../../../spec/namespace-v1.md).

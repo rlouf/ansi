@@ -448,8 +448,8 @@ pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (
 - Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
 - Unified tools & MCP plugins: inspect `/tools/help` and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--ansi-describe` for usage).\n\
 - Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
-- Events: inspect `/events/help` and `/events/trigger.json`; stage downstream events via `/events/publish`.\n\
-- Peer agents: inspect `/sessions/help`; delegate or wait by reading `/sessions/<id>/turns/<n>/answer`.\n\
+- Events: inspect `/events/help` and `/events/trigger.json`; run `/events/publish --help` to stage downstream events.\n\
+- Peer agents: inspect `/sessions/help`; run `/sessions/spawn --help` to delegate and read `/sessions/<id>/turns/<n>/answer` to wait.\n\
 - Host UTC clock: read `/now`.";
 
 fn build_claude_command(

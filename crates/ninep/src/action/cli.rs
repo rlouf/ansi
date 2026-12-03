@@ -11,7 +11,7 @@ use super::{ActionId, ActionSpec};
 /// Default interpreter path bind-mounted into every VM Bubblewrap sandbox.
 pub const GUEST_INVOKE_INTERPRETER: &str = "/run/ansi-invoke";
 
-/// Exit codes shared by `ansi-invoke` and `call` in the VM and leased host shells.
+/// Exit codes used by `ansi-invoke` in the VM and leased host shells.
 pub mod exit_code {
     /// Action succeeded.
     pub const SUCCESS: u8 = 0;
@@ -627,6 +627,7 @@ mod tests {
                     "payload": { "type": "object" }
                 }
             }),
+            command_path: None,
             permission: Some("read".to_owned()),
         }
     }

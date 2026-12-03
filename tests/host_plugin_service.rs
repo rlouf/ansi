@@ -377,21 +377,24 @@ fn web_server(status: &str, body: Value) -> (String, thread::JoinHandle<(String,
 }
 
 #[test]
-fn call_is_available_without_plugins_and_legacy_web_is_absent() {
+fn ansi_invoke_is_available_without_plugins_and_legacy_helpers_are_absent() {
     let fixture = Fixture::new();
     let service = fixture.service();
     let request = fixture.request(Source::Human, &[]);
     let (code, output, error) = fixture.run_shell(
         &service,
         request,
-        "call --list; test ! -e \"$(dirname \"$(command -v call)\")/web\"",
+        "ansi-invoke list; dir=$(dirname \"$(command -v ansi-invoke)\"); test ! -e \"$dir/web\" && test ! -e \"$dir/call\"",
     );
     assert_eq!(code, 0, "{error}");
-    assert!(output.is_empty());
+    assert!(
+        !output.lines().any(|line| line.starts_with("/tools/")),
+        "unexpected external tools: {output}"
+    );
 }
 
 #[test]
-fn web_search_through_call_is_shared_with_the_human_shell() {
+fn web_search_through_ansi_invoke_is_shared_with_the_human_shell() {
     let mut fixture = Fixture::new();
     let (endpoint, server) = web_server(
         "200 OK",
@@ -409,8 +412,9 @@ fn web_search_through_call_is_shared_with_the_human_shell() {
     let mut request = fixture.request(Source::Human, &[]);
     request.web_search = None;
     let (code, stdout, stderr) = fixture.run_shell(
-        &service, request,
-        r#"call /tools/web/search '{"query":"a quoted query","domains":["example.test"],"recency":2,"limit":1}'"#,
+        &service,
+        request,
+        r#"ansi-invoke /tools/web/search --query 'a quoted query' --domains example.test --recency 2 --limit 1"#,
     );
     assert_eq!(code, 0, "{stderr}");
     let result: Value = serde_json::from_str(&stdout).unwrap();
@@ -430,7 +434,7 @@ fn web_search_through_call_is_shared_with_the_human_shell() {
 }
 
 #[test]
-fn web_call_errors_leave_stdout_empty() {
+fn web_invoke_errors_leave_stdout_empty() {
     let mut fixture = Fixture::new();
     let (endpoint, server) =
         web_server("500 Internal Server Error", json!({"error":"unavailable"}));
@@ -439,7 +443,7 @@ fn web_call_errors_leave_stdout_empty() {
     let (code, stdout, stderr) = fixture.run_shell(
         &service,
         fixture.request(Source::Model, &[]),
-        r#"call /tools/web/search '{"query":"hello"}'"#,
+        r#"ansi-invoke /tools/web/search --query hello"#,
     );
     assert_ne!(code, 0);
     assert!(stdout.is_empty());
@@ -523,7 +527,7 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
     );
     assert!(
         PathBuf::from(file["path"].as_str().unwrap())
-            .join("call")
+            .join("ansi-invoke")
             .exists()
     );
 
@@ -621,7 +625,7 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     let (status, _stdout, stderr) = fixture.run_shell(
         &service,
         request.clone(),
-        r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+        r#"printf '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
     );
     assert_eq!(status, 0, "{stderr}");
     let tools = service
@@ -699,7 +703,7 @@ fn native_call_can_acquire_a_lease_inside_an_async_executor() {
             let (code, output, error) = fixture.run_shell(
                 &service,
                 request,
-                r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+                r#"printf '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
             );
             assert_eq!(code, 0, "{error}");
             assert_eq!(
@@ -712,35 +716,40 @@ fn native_call_can_acquire_a_lease_inside_an_async_executor() {
 }
 
 #[test]
-fn native_call_discovers_submits_recovers_and_saves_atomically() {
+fn native_invoke_discovers_submits_recovers_and_saves_atomically() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
     let request = fixture.request(Source::Model, &read_only());
     let run = |command: &str| fixture.run_shell(&service, request.clone(), command);
-    let (code, listing, error) = run("call --list");
+    let (code, listing, error) = run("ansi-invoke list");
     assert_eq!(code, 0, "{error}");
-    assert_eq!(listing, "/tools/gmail/search_threads\n");
-    let (code, schema, error) = run("call gmail/search_threads --schema");
+    assert!(
+        listing
+            .lines()
+            .any(|line| line == "/tools/gmail/search_threads"),
+        "{listing}"
+    );
+    let (code, schema, error) = run("ansi-invoke /tools/gmail/search_threads --ansi-describe");
     assert_eq!(code, 0, "{error}");
     assert!(schema.contains("\"query\""));
-    let command = r#"call gmail/search_threads --key saved '{"query":"hello"}'"#;
+    let command = r#"printf '{"query":"hello"}' | ansi-invoke /tools/gmail/search_threads --ansi-key saved --ansi-input -"#;
     let (code, first, error) = run(command);
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         serde_json::from_str::<Value>(&first).unwrap()["structuredContent"]["threads"][0]["id"],
         "18c4"
     );
-    let (code, output, error) = run(&format!("{command} -o result.json"));
+    let (code, output, error) = run(&format!("{command} --ansi-output result.json"));
     assert_eq!(code, 0, "{error}");
     assert!(output.is_empty());
     assert_eq!(
         fs::read_to_string(fixture.workspace.join("result.json")).unwrap(),
         first
     );
-    let (code, _output, _error) = run(&format!("{command} -o result.json"));
+    let (code, _output, _error) = run(&format!("{command} --ansi-output result.json"));
     assert_ne!(code, 0);
-    let (code, _output, error) = run(&format!("{command} -o result.json --force"));
+    let (code, _output, error) = run(&format!("{command} --ansi-output result.json --ansi-force"));
     assert_eq!(code, 0, "{error}");
     let mut calls = 0;
     for received in fixture.server.received() {
@@ -753,13 +762,14 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
         "invocations survive lease release and recover without replay"
     );
     let (code, receipt, error) = run(
-        r#"call gmail/search_threads --no-wait '{"query":"other","view":"THREAD_VIEW_MINIMAL"}'"#,
+        r#"printf '{"query":"other","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-no-wait --ansi-input -"#,
     );
     assert_eq!(code, 0, "{error}");
-    let (code, result, error) = run(&format!("call wait {}", receipt.trim()));
+    let (code, result, error) = run(&format!("ansi-invoke wait {}", receipt.trim()));
     assert_eq!(code, 0, "{error}");
     assert!(serde_json::from_str::<Value>(&result).unwrap()["content"].is_array());
-    let (code, _output, _error) = run(r#"call gmail/search_threads '123'"#);
+    let (code, _output, _error) =
+        run(r#"printf '123' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#);
     assert_ne!(code, 0);
     let (code, _output, _error) = run("command -v gmail");
     assert_ne!(code, 0, "plugin CLI must not be installed on PATH");
@@ -767,12 +777,15 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
 }
 
 #[test]
-fn native_call_streams_large_unicode_results_without_line_limits() {
+fn native_invoke_streams_large_unicode_results_without_line_limits() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
-    let (code, output, error) = fixture.run_shell(&service, fixture.request(Source::Model, &read_only()),
-        r#"call -o large.json gmail/search_threads '{"query":"large","view":"THREAD_VIEW_MINIMAL"}'"#);
+    let (code, output, error) = fixture.run_shell(
+        &service,
+        fixture.request(Source::Model, &read_only()),
+        r#"printf '{"query":"large","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-output large.json --ansi-input -"#,
+    );
     assert_eq!(code, 0, "{error}");
     assert!(output.is_empty());
     let bytes = fs::read(fixture.workspace.join("large.json")).unwrap();

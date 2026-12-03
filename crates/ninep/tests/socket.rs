@@ -142,6 +142,7 @@ impl Action for Deferred {
             id: "web.search".parse().unwrap(),
             description: "Search help".into(),
             input_schema: json!({"type":"object"}),
+            command_path: None,
             permission: None,
         }
     }
@@ -467,6 +468,7 @@ fn action_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
                     "Available".into()
                 },
                 input_schema: json!(!unavailable),
+                command_path: None,
                 permission: None,
             }
         }

@@ -82,13 +82,13 @@ impl ActionId {
         format!("/.actions/{}/{}", self.group(), self.name())
     }
 
-    /// Parses an action id from `/tools/<group>/<name>` or
-    /// `/.actions/<group>/<name>`.
+    /// Parses an action id from `/tools/<group>/<name>`,
+    /// `/.actions/<group>/<name>`, or `/<group>/<name>`.
     ///
     /// # Errors
     ///
     /// Returns [`ActionIdError`] when the path does not match a two-segment
-    /// tool or action path.
+    /// action path.
     pub fn from_path(path: &str) -> Result<Self, ActionIdError> {
         let trimmed = path.trim().trim_end_matches('/');
         let rest = trimmed
@@ -96,10 +96,11 @@ impl ActionId {
             .or_else(|| trimmed.strip_prefix("/.actions/"))
             .or_else(|| trimmed.strip_prefix("tools/"))
             .or_else(|| trimmed.strip_prefix(".actions/"))
+            .or_else(|| trimmed.strip_prefix('/'))
             .unwrap_or(trimmed);
         let Some((group, name)) = rest.split_once('/') else {
             return Err(ActionIdError(format!(
-                "action path {path:?} must have the form /tools/<group>/<name>"
+                "action path {path:?} must have the form /<group>/<name> or /tools/<group>/<name>"
             )));
         };
         if name.contains('/') {
@@ -189,9 +190,22 @@ pub struct ActionSpec {
     pub description: String,
     /// JSON Schema validating the action's input payload.
     pub input_schema: Value,
+    /// Optional executable path (defaults to `/tools/<group>/<name>` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_path: Option<String>,
     /// Optional permission class label (e.g. `"read"`, `"write"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
+}
+
+impl ActionSpec {
+    /// Returns the executable command path shown in `--help` and `list`.
+    #[must_use]
+    pub fn command_path(&self) -> String {
+        self.command_path
+            .clone()
+            .unwrap_or_else(|| self.id.tool_path())
+    }
 }
 
 const fn default_version() -> u32 {
@@ -244,6 +258,8 @@ impl InvocationState {
 pub enum ActionErrorCode {
     /// Input failed JSON Schema or local domain validation.
     ValidationFailed,
+    /// Action was refused by runtime state, policy, or preconditions.
+    Refused,
     /// Idempotency key was empty or exceeded 128 bytes.
     InvalidKey,
     /// Idempotency key was already admitted with different input.
@@ -296,6 +312,13 @@ impl ActionError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ActionReply {
+    /// Immediate synchronous action completed in-band.
+    Sync {
+        /// Always `true`.
+        ok: bool,
+        /// Structured JSON result payload.
+        result: Value,
+    },
     /// Asynchronous invocation admitted durably.
     Async {
         /// Always `true`.
@@ -317,6 +340,12 @@ pub enum ActionReply {
 }
 
 impl ActionReply {
+    /// Builds an immediate synchronous reply.
+    #[must_use]
+    pub fn sync(result: Value) -> Self {
+        Self::Sync { ok: true, result }
+    }
+
     /// Builds an admitted asynchronous reply.
     #[must_use]
     pub fn admitted(
@@ -368,6 +397,8 @@ pub fn validate_input(schema: &Value, input: &Value) -> Result<(), ActionError> 
 
 /// Result returned by [`Action::invoke`] to the 9P action endpoint.
 pub enum ActionOutcome {
+    /// Immediate synchronous result returned in-band.
+    Sync(Value),
     /// Asynchronous invocation admitted durably.
     Admitted {
         /// Observable invocation state handle.
@@ -384,19 +415,23 @@ pub trait Action: Send + Sync {
     /// Returns the action descriptor.
     fn spec(&self) -> ActionSpec;
 
-    /// Validates and admits an invocation.
+    /// Validates and runs or admits an invocation.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error only for fatal host failures; validation or
-    /// idempotency errors should return [`ActionOutcome::Refused`].
+    /// Returns an I/O error only for fatal host failures; validation,
+    /// refusal, or idempotency errors should return [`ActionOutcome::Refused`].
     fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome>;
 
-    /// Looks up a retained invocation belonging to this action.
-    fn invocation(&self, id: &str) -> Option<Arc<Invocation>>;
+    /// Looks up a retained async invocation belonging to this action.
+    fn invocation(&self, _id: &str) -> Option<Arc<Invocation>> {
+        None
+    }
 
-    /// Lists retained invocations belonging to this action.
-    fn invocations(&self) -> Vec<Arc<Invocation>>;
+    /// Lists retained async invocations belonging to this action.
+    fn invocations(&self) -> Vec<Arc<Invocation>> {
+        Vec::new()
+    }
 }
 
 /// Builds a 9P directory entry serving `action.json`, `call`, and dynamic
@@ -493,6 +528,7 @@ impl Control for ActionCallControl {
         };
 
         let reply = match outcome {
+            ActionOutcome::Sync(result) => ActionReply::sync(result),
             ActionOutcome::Admitted {
                 invocation,
                 resource_path,

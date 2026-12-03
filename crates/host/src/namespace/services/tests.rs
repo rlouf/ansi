@@ -70,6 +70,7 @@ fn admit(
     {
         ActionOutcome::Admitted { invocation, .. } => Ok(invocation),
         ActionOutcome::Refused(err) => Err(err.code),
+        ActionOutcome::Sync(_) => panic!("broker submissions are always asynchronous"),
     }
 }
 
@@ -302,14 +303,21 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     )
     .unwrap();
     assert_eq!(trigger["status"], "none");
-    assert!(
-        client
-            .call(
-                &format!("{actor}/events/publish"),
-                b"{\"type\":\"docs.updated\",\"payload\":{}}\n",
-            )
-            .is_err()
-    );
+    // Executable stubs live at /events/{publish,wait,cancel}.
+    for name in ["publish", "wait", "cancel"] {
+        let mode = client.mode(&format!("{actor}/events/{name}")).unwrap();
+        assert_eq!(mode & 0o777, 0o555);
+    }
+    let reply = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/publish"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({"type": "docs.updated", "payload": {}}),
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, ansi_ninep::ActionReply::Refused { .. }));
 
     let mut publishable = BTreeMap::new();
     let schema = json!({
@@ -382,54 +390,76 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     assert_eq!(untyped_schema, json!({}));
 
     // Undeclared event type and schema-invalid payload are refused.
-    assert!(
+    assert!(matches!(
         client
-            .call(
-                &format!("{actor}/events/publish"),
-                b"{\"type\":\"other.event\",\"payload\":{}}\n",
+            .invoke_action(
+                &format!("{actor}/.actions/events/publish"),
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({"type": "other.event", "payload": {}}),
+                },
             )
-            .is_err()
-    );
-    assert!(
+            .unwrap(),
+        ansi_ninep::ActionReply::Refused { .. }
+    ));
+    assert!(matches!(
         client
-            .call(
-                &format!("{actor}/events/publish"),
-                b"{\"type\":\"docs.updated\",\"payload\":{\"wrong\":1}}\n",
+            .invoke_action(
+                &format!("{actor}/.actions/events/publish"),
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({"type": "docs.updated", "payload": {"wrong": 1}}),
+                },
             )
-            .is_err()
-    );
+            .unwrap(),
+        ansi_ninep::ActionReply::Refused { .. }
+    ));
 
     // Valid publish, wait, and cancel stage in monotonic order.
-    let reply: Value = serde_json::from_slice(
-        &client
-            .call(
-                &format!("{actor}/events/publish"),
-                b"{\"type\":\"docs.updated\",\"payload\":{\"file\":\"README.md\"}}\n",
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let ansi_ninep::ActionReply::Sync { result: reply, .. } = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/publish"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({"type": "docs.updated", "payload": {"file": "README.md"}}),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected sync reply");
+    };
     assert_eq!(reply["staged"], true);
     assert_eq!(reply["position"], 0);
-    let wait_reply: Value = serde_json::from_slice(
-        &client
-            .call(
-                &format!("{actor}/events/wait"),
-                b"{\"type\":\"docs.ack\",\"fields\":{\"file\":\"README.md\"}}\n",
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let ansi_ninep::ActionReply::Sync {
+        result: wait_reply, ..
+    } = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/wait"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({"type": "docs.ack", "fields": {"file": "README.md"}}),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected sync reply");
+    };
     assert_eq!(wait_reply["position"], 1);
-    let cancel_reply: Value = serde_json::from_slice(
-        &client
-            .call(
-                &format!("{actor}/events/cancel"),
-                b"{\"handle\":\"wait_old\",\"reason\":\"superseded\"}\n",
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let ansi_ninep::ActionReply::Sync {
+        result: cancel_reply,
+        ..
+    } = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/cancel"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({"handle": "wait_old", "reason": "superseded"}),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected sync reply");
+    };
     assert_eq!(cancel_reply["position"], 2);
 
     let pending =
@@ -477,22 +507,30 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
             },
         )
         .unwrap();
-    assert!(
+    assert!(matches!(
         client
-            .call(
-                &format!("{actor}/events/publish"),
-                b"{\"type\":\"docs.updated\",\"payload\":{\"file\":\"README.md\"}}\n",
+            .invoke_action(
+                &format!("{actor}/.actions/events/publish"),
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({"type": "docs.updated", "payload": {"file": "README.md"}}),
+                },
             )
-            .is_err()
-    );
-    assert!(
+            .unwrap(),
+        ansi_ninep::ActionReply::Refused { .. }
+    ));
+    assert!(matches!(
         client
-            .call(
-                &format!("{actor}/events/wait"),
-                b"{\"type\":\"docs.ack\"}\n",
+            .invoke_action(
+                &format!("{actor}/.actions/events/wait"),
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({"type": "docs.ack"}),
+                },
             )
-            .is_err()
-    );
+            .unwrap(),
+        ansi_ninep::ActionReply::Refused { .. }
+    ));
     namespace.clear_events("session-events").unwrap();
     assert!(
         namespace

@@ -192,12 +192,160 @@
       "directory"
     ],
     [
+      ".actions/context",
+      "directory"
+    ],
+    [
+      ".actions/context/compact",
+      "directory"
+    ],
+    [
+      ".actions/context/compact/action.json",
+      "file"
+    ],
+    [
+      ".actions/context/compact/call",
+      "control"
+    ],
+    [
+      ".actions/context/pin",
+      "directory"
+    ],
+    [
+      ".actions/context/pin/action.json",
+      "file"
+    ],
+    [
+      ".actions/context/pin/call",
+      "control"
+    ],
+    [
+      ".actions/context/restore",
+      "directory"
+    ],
+    [
+      ".actions/context/restore/action.json",
+      "file"
+    ],
+    [
+      ".actions/context/restore/call",
+      "control"
+    ],
+    [
+      ".actions/context/unpin",
+      "directory"
+    ],
+    [
+      ".actions/context/unpin/action.json",
+      "file"
+    ],
+    [
+      ".actions/context/unpin/call",
+      "control"
+    ],
+    [
+      ".actions/events",
+      "directory"
+    ],
+    [
+      ".actions/events/cancel",
+      "directory"
+    ],
+    [
+      ".actions/events/cancel/action.json",
+      "file"
+    ],
+    [
+      ".actions/events/cancel/call",
+      "control"
+    ],
+    [
+      ".actions/events/publish",
+      "directory"
+    ],
+    [
+      ".actions/events/publish/action.json",
+      "file"
+    ],
+    [
+      ".actions/events/publish/call",
+      "control"
+    ],
+    [
+      ".actions/events/wait",
+      "directory"
+    ],
+    [
+      ".actions/events/wait/action.json",
+      "file"
+    ],
+    [
+      ".actions/events/wait/call",
+      "control"
+    ],
+    [
+      ".actions/sessions",
+      "directory"
+    ],
+    [
+      ".actions/sessions/answer",
+      "directory"
+    ],
+    [
+      ".actions/sessions/answer/action.json",
+      "file"
+    ],
+    [
+      ".actions/sessions/answer/call",
+      "control"
+    ],
+    [
+      ".actions/sessions/cancel",
+      "directory"
+    ],
+    [
+      ".actions/sessions/cancel/action.json",
+      "file"
+    ],
+    [
+      ".actions/sessions/cancel/call",
+      "control"
+    ],
+    [
+      ".actions/sessions/send",
+      "directory"
+    ],
+    [
+      ".actions/sessions/send/action.json",
+      "file"
+    ],
+    [
+      ".actions/sessions/send/call",
+      "control"
+    ],
+    [
+      ".actions/sessions/spawn",
+      "directory"
+    ],
+    [
+      ".actions/sessions/spawn/action.json",
+      "file"
+    ],
+    [
+      ".actions/sessions/spawn/call",
+      "control"
+    ],
+    [
       "agents",
       "directory"
     ],
     [
       "context",
       "directory"
+    ],
+    [
+      "context/compact",
+      "file"
     ],
     [
       "context/ctl",
@@ -216,7 +364,27 @@
       "directory"
     ],
     [
+      "context/pin",
+      "file"
+    ],
+    [
+      "context/pins",
+      "file"
+    ],
+    [
       "context/pins.json",
+      "file"
+    ],
+    [
+      "context/restore",
+      "file"
+    ],
+    [
+      "context/status",
+      "file"
+    ],
+    [
+      "context/unpin",
       "file"
     ],
     [
@@ -225,7 +393,7 @@
     ],
     [
       "events/cancel",
-      "control"
+      "file"
     ],
     [
       "events/help",
@@ -237,7 +405,7 @@
     ],
     [
       "events/publish",
-      "control"
+      "file"
     ],
     [
       "events/schemas",
@@ -249,7 +417,7 @@
     ],
     [
       "events/wait",
-      "control"
+      "file"
     ],
     [
       "help",
@@ -266,6 +434,14 @@
     [
       "sessions",
       "directory"
+    ],
+    [
+      "sessions/answer",
+      "file"
+    ],
+    [
+      "sessions/cancel",
+      "file"
     ],
     [
       "sessions/help",
@@ -349,6 +525,14 @@
     ],
     [
       "sessions/self/turns/{turn}/status",
+      "file"
+    ],
+    [
+      "sessions/send",
+      "file"
+    ],
+    [
+      "sessions/spawn",
       "file"
     ],
     [

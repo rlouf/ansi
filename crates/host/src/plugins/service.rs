@@ -570,7 +570,7 @@ impl Inner {
     /// Lays out, once per grant set, the directory of symlinks a shell with
     /// those grants sees on its PATH.
     fn shim_dir(&self) -> io::Result<PathBuf> {
-        let names = ["call", "ansi-invoke"];
+        let names = ["ansi-invoke"];
         let key = names.join(",");
         let mut dirs = self
             .shim_dirs

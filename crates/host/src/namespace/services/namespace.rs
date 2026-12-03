@@ -9,9 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted tools; run any /tools/<plugin>/<tool> directly with --help, --ansi-describe, or schema-derived flags (or via `call SERVICE JSON`). Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help and /context/status to inspect working memory, or run /context/{compact,restore,pin,unpin} --help. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
-pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted tools; run any /tools/<plugin>/<tool> directly with --help, --ansi-describe, or schema-derived flags (or via `call SERVICE JSON`). Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
+pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v1.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -47,9 +47,15 @@ pub(crate) struct Namespace {
     context_backend: Mutex<Option<super::context::ContextBackend>>,
 }
 
-/// Names the entries every session's actor gets beside its help and tools,
-/// given the session id.
-pub(crate) type MountFactory = Arc<dyn Fn(&str) -> Vec<(String, ansi_ninep::Entry)> + Send + Sync>;
+/// Top-level entries and backing actions mounted into every session actor.
+pub(crate) struct SessionMounts {
+    pub(crate) entries: Vec<(String, ansi_ninep::Entry)>,
+    pub(crate) actions: Vec<(ActionId, Arc<dyn ansi_ninep::Action>)>,
+}
+
+/// Names the entries and backing actions every session's actor gets beside its
+/// help and tools, given the session id.
+pub(crate) type MountFactory = Arc<dyn Fn(&str) -> SessionMounts + Send + Sync>;
 pub(crate) struct Actor {
     pub(crate) binding: String,
     mcp_services: BTreeSet<(String, String)>,
@@ -171,6 +177,7 @@ impl Namespace {
         if !enabled {
             let actor = self.actor(&mut actors, id)?;
             self.server.unmount(&actor.binding, "context")?;
+            actor.catalog.unregister_group("context");
             self.server.mount_replace(
                 &actor.binding,
                 "help",
@@ -269,6 +276,9 @@ impl Namespace {
             "context",
             ansi_ninep::Entry::Directory(context.clone()),
         )?;
+        for (action_id, action) in context.actions() {
+            actor.catalog.register_action(action_id, action);
+        }
         actor.context = Some(Arc::clone(&context));
         Ok(context)
     }
@@ -346,12 +356,16 @@ impl Namespace {
         )
     }
 
-    /// Gives every actor, present and future, the entries `mounts` names.
+    /// Gives every actor, present and future, the entries and actions `mounts` names.
     pub(crate) fn set_mounts(&self, mounts: MountFactory) -> io::Result<()> {
         let actors = self.actors.lock().map_err(poison)?;
         for (id, actor) in actors.iter() {
-            for (name, entry) in mounts(id) {
+            let mounted = mounts(id);
+            for (name, entry) in mounted.entries {
                 self.server.mount(&actor.binding, &name, entry)?;
+            }
+            for (action_id, action) in mounted.actions {
+                actor.catalog.register_action(action_id, action);
             }
         }
         *self.mounts.lock().map_err(poison)? = Some(mounts);
@@ -415,6 +429,12 @@ impl Namespace {
                 ansi_ninep::Entry::Directory(agent_mounts.clone()),
             )?;
             let catalog = Arc::new(ActionCatalog::new());
+            for (action_id, action) in context.actions() {
+                catalog.register_action(action_id, action);
+            }
+            for (action_id, action) in events.actions() {
+                catalog.register_action(action_id, action);
+            }
             self.server
                 .mount(&binding, ".actions", catalog.actions_directory())?;
             self.server
@@ -428,8 +448,12 @@ impl Namespace {
             )?;
             let mounts = self.mounts.lock().map_err(poison)?.clone();
             if let Some(mounts) = mounts {
-                for (name, entry) in mounts(id) {
+                let mounted = mounts(id);
+                for (name, entry) in mounted.entries {
                     self.server.mount(&binding, &name, entry)?;
+                }
+                for (action_id, action) in mounted.actions {
+                    catalog.register_action(action_id, action);
                 }
             }
             actors.insert(

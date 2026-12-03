@@ -15,17 +15,22 @@ use std::sync::{Arc, Mutex};
 
 use ansi_dispatch::{AttemptControl, QueueItemId, publish_event_handle, wait_handle};
 use ansi_journal::Event;
-use ansi_ninep::{Control, Entry, Listing, View};
+use ansi_ninep::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
+    Control, Entry, Listing, View, validate_input,
+};
 use serde_json::{Map, Value, json};
+
+use crate::namespace::actions::stub_entry;
 
 const HELP: &str = "ANSI event namespace (/events)\n\n\
 Read /events/trigger.json for the event that triggered this turn.\n\
 List /events/schemas/ and read /events/schemas/<type>.json for the event types this agent may publish.\n\
 Read /events/pending to inspect proposals already staged for this turn.\n\n\
-Write one JSON line to stage a proposal (committed atomically only when this turn and any workspace landing succeed):\n\
-  /events/publish  {\"type\":\"<event_type>\",\"payload\":{...},\"at\"?:\"<RFC3339>\"}\n\
-  /events/wait     {\"type\":\"<event_type>\",\"fields\"?:{...},\"deadline\"?:\"<RFC3339>\"}\n\
-  /events/cancel   {\"handle\":\"<wait_or_pub_handle>\",\"reason\"?:\"...\"}\n";
+Executable commands (committed atomically only when this turn and any workspace landing succeed; run with --help):\n\
+  /events/publish --type <event_type> --payload '{...}' [--at <RFC3339>]\n\
+  /events/wait --type <event_type> [--fields '{...}'] [--deadline <RFC3339>]\n\
+  /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n";
 
 /// Per-run configuration installed into a session's [`EventsView`] before its
 /// agent loop starts.
@@ -101,6 +106,117 @@ impl EventsView {
         state.config = None;
         Ok(())
     }
+
+    /// Returns the synchronous [`Action`]s backing `/events/{publish,wait,cancel}`.
+    pub(crate) fn actions(&self) -> Vec<(ActionId, Arc<dyn Action>)> {
+        [
+            EventsAction::new(
+                "publish",
+                "Stage a downstream event for atomic publication on turn completion.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "payload"],
+                    "properties": {
+                        "type": { "type": "string", "minLength": 1, "description": "Declared publishable event type" },
+                        "payload": { "type": "object", "description": "Event payload JSON object" },
+                        "at": { "type": "string", "description": "Optional RFC 3339 scheduled delivery timestamp" }
+                    }
+                }),
+                Arc::new(PublishControl {
+                    state: Arc::clone(&self.state),
+                }),
+            ),
+            EventsAction::new(
+                "wait",
+                "Stage a wait subscription for a matching downstream event.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type"],
+                    "properties": {
+                        "type": { "type": "string", "minLength": 1, "description": "Event type to wait for" },
+                        "fields": { "type": "object", "description": "Optional field-equality filter JSON object" },
+                        "deadline": { "type": "string", "description": "Optional RFC 3339 wait deadline" }
+                    }
+                }),
+                Arc::new(WaitControl {
+                    state: Arc::clone(&self.state),
+                }),
+            ),
+            EventsAction::new(
+                "cancel",
+                "Stage cancellation of a pending wait or delayed publication handle.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["handle"],
+                    "properties": {
+                        "handle": { "type": "string", "minLength": 1, "description": "Pending wait or publication handle" },
+                        "reason": { "type": "string", "description": "Optional cancellation reason" }
+                    }
+                }),
+                Arc::new(CancelControl {
+                    state: Arc::clone(&self.state),
+                }),
+            ),
+        ]
+        .into_iter()
+        .map(|action| (action.spec.id.clone(), Arc::new(action) as Arc<dyn Action>))
+        .collect()
+    }
+}
+
+struct EventsAction {
+    spec: ActionSpec,
+    control: Arc<dyn Control>,
+}
+
+impl EventsAction {
+    fn new(
+        name: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        control: Arc<dyn Control>,
+    ) -> Self {
+        let id = ActionId::new("events", name).expect("valid static events action id");
+        Self {
+            spec: ActionSpec {
+                schema_version: ACTION_SPEC_VERSION,
+                id,
+                description: description.to_owned(),
+                input_schema,
+                command_path: Some(format!("/events/{name}")),
+                permission: None,
+            },
+            control,
+        }
+    }
+}
+
+impl Action for EventsAction {
+    fn spec(&self) -> ActionSpec {
+        self.spec.clone()
+    }
+
+    fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
+        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+            return Ok(ActionOutcome::Refused(error));
+        }
+        let mut line = serde_json::to_vec(&input).map_err(io::Error::other)?;
+        line.push(b'\n');
+        match self.control.write(&line) {
+            Ok(reply_bytes) => {
+                let value: Value =
+                    serde_json::from_slice(&reply_bytes).map_err(io::Error::other)?;
+                Ok(ActionOutcome::Sync(value))
+            }
+            Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
+                ActionErrorCode::Refused,
+                error.to_string(),
+            ))),
+        }
+    }
 }
 
 impl Listing for EventsView {
@@ -130,21 +246,15 @@ impl Listing for EventsView {
             ),
             (
                 "publish".to_owned(),
-                Entry::Control(Arc::new(PublishControl {
-                    state: Arc::clone(&self.state),
-                })),
+                stub_entry(&ActionId::new("events", "publish").expect("valid id")),
             ),
             (
                 "wait".to_owned(),
-                Entry::Control(Arc::new(WaitControl {
-                    state: Arc::clone(&self.state),
-                })),
+                stub_entry(&ActionId::new("events", "wait").expect("valid id")),
             ),
             (
                 "cancel".to_owned(),
-                Entry::Control(Arc::new(CancelControl {
-                    state: Arc::clone(&self.state),
-                })),
+                stub_entry(&ActionId::new("events", "cancel").expect("valid id")),
             ),
             (
                 "pending".to_owned(),

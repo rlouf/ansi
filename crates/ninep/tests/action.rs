@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use ansi_ninep::action::cli::exit_code;
-use ansi_ninep::invoke::{InvokeTransport, run_call, run_invoke};
+use ansi_ninep::invoke::{InvokeTransport, run_invoke};
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionErrorCode, ActionOutcome, ActionReply, ActionRequest,
     ActionSpec, Client, Entry, Invocation, InvocationState, Listing, Server, action_entry,
@@ -21,6 +21,36 @@ impl Listing for StaticDir {
     }
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         Ok(self.0.get(name).cloned())
+    }
+}
+
+struct SyncCommand;
+
+impl Action for SyncCommand {
+    fn spec(&self) -> ActionSpec {
+        ActionSpec {
+            schema_version: ACTION_SPEC_VERSION,
+            id: "context.compact".parse().unwrap(),
+            description: "Compact context components.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["components", "summary"],
+                "properties": {
+                    "components": { "type": "array", "items": { "type": "string" } },
+                    "summary": { "type": "string", "minLength": 1 }
+                }
+            }),
+            command_path: Some("/context/compact".to_owned()),
+            permission: None,
+        }
+    }
+
+    fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
+        if let Err(error) = validate_input(&self.spec().input_schema, &input) {
+            return Ok(ActionOutcome::Refused(error));
+        }
+        Ok(ActionOutcome::Sync(json!({"ok": true, "input": input})))
     }
 }
 
@@ -45,6 +75,7 @@ impl Action for DemoAction {
                     "delay_ms": { "type": "integer", "minimum": 0 }
                 }
             }),
+            command_path: None,
             permission: Some("read".to_owned()),
         }
     }
@@ -97,16 +128,25 @@ impl Action for DemoAction {
     }
 }
 
-fn mount_demo(server: &Server, actor: &str) {
+fn mount_actions(server: &Server, actor: &str) {
     let mut demo = BTreeMap::new();
     demo.insert(
         "search".to_owned(),
         action_entry(Arc::new(DemoAction::default()), "/.actions/demo/search"),
     );
+    let mut context = BTreeMap::new();
+    context.insert(
+        "compact".to_owned(),
+        action_entry(Arc::new(SyncCommand), "/.actions/context/compact"),
+    );
     let mut actions = BTreeMap::new();
     actions.insert(
         "demo".to_owned(),
         Entry::Directory(Arc::new(StaticDir(demo))),
+    );
+    actions.insert(
+        "context".to_owned(),
+        Entry::Directory(Arc::new(StaticDir(context))),
     );
     server
         .mount(
@@ -123,12 +163,15 @@ fn typed_action_validates_returns_structured_errors_and_streams_async_results() 
     let socket = dir.path().join("ninep.sock");
     let server = Server::bind(&socket).unwrap();
     server.add_actor("actor-1", "help\n").unwrap();
-    mount_demo(&server, "actor-1");
+    mount_actions(&server, "actor-1");
 
     let mut client = Client::connect(&socket, "actor-1").unwrap();
     assert_eq!(
         client.list_actions().unwrap(),
-        vec!["demo.search".parse().unwrap()]
+        vec![
+            "context.compact".parse().unwrap(),
+            "demo.search".parse().unwrap()
+        ]
     );
 
     let spec = client.describe_action("/.actions/demo/search").unwrap();
@@ -188,12 +231,12 @@ fn typed_action_validates_returns_structured_errors_and_streams_async_results() 
 }
 
 #[test]
-fn ansi_invoke_and_call_run_help_describe_flags_async_wait_and_atomic_output() {
+fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_output() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("ninep.sock");
     let server = Server::bind(&socket).unwrap();
     server.add_actor("actor-1", "help\n").unwrap();
-    mount_demo(&server, "actor-1");
+    mount_actions(&server, "actor-1");
 
     let transport = InvokeTransport::NinepSocket {
         socket,
@@ -211,33 +254,33 @@ fn ansi_invoke_and_call_run_help_describe_flags_async_wait_and_atomic_output() {
             String::from_utf8(stderr).unwrap(),
         )
     };
-    let call = |args: &[&str], stdin_bytes: &[u8]| -> (u8, String, String) {
-        let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        let mut stdin = stdin_bytes;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = run_call(
-            &transport,
-            &argv,
-            &mut stdin,
-            false,
-            &mut stdout,
-            &mut stderr,
-            false,
-        );
-        (
-            code,
-            String::from_utf8(stdout).unwrap(),
-            String::from_utf8(stderr).unwrap(),
-        )
-    };
 
-    // list
+    // list prints each action's actual executable path
     let (code, out, err) = invoke(&["list"], b"");
     assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
-    assert_eq!(out, "/tools/demo/search\n");
+    assert_eq!(out, "/context/compact\n/tools/demo/search\n");
 
-    // --help
+    // Sync command with custom command_path
+    let (code, out, _) = invoke(&["/context/compact", "--help"], b"");
+    assert_eq!(code, exit_code::SUCCESS);
+    assert!(out.contains("Usage: /context/compact --components ITEM --summary STRING"));
+
+    let (code, out, err) = invoke(
+        &[
+            "/context/compact",
+            "--components",
+            "2..5",
+            "--summary",
+            "done",
+        ],
+        b"",
+    );
+    assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
+    let body: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["input"]["components"], json!(["2..5"]));
+
+    // --help on external tool
     let (code, out, _) = invoke(&["/tools/demo/search", "--help"], b"");
     assert_eq!(code, exit_code::SUCCESS);
     assert!(out.contains("Usage: /tools/demo/search --query STRING"));
@@ -312,19 +355,4 @@ fn ansi_invoke_and_call_run_help_describe_flags_async_wait_and_atomic_output() {
         b"",
     );
     assert_eq!(code, exit_code::REFUSED);
-
-    // `call` compatibility mode
-    let (code, out, err) = call(&["--list"], b"");
-    assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
-    assert_eq!(out, "/tools/demo/search\n");
-
-    let (code, out, err) = call(&["demo/search", "--schema"], b"");
-    assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
-    let schema: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(schema["required"], json!(["query"]));
-
-    let (code, out, err) = call(&["demo/search", r#"{"query":"via-call"}"#], b"");
-    assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
-    let body: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(body["echo"]["query"], "via-call");
 }

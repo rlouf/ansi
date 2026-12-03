@@ -576,6 +576,7 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     {
         ActionOutcome::Admitted { invocation, .. } => invocation,
         ActionOutcome::Refused(err) => panic!("unexpected refusal: {err:?}"),
+        ActionOutcome::Sync(_) => panic!("broker submissions are asynchronous"),
     };
     let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -618,6 +619,7 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     {
         ActionOutcome::Admitted { invocation, .. } => invocation,
         ActionOutcome::Refused(err) => panic!("unexpected refusal: {err:?}"),
+        ActionOutcome::Sync(_) => panic!("broker submissions are asynchronous"),
     };
     assert_eq!(recovered.id(), call.id());
     let mut calls = 0;

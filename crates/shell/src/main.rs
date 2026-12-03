@@ -29,8 +29,6 @@ const GUEST_BWRAP: &str = "/usr/bin/bwrap";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_OCI_ROOTFS: &str = "/opt/ansi-oci-rootfs";
 #[cfg(any(test, target_os = "linux"))]
-const GUEST_ANSI_BIN: &str = "/opt/ansi-bin";
-#[cfg(any(test, target_os = "linux"))]
 const GUEST_EXECUTOR_BIN: &str = "/run/agent-runtime/executor";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_LLM_PROXY_SOCKET: &str = "/run/agent-9p/llm.sock";
@@ -56,7 +54,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_mounted_invoke(is_call: bool, arguments: impl Iterator<Item = std::ffi::OsString>) -> ! {
+fn run_mounted_invoke(arguments: impl Iterator<Item = std::ffi::OsString>) -> ! {
     let argv: Vec<String> = arguments
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
@@ -64,11 +62,7 @@ fn run_mounted_invoke(is_call: bool, arguments: impl Iterator<Item = std::ffi::O
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/agent"));
     let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
-    let code = if is_call {
-        ansi_ninep::invoke::run_call_process(&transport, &argv)
-    } else {
-        ansi_ninep::invoke::run_invoke_process(&transport, &argv)
-    };
+    let code = ansi_ninep::invoke::run_invoke_process(&transport, &argv);
     std::process::exit(i32::from(code));
 }
 
@@ -78,17 +72,16 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut arguments = std::env::args_os();
     let program = arguments.next();
-    let program_name = program
+    if program
         .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name());
-    if program_name == Some(OsStr::new("ansi-invoke")) || program_name == Some(OsStr::new("call")) {
-        run_mounted_invoke(program_name == Some(OsStr::new("call")), arguments);
+        .and_then(|p| std::path::Path::new(p).file_name())
+        == Some(OsStr::new("ansi-invoke"))
+    {
+        run_mounted_invoke(arguments);
     }
     let mode = arguments.next();
-    if mode.as_deref() == Some(OsStr::new("--invoke"))
-        || mode.as_deref() == Some(OsStr::new("--call"))
-    {
-        run_mounted_invoke(mode.as_deref() == Some(OsStr::new("--call")), arguments);
+    if mode.as_deref() == Some(OsStr::new("--invoke")) {
+        run_mounted_invoke(arguments);
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -341,7 +341,10 @@ impl Runtime {
         let directories = self.session_directories(database);
         environment
             .mount_for_sessions(Arc::new(move |session: &str| {
-                vec![("sessions".to_owned(), directories.mount(session))]
+                crate::services::namespace::SessionMounts {
+                    entries: vec![("sessions".to_owned(), directories.mount(session))],
+                    actions: directories.actions(session),
+                }
             }))
             .map_err(|error| RuntimeError::new(format!("cannot mount /sessions: {error}")))
     }

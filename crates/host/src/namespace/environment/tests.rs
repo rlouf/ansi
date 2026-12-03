@@ -472,20 +472,20 @@ printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
     let web = run(
         "first",
         &a,
-        r#"call --key vm-test /tools/web/search '{"query":"9P"}'"#,
+        r#"/tools/web/search --ansi-key vm-test --query 9P"#,
     );
     assert_eq!(web.status, 0, "{} {}", web.stdout, web.stderr);
     assert!(web.stdout.contains("VM result"));
     let help = run(
         "first",
         &a,
-        "call --help >/tmp/call-help 2>/tmp/call-errors; test ! -s /tmp/call-errors && grep -q 'Examples:' /tmp/call-help",
+        "/tools/web/search --help >/tmp/tool-help 2>/tmp/tool-errors; test ! -s /tmp/tool-errors && grep -q 'Usage: /tools/web/search' /tmp/tool-help",
     );
     assert_eq!(help.status, 0, "{} {}", help.stdout, help.stderr);
     let options = run(
         "first",
         &a,
-        r#"call /tools/test/echo '{"options":true}' --key after-json -o /workspace/options.json 2>/tmp/save-diagnostics"#,
+        r#"printf '{"options":true}' | /tools/test/echo --ansi-input - --ansi-key after-json --ansi-output /workspace/options.json 2>/tmp/save-diagnostics"#,
     );
     assert_eq!(options.status, 0, "{} {}", options.stdout, options.stderr);
     assert!(options.stdout.is_empty());
@@ -494,47 +494,37 @@ printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
         "{\"options\":true}\n"
     );
     assert_eq!(
-        run("first", &a, "call /tools/test/echo -- -42").stdout,
+        run(
+            "first",
+            &a,
+            "printf -- -42 | /tools/test/echo --ansi-input -"
+        )
+        .stdout,
         "-42\n"
     );
-    assert_eq!(run("first", &a, "call /tools/test/echo -id old '{}' >/tmp/call-out 2>/tmp/call-errors; test $? = 2 && test ! -s /tmp/call-out").status, 0);
-    let interface = run(
-        "first",
-        &a,
-        include_str!("../../../../../tests/call_interface.sh"),
-    );
     assert_eq!(
-        interface.status, 0,
-        "{} {}",
-        interface.stdout, interface.stderr
-    );
-    assert!(
-        interface
-            .stdout
-            .contains("Saved result to /workspace/async.json")
+        run(
+            "first",
+            &a,
+            "/tools/test/echo --unknown-flag >/tmp/invoke-out 2>/tmp/invoke-errors; test $? = 2 && test ! -s /tmp/invoke-out"
+        )
+        .status,
+        0
     );
     let helper = run(
         "first",
         &a,
-        r#"call /tools/test/echo '{"n":42,"b":false,"s":"001","a":[1,null]}'"#,
+        r#"printf '{"n":42,"b":false,"s":"001","a":[1,null]}' | /tools/test/echo --ansi-input -"#,
     );
     assert_eq!(helper.status, 0, "{} {}", helper.stdout, helper.stderr);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&helper.stdout).unwrap(),
         serde_json::json!({"n":42,"b":false,"s":"001","a":[1,null]})
     );
-    assert_eq!(
-        run("first", &a, "printf null | call /tools/test/echo").stdout,
-        "null\n"
-    );
-    assert_eq!(
-        run("first", &a, "printf invalid | call /tools/test/echo false").stdout,
-        "false\n"
-    );
     let atomic = run(
         "first",
         &a,
-        r#"call -o /workspace/helper.json --key save /tools/test/echo '{"saved":true}' 2>/tmp/save-diagnostics"#,
+        r#"printf '{"saved":true}' | /tools/test/echo --ansi-input - --ansi-output /workspace/helper.json --ansi-key save 2>/tmp/save-diagnostics"#,
     );
     assert_eq!(atomic.status, 0, "{} {}", atomic.stdout, atomic.stderr);
     assert_eq!(atomic.stdout, "");
@@ -545,7 +535,7 @@ printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
     let failures = run(
         "first",
         &a,
-        r#"call --force -o /workspace/helper.json /tools/test/echo '{"fail":true}' >/tmp/helper-out 2>/tmp/helper-err
+        r#"printf '{"fail":true}' | /tools/test/echo --ansi-input - --ansi-force --ansi-output /workspace/helper.json >/tmp/helper-out 2>/tmp/helper-err
 code=$?
 test "$code" = 1 && test ! -s /tmp/helper-out && grep -q 'request key:' /tmp/helper-err && grep -q 'invocation:' /tmp/helper-err"#,
     );
@@ -558,18 +548,34 @@ test "$code" = 1 && test ! -s /tmp/helper-out && grep -q 'request key:' /tmp/hel
         std::fs::read_to_string(a.join("helper.json")).unwrap(),
         "{\"saved\":true}\n"
     );
-    assert_eq!(run("first", &a, "call /tools/test/echo 'null true' >/tmp/helper-out 2>/tmp/helper-err; test $? = 2 && test ! -s /tmp/helper-out").status, 0);
-    assert_eq!(run("first", &a, "call -o /missing/result /tools/test/echo '{}' >/tmp/helper-out 2>/tmp/helper-err; test $? = 3 && test ! -s /tmp/helper-out").status, 0);
+    assert_eq!(
+        run(
+            "first",
+            &a,
+            "printf 'null true' | /tools/test/echo --ansi-input - >/tmp/helper-out 2>/tmp/helper-err; test $? = 2 && test ! -s /tmp/helper-out"
+        )
+        .status,
+        0
+    );
+    assert_eq!(
+        run(
+            "first",
+            &a,
+            "printf '{}' | /tools/test/echo --ansi-input - --ansi-output /missing/result >/tmp/helper-out 2>/tmp/helper-err; test $? = 3 && test ! -s /tmp/helper-out"
+        )
+        .status,
+        0
+    );
     let interrupted = run(
         "first",
         &a,
-        r#"call --force -o /workspace/helper.json --key slow-helper /tools/test/echo '{"slow":true}' >/tmp/helper-out 2>/tmp/helper-err &
+        r#"printf '{"slow":true}' | /tools/test/echo --ansi-input - --ansi-force --ansi-output /workspace/helper.json --ansi-key slow-helper >/tmp/helper-out 2>/tmp/helper-err &
 pid=$!
 sleep 0.3
 kill -TERM "$pid"
 wait "$pid"
 code=$?
-test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/helper-err && test -z "$(find /workspace -maxdepth 1 -name '.ansi-call.*' -print)""#,
+test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/helper-err && test -z "$(find /workspace -maxdepth 1 -name '.ansi-invoke.*' -print)""#,
     );
     assert_eq!(
         interrupted.status, 0,
@@ -584,7 +590,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
         run(
             "first",
             &a,
-            r#"call --key slow-helper /tools/test/echo '{"slow":true}'"#
+            r#"printf '{"slow":true}' | /tools/test/echo --ansi-input - --ansi-key slow-helper"#
         )
         .stdout,
         "{\"slow\":true}\n"
