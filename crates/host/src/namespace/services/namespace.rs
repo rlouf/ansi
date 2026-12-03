@@ -49,7 +49,7 @@ pub(crate) struct Actor {
     pub(crate) services: BTreeMap<(String, String), Arc<JournaledService>>,
     mcp_services: BTreeSet<(String, String)>,
     skills: Arc<super::skills::SkillsDirectory>,
-    context: Arc<super::context::ContextView>,
+    context: Option<Arc<super::context::ContextView>>,
     events: Arc<super::events::EventsView>,
     agent_mounts: Arc<super::agent_mounts::AgentMountsDirectory>,
     bins: Option<Arc<super::bins::BinDirectory>>,
@@ -157,6 +157,20 @@ impl Namespace {
         }
     }
 
+    /// Mounts or unmounts a session's `/context/` directory based on whether
+    /// its active runner implements context virtual memory.
+    pub(crate) fn configure_context(&self, id: &str, enabled: bool) -> io::Result<()> {
+        let mut actors = self.actors.lock().map_err(poison)?;
+        if !enabled {
+            let actor = self.actor(&mut actors, id)?;
+            self.server.unmount(&actor.binding, "context")?;
+            actor.context = None;
+            return Ok(());
+        }
+        let _context = self.ensure_context(&mut actors, id)?;
+        Ok(())
+    }
+
     /// Updates a session's context without exposing it through other sessions.
     pub(crate) fn publish_context(
         &self,
@@ -166,7 +180,7 @@ impl Namespace {
     ) -> io::Result<()> {
         let context = {
             let mut actors = self.actors.lock().map_err(poison)?;
-            Arc::clone(&self.actor(&mut actors, id)?.context)
+            self.ensure_context(&mut actors, id)?
         };
         context.publish(prompt, invocation)
     }
@@ -180,7 +194,9 @@ impl Namespace {
         *self.context_backend.lock().map_err(poison)? = Some(backend.clone());
         let actors = self.actors.lock().map_err(poison)?;
         for actor in actors.values() {
-            actor.context.set_backend(backend.clone())?;
+            if let Some(context) = &actor.context {
+                context.set_backend(backend.clone())?;
+            }
         }
         Ok(())
     }
@@ -195,7 +211,7 @@ impl Namespace {
     ) -> io::Result<()> {
         let context = {
             let mut actors = self.actors.lock().map_err(poison)?;
-            Arc::clone(&self.actor(&mut actors, id)?.context)
+            self.ensure_context(&mut actors, id)?
         };
         context.begin_run(state, meta)
     }
@@ -203,10 +219,39 @@ impl Namespace {
     /// Reads the latest active context overlay for a session.
     pub(crate) fn context_state(&self, id: &str) -> io::Result<ansi_agent::ContextState> {
         let context = {
-            let mut actors = self.actors.lock().map_err(poison)?;
-            Arc::clone(&self.actor(&mut actors, id)?.context)
+            let actors = self.actors.lock().map_err(poison)?;
+            actors
+                .get(id)
+                .and_then(|actor| actor.context.as_ref())
+                .cloned()
         };
-        context.context_state()
+        match context {
+            Some(context) => context.context_state(),
+            None => Ok(ansi_agent::ContextState::default()),
+        }
+    }
+
+    fn ensure_context(
+        &self,
+        actors: &mut BTreeMap<String, Actor>,
+        id: &str,
+    ) -> io::Result<Arc<super::context::ContextView>> {
+        let actor = self.actor(actors, id)?;
+        if let Some(context) = &actor.context {
+            return Ok(Arc::clone(context));
+        }
+        let context_backend = self.context_backend.lock().map_err(poison)?.clone();
+        let context = Arc::new(super::context::ContextView::new(
+            id.to_owned(),
+            context_backend,
+        ));
+        self.server.mount_replace(
+            &actor.binding,
+            "context",
+            ansi_ninep::Entry::Directory(context.clone()),
+        )?;
+        actor.context = Some(Arc::clone(&context));
+        Ok(context)
     }
 
     pub(crate) fn has_services(&self, id: &str) -> io::Result<bool> {
@@ -368,7 +413,7 @@ impl Namespace {
                     services: BTreeMap::new(),
                     mcp_services: BTreeSet::new(),
                     skills,
-                    context,
+                    context: Some(context),
                     events,
                     agent_mounts,
                     bins: None,

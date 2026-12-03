@@ -1,26 +1,33 @@
-//! Runs one claimed agent invocation outside the actor: its model gateway,
-//! its shell with plugin leases, and the sinks that journal what it does.
-//! The shell lives in `shell`, plugin grants in `plugins`, actor sinks in
-//! `sink`, invocation setup in `invocation`, and lifecycle hooks in `hooks`.
+//! Runs one claimed agent invocation outside the actor: mounts the session's
+//! shared 9P surfaces (`/tools`, `/events`, `/skills`, `/agent/bin`, `/agents`),
+//! dispatches turn execution to the configured [`SessionRunner`], and commits
+//! staged event proposals on completion.
+//!
+//! Runner-specific machinery (`NativeRunner`, prompt building, `/context/`,
+//! and lifecycle hooks) lives in `native`, `hooks`, `invocation`, `shell`, and
+//! `sink`; plugin grants live in `plugins`; the runner trait lives in `runner`.
 
 use super::*;
 
 mod hooks;
 mod invocation;
+mod native;
 mod plugins;
+mod runner;
 mod shell;
 mod sink;
+#[cfg(test)]
+mod tests;
 
-use hooks::*;
+use hooks::PreparedBins;
 pub(crate) use invocation::agent_base_directory;
-use invocation::*;
+use invocation::execution_failed;
 pub(super) use plugins::*;
+pub(super) use runner::RunnerRegistry;
+use runner::{ExtraTool, RunnerTurn};
 pub(super) use shell::*;
 pub(crate) use sink::AgentEventSink;
-pub(super) use sink::{
-    RuntimeAgentObserver, RuntimeContextStateProvider, RuntimeDraftRecorder, RuntimeModelGateway,
-    RuntimeSteerInbox,
-};
+pub(super) use sink::RuntimeModelGateway;
 
 /// Carries one claimed agent invocation outside the Dispatch actor.
 #[derive(Clone, Debug)]
@@ -82,12 +89,14 @@ pub(super) enum AgentExecution {
 pub(super) type AgentRunner =
     dyn Fn(AgentTask, CancellationToken) -> AgentExecution + Send + Sync + 'static;
 
-/// Runs one agent with the built-in model gateway and native tools.
+/// Prepares the shared 9P session namespace and dispatches turns to the
+/// configured [`runner::SessionRunner`].
 #[derive(Clone)]
 pub(super) struct AgentExecutor {
     pub(super) _terminal: Option<Arc<crate::terminal::Server>>,
     pub(super) database: PathBuf,
     pub(super) environment: Arc<crate::environment::Environment>,
+    pub(super) runners: RunnerRegistry,
 }
 
 impl AgentExecutor {
@@ -107,32 +116,18 @@ impl AgentExecutor {
         task: &AgentTask,
         cancellation: &CancellationToken,
     ) -> Result<AttemptCompletion, AgentExecutionError> {
-        let model = model::resolve(
-            task.agent.model.as_ref(),
-            &task.project_root,
-            &task.session_id,
-        )
-        .map(|resolved| resolved.selection)
-        .map_err(|error| {
-            execution_failed(format!(
-                "cannot resolve a model for agent {:?}: {error}",
-                task.agent.slug
-            ))
-        })?;
+        let runner = Arc::clone(self.runners.resolve(task.agent.runner_kind())?);
+        let capabilities = runner.capabilities();
         let base_directory = task.invocation.cwd().to_path_buf();
-        let Some(workspace_utf8) = base_directory.to_str() else {
-            return Err(execution_failed(
-                "the agent base directory is not valid UTF-8",
-            ));
-        };
-        let mut gateway = model_gateway(task, &model)?;
-        let capabilities = vec![ansi_agent::bash_capability()];
-        let web_search = web_search_config(task, &model)?;
-        let invocation = agent_invocation(task, model, workspace_utf8)?;
-        let Ok(runtime) = crate::io_runtime::io_runtime() else {
-            return Err(execution_failed("the native agent runtime cannot start"));
-        };
-        self.mount_tools(task, web_search)?;
+
+        self.environment
+            .configure_context(&task.session_id, capabilities.context_vm)
+            .map_err(|error| {
+                execution_failed(format!("cannot configure /context namespace: {error}"))
+            })?;
+        let extra_tools = runner.extra_tools(task)?;
+        self.mount_tools(task, extra_tools)?;
+
         let queue_item_id = task
             .queue_item_id
             .parse::<QueueItemId>()
@@ -150,20 +145,7 @@ impl AgentExecutor {
             .map_err(|error| {
                 execution_failed(format!("cannot mount /events namespace: {error}"))
             })?;
-        let context_meta = crate::services::context::ContextRunMeta {
-            run_id: Some(task.run_id.clone()),
-            turn_id: task.event.turn_id.clone(),
-        };
-        if let Err(error) = self.environment.begin_context(
-            &task.session_id,
-            task.context_state.clone(),
-            context_meta,
-        ) {
-            let _cleared = self.environment.clear_events(&task.session_id);
-            return Err(execution_failed(format!(
-                "cannot initialize /context namespace: {error}"
-            )));
-        }
+
         let mounted_skills = match crate::skills::collect_mounted_skills(
             &task.agent,
             &task.project_root,
@@ -213,103 +195,35 @@ impl AgentExecutor {
                 "cannot mount /agents resources: {error}"
             )));
         }
-        let prepared_hooks = match PreparedHooks::load(&task.agent_assets) {
-            Ok(hooks) => hooks,
-            Err(error) => {
-                let _cleared = self.environment.clear_events(&task.session_id);
-                return Err(execution_failed(error));
-            }
-        };
 
-        let path_prelude = prepared_bins.path_prelude().map(str::to_owned);
-        let commands = VmShellRunner {
-            environment: Arc::clone(&self.environment),
-            session: task.session_id.clone(),
-            run: task.run_id.clone(),
-            sink: task.event_sink.clone(),
-            workspace: base_directory.clone(),
-            path_prelude: path_prelude.clone(),
-        };
-        let bash_limits = agent_bash_limits(&task.agent);
-        let hook_timeout = hook_timeout(bash_limits.default_timeout_seconds);
-        let command_hooks = VmCommandHooks {
-            environment: Arc::clone(&self.environment),
-            session: task.session_id.clone(),
-            workspace: base_directory.clone(),
-            agent_slug: task.agent.slug.clone(),
-            pre_command: prepared_hooks.pre_command,
-            post_command: prepared_hooks.post_command,
-            timeout: hook_timeout,
-            path_prelude: path_prelude.clone(),
-        };
-        let mut executor = ansi_agent::ShellExecutor::new(commands)
-            .with_limits(bash_limits)
-            .with_hooks(command_hooks);
-        let mut observer = RuntimeAgentObserver::new(task, Arc::clone(&self.environment));
-        let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
-        let mut ids = UuidIdSource::new("agent");
-        let clock = SystemClock;
-        let has_pre_finish = !prepared_hooks.pre_finish.is_empty();
-        let pre_finish_retries = task
-            .agent
-            .limits
-            .as_ref()
-            .and_then(|limits| limits.hook_retries)
-            .and_then(|retries| usize::try_from(retries).ok())
-            .unwrap_or(2);
-        let mut pre_finish = VmPreFinishCheck {
-            environment: Arc::clone(&self.environment),
-            session: task.session_id.clone(),
-            workspace: base_directory,
-            agent_slug: task.agent.slug.clone(),
-            scripts: prepared_hooks.pre_finish,
-            timeout: hook_timeout,
-            path_prelude,
-        };
-        let mut context_provider =
-            RuntimeContextStateProvider::new(&task.session_id, Arc::clone(&self.environment));
-        let mut steer_inbox =
-            RuntimeSteerInbox::new(task.session_id.clone(), task.event_sink.clone());
-        let runner = ansi_agent::AgentRunner::new(
-            &capabilities,
-            &mut gateway,
-            &mut executor,
-            &mut observer,
-            &mut recorder,
-            &mut ids,
+        let turn = RunnerTurn {
+            task,
+            environment: &self.environment,
+            workspace: &base_directory,
+            path_prelude: prepared_bins.path_prelude(),
             cancellation,
-            &clock,
-        )
-        .with_context_state_provider(&mut context_provider)
-        .with_steer_inbox(&mut steer_inbox);
-        let runner = if has_pre_finish {
-            runner.with_pre_finish_check(&mut pre_finish, pre_finish_retries)
-        } else {
-            runner
         };
-        let result = runtime
-            .block_on(runner.run(&invocation))
-            .map_err(|error| error.to_string());
-        drop(prepared_bins);
-        let result = match result {
-            Ok(result) => result,
+        let outcome = match runner.run_turn(&turn) {
+            Ok(outcome) => outcome,
             Err(error) => {
+                drop(prepared_bins);
                 let _cleared = self.environment.clear_events(&task.session_id);
-                return Err(execution_failed(error));
+                return Err(error);
             }
         };
-        if ansi_agent::AbortSignal::reason(cancellation).is_some() {
+        drop(prepared_bins);
+        if outcome.cancelled {
             let _cleared = self.environment.clear_events(&task.session_id);
-            return attempt_completion(format_timestamp_now(), &result)
-                .map_err(|error| execution_failed(error.to_string()));
+            return Ok(outcome.completion);
         }
+
         let mut staged_controls = self
             .environment
             .take_staged_events(&task.session_id)
             .map_err(|error| execution_failed(format!("cannot read staged events: {error}")))?;
         if let Some(output_spec) = &task.agent.output
             && let Some(event_type) = &output_spec.event
-            && let Some(structured) = &result.structured_output
+            && let Some(structured) = &outcome.structured_output
         {
             let payload = match structured {
                 Value::Object(map) => map.clone(),
@@ -337,13 +251,13 @@ impl AgentExecutor {
                 next_pos,
             ));
         }
-        finalize_completion(&result, staged_controls)
+        Ok(attach_staged_controls(outcome.completion, staged_controls))
     }
 
     fn mount_tools(
         &self,
         task: &AgentTask,
-        web_search: Option<ansi_agent::WebSearchConfig>,
+        extra_tools: Vec<ExtraTool>,
     ) -> Result<(), AgentExecutionError> {
         let context = crate::services::Context {
             session: task.session_id.clone(),
@@ -351,17 +265,19 @@ impl AgentExecutor {
             database: self.database.clone(),
             sink: task.event_sink.clone(),
         };
-        let operation = web_search.map(|config| {
-            Arc::new(crate::services::web::WebSearch::new(config))
-                as Arc<dyn crate::services::Operation>
-        });
         self.environment
             .configure_mcp(context.clone(), Vec::new())
             .and_then(|()| {
                 self.environment
-                    .configure_tool("web", "search", context.clone(), operation)
+                    .configure_tool("web", "search", context.clone(), None)
             })
             .map_err(|error| execution_failed(error.to_string()))?;
+
+        for extra in extra_tools {
+            self.environment
+                .configure_tool(&extra.group, &extra.name, context.clone(), extra.operation)
+                .map_err(|error| execution_failed(error.to_string()))?;
+        }
 
         let plugins = plugin_lease_request(task, None, &self.database).map_err(execution_failed)?;
         let tools = match &plugins {
@@ -378,12 +294,10 @@ impl AgentExecutor {
     }
 }
 
-fn finalize_completion(
-    result: &ansi_agent::AgentRunResult,
+fn attach_staged_controls(
+    base_completion: AttemptCompletion,
     staged_controls: Vec<ansi_dispatch::AttemptControl>,
-) -> Result<AttemptCompletion, AgentExecutionError> {
-    let base_completion = attempt_completion(format_timestamp_now(), result)
-        .map_err(|error| execution_failed(error.to_string()))?;
+) -> AttemptCompletion {
     let metadata = base_completion.metadata().clone();
     let mut controls = base_completion.controls().to_vec();
     let offset = controls
@@ -435,12 +349,12 @@ fn finalize_completion(
         };
         controls.push(rebased);
     }
-    Ok(AttemptCompletion::new(
+    AttemptCompletion::new(
         base_completion.finished_at(),
         base_completion.disposition(),
         metadata,
         controls,
-    ))
+    )
 }
 
 pub(super) fn built_in_agent_runner(
@@ -460,6 +374,7 @@ pub(super) fn built_in_agent_runner(
         _terminal: Some(terminal),
         database,
         environment,
+        runners: RunnerRegistry::with_native(),
     };
     Ok((
         Arc::new(move |task, cancellation| executor.execute(task, cancellation)),

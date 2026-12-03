@@ -358,6 +358,29 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
             "executor provider must be non-empty",
         ));
     }
+    if let Some(runner) = &spec.runner {
+        if runner.kind == crate::RunnerKind::Native && !runner.command.is_empty() {
+            return Err(invalid_agent(
+                spec,
+                Some("runner"),
+                "native runner does not accept a custom command",
+            ));
+        }
+        if runner.kind == crate::RunnerKind::Acp && runner.command.is_empty() {
+            return Err(invalid_agent(
+                spec,
+                Some("runner"),
+                "acp runner requires a non-empty command list",
+            ));
+        }
+        if runner.command.iter().any(|part| part.trim().is_empty()) {
+            return Err(invalid_agent(
+                spec,
+                Some("runner"),
+                "runner command entries must be non-empty",
+            ));
+        }
+    }
     let lists = [
         ("publishes", spec.publishes.as_slice()),
         ("skills", spec.skills.as_slice()),

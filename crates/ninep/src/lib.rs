@@ -234,6 +234,19 @@ impl Server {
             .mount_replace(actor, name, entry)
     }
 
+    /// Removes a top-level entry at `/ACTOR/NAME` when present, returning
+    /// whether an entry was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names or missing actors.
+    pub fn unmount(&self, actor: &str, name: &str) -> io::Result<bool> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .unmount(actor, name)
+    }
+
     /// Mounts an entry at the root of the tree for clients attached through
     /// a named socket: what the host offers a trusted client beside the
     /// actors, such as its journal. A mount of the same name is replaced.

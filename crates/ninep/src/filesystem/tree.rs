@@ -241,6 +241,18 @@ impl Tree {
         }
         Ok(())
     }
+
+    /// Removes a top-level mounted entry at `/ACTOR/NAME` if present.
+    pub(crate) fn unmount(&mut self, actor: &str, name: &str) -> io::Result<bool> {
+        valid_mount_name(name)?;
+        let actor = self
+            .walk(0, actor)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let Content::Directory(children) = &mut self.nodes[actor].content else {
+            return Ok(false);
+        };
+        Ok(children.remove(name).is_some())
+    }
     pub(super) fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {
         let id = self.nodes.len();
         self.nodes.push(Node {

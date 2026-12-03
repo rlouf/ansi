@@ -336,3 +336,40 @@ fn mount_replace_swaps_an_existing_actor_entry_with_a_dynamic_listing() {
         "actor confinement holds across replaced mounts"
     );
 }
+
+#[test]
+fn unmount_removes_a_mounted_actor_entry_and_allows_remounting() {
+    let directory = TempDir::new().expect("socket directory");
+    let server = Server::bind(directory.path().join("view.sock")).expect("server binds");
+    server.add_actor("p-6", "help\n").expect("actor");
+    server
+        .mount("p-6", "context", Entry::View(Arc::new(Note("ready\n"))))
+        .expect("mount context");
+
+    let mut client = Client::connect(server.socket(), "p-6").expect("client");
+    assert_eq!(client.read("context").expect("read"), b"ready\n");
+
+    assert!(server.unmount("p-6", "context").expect("unmount"));
+    assert!(
+        !server
+            .unmount("p-6", "context")
+            .expect("idempotent unmount")
+    );
+    assert!(
+        client.read("context").is_err(),
+        "unmounted entry must disappear from the actor"
+    );
+    assert!(
+        !client
+            .list("")
+            .expect("root list")
+            .iter()
+            .any(|name| name == "context"),
+        "unmounted entry must not be listed"
+    );
+
+    server
+        .mount_replace("p-6", "context", Entry::View(Arc::new(Note("back\n"))))
+        .expect("remount");
+    assert_eq!(client.read("context").expect("re-read"), b"back\n");
+}

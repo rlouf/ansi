@@ -41,6 +41,12 @@ impl Environment {
         self.namespace.configure_bins(id, entries)
     }
 
+    /// Mounts or unmounts the session's `/context/` directory depending on
+    /// whether the active runner implements context virtual memory.
+    pub(crate) fn configure_context(&self, id: &str, enabled: bool) -> io::Result<()> {
+        self.namespace.configure_context(id, enabled)
+    }
+
     /// Publishes the prepared context inside the named session's namespace.
     pub(crate) fn publish_context(
         &self,

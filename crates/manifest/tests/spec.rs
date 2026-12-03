@@ -90,6 +90,7 @@ fn complete_agent_matches_python_declaration_behavior() {
         extends,
         context,
         limits,
+        runner,
         output,
         extensions,
     } = spec;
@@ -100,6 +101,7 @@ fn complete_agent_matches_python_declaration_behavior() {
     assert_eq!(extends, None);
     assert_eq!(context, None);
     assert_eq!(limits, None);
+    assert_eq!(runner, None);
     assert_eq!(output, None);
 
     assert_eq!(slug, "slack-qa");

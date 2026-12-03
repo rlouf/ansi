@@ -254,6 +254,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         environment: crate::environment::Environment::for_test(
             &temporary.path().join("ansi.sqlite"),
         ),
+        runners: RunnerRegistry::with_native(),
     }
     .execute(task, CancellationToken::new());
     let AgentExecution::Completed(completion) = execution else {

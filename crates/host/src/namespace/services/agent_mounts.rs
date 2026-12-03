@@ -739,6 +739,9 @@ fn check_no_escalation(existing: &AgentSpec, updated: &AgentSpec) -> io::Result<
     if existing.executor != updated.executor {
         return denied("executor");
     }
+    if existing.runner != updated.runner {
+        return denied("runner");
+    }
     if existing.base_dir != updated.base_dir {
         return denied("base_dir");
     }

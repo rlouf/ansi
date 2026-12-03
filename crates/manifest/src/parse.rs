@@ -16,7 +16,7 @@ mod merge;
 mod prompt;
 mod skill;
 
-use agent_config::{take_context, take_extends, take_limits, take_model};
+use agent_config::{take_context, take_extends, take_limits, take_model, take_runner};
 pub(crate) use fields::validate_where_filter;
 use fields::{
     invalid_field, reject_unknown_fields, take_base_dir, take_bool, take_description,
@@ -108,6 +108,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let max_model_calls = take_positive_integer(&mut frontmatter, "max_model_calls")?;
     let context = take_context(&mut frontmatter)?;
     let limits = take_limits(&mut frontmatter)?;
+    let runner = take_runner(&mut frontmatter)?;
     let output = take_output(&mut frontmatter)?;
 
     if max_model_calls.is_some() && limits.as_ref().and_then(|l| l.steps).is_some() {
@@ -115,6 +116,57 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
             "limits",
             "cannot specify both limits.steps and max_model_calls",
         ));
+    }
+    if let Some(runner_spec) = &runner
+        && !runner_spec.is_native()
+    {
+        if context.is_some() {
+            return Err(invalid_field(
+                "context",
+                format!(
+                    "context settings are only supported by the native runner, not {:?}",
+                    runner_spec.kind.as_str()
+                ),
+            ));
+        }
+        if max_model_calls.is_some() {
+            return Err(invalid_field(
+                "max_model_calls",
+                format!(
+                    "max_model_calls is only supported by the native runner, not {:?}",
+                    runner_spec.kind.as_str()
+                ),
+            ));
+        }
+        if let Some(limits_spec) = &limits {
+            if limits_spec.steps.is_some() {
+                return Err(invalid_field(
+                    "limits",
+                    format!(
+                        "limits.steps is only supported by the native runner, not {:?}",
+                        runner_spec.kind.as_str()
+                    ),
+                ));
+            }
+            if limits_spec.hook_retries.is_some() {
+                return Err(invalid_field(
+                    "limits",
+                    format!(
+                        "limits.hook_retries is only supported by the native runner, not {:?}",
+                        runner_spec.kind.as_str()
+                    ),
+                ));
+            }
+        }
+        if output.is_some() {
+            return Err(invalid_field(
+                "output",
+                format!(
+                    "structured output schema is only supported by the native runner, not {:?}",
+                    runner_spec.kind.as_str()
+                ),
+            ));
+        }
     }
 
     if !schedules.is_empty() {
@@ -155,6 +207,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         extends,
         context,
         limits,
+        runner,
         output,
         extensions: frontmatter,
     })

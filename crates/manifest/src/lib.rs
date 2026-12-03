@@ -16,6 +16,7 @@ mod event;
 mod manifest;
 mod parse;
 mod project;
+mod runner;
 mod spec;
 
 pub use error::{AgentSpecError, ManifestError, ManifestErrorKind, SpecErrorKind};
@@ -23,6 +24,7 @@ pub use parse::{
     SkillResource, SkillSpec, load_agent, merge_agent_specs, parse_agent, parse_skill,
     render_prompt, validate_prompt,
 };
+pub use runner::{RunnerKind, RunnerSpec};
 pub use spec::{
     AgentMountResource, AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext,
     BashOutputSpec, BashTruncationSpec, CapabilityId, CapabilitySpec, ContextSpec,

@@ -648,6 +648,9 @@ pub struct AgentSpec {
     /// Configures per-turn step, timeout, and hook-retry limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<LimitsSpec>,
+    /// Selects the execution harness driving turns when non-default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<crate::RunnerSpec>,
     /// Declares an opt-in structured JSON output contract for the final turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputSpec>,
@@ -656,6 +659,13 @@ pub struct AgentSpec {
 }
 
 impl AgentSpec {
+    /// Returns the selected runner kind, defaulting to [`crate::RunnerKind::Native`].
+    pub fn runner_kind(&self) -> crate::RunnerKind {
+        self.runner
+            .as_ref()
+            .map_or(crate::RunnerKind::Native, |runner| runner.kind)
+    }
+
     /// Returns the authored step budget from `limits.steps` or legacy `max_model_calls`.
     pub fn effective_max_model_calls(&self) -> Option<u64> {
         self.limits

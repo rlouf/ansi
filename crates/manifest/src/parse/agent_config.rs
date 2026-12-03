@@ -6,6 +6,7 @@
 use serde_json::{Map, Value};
 
 use crate::error::AgentSpecError;
+use crate::runner::{RunnerKind, RunnerSpec};
 use crate::spec::{BashOutputSpec, BashTruncationSpec, ContextSpec, LimitsSpec, ModelSpec};
 
 use super::fields::{invalid_field, reject_unknown_fields};
@@ -14,6 +15,89 @@ use super::validate_slug;
 const MIN_COMMAND_TIMEOUT_SECONDS: f64 = 1.0;
 const MAX_COMMAND_TIMEOUT_SECONDS: f64 = 600.0;
 const MAX_HOOK_RETRIES: u64 = 10;
+
+pub(super) fn take_runner(
+    values: &mut Map<String, Value>,
+) -> Result<Option<RunnerSpec>, AgentSpecError> {
+    let Some(value) = values.remove("runner") else {
+        return Ok(None);
+    };
+    if value == Value::Null {
+        return Ok(None);
+    }
+    let spec = match value {
+        Value::String(raw) => {
+            let kind = RunnerKind::parse(raw.trim()).ok_or_else(|| {
+                invalid_field(
+                    "runner",
+                    format!("unknown runner {raw:?}; expected native, claude, codex, or acp"),
+                )
+            })?;
+            RunnerSpec::new(kind)
+        }
+        Value::Object(mut object) => {
+            reject_unknown_fields(&object, &["kind", "command"], "runner")?;
+            let kind = match object.remove("kind") {
+                Some(Value::String(raw)) => RunnerKind::parse(raw.trim()).ok_or_else(|| {
+                    invalid_field(
+                        "runner",
+                        format!("unknown runner {raw:?}; expected native, claude, codex, or acp"),
+                    )
+                })?,
+                _ => {
+                    return Err(invalid_field(
+                        "runner",
+                        "object must specify kind (native, claude, codex, or acp)",
+                    ));
+                }
+            };
+            let command = match object.remove("command") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            Value::String(part) if !part.trim().is_empty() => out.push(part),
+                            _ => {
+                                return Err(invalid_field(
+                                    "runner",
+                                    "command must be a list of non-empty strings",
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(_) => {
+                    return Err(invalid_field(
+                        "runner",
+                        "command must be a list of non-empty strings",
+                    ));
+                }
+            };
+            RunnerSpec { kind, command }
+        }
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Null => {
+            return Err(invalid_field(
+                "runner",
+                "expected a runner name string or configuration object",
+            ));
+        }
+    };
+    if spec.kind == RunnerKind::Native && !spec.command.is_empty() {
+        return Err(invalid_field(
+            "runner",
+            "native runner does not accept a custom command",
+        ));
+    }
+    if spec.kind == RunnerKind::Acp && spec.command.is_empty() {
+        return Err(invalid_field(
+            "runner",
+            "acp runner requires a non-empty command list",
+        ));
+    }
+    Ok(Some(spec))
+}
 
 pub(super) fn take_extends(
     values: &mut Map<String, Value>,
