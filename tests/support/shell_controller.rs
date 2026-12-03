@@ -106,7 +106,7 @@ impl Drop for Shell {
 }
 
 impl Shell {
-    fn start(workspace: &str) -> io::Result<Self> {
+    fn start(workspace: &str, extra_env: &BTreeMap<String, String>) -> io::Result<Self> {
         let directory = if !workspace.is_empty() && Path::new(workspace).is_dir() {
             workspace
         } else {
@@ -119,8 +119,8 @@ impl Shell {
             .or_else(|_missing| std::env::var("HOME"))
             .unwrap_or_else(|_missing| "/".to_owned());
         let (mut reader, writer) = io::pipe()?;
-        let mut child = Command::new("bash")
-            .args(["--noprofile", "--norc"])
+        let mut cmd = Command::new("bash");
+        cmd.args(["--noprofile", "--norc"])
             .current_dir(directory)
             // The guest clears its environment; nothing of the runtime's leaks in.
             .env_clear()
@@ -131,7 +131,11 @@ impl Shell {
             .env("USER", inherited("USER", "agent"))
             .env("LOGNAME", inherited("LOGNAME", "agent"))
             .env("LANG", "C.UTF-8")
-            .env("TERM", "dumb")
+            .env("TERM", "dumb");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             // One pipe for both streams keeps them in the order Bash wrote.
             .stdout(writer.try_clone()?)
@@ -295,10 +299,11 @@ fn main() {
                 id,
                 session,
                 workspace,
+                env,
                 ..
             } => {
                 remove(&sessions, &session);
-                match Shell::start(&workspace) {
+                match Shell::start(&workspace, &env) {
                     Ok(shell) => {
                         sessions
                             .lock()

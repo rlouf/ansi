@@ -156,6 +156,8 @@ where
             session: _,
             actor: _,
             workspace: _,
+            command: _,
+            env: _,
         }
         | CommandRequest::Exec {
             id: _,

@@ -140,6 +140,29 @@ impl Environment {
     pub(crate) fn terminal_binding(&self, id: &str) -> io::Result<(Arc<ShellBackend>, String)> {
         Ok((Arc::clone(&self.shell), self.namespace.resolve(id)?))
     }
+
+    /// Opens a direct PTY (or pre-warmed Bash) session in the VM for `id` with
+    /// optional command and environment overrides, returning its actor binding.
+    #[allow(dead_code)]
+    pub(crate) fn open_pty(
+        &self,
+        id: &str,
+        directory: &Path,
+        launch: crate::shell_backend::PtyLaunch,
+    ) -> io::Result<String> {
+        let binding = self.namespace.binding(id)?;
+        self.shell.open_pty(&binding, directory, launch)?;
+        Ok(binding)
+    }
+
+    /// Closes an open VM session for `id` when present.
+    #[allow(dead_code)]
+    pub(crate) fn close_pty(&self, id: &str) -> io::Result<()> {
+        let Ok(binding) = self.namespace.resolve(id) else {
+            return Ok(());
+        };
+        self.shell.close_session(&binding)
+    }
     pub(crate) fn configure_tool(
         &self,
         group: &str,

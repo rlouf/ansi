@@ -7,16 +7,17 @@ mod request;
 mod session;
 mod wire;
 
-use crate::shell::PersistentShell;
+use crate::shell::{LaunchOptions, PersistentShell, ShellMode};
 use input::{InputLine, Negotiation, negotiate, next_line};
 use request::{
     ActorId, SessionId, WorkspaceName, parse_request, request_timeout, select_actor,
-    select_workspace,
+    select_workspace, validate_launch_options,
 };
 use session::{
     SessionEntry, SessionRequest, SessionState, Sessions, reap_session, run_session, stop_sessions,
 };
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
@@ -55,6 +56,8 @@ struct OpenRequest {
     session: String,
     actor: String,
     workspace: String,
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
 }
 
 async fn handle_open<F>(
@@ -67,13 +70,15 @@ async fn handle_open<F>(
     sessions: &mut Sessions,
 ) -> io::Result<()>
 where
-    F: Fn(&Path, &Path) -> io::Result<Command>,
+    F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
 {
     let OpenRequest {
         id,
         session,
         actor,
         workspace,
+        command,
+        env,
     } = req;
     let session = match SessionId::parse(&session) {
         Ok(session) => session,
@@ -160,7 +165,23 @@ where
         )
         .await;
     }
-    let command = match command_factory(&workspace, &actor) {
+    if let Err(error) = validate_launch_options(&command, &env) {
+        return send_request_error(
+            responses,
+            Some(id),
+            Some(session.0),
+            ErrorCode::InvalidRequest,
+            error,
+        )
+        .await;
+    }
+    let options = LaunchOptions { command, env };
+    let mode = if options.is_direct_pty() {
+        ShellMode::DirectPty
+    } else {
+        ShellMode::Bash
+    };
+    let command = match command_factory(&workspace, &actor, &options) {
         Ok(command) => command,
         Err(error) => {
             return send_request_error(
@@ -173,7 +194,7 @@ where
             .await;
         }
     };
-    let mut shell = match PersistentShell::spawn(command).await {
+    let mut shell = match PersistentShell::spawn_with_mode(command, mode).await {
         Ok(shell) => shell,
         Err(error) => {
             return send_request_error(
@@ -186,7 +207,9 @@ where
             .await;
         }
     };
-    if let Err(error) = shell.execute(":", SESSION_START_TIMEOUT).await {
+    if mode == ShellMode::Bash
+        && let Err(error) = shell.execute(":", SESSION_START_TIMEOUT).await
+    {
         let _shutdown = shell.shutdown().await;
         return send_request_error(
             responses,
@@ -446,7 +469,7 @@ async fn run_requests<R, F>(
 ) -> io::Result<ProtocolEnd>
 where
     R: AsyncBufRead + Unpin,
-    F: Fn(&Path, &Path) -> io::Result<Command>,
+    F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
 {
     loop {
         enum Event {
@@ -506,6 +529,8 @@ where
                 session,
                 actor,
                 workspace,
+                command,
+                env,
             } => {
                 handle_open(
                     OpenRequest {
@@ -513,6 +538,8 @@ where
                         session,
                         actor,
                         workspace,
+                        command,
+                        env,
                     },
                     workspace_root,
                     actor_root,
@@ -606,7 +633,7 @@ async fn run_with_limits<R, W, F>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
-    F: Fn(&Path, &Path) -> io::Result<Command>,
+    F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
 {
     if limits.max_sessions == 0
         || limits.session_queue_capacity == 0
@@ -682,7 +709,7 @@ pub(crate) async fn run<R, W, F>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
-    F: Fn(&Path, &Path) -> io::Result<Command>,
+    F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
 {
     run_with_limits(
         input,

@@ -2,7 +2,7 @@
 //! and a driver that runs a request transcript through the whole protocol.
 
 use super::super::{CommandResponse, ProtocolLimits, run_with_limits};
-use crate::shell::BASH_EXECUTABLE;
+use crate::shell::{BASH_EXECUTABLE, LaunchOptions};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -41,12 +41,22 @@ impl Drop for TestDirectory {
     }
 }
 
-pub(super) fn test_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
-    let mut command = Command::new(BASH_EXECUTABLE);
+pub(super) fn test_shell_command(
+    workspace: &Path,
+    actor: &Path,
+    options: &LaunchOptions,
+) -> io::Result<Command> {
+    let mut command = if options.command.is_empty() {
+        let mut bash = Command::new(BASH_EXECUTABLE);
+        bash.arg("--noprofile").arg("--norc");
+        bash
+    } else {
+        let mut direct = Command::new(&options.command[0]);
+        direct.args(&options.command[1..]);
+        direct
+    };
     command
         .env_clear()
-        .arg("--noprofile")
-        .arg("--norc")
         .current_dir(workspace)
         .env("HOME", workspace)
         .env("HISTFILE", "/dev/null")
@@ -54,6 +64,12 @@ pub(super) fn test_shell_command(workspace: &Path, actor: &Path) -> io::Result<C
         .env("SHELL", BASH_EXECUTABLE)
         .env("TMPDIR", workspace)
         .env("ACTOR_VIEW", actor);
+    if options.is_direct_pty() && !options.env.contains_key("TERM") {
+        command.env("TERM", "xterm-256color");
+    }
+    for (key, value) in &options.env {
+        command.env(key, value);
+    }
     Ok(command)
 }
 

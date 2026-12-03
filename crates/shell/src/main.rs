@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokio::io::stdout(),
             PathBuf::from(GUEST_WORKSPACE_ROOT),
             PathBuf::from(GUEST_ACTOR_ROOT),
-            shell::sandboxed_shell_command,
+            shell::sandboxed_shell_command_with_options,
         )
         .await?;
         return Ok(());
@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             output,
             workspace_root,
             actor_root,
-            shell::sandboxed_shell_command,
+            shell::sandboxed_shell_command_with_options,
         )
         .await?;
         return Ok(());

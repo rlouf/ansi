@@ -606,3 +606,49 @@ fn assert_process_exits(process: u32) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
+    let workspace = Path::new("/run/agent-workspaces/alpha");
+    let actor = Path::new("/run/agent-9p-mount/p-42");
+    let options = LaunchOptions {
+        command: vec![
+            "claude".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+        ],
+        env: BTreeMap::from([(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "http://127.0.0.1:4242/anthropic".to_owned(),
+        )]),
+    };
+    let command = sandboxed_shell_command_for_oci_with_options(workspace, actor, &[], &options)
+        .expect("bwrap command");
+    let args: Vec<&OsStr> = command.as_std().get_args().collect();
+    let separator = args
+        .iter()
+        .position(|arg| *arg == OsStr::new("--"))
+        .expect("-- separator");
+    assert_eq!(
+        &args[separator + 1..],
+        [
+            OsStr::new("claude"),
+            OsStr::new("--dangerously-skip-permissions")
+        ]
+    );
+    assert!(args.windows(3).any(|window| {
+        window
+            == [
+                OsStr::new("--setenv"),
+                OsStr::new("TERM"),
+                OsStr::new("xterm-256color"),
+            ]
+    }));
+    assert!(args.windows(3).any(|window| {
+        window
+            == [
+                OsStr::new("--setenv"),
+                OsStr::new("ANTHROPIC_BASE_URL"),
+                OsStr::new("http://127.0.0.1:4242/anthropic"),
+            ]
+    }));
+}

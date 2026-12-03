@@ -55,10 +55,21 @@ struct Binding {
     process: Mutex<Session>,
 }
 
+/// Optional command and environment overrides for opening a VM session PTY.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PtyLaunch {
+    /// Executable and arguments to run directly in the session PTY instead of
+    /// the default persistent Bash. Empty opens persistent Bash.
+    pub command: Vec<String>,
+    /// Extra environment variables injected into the session sandbox.
+    pub env: BTreeMap<String, String>,
+}
+
 struct Session {
     incarnation: String,
     actor: String,
     workspace: String,
+    launch: Option<PtyLaunch>,
     opened: bool,
     reset: bool,
     attached: bool,
@@ -70,6 +81,7 @@ impl Session {
             incarnation: format!("shell-{}", uuid::Uuid::new_v4()),
             actor,
             workspace,
+            launch: None,
             opened: false,
             reset: false,
             attached: false,
@@ -83,19 +95,21 @@ impl Session {
         self.incarnation = format!("shell-{}", uuid::Uuid::new_v4());
     }
 
-    fn reconcile(
-        &mut self,
-        controller: &Controller,
-        _generation: ownership::Generation,
-    ) -> io::Result<()> {
+    fn reconcile(&mut self, controller: &Controller) -> io::Result<()> {
         if self.opened {
             return Ok(());
         }
+        let (command, env) = match &self.launch {
+            Some(launch) => (launch.command.clone(), launch.env.clone()),
+            None => (Vec::new(), BTreeMap::new()),
+        };
         let open = Request::Open {
             id: String::new(),
             session: self.incarnation.clone(),
             actor: self.actor.to_string(),
             workspace: self.workspace.to_string(),
+            command,
+            env,
         };
         expect(
             controller.request(open)?.wait(Duration::from_secs(15))?,
@@ -261,6 +275,49 @@ impl ShellBackend {
         }
     }
 
+    /// Opens a session PTY immediately (either persistent Bash or a direct
+    /// interactive command with custom env) so a terminal can attach without a
+    /// preceding `Exec` call.
+    pub fn open_pty(&self, id: &str, directory: &Path, launch: PtyLaunch) -> io::Result<()> {
+        let (controller, binding) = self.session(id, directory)?;
+        let (_share_root, workspace_name) = self.resolve_workspace(directory)?;
+        let mut session = binding.process.lock().map_err(poison)?;
+        if workspace_name != session.workspace {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a persistent shell session cannot change its mounted workspace",
+            ));
+        }
+        if session.opened {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shell session is already open",
+            ));
+        }
+        session.launch = Some(launch);
+        session.reconcile(&controller)
+    }
+
+    /// Gracefully closes an open VM session, freeing its slot in the controller.
+    pub fn close_session(&self, id: &str) -> io::Result<()> {
+        let Ok((controller, binding)) = self.attached_session(id) else {
+            return Ok(());
+        };
+        let mut session = binding.process.lock().map_err(poison)?;
+        if !session.opened {
+            return Ok(());
+        }
+        let close = controller
+            .request(Request::Close {
+                id: String::new(),
+                session: session.incarnation.clone(),
+            })?
+            .wait(Duration::from_secs(15))?;
+        expect(close, ResponseKind::Closed)?;
+        session.lost();
+        Ok(())
+    }
+
     pub fn run(
         &self,
         id: &str,
@@ -296,7 +353,7 @@ impl ShellBackend {
                 "shell timeout must be between 1 and 900000 milliseconds",
             ));
         }
-        session.reconcile(&controller, generation)?;
+        session.reconcile(&controller)?;
         if abort.reason().is_some() {
             return Err(io::ErrorKind::Interrupted.into());
         }

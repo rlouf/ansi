@@ -173,6 +173,19 @@ pub(super) async fn run_session(
                 deadline,
                 generation,
             } => {
+                if shell.is_direct_pty() {
+                    send_response(
+                        &responses,
+                        CommandResponse::request_error(
+                            Some(id),
+                            Some(session.0.clone()),
+                            ErrorCode::InvalidRequest,
+                            "direct PTY sessions do not accept exec commands",
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
                 if generation < current_generation || attached {
                     send_response(
                         &responses,

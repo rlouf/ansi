@@ -3,6 +3,8 @@
 //! compile against these types, so a field cannot be spelled one way by the
 //! host and another by the guest.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The version a `hello` must name and a `ready` announces.
@@ -17,7 +19,7 @@ pub enum Request {
         /// The version the host speaks.
         version: u32,
     },
-    /// Starts a persistent shell for a session.
+    /// Starts a persistent shell (or direct interactive command) for a session.
     Open {
         /// Pairs the response with this request.
         id: String,
@@ -27,6 +29,13 @@ pub enum Request {
         actor: String,
         /// The directory the shell starts in.
         workspace: String,
+        /// Optional command and arguments to run directly in the session PTY
+        /// instead of the default persistent Bash.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command: Vec<String>,
+        /// Optional environment variables injected into the session sandbox.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     /// Runs one command in a session's shell.
     Exec {
@@ -256,5 +265,48 @@ mod tests {
         .unwrap();
         assert_eq!(response.code, Some(ErrorCode::TimedOut));
         assert!(response.terminal);
+
+        let default_open = Request::Open {
+            id: "1".into(),
+            session: "s".into(),
+            actor: "p-1".into(),
+            workspace: "alpha".into(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&default_open).unwrap(),
+            serde_json::json!({
+                "type": "open",
+                "id": "1",
+                "session": "s",
+                "actor": "p-1",
+                "workspace": "alpha"
+            })
+        );
+        let direct_open = Request::Open {
+            id: "2".into(),
+            session: "s".into(),
+            actor: "p-1".into(),
+            workspace: "alpha".into(),
+            command: vec!["claude".into(), "--dangerously-skip-permissions".into()],
+            env: BTreeMap::from([(
+                "ANTHROPIC_BASE_URL".into(),
+                "http://127.0.0.1:4242/anthropic".into(),
+            )]),
+        };
+        let encoded = serde_json::to_value(&direct_open).unwrap();
+        assert_eq!(
+            encoded["command"],
+            serde_json::json!(["claude", "--dangerously-skip-permissions"])
+        );
+        assert_eq!(
+            encoded["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:4242/anthropic"
+        );
+        assert_eq!(
+            serde_json::from_value::<Request>(encoded).unwrap(),
+            direct_open
+        );
     }
 }

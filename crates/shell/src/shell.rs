@@ -8,6 +8,7 @@ use nix::{
     unistd::Pid,
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -29,10 +30,43 @@ pub(crate) const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const SHELL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHELL_BOOTSTRAP: &str = "export PS1= PS2= BASH_SILENCE_DEPRECATION_WARNING=1 TERM=xterm-256color; exec /bin/bash --noprofile --norc --noediting -i";
 
+/// Optional per-session launch overrides passed via `Request::Open`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LaunchOptions {
+    /// Non-empty launches this command directly in the session PTY instead of
+    /// the default persistent Bash.
+    pub(crate) command: Vec<String>,
+    /// Extra environment variables applied inside the session sandbox.
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+impl LaunchOptions {
+    pub(crate) fn is_direct_pty(&self) -> bool {
+        !self.command.is_empty()
+    }
+}
+
+/// Selects whether a session runs marker-framed persistent Bash or a direct
+/// interactive command attached straight to the PTY.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShellMode {
+    Bash,
+    DirectPty,
+}
+
+#[cfg(test)]
 pub(crate) fn sandboxed_shell_command(workspace: &Path, actor: &Path) -> io::Result<Command> {
+    sandboxed_shell_command_with_options(workspace, actor, &LaunchOptions::default())
+}
+
+pub(crate) fn sandboxed_shell_command_with_options(
+    workspace: &Path,
+    actor: &Path,
+    options: &LaunchOptions,
+) -> io::Result<Command> {
     let oci_env_path = Path::new(crate::GUEST_OCI_ROOTFS).join(".ansi-oci-env");
     let oci_env = read_oci_env_file(&oci_env_path);
-    sandboxed_shell_command_for_oci(workspace, actor, &oci_env)
+    sandboxed_shell_command_for_oci_with_options(workspace, actor, &oci_env, options)
 }
 
 pub(crate) fn read_oci_env_file(path: &Path) -> Vec<(String, String)> {
@@ -78,10 +112,25 @@ fn validate_sandbox_paths(workspace: &Path, actor: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn sandboxed_shell_command_for_oci(
     workspace: &Path,
     actor: &Path,
     oci_env: &[(String, String)],
+) -> io::Result<Command> {
+    sandboxed_shell_command_for_oci_with_options(
+        workspace,
+        actor,
+        oci_env,
+        &LaunchOptions::default(),
+    )
+}
+
+pub(crate) fn sandboxed_shell_command_for_oci_with_options(
+    workspace: &Path,
+    actor: &Path,
+    oci_env: &[(String, String)],
+    options: &LaunchOptions,
 ) -> io::Result<Command> {
     validate_sandbox_paths(workspace, actor)?;
     let mut command = Command::new(BWRAP_EXECUTABLE);
@@ -200,13 +249,20 @@ pub(crate) fn sandboxed_shell_command_for_oci(
         "--setenv",
         "PYTHONPYCACHEPREFIX",
         "/cache/pycache",
-        "--chdir",
-        "/workspace",
-        "--",
-        BASH_EXECUTABLE,
-        "--noprofile",
-        "--norc",
     ]);
+    if options.is_direct_pty() && !options.env.contains_key("TERM") {
+        command.args(["--setenv", "TERM", "xterm-256color"]);
+    }
+    for (key, value) in &options.env {
+        command.args(["--setenv", key, value]);
+    }
+    command.args(["--chdir", "/workspace", "--"]);
+    if options.command.is_empty() {
+        command.args([BASH_EXECUTABLE, "--noprofile", "--norc"]);
+    } else {
+        command.arg(&options.command[0]);
+        command.args(&options.command[1..]);
+    }
     Ok(command)
 }
 
@@ -238,6 +294,7 @@ enum ShellState {
 pub(crate) struct PersistentShell {
     child: Child,
     terminal: crate::pty::Terminal,
+    mode: ShellMode,
     token: String,
     sequence: u64,
     pending: Vec<u8>,
@@ -321,13 +378,24 @@ fn parse_marker(buffer: &[u8], prefix: &[u8]) -> io::Result<Option<(usize, usize
 }
 
 impl PersistentShell {
-    pub(crate) async fn spawn(mut command: Command) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(crate) async fn spawn(command: Command) -> io::Result<Self> {
+        Self::spawn_with_mode(command, ShellMode::Bash).await
+    }
+
+    pub(crate) async fn spawn_with_mode(mut command: Command, mode: ShellMode) -> io::Result<Self> {
         let token = random_token()?;
         let pty = nix::pty::openpty(None, None)?;
         let terminal = crate::pty::Terminal::new(pty.master)?;
+        match mode {
+            ShellMode::Bash => {
+                command.arg("-c").arg(SHELL_BOOTSTRAP);
+            }
+            ShellMode::DirectPty => {
+                terminal.human_mode(24, 80)?;
+            }
+        }
         command
-            .arg("-c")
-            .arg(SHELL_BOOTSTRAP)
             .stdin(Stdio::from(pty.slave.try_clone()?))
             .stdout(Stdio::from(pty.slave.try_clone()?))
             .stderr(Stdio::from(pty.slave.try_clone()?))
@@ -351,6 +419,7 @@ impl PersistentShell {
         Ok(Self {
             child,
             terminal,
+            mode,
             token,
             sequence: 0,
             pending: Vec::new(),
@@ -370,6 +439,9 @@ impl PersistentShell {
     ) -> io::Result<ShellOutput> {
         if data.len() > 8192 {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.mode == ShellMode::DirectPty {
+            return self.direct_terminal(action, data, rows, columns).await;
         }
         let mut output = Vec::new();
         if action == "attach" {
@@ -461,6 +533,68 @@ impl PersistentShell {
         Ok(output)
     }
 
+    async fn direct_terminal(
+        &mut self,
+        action: &str,
+        data: &[u8],
+        rows: u16,
+        columns: u16,
+    ) -> io::Result<ShellOutput> {
+        match action {
+            "attach" => {
+                self.terminal.human_mode(rows, columns)?;
+            }
+            "poll" => {
+                self.terminal.resize(rows, columns)?;
+            }
+            "detach" => {
+                let output = self.read_direct_terminal_nonblocking().await;
+                return Ok(ShellOutput {
+                    exit_code: 0,
+                    output: serde_json::to_vec(&output)?,
+                });
+            }
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        if !data.is_empty() {
+            self.terminal.write(data).await?;
+        }
+        let output = self.read_direct_terminal().await?;
+        Ok(ShellOutput {
+            exit_code: 0,
+            output: serde_json::to_vec(&output)?,
+        })
+    }
+
+    async fn read_direct_terminal(&mut self) -> io::Result<Vec<u8>> {
+        let mut bytes = [0; 8192];
+        match timeout(Duration::from_millis(20), self.terminal.read(&mut bytes)).await {
+            Ok(Ok(0)) => {
+                let message = match self.child.try_wait() {
+                    Ok(Some(status)) => format!("direct PTY process exited ({status})"),
+                    _ => "direct PTY process exited".to_owned(),
+                };
+                self.state = ShellState::Terminated;
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, message))
+            }
+            Ok(Ok(count)) => Ok(bytes[..count].to_vec()),
+            Ok(Err(error)) => Err(error),
+            Err(_elapsed) => Ok(Vec::new()),
+        }
+    }
+
+    async fn read_direct_terminal_nonblocking(&mut self) -> Vec<u8> {
+        let mut bytes = [0; 8192];
+        match timeout(Duration::from_millis(5), self.terminal.read(&mut bytes)).await {
+            Ok(Ok(count)) if count > 0 => bytes[..count].to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_direct_pty(&self) -> bool {
+        self.mode == ShellMode::DirectPty
+    }
+
     pub(crate) async fn execute(
         &mut self,
         command: &str,
@@ -476,6 +610,12 @@ impl PersistentShell {
         deadline: Duration,
         output_limit: usize,
     ) -> io::Result<ShellOutput> {
+        if self.mode == ShellMode::DirectPty {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct PTY sessions do not accept exec commands",
+            ));
+        }
         match self.state {
             ShellState::Running => {}
             ShellState::Terminated => {

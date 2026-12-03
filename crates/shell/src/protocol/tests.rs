@@ -707,3 +707,82 @@ async fn malformed_and_oversized_lines_are_non_terminal() {
     assert_eq!(responses[2].code, Some(ErrorCode::InvalidRequest));
     assert_eq!(response(&responses, "ok").kind, ResponseKind::Opened);
 }
+
+#[tokio::test]
+async fn direct_pty_session_injects_env_streams_io_and_refuses_exec() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root } = &directory;
+    create_workspace(root, "alpha");
+
+    let requests = b"{\"type\":\"open\",\"id\":\"open\",\"session\":\"direct\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"command\":[\"/bin/sh\",\"-c\",\"printf 'ENV=%s\\n' \\\"$CUSTOM_TOKEN\\\"; IFS= read -r line; printf 'ECHO=%s\\n' \\\"$line\\\"; sleep 5\"],\"env\":{\"CUSTOM_TOKEN\":\"secret-9p\"}}\n\
+{\"type\":\"terminal\",\"id\":\"attach\",\"session\":\"direct\",\"action\":\"attach\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
+{\"type\":\"terminal\",\"id\":\"send\",\"session\":\"direct\",\"action\":\"poll\",\"data\":[104,105,10],\"rows\":24,\"columns\":80,\"generation\":1}\n\
+{\"type\":\"terminal\",\"id\":\"poll\",\"session\":\"direct\",\"action\":\"poll\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
+{\"type\":\"terminal\",\"id\":\"detach\",\"session\":\"direct\",\"action\":\"detach\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
+{\"type\":\"exec\",\"id\":\"exec-refused\",\"session\":\"direct\",\"command\":\"printf nope\",\"generation\":1}\n\
+{\"type\":\"close\",\"id\":\"close\",\"session\":\"direct\"}\n\
+{\"type\":\"shutdown\"}\n";
+
+    let limits = ProtocolLimits {
+        session_queue_capacity: 8,
+        ..ProtocolLimits::default()
+    };
+    let responses = run_protocol(root, requests, limits).await;
+    assert_eq!(response(&responses, "open").kind, ResponseKind::Opened);
+
+    let mut combined = Vec::new();
+    for id in ["attach", "send", "poll", "detach"] {
+        let reply = response(&responses, id);
+        assert_eq!(reply.kind, ResponseKind::Result, "{id}: {reply:?}");
+        assert_eq!(reply.exit_code, Some(0), "{id}: {reply:?}");
+        let bytes: Vec<u8> = serde_json::from_str(&reply.output).expect("terminal byte array");
+        combined.extend(bytes);
+    }
+    let text = String::from_utf8_lossy(&combined);
+    assert!(text.contains("ENV=secret-9p"), "got: {text:?}");
+    assert!(text.contains("ECHO=hi"), "got: {text:?}");
+
+    let exec_refused = response(&responses, "exec-refused");
+    assert_eq!(exec_refused.kind, ResponseKind::Error);
+    assert_eq!(exec_refused.code, Some(ErrorCode::InvalidRequest));
+    assert!(
+        exec_refused
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("direct PTY"),
+        "unexpected error: {exec_refused:?}"
+    );
+    assert_eq!(response(&responses, "close").kind, ResponseKind::Closed);
+}
+
+#[tokio::test]
+async fn open_passes_env_to_bash_and_rejects_invalid_launch_options() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root } = &directory;
+    create_workspace(root, "alpha");
+
+    let requests = b"{\"type\":\"open\",\"id\":\"bad-env\",\"session\":\"bad1\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"env\":{\"1INVALID\":\"x\"}}\n\
+{\"type\":\"open\",\"id\":\"bad-cmd\",\"session\":\"bad2\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"command\":[\"\"]}\n\
+{\"type\":\"open\",\"id\":\"good\",\"session\":\"bash\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:4242\"}}\n\
+{\"type\":\"exec\",\"id\":\"check\",\"session\":\"bash\",\"command\":\"printf '%s' \\\"$ANTHROPIC_BASE_URL\\\"\"}\n\
+{\"type\":\"close\",\"id\":\"close\",\"session\":\"bash\"}\n\
+{\"type\":\"shutdown\"}\n";
+
+    let responses = run_protocol_with_defaults(root, requests).await;
+    assert_eq!(
+        response(&responses, "bad-env").code,
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        response(&responses, "bad-cmd").code,
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(response(&responses, "good").kind, ResponseKind::Opened);
+    assert_eq!(response(&responses, "check").exit_code, Some(0));
+    assert_eq!(
+        response(&responses, "check").output,
+        "http://127.0.0.1:4242"
+    );
+    assert_eq!(response(&responses, "close").kind, ResponseKind::Closed);
+}

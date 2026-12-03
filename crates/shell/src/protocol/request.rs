@@ -3,11 +3,17 @@
 //! joined or any shell is started, so a hostile name never reaches the filesystem.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use super::wire::{CommandRequest, DEFAULT_TIMEOUT_MS, IDENTIFIER_MAX_BYTES, MAX_TIMEOUT_MS};
+
+const MAX_LAUNCH_ARGS: usize = 256;
+const MAX_LAUNCH_ENV_VARS: usize = 64;
+const MAX_ENV_KEY_BYTES: usize = 128;
+const MAX_ENV_VALUE_BYTES: usize = 16 * 1024;
 
 pub(super) fn parse_request(line: &str) -> Result<CommandRequest, String> {
     serde_json::from_str(line).map_err(|error| format!("invalid request: {error}"))
@@ -152,6 +158,45 @@ pub(super) fn select_actor(root: &Path, actor: &ActorId) -> Result<PathBuf, Stri
         ));
     }
     Ok(actor)
+}
+
+pub(super) fn validate_launch_options(
+    command: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if command.len() > MAX_LAUNCH_ARGS {
+        return Err(format!("command cannot exceed {MAX_LAUNCH_ARGS} arguments"));
+    }
+    if let Some(program) = command.first()
+        && program.trim().is_empty()
+    {
+        return Err("command executable cannot be empty".to_string());
+    }
+    for arg in command {
+        if arg.as_bytes().contains(&0) {
+            return Err("command arguments cannot contain NUL bytes".to_string());
+        }
+    }
+    if env.len() > MAX_LAUNCH_ENV_VARS {
+        return Err(format!("env cannot exceed {MAX_LAUNCH_ENV_VARS} variables"));
+    }
+    for (key, value) in env {
+        if key.is_empty() || key.len() > MAX_ENV_KEY_BYTES {
+            return Err(format!(
+                "env variable name must contain 1–{MAX_ENV_KEY_BYTES} bytes"
+            ));
+        }
+        let mut bytes = key.bytes();
+        let valid_first = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_');
+        let valid_rest = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_first || !valid_rest {
+            return Err(format!("invalid env variable name {key:?}"));
+        }
+        if value.len() > MAX_ENV_VALUE_BYTES || value.as_bytes().contains(&0) {
+            return Err(format!("invalid env value for {key:?}"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn request_timeout(timeout_ms: Option<u64>) -> Result<Duration, String> {
