@@ -344,7 +344,7 @@ pub struct LimitsSpec {
     /// Bounds model calls per invocation (aliases top-level `max_model_calls`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<u64>,
-    /// Default Bash command timeout in seconds (1.0..=600.0).
+    /// Default Bash command timeout in seconds (1.0..=86400.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_timeout_seconds: Option<f64>,
     /// Maximum pre-finish hook rejections allowed per turn.

@@ -328,3 +328,96 @@ fn ctl_handles_compact_pin_unpin_restore_and_rejects_malformed_or_forbidden_ops(
     assert_eq!(restore1["ok"], true);
     assert_eq!(restore1["restored"], json!([hist_ids[0], hist_ids[1]]));
 }
+
+#[test]
+fn context_ctl_accepts_indices_inclusive_ranges_and_unique_prefixes() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("ansi.sqlite");
+    let ns = Namespace::shared(&database).unwrap();
+    let binding = ns.binding("sess-selectors").unwrap();
+
+    let (invocation, prompt) = sample_invocation_and_prompt("sess-selectors");
+    ns.publish_context("sess-selectors", &prompt, &invocation)
+        .unwrap();
+
+    let mut client = ansi_ninep::Client::connect(ns.server.socket(), &binding).unwrap();
+    let current: Value =
+        serde_json::from_slice(&client.read("context/current.json").unwrap()).unwrap();
+    let components = current["components"].as_array().unwrap();
+    let hist_indices: Vec<(usize, String)> = components
+        .iter()
+        .filter(|c| c["kind"] == "user_message" || c["kind"] == "assistant_message")
+        .map(|c| {
+            (
+                c["index"].as_u64().unwrap() as usize,
+                c["object_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(hist_indices.len() >= 3);
+
+    // Pin by 0-based index, then unpin by unique b3: prefix.
+    let pin_idx = hist_indices[2].0;
+    let pin_id = &hist_indices[2].1;
+    let pin_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                "context/ctl",
+                format!("{{\"op\":\"pin\",\"object_id\":\"{pin_idx}\"}}\n").as_bytes(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pin_reply["object_id"], *pin_id);
+
+    let short_prefix = &pin_id[..14];
+    let unpin_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                "context/ctl",
+                format!("{{\"op\":\"unpin\",\"object_id\":\"{short_prefix}\"}}\n").as_bytes(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unpin_reply["object_id"], *pin_id);
+
+    // Compact using inclusive index range `start..end`.
+    let start = hist_indices[0].0;
+    let end = hist_indices[1].0;
+    let compact_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                "context/ctl",
+                format!(
+                    "{{\"op\":\"compact\",\"components\":[\"{start}..{end}\"],\"summary\":\"Turn zero done.\"}}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(compact_reply["ok"], true);
+    assert_eq!(
+        compact_reply["replaced"],
+        json!([hist_indices[0].1, hist_indices[1].1])
+    );
+
+    // Restore by unique prefix.
+    let sum_id = compact_reply["object_id"].as_str().unwrap();
+    let restore_reply: Value = serde_json::from_slice(
+        &client
+            .call(
+                "context/ctl",
+                format!(
+                    "{{\"op\":\"restore\",\"object_id\":\"{}\"}}\n",
+                    &sum_id[..14]
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restore_reply["ok"], true);
+    assert_eq!(restore_reply["object_id"], sum_id);
+}

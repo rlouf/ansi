@@ -60,7 +60,7 @@ impl SessionRunner for NativeRunner {
             ));
         };
         let mut gateway = model_gateway(task, &resolved_model)?;
-        let capabilities = vec![ansi_agent::bash_capability()];
+        let capabilities = vec![ansi_agent::bash_capability_with_max_timeout(86_400.0)];
         let invocation = agent_invocation(task, resolved_model, workspace_utf8)?;
         let Ok(runtime) = crate::io_runtime::io_runtime() else {
             return Err(execution_failed("the native agent runtime cannot start"));
@@ -138,7 +138,8 @@ impl SessionRunner for NativeRunner {
             &clock,
         )
         .with_context_state_provider(&mut context_provider)
-        .with_steer_inbox(&mut steer_inbox);
+        .with_steer_inbox(&mut steer_inbox)
+        .with_usage_meter(true);
         let runner = if has_pre_finish {
             runner.with_pre_finish_check(&mut pre_finish, pre_finish_retries)
         } else {

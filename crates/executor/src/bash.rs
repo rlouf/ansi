@@ -12,7 +12,7 @@ use super::{
 use crate::{AbortSignal, ExecutionError, ShellContext};
 
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
-const MAX_TIMEOUT_SECONDS: f64 = 600.0;
+const MAX_TIMEOUT_SECONDS: f64 = 86_400.0;
 const MAX_OUTPUT_CHARS: usize = 12_000;
 
 /// Selects how oversized Bash output is truncated before returning to the model.

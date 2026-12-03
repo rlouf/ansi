@@ -48,5 +48,8 @@ pub use prompt::{
 };
 pub use result::{AgentRunResult, RunStopReason, StepName};
 pub use runner::AgentRunner;
-pub use tools::{ShellExecutor, WebSearchClient, WebSearchConfig, bash_capability, bounded_output};
+pub use tools::{
+    ShellExecutor, WebSearchClient, WebSearchConfig, bash_capability,
+    bash_capability_with_max_timeout, bounded_output,
+};
 pub use trace::{AddressedDerivation, AddressedObject, PromptTrace, TraceBatch};

@@ -37,8 +37,8 @@ Files:\n\
   /context/ctl               Control file: write one JSON command per line and read one JSON reply on the same open handle (max 64 KiB/line).\n\
   /context/objects/<b3:...>  Non-listable directory serving immutable trace objects belonging to this session.\n\n\
 Control commands (write to /context/ctl):\n\
-  {\"op\":\"compact\",\"components\":[\"b3:...\"],\"summary\":\"...\"}\n\
-      Replace completed non-pinned components with a derived compacted_context summary (max 16 KiB).\n\
+  {\"op\":\"compact\",\"components\":[\"2..5\"|\"3\"|\"b3:...\"],\"summary\":\"...\"}\n\
+      Replace completed non-pinned components (by 0-based index, inclusive range `start..end`, unique `b3:` prefix, or full `b3:...` object_id) with a derived compacted_context summary (max 16 KiB).\n\
       Reply: {\"ok\":true,\"op\":\"compact\",\"object_id\":\"b3:...\",\"replaced\":[\"b3:...\"]}\n\
       Notes: Harness pins cannot be compacted. Tool-call exchanges must keep assistant tool_calls paired with all matching tool_results, or compact a single tool_result on its own. Chained compactions are supported.\n\
   {\"op\":\"restore\",\"object_id\":\"b3:...\"}\n\
@@ -465,11 +465,12 @@ fn render_documents(
     let mut pins = Vec::new();
     let mut rendered_agent_pin_ids = BTreeSet::new();
 
-    for component in components {
+    for (index, component) in components.iter().enumerate() {
         let tokens = estimated_component_tokens(component).map_err(io::Error::other)?;
         estimated_input = estimated_input.saturating_add(tokens);
         let mut value = serde_json::to_value(component).map_err(io::Error::other)?;
         if let Some(map) = value.as_object_mut() {
+            map.insert("index".to_owned(), json!(index));
             map.insert("estimated_tokens".to_owned(), json!(tokens));
         }
         rendered_components.push(value);

@@ -39,10 +39,15 @@ pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
         "rows": rows,
         "columns": columns,
     });
-    let banner = format!(
-        "ansi · launching {} inside sandboxed VM (Ctrl-] to detach)",
-        args.runner.as_str()
-    );
+    let banner = match args.runner {
+        InteractiveRunner::Bash => {
+            "ansi · Plan 9 OS — run `cat /help` for the runtime map (Ctrl-] to detach)".to_owned()
+        }
+        other => format!(
+            "ansi · launching {} in Plan 9 OS (Ctrl-] to detach)",
+            other.as_str()
+        ),
+    };
     attach_terminal_session(&terminal_socket, initial, &banner, true)
 }
 
@@ -115,14 +120,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_claude_interactive_launch_with_proxy_placeholder() {
+    fn builds_claude_interactive_launch_with_proxy_placeholder_and_plan9_guide() {
         let (cmd, env) = build_interactive_launch(
             InteractiveRunner::Claude,
             &["--model".to_owned(), "sonnet".to_owned()],
         );
         assert_eq!(cmd[0], "claude");
         assert!(cmd.contains(&"--dangerously-skip-permissions".to_owned()));
-        assert!(cmd.contains(&"--append-system-prompt".to_owned()));
+        let prompt_idx = cmd
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .unwrap();
+        assert!(cmd[prompt_idx + 1].contains("Plan 9 OS"));
+        assert!(cmd[prompt_idx + 1].contains("`/help`"));
+        assert!(cmd[prompt_idx + 1].contains("`/workspace/AGENTS.md`"));
         assert_eq!(
             &cmd[cmd.len() - 2..],
             &["--model".to_owned(), "sonnet".to_owned()]

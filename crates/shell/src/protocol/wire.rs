@@ -12,7 +12,7 @@ use tokio::{
 use super::request::SessionId;
 
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 300_000;
-pub(super) const MAX_TIMEOUT_MS: u64 = 900_000;
+pub(super) const MAX_TIMEOUT_MS: u64 = 86_400_000;
 pub(super) const SESSION_START_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const IDENTIFIER_MAX_BYTES: usize = 64;
 

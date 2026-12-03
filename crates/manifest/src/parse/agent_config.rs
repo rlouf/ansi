@@ -13,7 +13,7 @@ use super::fields::{invalid_field, reject_unknown_fields};
 use super::validate_slug;
 
 const MIN_COMMAND_TIMEOUT_SECONDS: f64 = 1.0;
-const MAX_COMMAND_TIMEOUT_SECONDS: f64 = 600.0;
+const MAX_COMMAND_TIMEOUT_SECONDS: f64 = 86_400.0;
 const MAX_HOOK_RETRIES: u64 = 10;
 
 pub(super) fn take_runner(

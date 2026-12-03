@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
+pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
+
 /// The version of the namespace's layout, `spec/namespace-v0.md`: what a
 /// client finds at the root and in a session, and what each file means. It
 /// is served as `version` at both, so a client can refuse a layout it does
@@ -158,16 +160,29 @@ impl Namespace {
     }
 
     /// Mounts or unmounts a session's `/context/` directory based on whether
-    /// its active runner implements context virtual memory.
+    /// its active runner implements context virtual memory, keeping `/help`
+    /// aligned with the mounted surfaces.
     pub(crate) fn configure_context(&self, id: &str, enabled: bool) -> io::Result<()> {
         let mut actors = self.actors.lock().map_err(poison)?;
         if !enabled {
             let actor = self.actor(&mut actors, id)?;
             self.server.unmount(&actor.binding, "context")?;
+            self.server.mount_replace(
+                &actor.binding,
+                "help",
+                ansi_ninep::Entry::File(Arc::from(HELP_WITHOUT_CONTEXT.as_bytes())),
+            )?;
             actor.context = None;
             return Ok(());
         }
         let _context = self.ensure_context(&mut actors, id)?;
+        if let Some(actor) = actors.get(id) {
+            self.server.mount_replace(
+                &actor.binding,
+                "help",
+                ansi_ninep::Entry::File(Arc::from(HELP.as_bytes())),
+            )?;
+        }
         Ok(())
     }
 

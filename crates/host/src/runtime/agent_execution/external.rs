@@ -442,14 +442,15 @@ fn build_turn_prompt(task: &AgentTask) -> (String, String) {
     (objective, instructions)
 }
 
-/// Shared Plan 9 environment summary injected into external runner prompts.
-pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host.\n\
-- Workspace: /workspace (read/write). Follow /workspace/AGENTS.md when present.\n\
-- Unified tools & MCP plugins: inspect /tools/help and invoke granted tools via `call <service>/<tool> '{...}'`.\n\
-- Skills: inspect /skills/help and read /skills/<name>/SKILL.md.\n\
-- Events: inspect /events/help and /events/trigger.json; stage downstream events via /events/publish.\n\
-- Cross-agent delegation: inspect /sessions/help; spawn or wait on peer sessions by reading /sessions/<id>/turns/<n>/answer.\n\
-- Host UTC clock: read /now. Build caches live under /cache.";
+/// Shared Plan 9 OS environment summary injected into external runner prompts.
+pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
+- You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\
+- Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
+- Unified tools & MCP plugins: inspect `/tools/help` and invoke granted tools via `call <service>/<tool> '{...}'`.\n\
+- Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
+- Events: inspect `/events/help` and `/events/trigger.json`; stage downstream events via `/events/publish`.\n\
+- Peer agents: inspect `/sessions/help`; delegate or wait by reading `/sessions/<id>/turns/<n>/answer`.\n\
+- Host UTC clock: read `/now`.";
 
 fn build_claude_command(
     task: &AgentTask,
@@ -491,7 +492,7 @@ fn build_claude_command(
     argv.push("--".to_owned());
     argv.push(objective.to_owned());
 
-    let mut script = String::new();
+    let mut script = String::from("cd /; ");
     if let Some(prelude) = path_prelude {
         script.push_str(prelude);
     }
@@ -555,7 +556,7 @@ fn build_codex_command(
     tail_argv.push(prompt);
 
     let proxy_prefix = crate::llm_proxy::preferred_codex_proxy_prefix();
-    let mut script = String::new();
+    let mut script = String::from("cd /; ");
     if let Some(prelude) = path_prelude {
         script.push_str(prelude);
     }

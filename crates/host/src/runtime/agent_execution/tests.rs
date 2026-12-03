@@ -57,6 +57,11 @@ impl SessionRunner for FakeExternalRunner {
                 client.read("context/current.json").is_err(),
                 "/context must not be walkable when disabled"
             );
+            let help = String::from_utf8(client.read("help").expect("help")).unwrap();
+            assert!(
+                !help.contains("/context/help"),
+                "/help must not advertise /context/help when context_vm is disabled: {help}"
+            );
         }
 
         // Every runner still gets /events/trigger.json mounted by the shared harness.

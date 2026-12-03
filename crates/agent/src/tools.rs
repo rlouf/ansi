@@ -20,7 +20,7 @@ use crate::{
 pub use ansi_executor::{bounded_output, error_result};
 pub use web::{WebSearchClient, WebSearchConfig};
 
-/// The `bash` tool as the model sees it.
+/// The `bash` tool as the model sees it, pinned to the default 600s schema ceiling.
 ///
 /// # Examples
 ///
@@ -30,6 +30,14 @@ pub use web::{WebSearchClient, WebSearchConfig};
 /// assert_eq!(bash.id.model_name(), "bash");
 /// ```
 pub fn bash_capability() -> Capability {
+    bash_capability_with_max_timeout(600.0)
+}
+
+/// The `bash` tool schema with a caller-selected maximum `timeout` in seconds
+/// (clamped to `1.0..=86400.0`), allowing frontier models to wait synchronously
+/// on long builds or experiments instead of polling.
+pub fn bash_capability_with_max_timeout(max_timeout_seconds: f64) -> Capability {
+    let maximum = max_timeout_seconds.clamp(1.0, 86_400.0);
     Capability {
         id: "ansi.bash".parse().expect("the bash id is valid"),
         description: "Execute a shell command.".to_owned(),
@@ -42,7 +50,7 @@ pub fn bash_capability() -> Capability {
                 "timeout": {
                     "type": "number",
                     "minimum": 1,
-                    "maximum": 600.0,
+                    "maximum": maximum,
                     "description": "Seconds before the command is killed (default 120).",
                 },
             },
