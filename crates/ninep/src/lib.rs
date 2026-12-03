@@ -13,9 +13,12 @@
 
 #![warn(missing_docs)]
 
+mod action;
+pub use action::{Action, ActionOutcome, action_entry};
 mod client;
 pub use client::{Client, Fid, Interrupter};
 mod filesystem;
+pub mod invoke;
 mod server;
 mod service;
 pub use service::{

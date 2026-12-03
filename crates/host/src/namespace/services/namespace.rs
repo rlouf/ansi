@@ -1,20 +1,23 @@
 //! Shares mounted service objects between native shell clients and the VM.
 
-use super::{Context, JournaledService, Operation, poison};
+use super::{Context, Operation, poison};
+use crate::broker::{ActionBroker, ActionContext};
+use crate::namespace::actions::{ActionCatalog, tool_adapter::OperationAction};
+use ansi_action::{ActionId, DeliverySemantics, Effect};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted tools; run any /tools/<plugin>/<tool> directly with --help, --ansi-describe, or schema-derived flags (or via `call SERVICE JSON`). Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
-pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
+pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted tools; run any /tools/<plugin>/<tool> directly with --help, --ansi-describe, or schema-derived flags (or via `call SERVICE JSON`). Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
 
-/// The version of the namespace's layout, `spec/namespace-v0.md`: what a
+/// The version of the namespace's layout, `spec/namespace-v1.md`: what a
 /// client finds at the root and in a session, and what each file means. It
 /// is served as `version` at both, so a client can refuse a layout it does
 /// not know.
-pub(crate) const NAMESPACE_VERSION: &str = "ansi-namespace-v0";
+pub(crate) const NAMESPACE_VERSION: &str = "ansi-namespace-v1";
 
 /// Reads [`NAMESPACE_VERSION`] as one line.
 pub(crate) struct Version;
@@ -38,6 +41,7 @@ impl ansi_ninep::View for Now {
 pub(crate) struct Namespace {
     pub(crate) server: ansi_ninep::Server,
     _directory: tempfile::TempDir,
+    pub(crate) broker: Arc<ActionBroker>,
     pub(crate) actors: Mutex<BTreeMap<String, Actor>>,
     mounts: Mutex<Option<MountFactory>>,
     context_backend: Mutex<Option<super::context::ContextBackend>>,
@@ -48,8 +52,8 @@ pub(crate) struct Namespace {
 pub(crate) type MountFactory = Arc<dyn Fn(&str) -> Vec<(String, ansi_ninep::Entry)> + Send + Sync>;
 pub(crate) struct Actor {
     pub(crate) binding: String,
-    pub(crate) services: BTreeMap<(String, String), Arc<JournaledService>>,
     mcp_services: BTreeSet<(String, String)>,
+    pub(crate) catalog: Arc<ActionCatalog>,
     skills: Arc<super::skills::SkillsDirectory>,
     context: Option<Arc<super::context::ContextView>>,
     events: Arc<super::events::EventsView>,
@@ -275,7 +279,7 @@ impl Namespace {
             .lock()
             .map_err(poison)?
             .get(id)
-            .is_some_and(|actor| !actor.services.is_empty()))
+            .is_some_and(|actor| !actor.catalog.list_ids().is_empty()))
     }
     pub(crate) fn shared(database: &Path) -> io::Result<Arc<Self>> {
         static NAMESPACES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Namespace>>>> = OnceLock::new();
@@ -301,9 +305,11 @@ impl Namespace {
         let directory = tempfile::Builder::new()
             .prefix("ansi-9p-")
             .tempdir_in("/tmp")?;
+        let broker = Arc::new(ActionBroker::new());
         let namespace = Arc::new(Self {
             server: ansi_ninep::Server::bind(directory.path().join("view.sock"))?,
             _directory: directory,
+            broker,
             actors: Mutex::default(),
             mounts: Mutex::new(None),
             context_backend: Mutex::new(None),
@@ -408,6 +414,11 @@ impl Namespace {
                 "agents",
                 ansi_ninep::Entry::Directory(agent_mounts.clone()),
             )?;
+            let catalog = Arc::new(ActionCatalog::new());
+            self.server
+                .mount(&binding, ".actions", catalog.actions_directory())?;
+            self.server
+                .mount_replace(&binding, "tools", catalog.executable_tools_directory())?;
             self.server
                 .mount(&binding, "now", ansi_ninep::Entry::View(Arc::new(Now)))?;
             self.server.mount(
@@ -425,8 +436,8 @@ impl Namespace {
                 id.to_owned(),
                 Actor {
                     binding,
-                    services: BTreeMap::new(),
                     mcp_services: BTreeSet::new(),
+                    catalog,
                     skills,
                     context: Some(context),
                     events,
@@ -447,24 +458,49 @@ impl Namespace {
         context: Context,
         operation: Option<Arc<dyn Operation>>,
     ) -> io::Result<()> {
-        let mut actors = self.actors.lock().map_err(super::poison)?;
-        let actor = self.actor(&mut actors, &context.session)?;
-        let key = (group.to_owned(), name.to_owned());
-        if let Some(service) = actor.services.get(&key) {
-            service.configure(operation.map(|operation| (context, operation)));
-            return Ok(());
-        }
-        let Some(operation) = operation else {
-            return Ok(());
-        };
-        let service = Arc::new(JournaledService::new(
-            format!("{group}/{name}"),
+        self.configure_tool_with_semantics(
+            group,
+            name,
             context,
             operation,
-        ));
-        self.server
-            .add_service(&actor.binding, group, name, service.clone())?;
-        actor.services.insert(key, service);
+            vec![Effect::external_observe()],
+            DeliverySemantics::IdempotentWithKey,
+        )
+    }
+
+    fn configure_tool_with_semantics(
+        &self,
+        group: &str,
+        name: &str,
+        context: Context,
+        operation: Option<Arc<dyn Operation>>,
+        effects: Vec<Effect>,
+        delivery: DeliverySemantics,
+    ) -> io::Result<()> {
+        let mut actors = self.actors.lock().map_err(super::poison)?;
+        let actor = self.actor(&mut actors, &context.session)?;
+        if let Some(op) = operation {
+            let action_id = ActionId::new(group, name)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            let action_ctx = ActionContext {
+                actor: actor.binding.clone(),
+                session: context.session,
+                run: context.run,
+                database: context.database,
+                sink: context.sink,
+            };
+            let handler: Arc<dyn crate::broker::ActionHandler> = Arc::new(OperationAction::new(
+                action_id.clone(),
+                op,
+                effects,
+                delivery,
+            ));
+            actor
+                .catalog
+                .register(action_id, self.broker.wrap_action(action_ctx, handler));
+        } else {
+            actor.catalog.unregister(group, name);
+        }
         Ok(())
     }
 
@@ -476,10 +512,8 @@ impl Namespace {
         {
             let mut actors = self.actors.lock().map_err(super::poison)?;
             let actor = self.actor(&mut actors, &context.session)?;
-            for key in &actor.mcp_services {
-                if let Some(service) = actor.services.get(key) {
-                    service.configure(None);
-                }
+            for (server, tool) in std::mem::take(&mut actor.mcp_services) {
+                actor.catalog.unregister(&server, &tool);
             }
         }
         for tool in tools {
@@ -489,11 +523,15 @@ impl Namespace {
                     "MCP tool collides with native web/search",
                 ));
             }
-            self.configure_tool(
+            let effects = tool.permission.to_action_effects();
+            let delivery = tool.permission.default_delivery();
+            self.configure_tool_with_semantics(
                 &tool.server,
                 &tool.tool,
                 context.clone(),
                 Some(tool.operation),
+                effects,
+                delivery,
             )?;
             let mut actors = self.actors.lock().map_err(super::poison)?;
             self.actor(&mut actors, &context.session)?

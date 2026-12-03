@@ -446,7 +446,7 @@ fn build_turn_prompt(task: &AgentTask) -> (String, String) {
 pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
 - You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\
 - Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
-- Unified tools & MCP plugins: inspect `/tools/help` and invoke granted tools via `call <service>/<tool> '{...}'`.\n\
+- Unified tools & MCP plugins: inspect `/tools/help` and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--ansi-describe` for usage).\n\
 - Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
 - Events: inspect `/events/help` and `/events/trigger.json`; stage downstream events via `/events/publish`.\n\
 - Peer agents: inspect `/sessions/help`; delegate or wait by reading `/sessions/<id>/turns/<n>/answer`.\n\

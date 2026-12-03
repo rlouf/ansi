@@ -945,7 +945,7 @@ fn valid_mount_name(name: &str) -> io::Result<()> {
         || name == ".."
         || !name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -1,4 +1,4 @@
-//! The namespace a runtime serves is a contract, `spec/namespace-v0.md`:
+//! The namespace a runtime serves is a contract, `spec/namespace-v1.md`:
 //! frontends, scripts, and the model in the VM all read it by path. This
 //! walks a live runtime's tree from both places a client attaches, the root
 //! and a session, and holds it to `spec/vectors/namespace/tree.json`.
@@ -94,6 +94,7 @@ impl Runtime {
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
+            .env_remove("ANSI_EXECUTOR_LEASE")
             .stdin(Stdio::null());
         command
     }
@@ -211,7 +212,7 @@ fn the_served_namespace_matches_its_specification() {
     assert_eq!(
         served,
         specified,
-        "the namespace changed; if that is intended, update spec/namespace-v0.md \
+        "the namespace changed; if that is intended, update spec/namespace-v1.md \
          and rerun with ANSI_BLESS_NAMESPACE=1. Served:\n{}",
         serde_json::to_string_pretty(&served).unwrap()
     );

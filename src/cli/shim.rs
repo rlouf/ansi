@@ -33,6 +33,28 @@ pub fn run_shell_helper(program: &str, argv: Vec<String>) -> ExitCode {
         eprintln!("call: {error}");
         return ExitCode::from(3);
     }
+    if program == "ansi-invoke" {
+        let Ok(socket) = env::var(SOCKET_VARIABLE) else {
+            eprintln!("ansi-invoke: only available inside ansi");
+            return ExitCode::from(3);
+        };
+        let Ok(token) = env::var(TOKEN_VARIABLE) else {
+            eprintln!("ansi-invoke: this shell holds no tool lease");
+            return ExitCode::from(3);
+        };
+        let transport = ansi_ninep::invoke::InvokeTransport::NinepSocket {
+            socket: Path::new(&socket).to_path_buf(),
+            actor: token,
+        };
+        let code = ansi_ninep::invoke::run_invoke(
+            &transport,
+            &argv,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
+        return ExitCode::from(code);
+    }
     if program == "ansi-fs" {
         if argv.as_slice() == ["key"] {
             println!("{}", uuid::Uuid::new_v4());
@@ -104,27 +126,75 @@ fn filesystem(socket: &str, token: &str, argv: &[String]) -> io::Result<()> {
     let arguments: Vec<&str> = argv.iter().map(String::as_str).collect();
     match arguments.as_slice() {
         ["list"] => {
-            for server in client.list("tools")? {
-                if server == "help" {
-                    continue;
+            let mut printed = std::collections::BTreeSet::new();
+            if let Ok(ids) = client.list_actions() {
+                for id in ids {
+                    printed.insert(id.tool_path());
                 }
-                for tool in client.list(&format!("tools/{server}"))? {
-                    if tool == "help" {
+            } else {
+                for server in client.list("tools")? {
+                    if server == "help" {
                         continue;
                     }
-                    let schema =
-                        client.read(&format!("tools/{server}/{tool}/input.schema.json"))?;
-                    if schema.trim_ascii() != b"false" {
-                        writeln!(stdout, "/tools/{server}/{tool}")?;
+                    for tool in client.list(&format!("tools/{server}"))? {
+                        if tool == "help" {
+                            continue;
+                        }
+                        if let Ok(schema) =
+                            client.read(&format!("tools/{server}/{tool}/input.schema.json"))
+                            && schema.trim_ascii() != b"false"
+                        {
+                            printed.insert(format!("/tools/{server}/{tool}"));
+                        }
                     }
                 }
             }
+            for path in printed {
+                writeln!(stdout, "{path}")?;
+            }
         }
-        ["read", path] => super::ninep::stream_read(&mut client, path, &mut stdout)?,
+        ["read", path] => {
+            if let Some(rest) = path.strip_prefix("/tools/")
+                && let Some(service_rel) = rest.strip_suffix("/input.schema.json")
+                && let Ok(spec) = client.describe_action(&format!("/.actions/{service_rel}"))
+            {
+                let mut bytes = serde_json::to_vec(&spec.input_schema).map_err(io::Error::other)?;
+                bytes.push(b'\n');
+                stdout.write_all(&bytes)?;
+            } else if let Some(rest) = path.strip_prefix("/tools/")
+                && let Some(service_rel) = rest.strip_suffix("/help")
+                && let Ok(spec) = client.describe_action(&format!("/.actions/{service_rel}"))
+            {
+                let help = ansi_action::cli::render_help(&spec, &spec.id.tool_path());
+                stdout.write_all(help.as_bytes())?;
+            } else {
+                super::ninep::stream_read(&mut client, path, &mut stdout)?;
+            }
+        }
         ["write", path, data] => client.write(path, data.as_bytes())?,
         ["submit", service, frame] => {
-            let receipt = client.submit(service, frame.as_bytes())?;
-            stdout.write_all(&receipt)?;
+            if let Ok(id) = ansi_action::ActionId::from_path(service)
+                && let Ok(req) =
+                    serde_json::from_slice::<ansi_action::ActionRequest>(frame.as_bytes())
+                && let Ok(reply) = client.invoke_action(&id.protocol_path(), &req)
+            {
+                match reply {
+                    ansi_action::ActionReply::Async { resource_path, .. } => {
+                        writeln!(stdout, "{resource_path}")?;
+                    }
+                    ansi_action::ActionReply::Sync { result, .. } => {
+                        let mut bytes = serde_json::to_vec(&result).map_err(io::Error::other)?;
+                        bytes.push(b'\n');
+                        stdout.write_all(&bytes)?;
+                    }
+                    ansi_action::ActionReply::Refused { error, .. } => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, error.message));
+                    }
+                }
+            } else {
+                let receipt = client.submit(service, frame.as_bytes())?;
+                stdout.write_all(&receipt)?;
+            }
         }
         _other => {
             return Err(io::Error::new(

@@ -36,6 +36,30 @@ impl Permission {
             Permission::Destructive => "destructive",
         }
     }
+
+    /// Maps this permission class into canonical [`ansi_action::Effect`]s.
+    #[must_use]
+    pub fn to_action_effects(self) -> Vec<ansi_action::Effect> {
+        match self {
+            Permission::Read => vec![ansi_action::Effect::external_observe()],
+            Permission::Write | Permission::Sensitive => {
+                vec![ansi_action::Effect::external_mutate()]
+            }
+            Permission::Destructive => vec![ansi_action::Effect::external_destroy()],
+        }
+    }
+
+    /// Returns the default delivery semantics for this permission class.
+    #[must_use]
+    pub const fn default_delivery(self) -> ansi_action::DeliverySemantics {
+        match self {
+            Permission::Read => ansi_action::DeliverySemantics::IdempotentWithKey,
+            Permission::Write => ansi_action::DeliverySemantics::IdempotentWithKey,
+            Permission::Sensitive | Permission::Destructive => {
+                ansi_action::DeliverySemantics::UnsafeToRetry
+            }
+        }
+    }
 }
 
 /// Who asked for the call.

@@ -335,13 +335,14 @@ ls -1 /)"#,
     let (shell, binding) = backend.terminal_binding("first").unwrap();
     crate::shell_backend::terminal::check_in_process_connection(&shell, &binding);
     drop(shell);
-    let command = r#"exec 3<> /tools/web/search/call
+    let command = r#"exec 3<> /agent/.actions/web/search/call
 printf '%s\n' '{"id":"vm-test","input":{"query":"9P"}}' >&3
-read -r invocation <&3
+read -r reply <&3
 exec 3>&-
+invocation=$(printf '%s\n' "$reply" | jq -r '.resource_path')
 printf '%s\n' "$invocation"
-cat "$invocation/result"
-cat "$invocation/status""#;
+cat "/agent$invocation/result"
+cat "/agent$invocation/status""#;
     let search = run("first", &a, command);
     assert_eq!(search.status, 0, "{} {}", search.stdout, search.stderr);
     assert!(
@@ -355,7 +356,7 @@ cat "$invocation/status""#;
     let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
     let events = dispatch
         .list_events(&ansi_journal::EventFilter {
-            event_type: Some("ansi.filesystem.tool.finished".into()),
+            event_type: Some("ansi.action.finished".into()),
             ..Default::default()
         })
         .unwrap();
@@ -366,10 +367,7 @@ cat "$invocation/status""#;
             .unwrap()
             .is_some()
     );
-    assert_eq!(
-        run("second", &b, "test ! -e /tools/web/search/call").status,
-        0
-    );
+    assert_eq!(run("second", &b, "test ! -e /tools/web/search").status, 0);
     let next = run("first", &a, "printf '%s:' \"$TOKEN\"; pwd");
     assert_eq!(next.stdout, "retained:/tmp\n");
     let peer = run(
@@ -380,11 +378,11 @@ cat "$invocation/status""#;
     assert!(peer.stdout.starts_with("unset:/\n"));
     assert_eq!(run("second", &b, "true").stdout, "");
     assert_ne!(run("second", &b, "printf bad > /help").status, 0);
-    let submit = r#"exec 3<> /tools/web/search/call
+    let submit = r#"exec 3<> /agent/.actions/web/search/call
 printf '%s\n' '{"id":"slow","input":{"query":"9P"}}' >&3
-read -r invocation <&3
+read -r reply <&3
 exec 3>&-
-printf '%s' "$invocation""#;
+printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
     let invocation = run("first", &a, submit).stdout;
     let interrupted = backend
         .run(
@@ -646,8 +644,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
 }
 
 #[test]
-fn mcp_mounts_are_scoped_and_old_handles_lose_admission_after_revocation() {
-    use ansi_ninep::Service;
+fn mcp_mounts_are_scoped_and_revoked_cleanly() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let database = directory.path().join("journal.sqlite");
     let namespace = Namespace::shared(&database).unwrap();
@@ -676,45 +673,43 @@ fn mcp_mounts_are_scoped_and_old_handles_lose_admission_after_revocation() {
             vec![crate::plugins::service::MountedTool {
                 server: "example".into(),
                 tool: "inspect".into(),
+                permission: ansi_plugin::Permission::Read,
                 operation: Arc::new(HelperOperation),
             }],
         )
         .unwrap();
-    let key = ("example".to_owned(), "inspect".to_owned());
-    let service = environment.namespace.actors.lock().unwrap()["first"].services[&key].clone();
+    let expected_id: ansi_action::ActionId = "example.inspect".parse().unwrap();
+    let catalog = environment.namespace.actors.lock().unwrap()["first"]
+        .catalog
+        .clone();
+    assert_eq!(catalog.list_ids(), vec![expected_id.clone()]);
     let mut peer = context.clone();
     peer.session = "second".into();
     environment.configure_mcp(peer, Vec::new()).unwrap();
     assert!(
         environment.namespace.actors.lock().unwrap()["second"]
-            .services
+            .catalog
+            .list_ids()
             .is_empty()
     );
     environment
         .configure_mcp(context.clone(), Vec::new())
         .unwrap();
-    assert_eq!(
-        service
-            .call("denied", serde_json::json!({}))
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(service.schema(), serde_json::json!(false));
+    assert!(catalog.list_ids().is_empty());
     environment
         .configure_mcp(
             context,
             vec![crate::plugins::service::MountedTool {
                 server: "example".into(),
                 tool: "inspect".into(),
+                permission: ansi_plugin::Permission::Read,
                 operation: Arc::new(HelperOperation),
             }],
         )
         .unwrap();
-    assert_eq!(service.schema(), serde_json::json!(true));
+    assert_eq!(catalog.list_ids(), vec![expected_id]);
     assert!(Arc::ptr_eq(
-        &service,
-        &environment.namespace.actors.lock().unwrap()["first"].services[&key]
+        &catalog,
+        &environment.namespace.actors.lock().unwrap()["first"].catalog
     ));
 }

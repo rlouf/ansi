@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-action = { path = "../action" }
 ansi-agent = { path = "../agent" }
 ansi-dispatch = { path = "../dispatch" }
 ansi-executor = { path = "../executor" }

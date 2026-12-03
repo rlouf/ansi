@@ -163,6 +163,7 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")
+            .env_remove("ANSI_EXECUTOR_LEASE")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENROUTER_API_KEY")
@@ -230,7 +231,7 @@ fn concurrent_shell_turns_start_one_detached_runtime() {
         let instructions = workspace.path().join(format!("instructions-{client}.md"));
         fs::write(&instructions, format!("CLIENT_REVISION_{client}")).unwrap();
         clients.push(Command::new("zsh")
-            .args(["-fic", "source \"$HOME/native-fixture.zsh\"; ansi --instructions \"$ANSI_TEST_INSTRUCTIONS\" 'complete this foreground request'"])
+            .args(["-fc", "source \"$HOME/native-fixture.zsh\"; ansi --instructions \"$ANSI_TEST_INSTRUCTIONS\" 'complete this foreground request'"])
             .current_dir(workspace.path())
             .env("HOME", workspace.home.path())
             .env("ZDOTDIR", workspace.home.path())
@@ -1275,7 +1276,7 @@ fn explicit_model_profile_overrides_default_locally_and_through_the_daemon() {
         .unwrap();
         let output = if shell {
             Command::new("zsh")
-                .args(["-fic", "source \"$HOME/native-fixture.zsh\"; ansi 'respond briefly' --model chosen --instructions instructions.md"])
+                .args(["-fc", "source \"$HOME/native-fixture.zsh\"; ansi 'respond briefly' --model chosen --instructions instructions.md"])
                 .current_dir(workspace.path())
                 .env("HOME", workspace.home.path())
                 .env("ZDOTDIR", workspace.home.path())
@@ -1901,7 +1902,7 @@ fn model_requests_do_not_reserve_a_tree_token_budget() {
     .unwrap();
     let output = Command::new("zsh")
         .args([
-            "-fic",
+            "-fc",
             "source \"$HOME/native-fixture.zsh\"; ansi --agent limited 'perform a task'",
         ])
         .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
@@ -1990,7 +1991,7 @@ fn followups_keep_the_same_child_workspace_and_repeated_waits_do_not_duplicate_j
     workspace.init_git();
     let output = Command::new("zsh")
         .args([
-            "-fic",
+            "-fc",
             "source \"$HOME/native-fixture.zsh\"; command \"$ANSI_TEST_BINARY\" 'first objective'",
         ])
         .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
@@ -2324,7 +2325,7 @@ source "$HOME/native-fixture.zsh"
 ansi 'discard the answer and progress' > /dev/null 2> /dev/null
 "#;
     let output = Command::new("zsh")
-        .args(["-fic", script])
+        .args(["-fc", script])
         .current_dir(workspace.path())
         .env("HOME", workspace.home.path())
         .env("ZDOTDIR", workspace.home.path())
@@ -2383,7 +2384,7 @@ ansi history --json > commands.json || exit 56
 print -r -- "$result"
 "#;
         let output = Command::new("zsh")
-            .args(["-fic", script])
+            .args(["-fc", script])
             .current_dir(workspace.path())
             .env("HOME", workspace.home.path())
             .env("ZDOTDIR", workspace.home.path())
@@ -2453,7 +2454,7 @@ ansi 'Try a new request' > second.txt || exit 53
 print -r -- "$first"
 "#;
         let output = Command::new("zsh")
-            .args(["-fic", script])
+            .args(["-fc", script])
             .current_dir(workspace.path())
             .env("HOME", workspace.home.path())
             .env("ZDOTDIR", workspace.home.path())
@@ -2519,7 +2520,7 @@ ansi 'Try a new request' > recovered.txt || exit 58
 print -r -- "$first"
 "#;
         let output = Command::new("zsh")
-            .args(["-fic", script])
+            .args(["-fc", script])
             .current_dir(workspace.path())
             .env("HOME", workspace.home.path())
             .env("ZDOTDIR", workspace.home.path())
@@ -2617,7 +2618,7 @@ fn shell_filter_accepts_file_evidence_and_an_explicit_empty_artifact() {
     )
     .unwrap();
     let output = Command::new("zsh")
-        .args(["-fic", r#"source "$HOME/native-fixture.zsh" || exit 55; ansi 'Remove every line' < input.txt > empty.txt"#])
+        .args(["-fc", r#"source "$HOME/native-fixture.zsh" || exit 55; ansi 'Remove every line' < input.txt > empty.txt"#])
         .current_dir(workspace.path())
         .env("HOME", workspace.home.path()).env("ZDOTDIR", workspace.home.path())
         .env("ANSI_TEST_BINARY", env!("CARGO_BIN_EXE_ansi"))
@@ -2678,7 +2679,7 @@ fn pipelines_receive_only_the_final_response_after_intermediate_messages_and_too
     let workspace = Workspace::new(&server);
     let output = Command::new("zsh")
         .args([
-            "-fic",
+            "-fc",
             r#"
 source "$HOME/native-fixture.zsh" || exit 64
 setopt pipefail
@@ -3266,6 +3267,7 @@ fn plugins_help_drops_stale_bang_syntax_and_missing_model_fails_before_vm() {
         .env_remove("ANSI_SESSION")
         .env_remove("ANSI_SESSION_STORE")
         .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANSI_EXECUTOR_LEASE")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENROUTER_API_KEY")

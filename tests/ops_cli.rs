@@ -409,7 +409,7 @@ fn cli_9p_ls_read_write_ctl_and_follow_work_over_root_env_and_session_sockets() 
     );
     assert_eq!(
         String::from_utf8(version_out.stdout).unwrap().trim(),
-        "ansi-namespace-v0"
+        "ansi-namespace-v1"
     );
 
     // `ansi 9p ctl` with inline payload and with stdin payload (consumers + journal/publish).

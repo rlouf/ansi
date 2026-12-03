@@ -6,6 +6,7 @@
 //! appendix of `spec/journal-v0.md`; the `ansi.*` event types there are
 //! format identities and keep their names.
 
+mod broker;
 mod client;
 mod journal;
 mod namespace;
