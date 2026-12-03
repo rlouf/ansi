@@ -26,6 +26,7 @@ use ansi_interpreter::StepBudget;
 pub(crate) mod agents;
 pub(crate) mod documents;
 mod http;
+mod listeners;
 mod local;
 mod owned;
 mod root;
@@ -576,10 +577,12 @@ impl ApplicationState {
     }
 }
 
-/// A running server: the state, its 9P socket, and optional HTTP/SSE bridge.
+/// A running server: the state, its 9P socket, supervised plugin listeners,
+/// and optional HTTP/SSE bridge.
 pub struct Server {
     state: Arc<ApplicationState>,
     namespace: ansi_ninep::Listener,
+    listeners: Option<listeners::ListenerSupervisor>,
     http: Option<http::HttpBridge>,
     host_shutdown: watch::Sender<bool>,
     instance_id: String,
@@ -635,23 +638,38 @@ impl Server {
         )
         .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
 
-        let http = if start_http {
+        let (listeners, http) = if start_http {
+            let installed = state.runtime().plugins().installed()?;
+            let supervisor = listeners::ListenerSupervisor::spawn(
+                &installed,
+                state.workspace(),
+                paths.socket_dir(),
+                paths.socket(),
+            )?;
+            let hook_sockets = supervisor.hook_sockets();
             let config = crate::project_config::ProjectConfig::load(state.workspace())
                 .map_err(RuntimeError::new)?;
-            match config.http {
+            let bridge = match config.http {
                 Some(http_config) => Some(
-                    http::HttpBridge::start(Arc::clone(&state), http_config, paths.socket_dir())
-                        .await?,
+                    http::HttpBridge::start(
+                        paths.socket().to_path_buf(),
+                        state.runtime().plugins(),
+                        http_config,
+                        hook_sockets,
+                    )
+                    .await?,
                 ),
                 None => None,
-            }
+            };
+            (Some(supervisor), bridge)
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
             state,
             namespace,
+            listeners,
             http,
             host_shutdown,
             instance_id: instance_id.to_owned(),
@@ -698,6 +716,9 @@ impl Server {
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         if let Some(http) = self.http {
             http.shutdown().await;
+        }
+        if let Some(mut listeners) = self.listeners {
+            listeners.shutdown();
         }
         drop(self.namespace);
         let _removed = std::fs::remove_dir(&self.socket_dir);

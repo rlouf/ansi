@@ -1,57 +1,59 @@
-//! Thin HTTP/1.1 + SSE bridge over the runtime's 9P/journal primitives.
+//! Thin HTTP/1.1 + SSE bridge layered as a pure 9P client on top of the
+//! runtime's 9P root socket (Plan 9 `httpd` style).
 //!
 //! Routes:
-//! - `POST /events/<type>` — appends an event (optional `Idempotency-Key`,
-//!   `X-Ansi-Caused-By`, `X-Ansi-Session`, `X-Ansi-Delivery`).
-//! - `GET /events/stream?after=<cursor>` — Server-Sent Events stream of
-//!   durable journal events from `after`.
+//! - `POST /events/<type>` — writes a fact to `journal/publish` over 9P
+//!   (optional `Idempotency-Key`, `X-Ansi-Caused-By`, `X-Ansi-Session`,
+//!   `X-Ansi-Delivery`).
+//! - `GET /events/stream?after=<cursor>` — Server-Sent Events stream reading
+//!   `journal/stream` over 9P from `after`.
 //! - `GET /consumers/<name>/cursor` & `PUT /consumers/<name>/cursor` —
-//!   reads/checkpoints a stream consumer's durable cursor.
-//! - `POST /hooks/<plugin>` — verifies and ingests a declarative plugin webhook.
+//!   reads `consumers/<name>/cursor` and writes `consumers/<name>/ctl` over 9P.
+//! - `POST /hooks/<plugin>` — verifies and ingests a declarative plugin
+//!   webhook via `journal/publish` over 9P.
 //! - `ANY /hooks/<plugin>[/*]` — reverse-proxies to `ANSI_HOOK_SOCKET` when
 //!   a plugin declares `listener.http: true`.
 
 mod hmac;
-mod listeners;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ansi_journal::EventFilter;
+use ansi_journal::Event;
+use ansi_ninep::{Client, Interrupter};
 use ansi_plugin::WebhookVerify;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
 
-use super::ApplicationState;
 use crate::RuntimeError;
-use crate::plugins::{CredentialStore, InstalledPlugin};
+use crate::plugins::{CredentialStore, InstalledPlugin, LazyPluginService};
 use crate::project_config::HttpConfig;
 
 use hmac::{constant_time_eq, hex_encode, hmac_sha256};
-use listeners::ListenerSupervisor;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 64;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// A running HTTP/SSE bridge + optional plugin listener supervisor.
+/// A running HTTP/SSE bridge acting as a 9P client over the runtime's root socket.
 pub(crate) struct HttpBridge {
     local_addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
-    listeners: ListenerSupervisor,
 }
 
 impl HttpBridge {
     pub(crate) async fn start(
-        state: Arc<ApplicationState>,
+        ninep_socket: PathBuf,
+        plugins: Arc<LazyPluginService>,
         config: HttpConfig,
-        socket_dir: &Path,
+        hook_sockets: BTreeMap<String, PathBuf>,
     ) -> Result<Self, RuntimeError> {
         let token = match &config.token_env {
             Some(env_name) => {
@@ -80,30 +82,21 @@ impl HttpBridge {
             RuntimeError::new(format!("cannot read [http] listener address: {error}"))
         })?;
 
-        let installed = state.runtime().plugins().installed()?;
-        let ansi_url = format!("http://{local_addr}");
-        let listeners = ListenerSupervisor::spawn(
-            &installed,
-            state.workspace(),
-            socket_dir,
-            &ansi_url,
-            token.as_deref(),
-        )?;
-        let hook_sockets = listeners.hook_sockets();
-
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared = Arc::new(BridgeContext {
-            state,
+            ninep_socket,
+            plugins,
             token,
             max_body_bytes: config.max_body_bytes,
             timeout: Duration::from_millis(config.request_timeout_ms.max(100)),
             hook_sockets,
+            shutdown: shutdown_tx.clone(),
         });
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = &mut shutdown_rx => break,
+                    _ = shutdown_rx.changed() => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _peer)) = accepted else {
                             continue;
@@ -119,9 +112,8 @@ impl HttpBridge {
 
         Ok(Self {
             local_addr,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             task: Some(task),
-            listeners,
         })
     }
 
@@ -130,22 +122,21 @@ impl HttpBridge {
     }
 
     pub(crate) async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown_tx.send_replace(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        self.listeners.shutdown();
     }
 }
 
 struct BridgeContext {
-    state: Arc<ApplicationState>,
+    ninep_socket: PathBuf,
+    plugins: Arc<LazyPluginService>,
     token: Option<String>,
     max_body_bytes: usize,
     timeout: Duration,
     hook_sockets: BTreeMap<String, PathBuf>,
+    shutdown: watch::Sender<bool>,
 }
 
 struct HttpRequest {
@@ -194,7 +185,14 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<BridgeContext>) -> st
                         .collect()
                 })
                 .unwrap_or_default();
-        return serve_sse(stream, ctx.state.clone(), after, type_patterns).await;
+        return serve_sse(
+            stream,
+            ctx.ninep_socket.clone(),
+            after,
+            type_patterns,
+            ctx.shutdown.subscribe(),
+        )
+        .await;
     }
 
     // 2. Event ingestion: POST /events/<type>
@@ -309,7 +307,7 @@ async fn handle_event_post(
         fact.insert("delivery".to_owned(), Value::String(delivery.clone()));
     }
 
-    match ctx.state.publish_fact(fact) {
+    match ninep_publish(&ctx.ninep_socket, fact, ctx.timeout).await {
         Ok(result) => {
             let status = if result["inserted"].as_bool() == Some(true) {
                 201
@@ -329,17 +327,13 @@ async fn handle_consumer_cursor(
     request: &HttpRequest,
 ) -> std::io::Result<()> {
     match request.method.as_str() {
-        "GET" => match ctx.state.consumer_cursor(consumer) {
-            Ok(cursor) => {
-                write_json(
-                    stream,
-                    200,
-                    &json!({"consumer": consumer, "cursor": cursor}),
-                )
-                .await
+        "GET" => {
+            let path = format!("consumers/{consumer}/cursor");
+            match ninep_read_json(&ctx.ninep_socket, &path, ctx.timeout).await {
+                Ok(doc) => write_json(stream, 200, &doc).await,
+                Err(error) => write_json(stream, 400, &json!({"error": error.to_string()})).await,
             }
-            Err(error) => write_json(stream, 400, &json!({"error": error.to_string()})).await,
-        },
+        }
         "PUT" => {
             let body_str = String::from_utf8_lossy(&request.body);
             let trimmed = body_str.trim();
@@ -357,10 +351,10 @@ async fn handle_consumer_cursor(
                 )
                 .await;
             };
-            match ctx.state.set_consumer_cursor(consumer, cursor) {
-                Ok(saved) => {
-                    write_json(stream, 200, &json!({"consumer": consumer, "cursor": saved})).await
-                }
+            let path = format!("consumers/{consumer}/ctl");
+            let line = format!("{{\"cursor\":{cursor}}}\n").into_bytes();
+            match ninep_call_json(&ctx.ninep_socket, &path, line, ctx.timeout).await {
+                Ok(doc) => write_json(stream, 200, &doc).await,
                 Err(error) => write_json(stream, 400, &json!({"error": error.to_string()})).await,
             }
         }
@@ -374,7 +368,7 @@ async fn handle_declarative_webhook(
     plugin_name: &str,
     request: &HttpRequest,
 ) -> std::io::Result<()> {
-    let installed = match ctx.state.runtime().plugins().installed() {
+    let installed = match ctx.plugins.installed() {
         Ok(plugins) => plugins,
         Err(error) => {
             return write_json(stream, 500, &json!({"error": error.to_string()})).await;
@@ -453,7 +447,7 @@ async fn handle_declarative_webhook(
         fact.insert("idempotency_key".to_owned(), Value::String(key));
     }
 
-    match ctx.state.publish_fact(fact) {
+    match ninep_publish(&ctx.ninep_socket, fact, ctx.timeout).await {
         Ok(result) => write_json(stream, 200, &result).await,
         Err(error) => write_json(stream, 400, &json!({"error": error.to_string()})).await,
     }
@@ -543,12 +537,72 @@ fn expand_header_template(
     Ok(out)
 }
 
+async fn ninep_publish(
+    socket: &Path,
+    fact: Map<String, Value>,
+    timeout: Duration,
+) -> io::Result<Value> {
+    let mut bytes = serde_json::to_vec(&Value::Object(fact)).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    ninep_call_json(socket, "journal/publish", bytes, timeout).await
+}
+
+async fn ninep_call_json(
+    socket: &Path,
+    path: &str,
+    line: Vec<u8>,
+    timeout: Duration,
+) -> io::Result<Value> {
+    let socket = socket.to_path_buf();
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut client = Client::attach(&socket, "")?;
+        client.set_reply_timeout(Some(timeout))?;
+        let reply = client.call(&path, &line)?;
+        serde_json::from_slice(&reply).map_err(io::Error::other)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn ninep_read_json(socket: &Path, path: &str, timeout: Duration) -> io::Result<Value> {
+    let socket = socket.to_path_buf();
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut client = Client::attach(&socket, "")?;
+        client.set_reply_timeout(Some(timeout))?;
+        let bytes = client.read(&path)?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+struct InterruptOnDrop(Interrupter);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        self.0.interrupt();
+    }
+}
+
 async fn serve_sse(
     mut stream: TcpStream,
-    state: Arc<ApplicationState>,
-    mut cursor: u64,
+    ninep_socket: PathBuf,
+    after: u64,
     type_patterns: Vec<ansi_dispatch::EventPattern>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let (mut client, interrupter, fid) = tokio::task::spawn_blocking(move || {
+        let mut client = Client::attach(&ninep_socket, "")?;
+        let interrupter = client.interrupter()?;
+        let fid = client.open_for_reading("journal/stream")?;
+        Ok::<_, io::Error>((client, interrupter, fid))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let _guard = InterruptOnDrop(interrupter);
+
     stream
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
@@ -556,40 +610,56 @@ async fn serve_sse(
         .await?;
     stream.flush().await?;
 
-    let mut wake = state.runtime().subscribe();
+    let (tx, mut rx) = mpsc::channel::<String>(64);
+    tokio::task::spawn_blocking(move || {
+        let mut offset = after;
+        let mut pending = Vec::new();
+        loop {
+            let chunk = match client.read_fid_at(&fid, offset) {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                _ => break,
+            };
+            offset = offset.saturating_add(chunk.len() as u64);
+            pending.extend_from_slice(&chunk);
+            while let Some(newline) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=newline).collect();
+                let Ok(line) = String::from_utf8(line_bytes) else {
+                    continue;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if tx.blocking_send(trimmed.to_owned()).is_err() {
+                    let _ = client.close(fid);
+                    return;
+                }
+            }
+        }
+        let _ = client.close(fid);
+    });
+
     loop {
-        let events = state
-            .read_journal(move |dispatch| {
-                dispatch.list_events(&EventFilter {
-                    after_cursor: Some(cursor),
-                    ..EventFilter::default()
-                })
-            })
-            .map_err(std::io::Error::other)?;
-        if !events.is_empty() {
-            let mut wrote_any = false;
-            for event in events {
-                let id = event.cursor.unwrap_or(cursor);
-                cursor = cursor.max(id);
+        tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(()),
+            item = rx.recv() => {
+                let Some(line) = item else {
+                    return Ok(());
+                };
+                let Ok(event) = serde_json::from_str::<Event>(&line) else {
+                    continue;
+                };
                 if !type_patterns.is_empty()
                     && !type_patterns.iter().any(|pattern| pattern.matches(&event))
                 {
                     continue;
                 }
-                let data = serde_json::to_string(&event).map_err(std::io::Error::other)?;
-                let frame = format!("id: {id}\nevent: {}\ndata: {data}\n\n", event.event_type);
+                let id = event.cursor.unwrap_or(after);
+                let frame = format!("id: {id}\nevent: {}\ndata: {line}\n\n", event.event_type);
                 stream.write_all(frame.as_bytes()).await?;
-                wrote_any = true;
-            }
-            if wrote_any {
                 stream.flush().await?;
             }
-            continue;
-        }
-        match tokio::time::timeout(SSE_KEEPALIVE_INTERVAL, wake.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Ok(()),
-            Err(_) => {
+            _ = tokio::time::sleep(SSE_KEEPALIVE_INTERVAL) => {
                 stream.write_all(b": keepalive\n\n").await?;
                 stream.flush().await?;
             }

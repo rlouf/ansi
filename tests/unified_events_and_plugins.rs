@@ -357,8 +357,29 @@ webhook:
     let listener_script = env.root.path().join("slack_listener.py");
     fs::write(
         &listener_script,
-        r#"import json, os, socket, sys
+        r#"import json, os, socket, struct, sys
 sock_path = os.environ["ANSI_HOOK_SOCKET"]
+ninep_path = os.environ["ANSI_9P_SOCKET"]
+has_http_env = ("ANSI_URL" in os.environ) or ("ANSI_TOKEN" in os.environ)
+
+# Verify the listener can speak 9P2000.L directly over ANSI_9P_SOCKET.
+def ninep_version(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    ver = b"9P2000.L"
+    body = struct.pack("<BHIH", 100, 0xFFFF, 65536, len(ver)) + ver
+    s.sendall(struct.pack("<I", len(body) + 4) + body)
+    hdr = s.recv(4)
+    size = struct.unpack("<I", hdr)[0]
+    resp = b""
+    while len(resp) < size - 4:
+        resp += s.recv(size - 4 - len(resp))
+    s.close()
+    mtype, _tag, _msize, vlen = struct.unpack_from("<BHIH", resp, 0)
+    return mtype == 101 and resp[9:9+vlen] == b"9P2000.L"
+
+ninep_ok = ninep_version(ninep_path)
+
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -370,7 +391,12 @@ while True:
     head, body = data.split("\r\n\r\n", 1) if "\r\n\r\n" in data else (data, "{}")
     cl_count = sum(1 for line in head.split("\r\n")[1:] if line.lower().startswith("content-length:"))
     doc = json.loads(body) if body.strip() else {}
-    reply = json.dumps({"challenge": doc.get("challenge", "none"), "content_length_headers": cl_count}).encode("utf-8")
+    reply = json.dumps({
+        "challenge": doc.get("challenge", "none"),
+        "content_length_headers": cl_count,
+        "ninep_ok": ninep_ok,
+        "has_http_env": has_http_env,
+    }).encode("utf-8")
     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(reply)).encode() + b"\r\nConnection: close\r\n\r\n" + reply)
     conn.close()
 "#,
@@ -643,6 +669,8 @@ while True:
             let parsed: Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(parsed["challenge"], "xyz-999");
             assert_eq!(parsed["content_length_headers"], 1);
+            assert_eq!(parsed["ninep_ok"], true);
+            assert_eq!(parsed["has_http_env"], false);
             challenge_ok = true;
             break;
         }

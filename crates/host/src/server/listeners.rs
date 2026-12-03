@@ -1,9 +1,11 @@
 //! Supervises installed plugin `listener` child processes during `ansi serve`.
 //!
-//! Each listener receives `ANSI_URL`, optional `ANSI_TOKEN`, optional
-//! `ANSI_HOOK_SOCKET` (when `listener.http == true`), and any host environment
-//! variables declared in `listener.env`. Dropping or shutting down the
-//! supervisor terminates every child and removes its hook socket.
+//! Each local listener attaches directly to the runtime's 9P root socket via
+//! `ANSI_9P_SOCKET` (using `journal/publish`, `journal/stream`, and
+//! `consumers/<name>/{cursor,ctl}` without HTTP or bearer-token overhead),
+//! receives optional `ANSI_HOOK_SOCKET` when `listener.http == true`, and any
+//! host environment variables declared in `listener.env`. Dropping or shutting
+//! down the supervisor terminates every child and removes its hook socket.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,18 +14,17 @@ use std::process::{Child, Command, Stdio};
 use crate::RuntimeError;
 use crate::plugins::InstalledPlugin;
 
-pub(super) struct ListenerSupervisor {
+pub(crate) struct ListenerSupervisor {
     children: Vec<(String, Child)>,
     hook_sockets: BTreeMap<String, PathBuf>,
 }
 
 impl ListenerSupervisor {
-    pub(super) fn spawn(
+    pub(crate) fn spawn(
         plugins: &[InstalledPlugin],
         workspace: &Path,
         socket_dir: &Path,
-        ansi_url: &str,
-        ansi_token: Option<&str>,
+        ninep_socket: &Path,
     ) -> Result<Self, RuntimeError> {
         let mut children = Vec::new();
         let mut hook_sockets = BTreeMap::new();
@@ -49,15 +50,12 @@ impl ListenerSupervisor {
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .env_clear()
-                .env("ANSI_URL", ansi_url);
+                .env("ANSI_9P_SOCKET", ninep_socket);
             if let Some(path) = std::env::var_os("PATH") {
                 cmd.env("PATH", path);
             }
             if let Some(home) = std::env::var_os("HOME") {
                 cmd.env("HOME", home);
-            }
-            if let Some(token) = ansi_token {
-                cmd.env("ANSI_TOKEN", token);
             }
             if let Some(socket) = &hook_socket {
                 cmd.env("ANSI_HOOK_SOCKET", socket);
@@ -79,11 +77,11 @@ impl ListenerSupervisor {
         })
     }
 
-    pub(super) fn hook_sockets(&self) -> BTreeMap<String, PathBuf> {
+    pub(crate) fn hook_sockets(&self) -> BTreeMap<String, PathBuf> {
         self.hook_sockets.clone()
     }
 
-    pub(super) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) {
         for (_name, mut child) in self.children.drain(..) {
             let _ = child.kill();
             let _ = child.wait();
