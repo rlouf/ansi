@@ -8,7 +8,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-action = { path = "../action" }
 ansi-substrate = { path = "../substrate" }
 jsonschema.workspace = true
 serde.workspace = true

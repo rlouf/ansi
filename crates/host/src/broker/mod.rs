@@ -1,81 +1,40 @@
 //! Host action broker: schema validation, durable admission, idempotent
 //! recovery, worker execution, and canonical journaling.
 //!
-//! All external tool surfaces — `/tools/<group>/<name>` executables via
-//! `ansi-invoke` and `/.actions/<group>/<name>` 9P endpoints — route through
-//! [`ActionBroker`] so validation, idempotency, crash recovery, and journaled
-//! audit history share one boundary.
+//! Every external tool (`/tools/<group>/<name>` via `ansi-invoke` / `call` and
+//! `/.actions/<group>/<name>` over 9P) executes through [`ActionBroker`].
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ansi_action::{ActionError, ActionErrorCode, ActionSpec, InvocationState, validate_input};
 use ansi_dispatch::Dispatch;
 use ansi_journal::{DraftEvent, Event};
-use ansi_ninep::{Action, ActionOutcome, Invocation};
+use ansi_ninep::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
+    Invocation, InvocationState, validate_input,
+};
 use ansi_substrate::Object;
 use serde_json::{Map, Value, json};
 
-use crate::runtime::AgentEventSink;
+use crate::namespace::services::{Context, Operation, Outcome, failure};
 
 /// Journal event emitted when an action is durably admitted.
-pub(crate) const ACTION_ADMITTED: &str = "ansi.action.admitted";
+pub const ACTION_ADMITTED: &str = "ansi.action.admitted";
 /// Journal event emitted when an admitted action reaches a terminal state.
-pub(crate) const ACTION_FINISHED: &str = "ansi.action.finished";
+pub const ACTION_FINISHED: &str = "ansi.action.finished";
 
-/// Trusted execution context supplied by the host runtime (never guest-asserted).
-#[derive(Clone)]
-pub(crate) struct ActionContext {
-    /// Authenticated actor identity (for example `p-<uuid>`).
-    pub(crate) actor: String,
-    /// Owning session identifier.
-    pub(crate) session: String,
-    /// Current run identifier.
-    pub(crate) run: String,
-    /// Durable dispatch SQLite path.
-    pub(crate) database: PathBuf,
-    /// Optional event sink routing writes through the runtime actor mailbox.
-    pub(crate) sink: Option<AgentEventSink>,
-}
-
-/// Outcome returned by [`ActionHandler::execute`].
-pub(crate) enum ActionExecutionResult {
-    /// Action succeeded with structured output.
-    Succeeded(Value),
-    /// Action failed with structured diagnostics.
-    Failed(Value),
-    /// Action was cancelled before completion.
-    Cancelled(Value),
-}
-
-/// Concrete asynchronous implementation behind one mounted external tool.
-pub(crate) trait ActionHandler: Send + Sync {
-    /// Returns the descriptor for this action.
-    fn spec(&self) -> ActionSpec;
-
-    /// Executes the validated action on a worker thread.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error only on fatal host failure.
-    fn execute(
-        &self,
-        ctx: &ActionContext,
-        input: Value,
-        cancellation: Arc<AtomicBool>,
-    ) -> io::Result<ActionExecutionResult>;
-}
+/// Maximum retained invocations per `(session, action_id)`.
+const MAX_RETAINED_INVOCATIONS: usize = 128;
 
 /// Key scoping retained invocations strictly to one `(session, action_id)`.
 type ScopeKey = (String, String);
 
 /// Centralized validation, durable admission, recovery, and journaling broker
-/// for all actions mounted in a namespace.
+/// for all external tools mounted in a namespace.
 #[derive(Default)]
-pub(crate) struct ActionBroker {
+pub struct ActionBroker {
     /// Serializes durable admission and idempotency checks; never held during
     /// external execution.
     admission_lock: Mutex<()>,
@@ -83,16 +42,30 @@ pub(crate) struct ActionBroker {
     invocations: Mutex<BTreeMap<ScopeKey, BTreeMap<String, Arc<Invocation>>>>,
 }
 
+impl Drop for ActionBroker {
+    fn drop(&mut self) {
+        let map = self
+            .invocations
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for scope in map.values() {
+            for invocation in scope.values() {
+                invocation.request_cancel();
+            }
+        }
+    }
+}
+
 impl ActionBroker {
     /// Creates an empty action broker.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Looks up one retained invocation strictly within `(session, action_id)`.
     #[must_use]
-    pub(crate) fn invocation(
+    pub fn invocation(
         &self,
         session: &str,
         action_id: &str,
@@ -108,13 +81,21 @@ impl ActionBroker {
 
     /// Lists retained invocations strictly within `(session, action_id)`.
     #[must_use]
-    pub(crate) fn invocations(&self, session: &str, action_id: &str) -> Vec<Arc<Invocation>> {
+    pub fn invocations(&self, session: &str, action_id: &str) -> Vec<Arc<Invocation>> {
         self.invocations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(session.to_owned(), action_id.to_owned()))
             .map(|map| map.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn scope_len(&self, session: &str, action_id: &str) -> usize {
+        self.invocations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(session.to_owned(), action_id.to_owned()))
+            .map_or(0, BTreeMap::len)
     }
 
     fn insert_invocation(&self, session: &str, action_id: &str, invocation: Arc<Invocation>) {
@@ -126,17 +107,23 @@ impl ActionBroker {
             .insert(invocation.id().to_owned(), invocation);
     }
 
-    /// Wraps `handler` as an [`ansi_ninep::Action`] bound to trusted `ctx`.
+    /// Wraps `operation` as an [`ansi_ninep::Action`] bound to `ctx`.
     #[must_use]
-    pub(crate) fn wrap_action(
+    pub fn wrap_operation(
         self: &Arc<Self>,
-        ctx: ActionContext,
-        handler: Arc<dyn ActionHandler>,
+        id: ActionId,
+        permission: Option<String>,
+        actor: Option<String>,
+        ctx: Context,
+        operation: Arc<dyn Operation>,
     ) -> Arc<dyn Action> {
         Arc::new(BrokeredAction {
             broker: Arc::clone(self),
+            id,
+            permission,
+            actor,
             ctx,
-            handler,
+            operation,
         })
     }
 
@@ -145,14 +132,18 @@ impl ActionBroker {
     /// # Errors
     ///
     /// Returns an I/O error only on fatal journal or thread-spawn failure.
-    pub(crate) fn submit(
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(
         self: &Arc<Self>,
-        ctx: &ActionContext,
-        handler: &Arc<dyn ActionHandler>,
+        id: &ActionId,
+        permission: Option<&str>,
+        actor: Option<&str>,
+        ctx: &Context,
+        operation: &Arc<dyn Operation>,
         key: Option<&str>,
         input: Value,
     ) -> io::Result<ActionOutcome> {
-        let spec = handler.spec();
+        let spec = build_spec(id, permission, operation.as_ref());
 
         let admission_guard = self
             .admission_lock
@@ -161,6 +152,12 @@ impl ActionBroker {
 
         if let Err(err) = validate_input(&spec.input_schema, &input) {
             return Ok(ActionOutcome::Refused(err));
+        }
+        if let Err(err) = operation.validate(&input) {
+            return Ok(ActionOutcome::Refused(ActionError::validation(
+                err.to_string(),
+                None,
+            )));
         }
 
         let (input_id, input_object) = make_object("input", input.clone())?;
@@ -175,25 +172,27 @@ impl ActionBroker {
         .to_hex()
         .to_string();
 
-        if let Some(recovered) = self.try_recover_async(ctx, &spec, &invocation_id, &input_id)? {
+        if let Some(recovered) = self.try_recover(ctx, &spec, &invocation_id, &input_id)? {
             return Ok(recovered);
         }
 
-        let descriptor_hash = spec
-            .content_address()
-            .map(|h| h.to_string())
-            .unwrap_or_else(|_| "unknown".to_owned());
+        if self.scope_len(&ctx.session, spec.id.as_str()) >= MAX_RETAINED_INVOCATIONS {
+            return Ok(ActionOutcome::Refused(ActionError::new(
+                ActionErrorCode::Internal,
+                "this session has reached its retained invocation limit",
+            )));
+        }
 
         let invocation = Arc::new(Invocation::new(invocation_id.clone(), input.clone()));
         let resource_path = format!("{}/{invocation_id}", spec.id.protocol_path());
-        ctx.persist(&input_id, input_object)?;
-        ctx.record(
+        persist_object(ctx, &input_id, input_object)?;
+        record_event(
+            ctx,
             ACTION_ADMITTED,
             &invocation_id,
             json!({
                 "action": spec.id.as_str(),
-                "descriptor_hash": descriptor_hash,
-                "actor": ctx.actor,
+                "actor": actor,
                 "invocation": invocation_id,
                 "key": key_str,
                 "input_id": input_id,
@@ -204,23 +203,22 @@ impl ActionBroker {
         self.insert_invocation(&ctx.session, spec.id.as_str(), Arc::clone(&invocation));
         drop(admission_guard);
 
-        self.spawn_worker(
+        spawn_worker(
             ctx.clone(),
-            Arc::clone(handler),
-            spec,
+            Arc::clone(operation),
+            spec.id,
             Arc::clone(&invocation),
             input,
         );
-        Ok(ActionOutcome::Async {
+        Ok(ActionOutcome::Admitted {
             invocation,
-            state: InvocationState::Running,
             resource_path: Some(resource_path),
         })
     }
 
-    fn try_recover_async(
+    fn try_recover(
         &self,
-        ctx: &ActionContext,
+        ctx: &Context,
         spec: &ActionSpec,
         invocation_id: &str,
         input_id: &str,
@@ -236,12 +234,10 @@ impl ActionBroker {
                 return Ok(Some(ActionOutcome::Refused(ActionError::new(
                     ActionErrorCode::KeyConflict,
                     "idempotency key already names a different input",
-                    false,
                 ))));
             }
-            return Ok(Some(ActionOutcome::Async {
+            return Ok(Some(ActionOutcome::Admitted {
                 invocation: existing,
-                state: InvocationState::Running,
                 resource_path: Some(resource_path),
             }));
         }
@@ -257,7 +253,6 @@ impl ActionBroker {
             return Ok(Some(ActionOutcome::Refused(ActionError::new(
                 ActionErrorCode::KeyConflict,
                 "idempotency key already names a different input",
-                false,
             ))));
         }
 
@@ -281,182 +276,206 @@ impl ActionBroker {
             invocation.finish(result, state);
         } else {
             // Interrupted after durable admission: record Unknown, never silently replay.
-            let unknown = json!({
-                "ok": false,
-                "error": {
-                    "code": "outcome_unknown",
-                    "message": format!("Runtime stopped after admitting {}. Invocation was not replayed.", spec.id),
-                }
-            });
-            invocation.finish(unknown.clone(), InvocationState::Unknown.as_str());
-            let (res_id, res_obj) = make_object("result", unknown)?;
-            let _ = ctx.persist(&res_id, res_obj);
-            let _ = ctx.record(
-                ACTION_FINISHED,
-                invocation_id,
-                json!({
-                    "action": spec.id.as_str(),
-                    "invocation": invocation_id,
-                    "state": "unknown",
-                    "result_id": res_id,
-                }),
-                Some(format!("{ACTION_ADMITTED}:{invocation_id}")),
+            let unknown = failure(
+                "outcome_unknown",
+                &format!(
+                    "Runtime stopped after admitting {}. Invocation was not replayed.",
+                    spec.id
+                ),
+            );
+            let _ = finish_invocation(
+                ctx,
+                spec.id.as_str(),
+                &invocation,
+                unknown,
+                InvocationState::Unknown,
             );
         }
         self.insert_invocation(&ctx.session, spec.id.as_str(), Arc::clone(&invocation));
-        Ok(Some(ActionOutcome::Async {
+        Ok(Some(ActionOutcome::Admitted {
             invocation,
-            state: InvocationState::Running,
             resource_path: Some(resource_path),
         }))
     }
+}
 
-    fn spawn_worker(
-        self: &Arc<Self>,
-        ctx: ActionContext,
-        handler: Arc<dyn ActionHandler>,
-        spec: ActionSpec,
-        invocation: Arc<Invocation>,
-        input: Value,
-    ) {
-        let worker_inv = Arc::clone(&invocation);
-        let spawned = std::thread::Builder::new()
-            .name("ansi-action".into())
-            .spawn(move || {
-                let cancel = worker_inv.cancellation();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handler.execute(&ctx, input, cancel.clone())
-                }));
-                let (result_value, state) = match outcome {
-                    Ok(Ok(ActionExecutionResult::Succeeded(value))) => {
-                        (value, InvocationState::Succeeded)
-                    }
-                    Ok(Ok(ActionExecutionResult::Failed(val))) => (val, InvocationState::Failed),
-                    Ok(Ok(ActionExecutionResult::Cancelled(val))) => {
-                        (val, InvocationState::Cancelled)
-                    }
-                    Ok(Err(error)) => {
-                        let state = if cancel.load(Ordering::SeqCst) {
-                            InvocationState::Cancelled
-                        } else {
-                            InvocationState::Failed
-                        };
-                        (
-                            json!({"ok": false, "error": {"code": "execution_failed", "message": error.to_string()}}),
-                            state,
-                        )
-                    }
-                    Err(_panic) => (
-                        json!({"ok": false, "error": {"code": "internal", "message": "action worker panicked"}}),
-                        InvocationState::Failed,
-                    ),
-                };
-
-                if let Ok((res_id, res_obj)) = make_object("result", result_value.clone()) {
-                    let _ = ctx.persist(&res_id, res_obj);
-                    let _ = ctx.record(
-                        ACTION_FINISHED,
-                        worker_inv.id(),
-                        json!({
-                            "action": spec.id.as_str(),
-                            "invocation": worker_inv.id(),
-                            "state": state.as_str(),
-                            "result_id": res_id,
-                        }),
-                        Some(format!("{ACTION_ADMITTED}:{}", worker_inv.id())),
-                    );
-                }
-                worker_inv.finish(result_value, state.as_str());
-            });
-        if let Err(error) = spawned {
-            invocation.finish(
-                json!({"ok": false, "error": {"code": "internal", "message": error.to_string()}}),
-                InvocationState::Failed.as_str(),
-            );
-        }
+fn build_spec(id: &ActionId, permission: Option<&str>, operation: &dyn Operation) -> ActionSpec {
+    let help = operation.help();
+    let description = help
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(id.as_str())
+        .trim()
+        .to_owned();
+    ActionSpec {
+        schema_version: ACTION_SPEC_VERSION,
+        id: id.clone(),
+        description,
+        input_schema: operation.schema(),
+        permission: permission.map(str::to_owned),
     }
+}
+
+fn spawn_worker(
+    ctx: Context,
+    operation: Arc<dyn Operation>,
+    id: ActionId,
+    invocation: Arc<Invocation>,
+    input: Value,
+) {
+    let worker_inv = Arc::clone(&invocation);
+    let spawned = std::thread::Builder::new()
+        .name("ansi-action".into())
+        .spawn(move || {
+            let cancel = worker_inv.cancellation();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                operation.execute(input, cancel.clone())
+            }));
+            let (result_value, state) = match outcome {
+                Ok(Ok(Outcome::Succeeded(value))) => (value, InvocationState::Succeeded),
+                Ok(Ok(Outcome::Failed(val))) => (val, InvocationState::Failed),
+                Ok(Ok(Outcome::Cancelled(val))) => (val, InvocationState::Cancelled),
+                Ok(Err(error)) => {
+                    let state = if cancel.load(Ordering::SeqCst) {
+                        InvocationState::Cancelled
+                    } else {
+                        InvocationState::Failed
+                    };
+                    (failure("execution_failed", &error.to_string()), state)
+                }
+                Err(_panic) => (
+                    failure("internal", "action worker panicked"),
+                    InvocationState::Failed,
+                ),
+            };
+            let _ = finish_invocation(&ctx, id.as_str(), &worker_inv, result_value, state);
+        });
+    if let Err(error) = spawned {
+        invocation.finish(
+            failure("internal", &error.to_string()),
+            InvocationState::Failed.as_str(),
+        );
+    }
+}
+
+fn finish_invocation(
+    ctx: &Context,
+    action_id: &str,
+    invocation: &Invocation,
+    result_value: Value,
+    state: InvocationState,
+) -> io::Result<()> {
+    if let Ok((res_id, res_obj)) = make_object("result", result_value.clone()) {
+        let _ = persist_object(ctx, &res_id, res_obj);
+        let _ = record_event(
+            ctx,
+            ACTION_FINISHED,
+            invocation.id(),
+            json!({
+                "action": action_id,
+                "invocation": invocation.id(),
+                "state": state.as_str(),
+                "result_id": res_id,
+            }),
+            Some(format!("{ACTION_ADMITTED}:{}", invocation.id())),
+        );
+    }
+    invocation.finish(result_value, state.as_str());
+    Ok(())
 }
 
 struct BrokeredAction {
     broker: Arc<ActionBroker>,
-    ctx: ActionContext,
-    handler: Arc<dyn ActionHandler>,
+    id: ActionId,
+    permission: Option<String>,
+    actor: Option<String>,
+    ctx: Context,
+    operation: Arc<dyn Operation>,
 }
 
 impl Action for BrokeredAction {
     fn spec(&self) -> ActionSpec {
-        self.handler.spec()
+        build_spec(
+            &self.id,
+            self.permission.as_deref(),
+            self.operation.as_ref(),
+        )
     }
 
     fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
-        self.broker.submit(&self.ctx, &self.handler, key, input)
+        self.broker.submit(
+            &self.id,
+            self.permission.as_deref(),
+            self.actor.as_deref(),
+            &self.ctx,
+            &self.operation,
+            key,
+            input,
+        )
     }
 
     fn invocation(&self, id: &str) -> Option<Arc<Invocation>> {
         self.broker
-            .invocation(&self.ctx.session, self.handler.spec().id.as_str(), id)
+            .invocation(&self.ctx.session, self.id.as_str(), id)
     }
 
     fn invocations(&self) -> Vec<Arc<Invocation>> {
-        self.broker
-            .invocations(&self.ctx.session, self.handler.spec().id.as_str())
+        self.broker.invocations(&self.ctx.session, self.id.as_str())
     }
 }
 
-impl ActionContext {
-    fn persist(&self, id: &str, object: Object) -> io::Result<()> {
-        if let Some(sink) = &self.sink {
-            return sink
-                .record_trace(&ansi_agent::TraceBatch {
-                    objects: vec![ansi_agent::AddressedObject {
-                        id: id.to_owned(),
-                        object,
-                    }],
-                    derivations: Vec::new(),
-                })
-                .map_err(io::Error::other);
-        }
-        Dispatch::open(&self.database)
-            .map_err(io::Error::other)?
-            .persist_trace(&[(id, &object)], &[])
-            .map_err(io::Error::other)
+pub(crate) fn persist_object(ctx: &Context, id: &str, object: Object) -> io::Result<()> {
+    if let Some(sink) = &ctx.sink {
+        return sink
+            .record_trace(&ansi_agent::TraceBatch {
+                objects: vec![ansi_agent::AddressedObject {
+                    id: id.to_owned(),
+                    object,
+                }],
+                derivations: Vec::new(),
+            })
+            .map_err(io::Error::other);
     }
-
-    fn record(
-        &self,
-        kind: &str,
-        id: &str,
-        payload: Value,
-        caused_by: Option<String>,
-    ) -> io::Result<()> {
-        let event_id = format!("{kind}:{id}");
-        let draft = DraftEvent {
-            event_type: kind.into(),
-            source: "ansi:broker".into(),
-            payload: payload
-                .as_object()
-                .cloned()
-                .ok_or_else(|| io::Error::other("invalid action event payload"))?,
-            idempotency_key: Some(event_id.clone()),
-            caused_by,
-            session_id: Some(self.session.clone()),
-            run_id: Some(self.run.clone()),
-            turn_id: None,
-        };
-        if let Some(sink) = &self.sink {
-            sink.record(&event_id, &draft).map_err(io::Error::other)?;
-            return Ok(());
-        }
-        let event = Event::from_draft(&event_id, jiff::Timestamp::now().as_millisecond(), draft);
-        Dispatch::open(&self.database)
-            .map_err(io::Error::other)?
-            .append_trusted_event(event)
-            .map_err(io::Error::other)?;
-        Ok(())
-    }
+    Dispatch::open(&ctx.database)
+        .map_err(io::Error::other)?
+        .persist_trace(&[(id, &object)], &[])
+        .map_err(io::Error::other)
 }
 
-fn make_object(kind: &str, value: Value) -> io::Result<(String, Object)> {
+pub(crate) fn record_event(
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    payload: Value,
+    caused_by: Option<String>,
+) -> io::Result<()> {
+    let event_id = format!("{kind}:{id}");
+    let draft = DraftEvent {
+        event_type: kind.into(),
+        source: "ansi:broker".into(),
+        payload: payload
+            .as_object()
+            .cloned()
+            .ok_or_else(|| io::Error::other("invalid action event payload"))?,
+        idempotency_key: Some(event_id.clone()),
+        caused_by,
+        session_id: Some(ctx.session.clone()),
+        run_id: Some(ctx.run.clone()),
+        turn_id: None,
+    };
+    if let Some(sink) = &ctx.sink {
+        sink.record(&event_id, &draft).map_err(io::Error::other)?;
+        return Ok(());
+    }
+    let event = Event::from_draft(&event_id, jiff::Timestamp::now().as_millisecond(), draft);
+    Dispatch::open(&ctx.database)
+        .map_err(io::Error::other)?
+        .append_trusted_event(event)
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+pub(crate) fn make_object(kind: &str, value: Value) -> io::Result<(String, Object)> {
     let mut data = Map::new();
     data.insert(kind.into(), value);
     let object = Object {

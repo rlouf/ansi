@@ -577,21 +577,46 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let ninep = ansi_ninep::Server::bind(directory.path().join("tools.sock")).unwrap();
     ninep.add_actor("actor", "Read /tools/help").unwrap();
+    let broker = Arc::new(ansi::host::services::ActionBroker::new());
+    let action_id = ansi_ninep::ActionId::new(&tool.server, &tool.tool).unwrap();
+    let action = broker.wrap_operation(
+        action_id.clone(),
+        Some(tool.permission.name().to_owned()),
+        Some("actor".to_owned()),
+        ansi::host::services::Context::new(
+            "session".into(),
+            "run".into(),
+            directory.path().join("journal.sqlite"),
+        ),
+        Arc::clone(&tool.operation),
+    );
+    struct StaticDir(BTreeMap<String, ansi_ninep::Entry>);
+    impl ansi_ninep::Listing for StaticDir {
+        fn entries(&self) -> std::io::Result<Vec<(String, ansi_ninep::Entry)>> {
+            Ok(self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        fn lookup(&self, name: &str) -> std::io::Result<Option<ansi_ninep::Entry>> {
+            Ok(self.0.get(name).cloned())
+        }
+    }
+    let mut group_dir = BTreeMap::new();
+    group_dir.insert(
+        tool.tool.clone(),
+        ansi_ninep::action_entry(action, action_id.protocol_path()),
+    );
+    let mut actions_root = BTreeMap::new();
+    actions_root.insert(
+        tool.server.clone(),
+        ansi_ninep::Entry::Directory(Arc::new(StaticDir(group_dir))),
+    );
     ninep
-        .add_service(
+        .mount(
             "actor",
-            &tool.server,
-            &tool.tool,
-            Arc::new(ansi::host::services::JournaledService::for_session(
-                "gmail/search_threads".into(),
-                "session".into(),
-                "run".into(),
-                directory.path().join("journal.sqlite"),
-                Arc::clone(&tool.operation),
-            )),
+            ".actions",
+            ansi_ninep::Entry::Directory(Arc::new(StaticDir(actions_root))),
         )
         .unwrap();
-    let result = call_over_ninep(ninep.socket(), "actor/tools/gmail/search_threads", &input);
+    let result = call_over_ninep(ninep.socket(), "actor", &action_id.protocol_path(), &input);
     assert!(result["content"].is_array());
     let (status, _stdout, stderr) = fixture.run_shell(
         &service,
@@ -621,117 +646,34 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     assert_eq!(calls[0]["params"]["arguments"], input);
 }
 
-fn call_over_ninep(socket: &std::path::Path, path: &str, input: &Value) -> Value {
-    use rs9p::{FCall, Msg};
-    use std::os::unix::net::UnixStream;
-    fn exchange(stream: &mut UnixStream, body: FCall) -> FCall {
-        let mut bytes = Vec::new();
-        rs9p::serialize::write_msg(&mut bytes, &Msg { tag: 1, body }).unwrap();
-        stream
-            .write_all(&(bytes.len() as u32 + 4).to_le_bytes())
-            .unwrap();
-        stream.write_all(&bytes).unwrap();
-        let mut size = [0; 4];
-        stream.read_exact(&mut size).unwrap();
-        let mut bytes = vec![0; u32::from_le_bytes(size) as usize - 4];
-        stream.read_exact(&mut bytes).unwrap();
-        rs9p::serialize::read_msg(&mut bytes.as_slice())
-            .unwrap()
-            .body
-    }
-    fn open(stream: &mut UnixStream, fid: u32, path: &str, flags: u32) {
-        let mut wnames = Vec::new();
-        for name in path.split('/') {
-            wnames.push(name.into());
-        }
-        let count = wnames.len();
-        let reply = exchange(
-            stream,
-            FCall::TWalk {
-                fid: 0,
-                newfid: fid,
-                wnames,
+fn call_over_ninep(
+    socket: &std::path::Path,
+    actor: &str,
+    protocol_path: &str,
+    input: &Value,
+) -> Value {
+    let mut client = ansi_ninep::Client::connect(socket, actor).unwrap();
+    let spec = client.describe_action(protocol_path).unwrap();
+    assert_eq!(
+        spec.input_schema,
+        json!({"type": "object", "required": ["query"]})
+    );
+    let reply = client
+        .invoke_action(
+            protocol_path,
+            &ansi_ninep::ActionRequest {
+                key: Some("ninep-key".into()),
+                input: input.clone(),
             },
-        );
-        let FCall::RWalk { wqids } = reply else {
-            panic!("{reply:?}");
-        };
-        assert_eq!(wqids.len(), count);
-        let reply = exchange(stream, FCall::TlOpen { fid, flags });
-        let FCall::RlOpen {
-            qid: _qid,
-            iounit: _iounit,
-        } = reply
-        else {
-            panic!("{reply:?}");
-        };
-    }
-    fn read(stream: &mut UnixStream, fid: u32) -> Vec<u8> {
-        let reply = exchange(
-            stream,
-            FCall::TRead {
-                fid,
-                offset: 0,
-                count: 8192,
-            },
-        );
-        let FCall::RRead { data } = reply else {
-            panic!("{reply:?}");
-        };
-        data.0
-    }
-    let mut stream = UnixStream::connect(socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        )
         .unwrap();
-    exchange(
-        &mut stream,
-        FCall::TVersion {
-            msize: 16384,
-            version: "9P2000.L".into(),
-        },
-    );
-    exchange(
-        &mut stream,
-        FCall::TAttach {
-            fid: 0,
-            afid: u32::MAX,
-            uname: "agent".into(),
-            aname: "".into(),
-            n_uname: 0,
-        },
-    );
-    open(&mut stream, 1, &format!("{path}/input.schema.json"), 0);
-    let schema: Value = serde_json::from_slice(&read(&mut stream, 1)).unwrap();
-    assert_eq!(schema, json!({"type": "object", "required": ["query"]}));
-    open(&mut stream, 2, &format!("{path}/call"), 2);
-    let request = format!("{}\n", json!({"id":"ninep-key", "input":input}));
-    let reply = exchange(
-        &mut stream,
-        FCall::TWrite {
-            fid: 2,
-            offset: 0,
-            data: rs9p::Data(request.into_bytes()),
-        },
-    );
-    let FCall::RWrite { count: _count } = reply else {
-        panic!("{reply:?}");
+    let ansi_ninep::ActionReply::Async { resource_path, .. } = reply else {
+        panic!("expected async reply: {reply:?}");
     };
-    let receipt = String::from_utf8(read(&mut stream, 2)).unwrap();
-    open(
-        &mut stream,
-        3,
-        &format!("actor{}/result", receipt.trim()),
-        0,
-    );
-    let result = serde_json::from_slice(&read(&mut stream, 3)).unwrap();
-    open(
-        &mut stream,
-        4,
-        &format!("actor{}/status", receipt.trim()),
-        0,
-    );
-    let status: Value = serde_json::from_slice(&read(&mut stream, 4)).unwrap();
+    let result =
+        serde_json::from_slice(&client.read(&format!("{resource_path}/result")).unwrap()).unwrap();
+    let status: Value =
+        serde_json::from_slice(&client.read(&format!("{resource_path}/status")).unwrap()).unwrap();
     assert_eq!(status["state"], "succeeded");
     result
 }

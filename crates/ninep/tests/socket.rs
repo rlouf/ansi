@@ -85,33 +85,88 @@ fn serves_actor_added_after_attachment_and_rejects_writes() {
     drop(server);
     assert!(!path.exists());
 }
-use ansi_ninep::{Invocation, Service};
+use ansi_ninep::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionId, ActionOutcome, ActionReply, ActionSpec,
+    Entry, Invocation, Listing, action_entry,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+struct StaticDir(BTreeMap<String, Entry>);
+impl Listing for StaticDir {
+    fn entries(&self) -> std::io::Result<Vec<(String, Entry)>> {
+        Ok(self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+    fn lookup(&self, name: &str) -> std::io::Result<Option<Entry>> {
+        Ok(self.0.get(name).cloned())
+    }
+}
+
+fn mount_action(
+    server: &ansi_ninep::Server,
+    actor: &str,
+    group: &str,
+    name: &str,
+    action: Arc<dyn Action>,
+) {
+    let mut group_dir = BTreeMap::new();
+    group_dir.insert(
+        name.to_owned(),
+        action_entry(action, format!("/.actions/{group}/{name}")),
+    );
+    let mut actions = BTreeMap::new();
+    actions.insert(
+        group.to_owned(),
+        Entry::Directory(Arc::new(StaticDir(group_dir))),
+    );
+    server
+        .mount(
+            actor,
+            ".actions",
+            Entry::Directory(Arc::new(StaticDir(actions))),
+        )
+        .unwrap();
+}
 
 #[derive(Default)]
 struct Deferred {
     calls: AtomicUsize,
     invocations: Mutex<BTreeMap<String, Arc<Invocation>>>,
 }
-impl Service for Deferred {
-    fn help(&self) -> String {
-        "Search help\n".into()
+impl Action for Deferred {
+    fn spec(&self) -> ActionSpec {
+        ActionSpec {
+            schema_version: ACTION_SPEC_VERSION,
+            id: "web.search".parse().unwrap(),
+            description: "Search help".into(),
+            input_schema: json!({"type":"object"}),
+            permission: None,
+        }
     }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
-    }
-    fn call(&self, key: &str, input: Value) -> std::io::Result<Arc<Invocation>> {
+    fn invoke(&self, key: Option<&str>, input: Value) -> std::io::Result<ActionOutcome> {
+        let key = key.unwrap_or("default");
         let mut calls = self.invocations.lock().unwrap();
         if let Some(call) = calls.get(key) {
-            return Ok(Arc::clone(call));
+            return Ok(ActionOutcome::Admitted {
+                invocation: Arc::clone(call),
+                resource_path: None,
+            });
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let call = Arc::new(Invocation::new(key, input));
         calls.insert(key.into(), Arc::clone(&call));
-        Ok(call)
+        Ok(ActionOutcome::Admitted {
+            invocation: call,
+            resource_path: None,
+        })
+    }
+    fn invocation(&self, id: &str) -> Option<Arc<Invocation>> {
+        self.invocations.lock().unwrap().get(id).cloned()
+    }
+    fn invocations(&self) -> Vec<Arc<Invocation>> {
+        self.invocations.lock().unwrap().values().cloned().collect()
     }
 }
 
@@ -208,29 +263,34 @@ fn complete_writes_admit_and_blocked_reads_can_be_flushed_independently() {
     server.add_actor("a", "Actor A\n").unwrap();
     server.add_actor("b", "Actor B\n").unwrap();
     let service = Arc::new(Deferred::default());
-    server
-        .add_service("a", "web", "search", service.clone())
-        .unwrap();
+    mount_action(&server, "a", "web", "search", service.clone());
     let mut stream = connect(server.socket());
-    open(&mut stream, 1, "a/tools/web/search/call", 0);
-    assert_eq!(read(&mut stream, 1, 0), b"Search help\n");
+    open(&mut stream, 1, "a/.actions/web/search/action.json", 0);
+    let spec: ActionSpec = serde_json::from_slice(&read(&mut stream, 1, 0)).unwrap();
+    assert_eq!(spec.description, "Search help");
     assert_eq!(service.calls.load(Ordering::SeqCst), 0);
-    open(&mut stream, 2, "a/tools/web/search/call", 2);
+    open(&mut stream, 2, "a/.actions/web/search/call", 2);
     write(&mut stream, 2, b"{\"id\":\"42\",");
     assert_eq!(service.calls.load(Ordering::SeqCst), 0);
     write(&mut stream, 2, b"\"input\":{\"query\":\"9P\"}}\n");
-    let receipt = read(&mut stream, 2, 47);
-    assert_eq!(receipt, b"/tools/web/search/42\n");
-    assert_eq!(read(&mut stream, 2, 47 + receipt.len() as u64), b"");
+    let reply_bytes = read(&mut stream, 2, 47);
+    let reply: ActionReply = serde_json::from_slice(&reply_bytes).unwrap();
+    match reply {
+        ActionReply::Async { resource_path, .. } => {
+            assert_eq!(resource_path, "/.actions/web/search/42");
+        }
+        other => panic!("expected async reply: {other:?}"),
+    }
+    assert_eq!(read(&mut stream, 2, 47 + reply_bytes.len() as u64), b"");
     assert_eq!(service.calls.load(Ordering::SeqCst), 1);
-    open(&mut stream, 3, "a/tools/web/search/call", 2);
+    open(&mut stream, 3, "a/.actions/web/search/call", 2);
     write(
         &mut stream,
         3,
         b"{\"id\":\"42\",\"input\":{\"query\":\"9P\"}}\n",
     );
     assert_eq!(service.calls.load(Ordering::SeqCst), 1);
-    open(&mut stream, 4, "a/tools/web/search/42/result", 0);
+    open(&mut stream, 4, "a/.actions/web/search/42/result", 0);
     open(&mut stream, 5, "b/help", 0);
     send(
         &mut stream,
@@ -300,14 +360,12 @@ fn incomplete_and_multiple_requests_do_not_admit_work() {
     let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
     server.add_actor("a", "help").unwrap();
     let service = Arc::new(Deferred::default());
-    server
-        .add_service("a", "web", "search", service.clone())
-        .unwrap();
+    mount_action(&server, "a", "web", "search", service.clone());
     let mut stream = connect(server.socket());
-    open(&mut stream, 1, "a/tools/web/search/call", 2);
+    open(&mut stream, 1, "a/.actions/web/search/call", 2);
     write(&mut stream, 1, b"{\"id\":\"lost\"");
     exchange(&mut stream, FCall::TClunk { fid: 1 });
-    open(&mut stream, 2, "a/tools/web/search/call", 2);
+    open(&mut stream, 2, "a/.actions/web/search/call", 2);
     let response = write(&mut stream, 2, b"{}\n{}\n");
     let FCall::RlError { ecode: _ } = response else {
         panic!("expected rejection");
@@ -323,18 +381,15 @@ fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         first: std::sync::atomic::AtomicBool,
     }
-    impl ansi_ninep::Service for Slow {
-        fn help(&self) -> String {
-            self.inner.help()
+    impl Action for Slow {
+        fn spec(&self) -> ActionSpec {
+            self.inner.spec()
         }
-        fn schema(&self) -> serde_json::Value {
-            self.inner.schema()
-        }
-        fn call(
+        fn invoke(
             &self,
-            key: &str,
+            key: Option<&str>,
             input: serde_json::Value,
-        ) -> std::io::Result<Arc<ansi_ninep::Invocation>> {
+        ) -> std::io::Result<ActionOutcome> {
             if self.first.swap(false, Ordering::SeqCst) {
                 self.entered.send(()).unwrap();
                 self.release
@@ -343,7 +398,13 @@ fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap();
             }
-            self.inner.call(key, input)
+            self.inner.invoke(key, input)
+        }
+        fn invocation(&self, id: &str) -> Option<Arc<Invocation>> {
+            self.inner.invocation(id)
+        }
+        fn invocations(&self) -> Vec<Arc<Invocation>> {
+            self.inner.invocations()
         }
     }
     let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -358,14 +419,12 @@ fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
         release: std::sync::Mutex::new(receiver),
         first: std::sync::atomic::AtomicBool::new(true),
     });
-    server
-        .add_service("a", "web", "search", service.clone())
-        .unwrap();
+    mount_action(&server, "a", "web", "search", service.clone());
     let mut stream = connect(server.socket());
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(1)))
         .unwrap();
-    open(&mut stream, 1, "a/tools/web/search/call", 2);
+    open(&mut stream, 1, "a/.actions/web/search/call", 2);
     open(&mut stream, 2, "b/help", 0);
     send(
         &mut stream,
@@ -387,55 +446,69 @@ fn slow_admission_does_not_block_reads_or_flush_and_keeps_its_receipt() {
         panic!("flush failed");
     };
     release.send(()).unwrap();
-    open(&mut stream, 3, "a/tools/web/search/call", 2);
+    open(&mut stream, 3, "a/.actions/web/search/call", 2);
     write(&mut stream, 3, b"{\"id\":\"slow\",\"input\":{}}\n");
     assert_eq!(read(&mut stream, 1, 0), read(&mut stream, 3, 0));
     assert_eq!(service.inner.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn service_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
+fn action_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
     struct Mutable(std::sync::atomic::AtomicBool);
-    impl Service for Mutable {
-        fn help(&self) -> String {
-            if self.0.load(Ordering::SeqCst) {
-                "Unavailable\n".into()
-            } else {
-                "Available\n".into()
+    impl Action for Mutable {
+        fn spec(&self) -> ActionSpec {
+            let unavailable = self.0.load(Ordering::SeqCst);
+            ActionSpec {
+                schema_version: ACTION_SPEC_VERSION,
+                id: "example.tools.search".parse().unwrap(),
+                description: if unavailable {
+                    "Unavailable".into()
+                } else {
+                    "Available".into()
+                },
+                input_schema: json!(!unavailable),
+                permission: None,
             }
         }
-        fn schema(&self) -> Value {
-            json!(!self.0.load(Ordering::SeqCst))
+        fn invoke(&self, _key: Option<&str>, _input: Value) -> std::io::Result<ActionOutcome> {
+            Ok(ActionOutcome::Refused(ActionError::validation(
+                "unavailable",
+                None,
+            )))
         }
-        fn call(&self, _key: &str, _input: Value) -> std::io::Result<Arc<Invocation>> {
-            Err(std::io::ErrorKind::PermissionDenied.into())
+        fn invocation(&self, _id: &str) -> Option<Arc<Invocation>> {
+            None
+        }
+        fn invocations(&self) -> Vec<Arc<Invocation>> {
+            Vec::new()
         }
     }
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let server = ansi_ninep::Server::bind(directory.path().join("view.sock")).unwrap();
     server.add_actor("a", "help").unwrap();
     let service = Arc::new(Mutable(std::sync::atomic::AtomicBool::new(false)));
-    server
-        .add_service("a", "example", "tools.search", service.clone())
-        .unwrap();
-    assert!(
-        server
-            .add_service("a", "example", "..", service.clone())
-            .is_err()
-    );
+    mount_action(&server, "a", "example", "tools.search", service.clone());
+    assert!(ActionId::new("example", "..").is_err());
     let mut stream = connect(server.socket());
-    open(&mut stream, 1, "a/tools/example/tools.search/help", 0);
-    assert_eq!(read(&mut stream, 1, 0), b"Available\n");
-    service.0.store(true, Ordering::SeqCst);
-    open(&mut stream, 2, "a/tools/example/tools.search/help", 0);
-    assert_eq!(read(&mut stream, 2, 0), b"Unavailable\n");
     open(
         &mut stream,
-        3,
-        "a/tools/example/tools.search/input.schema.json",
+        1,
+        "a/.actions/example/tools.search/action.json",
         0,
     );
-    assert_eq!(read(&mut stream, 3, 0), b"false\n");
+    let first: ActionSpec = serde_json::from_slice(&read(&mut stream, 1, 0)).unwrap();
+    assert_eq!(first.description, "Available");
+    assert_eq!(first.input_schema, json!(true));
+    service.0.store(true, Ordering::SeqCst);
+    open(
+        &mut stream,
+        2,
+        "a/.actions/example/tools.search/action.json",
+        0,
+    );
+    let second: ActionSpec = serde_json::from_slice(&read(&mut stream, 2, 0)).unwrap();
+    assert_eq!(second.description, "Unavailable");
+    assert_eq!(second.input_schema, json!(false));
 }
 
 /// A stream that never has anything: every read parks.

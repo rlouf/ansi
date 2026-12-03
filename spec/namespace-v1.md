@@ -25,10 +25,10 @@ projected into two synchronized paths inside its session namespace:
 |---|---|---|
 | `tools/help` | file | Summary listing of mounted tools |
 | `tools/{group}/{name}` | file (`0o555`) | Synthetic executable stub (`#!/run/ansi-invoke`) accepting schema-derived CLI flags, `--help`, `--ansi-describe`, `--ansi-key`, `--ansi-no-wait`, `--ansi-output`, and `--ansi-input` |
-| `.actions/{group}/{name}/action.json` | file | `ActionSpec` JSON document (`id`, `description`, `input_schema`, optional `output_schema`, `effects`, `delivery`) |
-| `.actions/{group}/{name}/call` | control | Accepts one JSON line `{"key"?:STRING,"input":VALUE}` (also accepting legacy `"id"` for `key`) and always replies with a structured JSON `ActionReply` envelope (`mode`: `sync`, `async`, or `refused`) |
+| `.actions/{group}/{name}/action.json` | file | `ActionSpec` JSON document (`id`, `description`, `input_schema`, optional `permission`) |
+| `.actions/{group}/{name}/call` | control | Accepts one JSON line `{"key"?:STRING,"input":VALUE}` (also accepting legacy `"id"` for `key`) and always replies with a structured JSON `ActionReply` envelope (`mode`: `async` or `refused`) |
 | `.actions/{group}/{name}/{invocation}/input` | file | Admitted canonical JSON input |
-| `.actions/{group}/{name}/{invocation}/status` | file | Lifecycle state (`running`, `succeeded`, `failed`, `cancelled`, `unknown`, `denied`) |
+| `.actions/{group}/{name}/{invocation}/status` | file | Lifecycle state (`running`, `succeeded`, `failed`, `cancelled`, `unknown`) |
 | `.actions/{group}/{name}/{invocation}/result` | stream | Terminal result JSON; a read blocks until terminal state |
 | `.actions/{group}/{name}/{invocation}/ctl` | control | Accepts `cancel` or `{"op":"cancel"}` |
 

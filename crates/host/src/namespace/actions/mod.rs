@@ -10,24 +10,21 @@
 
 #[cfg(test)]
 mod tests;
-pub(crate) mod tool_adapter;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use ansi_action::ActionId;
-use ansi_action::cli::{GUEST_INVOKE_INTERPRETER, render_stub};
-use ansi_ninep::{Action, Entry, Listing, View, action_entry};
+use ansi_ninep::action::cli::{GUEST_INVOKE_INTERPRETER, render_stub};
+use ansi_ninep::{Action, ActionId, Entry, Listing, View, action_entry};
 
-/// One mounted governed action and its pre-rendered executable stub.
 struct MountedAction {
     id: ActionId,
     action: Arc<dyn Action>,
     stub: Arc<[u8]>,
 }
 
-/// Dynamic per-actor registry of mounted governed actions.
+/// Dynamic per-actor registry of mounted external tools.
 #[derive(Default)]
 pub struct ActionCatalog {
     entries: RwLock<BTreeMap<String, BTreeMap<String, MountedAction>>>,
@@ -45,22 +42,17 @@ impl ActionCatalog {
         let stub: Arc<[u8]> = Arc::from(render_stub(&id, GUEST_INVOKE_INTERPRETER));
         let group = id.group().to_owned();
         let name = id.name().to_owned();
-        let mut guard = self
-            .entries
+        self.entries
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(group)
             .or_default()
             .insert(name, MountedAction { id, action, stub });
     }
 
-    /// Removes one governed action when its grant is revoked.
+    /// Removes one tool when its grant is revoked.
     pub fn unregister(&self, group: &str, name: &str) {
-        let mut guard = self
-            .entries
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(tools) = guard.get_mut(group) {
             tools.remove(name);
             if tools.is_empty() {
@@ -72,11 +64,9 @@ impl ActionCatalog {
     /// Lists every currently mounted canonical [`ActionId`].
     #[must_use]
     pub fn list_ids(&self) -> Vec<ActionId> {
-        let guard = self
-            .entries
+        self.entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .flat_map(|group| group.values().map(|m| m.id.clone()))
             .collect()
@@ -85,113 +75,63 @@ impl ActionCatalog {
     /// Returns the `/.actions/` protocol directory (`<group>/<name>/{action.json, call}`).
     #[must_use]
     pub fn actions_directory(self: &Arc<Self>) -> Entry {
-        Entry::Directory(Arc::new(ActionsRootDir(Arc::clone(self))))
+        Entry::Directory(Arc::new(CatalogDir {
+            catalog: Arc::clone(self),
+            mode: CatalogMode::Actions,
+        }))
     }
 
     /// Returns a directory of synthetic `Entry::Executable` stubs (`<group>/<name>`).
     #[must_use]
     pub fn executable_tools_directory(self: &Arc<Self>) -> Entry {
-        Entry::Directory(Arc::new(ToolsStubsRootDir(Arc::clone(self))))
+        Entry::Directory(Arc::new(CatalogDir {
+            catalog: Arc::clone(self),
+            mode: CatalogMode::Tools,
+        }))
     }
 }
 
-struct ActionsRootDir(Arc<ActionCatalog>);
+#[derive(Clone, Copy)]
+enum CatalogMode {
+    Actions,
+    Tools,
+}
 
-impl Listing for ActionsRootDir {
-    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
-        let guard = self
-            .0
-            .entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .keys()
-            .map(|group| {
-                (
-                    group.clone(),
-                    Entry::Directory(Arc::new(ActionsGroupDir {
-                        catalog: Arc::clone(&self.0),
-                        group: group.clone(),
-                    })),
-                )
-            })
-            .collect())
-    }
-
-    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
-        let guard = self
-            .0
-            .entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.contains_key(name) {
-            return Ok(None);
+impl CatalogMode {
+    fn leaf(self, mounted: &MountedAction) -> Entry {
+        match self {
+            Self::Actions => action_entry(Arc::clone(&mounted.action), mounted.id.protocol_path()),
+            Self::Tools => Entry::Executable(Arc::clone(&mounted.stub)),
         }
-        Ok(Some(Entry::Directory(Arc::new(ActionsGroupDir {
-            catalog: Arc::clone(&self.0),
-            group: name.to_owned(),
-        }))))
     }
 }
 
-struct ActionsGroupDir {
+struct CatalogDir {
     catalog: Arc<ActionCatalog>,
-    group: String,
+    mode: CatalogMode,
 }
 
-impl Listing for ActionsGroupDir {
+impl Listing for CatalogDir {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let mut out = Vec::new();
+        if matches!(self.mode, CatalogMode::Tools) {
+            out.push((
+                "help".to_owned(),
+                Entry::View(Arc::new(ToolsHelpView(Arc::clone(&self.catalog)))),
+            ));
+        }
         let guard = self
             .catalog
             .entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(group) = guard.get(&self.group) else {
-            return Ok(Vec::new());
-        };
-        Ok(group
-            .iter()
-            .map(|(name, mounted)| {
-                (
-                    name.clone(),
-                    action_entry(Arc::clone(&mounted.action), mounted.id.protocol_path()),
-                )
-            })
-            .collect())
-    }
-
-    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
-        let guard = self
-            .catalog
-            .entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .get(&self.group)
-            .and_then(|g| g.get(name))
-            .map(|mounted| action_entry(Arc::clone(&mounted.action), mounted.id.protocol_path())))
-    }
-}
-
-struct ToolsStubsRootDir(Arc<ActionCatalog>);
-
-impl Listing for ToolsStubsRootDir {
-    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
-        let mut out = vec![(
-            "help".to_owned(),
-            Entry::View(Arc::new(ToolsHelpView(Arc::clone(&self.0)))),
-        )];
-        let guard = self
-            .0
-            .entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         for group in guard.keys() {
             out.push((
                 group.clone(),
-                Entry::Directory(Arc::new(ToolsStubsGroupDir {
-                    catalog: Arc::clone(&self.0),
+                Entry::Directory(Arc::new(CatalogGroupDir {
+                    catalog: Arc::clone(&self.catalog),
                     group: group.clone(),
+                    mode: self.mode,
                 })),
             ));
         }
@@ -199,44 +139,46 @@ impl Listing for ToolsStubsRootDir {
     }
 
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
-        if name == "help" {
+        if matches!(self.mode, CatalogMode::Tools) && name == "help" {
             return Ok(Some(Entry::View(Arc::new(ToolsHelpView(Arc::clone(
-                &self.0,
+                &self.catalog,
             ))))));
         }
-        let guard = self
-            .0
+        let exists = self
+            .catalog
             .entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.contains_key(name) {
-            return Ok(None);
-        }
-        Ok(Some(Entry::Directory(Arc::new(ToolsStubsGroupDir {
-            catalog: Arc::clone(&self.0),
-            group: name.to_owned(),
-        }))))
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name);
+        Ok(exists.then(|| {
+            Entry::Directory(Arc::new(CatalogGroupDir {
+                catalog: Arc::clone(&self.catalog),
+                group: name.to_owned(),
+                mode: self.mode,
+            }))
+        }))
     }
 }
 
-struct ToolsStubsGroupDir {
+struct CatalogGroupDir {
     catalog: Arc<ActionCatalog>,
     group: String,
+    mode: CatalogMode,
 }
 
-impl Listing for ToolsStubsGroupDir {
+impl Listing for CatalogGroupDir {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         let guard = self
             .catalog
             .entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(group) = guard.get(&self.group) else {
             return Ok(Vec::new());
         };
         Ok(group
             .iter()
-            .map(|(name, mounted)| (name.clone(), Entry::Executable(Arc::clone(&mounted.stub))))
+            .map(|(name, mounted)| (name.clone(), self.mode.leaf(mounted)))
             .collect())
     }
 
@@ -245,11 +187,11 @@ impl Listing for ToolsStubsGroupDir {
             .catalog
             .entries
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Ok(guard
             .get(&self.group)
             .and_then(|g| g.get(name))
-            .map(|mounted| Entry::Executable(Arc::clone(&mounted.stub))))
+            .map(|mounted| self.mode.leaf(mounted)))
     }
 }
 
@@ -257,11 +199,9 @@ struct ToolsHelpView(Arc<ActionCatalog>);
 
 impl View for ToolsHelpView {
     fn read(&self) -> io::Result<Vec<u8>> {
-        let ids = self.0.list_ids();
-        let mut out = String::from(
-            "Executable governed actions. Run any command with --help or --ansi-describe:\n",
-        );
-        for id in ids {
+        let mut out =
+            String::from("Executable tools. Run any command with --help or --ansi-describe:\n");
+        for id in self.0.list_ids() {
             out.push_str("  ");
             out.push_str(&id.tool_path());
             out.push('\n');

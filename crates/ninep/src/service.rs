@@ -1,30 +1,10 @@
-//! Host-owned service admission and observable invocation state.
+//! 9P entry traits and observable host-owned invocation state.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
-use tokio::sync::watch;
-
-/// Admits keyed requests using the authority supplied by the mounting host.
-///
-/// Services own execution and persistence. Opening a file never calls a service.
-pub trait Service: Send + Sync {
-    /// Returns discovery text for the mounted operation.
-    fn help(&self) -> String;
-    /// Returns the operation's JSON input schema.
-    fn schema(&self) -> Value;
-    /// Admits a request or returns its existing invocation on an identical retry.
-    ///
-    /// Runs in a bounded blocking pool so persistence may block without stopping
-    /// protocol dispatch. Flushing a dispatched write does not cancel admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when input, authority, idempotency, or admission fails.
-    fn call(&self, key: &str, input: Value) -> io::Result<Arc<Invocation>>;
-}
 
 /// A directory whose children the host names on demand, so a subtree can
 /// follow host state that changes after the mount: sessions that appear,
@@ -210,7 +190,7 @@ pub struct Invocation {
     id: String,
     input: Vec<u8>,
     status: Mutex<Vec<u8>>,
-    result: watch::Sender<Option<Arc<Vec<u8>>>>,
+    result: Mutex<Option<Arc<Vec<u8>>>>,
     wake: Wake,
     cancelled: Arc<AtomicBool>,
 }
@@ -229,13 +209,13 @@ impl Invocation {
             id: id.into(),
             input: document(&input),
             status: Mutex::new(document(&json!({"state":"running"}))),
-            result: watch::channel(None).0,
+            result: Mutex::new(None),
             wake: Wake::new(),
             cancelled: Arc::default(),
         }
     }
 
-    /// Returns the stable service-local identifier.
+    /// Returns the stable action-local identifier.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -247,11 +227,10 @@ impl Invocation {
 
     /// Publishes a terminal result after the host has retained it durably.
     pub fn finish(&self, result: Value, state: &str) {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = document(&json!({"state":state}));
-        self.result.send_replace(Some(Arc::new(document(&result))));
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) =
+            document(&json!({"state":state}));
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Arc::new(document(&result)));
         self.wake.wake();
     }
 
@@ -270,29 +249,27 @@ impl Invocation {
     pub(crate) fn input(&self) -> Vec<u8> {
         self.input.clone()
     }
+
     pub(crate) fn status(&self) -> Vec<u8> {
         self.status
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
+
     pub(crate) fn current_result(&self) -> Option<Arc<Vec<u8>>> {
-        self.result.borrow().clone()
+        self.result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
+
     pub(crate) fn wake(&self) -> Wake {
         self.wake.clone()
-    }
-    pub(crate) async fn result(&self) -> io::Result<Arc<Vec<u8>>> {
-        let mut receiver = self.result.subscribe();
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return Ok(result);
-            }
-            receiver.changed().await.map_err(io::Error::other)?;
-        }
     }
 }
 

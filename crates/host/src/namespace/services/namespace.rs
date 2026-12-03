@@ -1,9 +1,9 @@
 //! Shares mounted service objects between native shell clients and the VM.
 
 use super::{Context, Operation, poison};
-use crate::broker::{ActionBroker, ActionContext};
-use crate::namespace::actions::{ActionCatalog, tool_adapter::OperationAction};
-use ansi_action::{ActionId, DeliverySemantics, Effect};
+use crate::broker::ActionBroker;
+use crate::namespace::actions::ActionCatalog;
+use ansi_ninep::ActionId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -458,46 +458,32 @@ impl Namespace {
         context: Context,
         operation: Option<Arc<dyn Operation>>,
     ) -> io::Result<()> {
-        self.configure_tool_with_semantics(
-            group,
-            name,
-            context,
-            operation,
-            vec![Effect::external_observe()],
-            DeliverySemantics::IdempotentWithKey,
-        )
+        self.configure_tool_with_permission(group, name, context, operation, Some("read"))
     }
 
-    fn configure_tool_with_semantics(
+    fn configure_tool_with_permission(
         &self,
         group: &str,
         name: &str,
         context: Context,
         operation: Option<Arc<dyn Operation>>,
-        effects: Vec<Effect>,
-        delivery: DeliverySemantics,
+        permission: Option<&str>,
     ) -> io::Result<()> {
         let mut actors = self.actors.lock().map_err(super::poison)?;
         let actor = self.actor(&mut actors, &context.session)?;
         if let Some(op) = operation {
             let action_id = ActionId::new(group, name)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-            let action_ctx = ActionContext {
-                actor: actor.binding.clone(),
-                session: context.session,
-                run: context.run,
-                database: context.database,
-                sink: context.sink,
-            };
-            let handler: Arc<dyn crate::broker::ActionHandler> = Arc::new(OperationAction::new(
+            actor.catalog.register(
                 action_id.clone(),
-                op,
-                effects,
-                delivery,
-            ));
-            actor
-                .catalog
-                .register(action_id, self.broker.wrap_action(action_ctx, handler));
+                self.broker.wrap_operation(
+                    action_id,
+                    permission.map(str::to_owned),
+                    Some(actor.binding.clone()),
+                    context,
+                    op,
+                ),
+            );
         } else {
             actor.catalog.unregister(group, name);
         }
@@ -523,15 +509,12 @@ impl Namespace {
                     "MCP tool collides with native web/search",
                 ));
             }
-            let effects = tool.permission.to_action_effects();
-            let delivery = tool.permission.default_delivery();
-            self.configure_tool_with_semantics(
+            self.configure_tool_with_permission(
                 &tool.server,
                 &tool.tool,
                 context.clone(),
                 Some(tool.operation),
-                effects,
-                delivery,
+                Some(tool.permission.name()),
             )?;
             let mut actors = self.actors.lock().map_err(super::poison)?;
             self.actor(&mut actors, &context.session)?

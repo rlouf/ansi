@@ -11,7 +11,6 @@ name = "ansi-shell"
 path = "src/main.rs"
 
 [dependencies]
-ansi-action = { path = "../action" }
 ansi-ninep = { path = "../ninep" }
 ansi-shell-protocol = { path = "../shell-protocol" }
 nix = { workspace = true, features = ["fs", "process", "signal", "user", "term"] }

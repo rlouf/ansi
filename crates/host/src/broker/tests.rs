@@ -3,63 +3,47 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ansi_action::{ACTION_SPEC_VERSION, ActionErrorCode, ActionSpec, DeliverySemantics, Effect};
 use ansi_dispatch::Dispatch;
 use ansi_journal::EventFilter;
-use ansi_ninep::ActionOutcome;
+use ansi_ninep::{ActionErrorCode, ActionId, ActionOutcome};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    ACTION_ADMITTED, ACTION_FINISHED, ActionBroker, ActionContext, ActionExecutionResult,
-    ActionHandler,
+    ACTION_ADMITTED, ACTION_FINISHED, ActionBroker, make_object, persist_object, record_event,
 };
+use crate::namespace::services::{Context, Operation, Outcome};
 
-struct DummyHandler {
-    spec: ActionSpec,
+struct DummyOp {
+    schema: Value,
     calls: Arc<AtomicUsize>,
 }
 
-impl ActionHandler for DummyHandler {
-    fn spec(&self) -> ActionSpec {
-        self.spec.clone()
+impl Operation for DummyOp {
+    fn help(&self) -> String {
+        "Test operation.\n".to_owned()
     }
 
-    fn execute(
-        &self,
-        _ctx: &ActionContext,
-        input: Value,
-        _cancellation: Arc<AtomicBool>,
-    ) -> io::Result<ActionExecutionResult> {
+    fn schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    fn validate(&self, _input: &Value) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn execute(&self, input: Value, _cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
         let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(ActionExecutionResult::Succeeded(
+        Ok(Outcome::Succeeded(
             json!({"ok": true, "call": count, "input": input}),
         ))
     }
 }
 
-fn spec(id: &str, schema: Value, effect: Effect) -> ActionSpec {
-    ActionSpec {
-        schema_version: ACTION_SPEC_VERSION,
-        id: id.parse().unwrap(),
-        description: format!("Test action {id}"),
-        input_schema: schema,
-        output_schema: None,
-        effects: vec![effect],
-        delivery: DeliverySemantics::IdempotentWithKey,
-    }
-}
-
-fn test_ctx(dir: &TempDir, session: &str) -> ActionContext {
+fn test_ctx(dir: &TempDir, session: &str) -> Context {
     let db = dir.path().join("ansi.sqlite");
     let _ = Dispatch::open(&db).unwrap();
-    ActionContext {
-        actor: format!("p-{session}"),
-        session: session.to_owned(),
-        run: "run-1".to_owned(),
-        database: db,
-        sink: None,
-    }
+    Context::new(session.to_owned(), "run-1".to_owned(), db)
 }
 
 fn wait_for_terminal_state(invocation: &Arc<ansi_ninep::Invocation>) -> String {
@@ -86,17 +70,26 @@ fn validation_refuses_invalid_input_without_running_or_journaling() {
     let ctx = test_ctx(&dir, "sess-1");
     let broker = Arc::new(ActionBroker::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler: Arc<dyn ActionHandler> = Arc::new(DummyHandler {
-        spec: spec(
-            "web.search",
-            json!({"type": "object", "required": ["limit"], "properties": {"limit": {"type": "integer", "minimum": 1}}}),
-            Effect::external_observe(),
-        ),
+    let id: ActionId = "web.search".parse().unwrap();
+    let op: Arc<dyn Operation> = Arc::new(DummyOp {
+        schema: json!({
+            "type": "object",
+            "required": ["limit"],
+            "properties": {"limit": {"type": "integer", "minimum": 1}}
+        }),
         calls: Arc::clone(&calls),
     });
 
     let refused = broker
-        .submit(&ctx, &handler, Some("bad"), json!({"limit": 0}))
+        .submit(
+            &id,
+            Some("read"),
+            Some("p-sess-1"),
+            &ctx,
+            &op,
+            Some("bad"),
+            json!({"limit": 0}),
+        )
         .unwrap();
     match refused {
         ActionOutcome::Refused(err) => {
@@ -108,9 +101,11 @@ fn validation_refuses_invalid_input_without_running_or_journaling() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let dispatch = Dispatch::open(&ctx.database).unwrap();
-    let events = dispatch.list_events(&EventFilter::default()).unwrap();
     assert!(
-        events.is_empty(),
+        dispatch
+            .list_events(&EventFilter::default())
+            .unwrap()
+            .is_empty(),
         "rejected input should not write journal events"
     );
 }
@@ -122,25 +117,33 @@ fn async_idempotency_recovers_matching_key_and_isolates_sessions() {
     let other_ctx = test_ctx(&dir, "sess-other");
     let broker = Arc::new(ActionBroker::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler: Arc<dyn ActionHandler> = Arc::new(DummyHandler {
-        spec: spec(
-            "gmail.search_threads",
-            json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}),
-            Effect::external_observe(),
-        ),
+    let id: ActionId = "gmail.search_threads".parse().unwrap();
+    let op: Arc<dyn Operation> = Arc::new(DummyOp {
+        schema: json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {"query": {"type": "string"}}
+        }),
         calls: Arc::clone(&calls),
     });
 
     let first = broker
-        .submit(&ctx, &handler, Some("k-1"), json!({"query": "inbox"}))
+        .submit(
+            &id,
+            Some("read"),
+            Some("p-idem"),
+            &ctx,
+            &op,
+            Some("k-1"),
+            json!({"query": "inbox"}),
+        )
         .unwrap();
     let (first_inv, path) = match first {
-        ActionOutcome::Async {
+        ActionOutcome::Admitted {
             invocation,
             resource_path,
-            ..
         } => (invocation, resource_path.unwrap()),
-        _ => panic!("expected async outcome"),
+        _ => panic!("expected admitted outcome"),
     };
     assert_eq!(
         path,
@@ -163,18 +166,34 @@ fn async_idempotency_recovers_matching_key_and_isolates_sessions() {
 
     // Repeating the same key with identical input recovers without re-executing.
     let retry = broker
-        .submit(&ctx, &handler, Some("k-1"), json!({"query": "inbox"}))
+        .submit(
+            &id,
+            Some("read"),
+            Some("p-idem"),
+            &ctx,
+            &op,
+            Some("k-1"),
+            json!({"query": "inbox"}),
+        )
         .unwrap();
     let retry_inv = match retry {
-        ActionOutcome::Async { invocation, .. } => invocation,
-        _ => panic!("expected recovered async outcome"),
+        ActionOutcome::Admitted { invocation, .. } => invocation,
+        _ => panic!("expected recovered outcome"),
     };
     assert_eq!(retry_inv.id(), first_inv.id());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     // Reusing the same key with different input returns KeyConflict.
     let conflict = broker
-        .submit(&ctx, &handler, Some("k-1"), json!({"query": "other"}))
+        .submit(
+            &id,
+            Some("read"),
+            Some("p-idem"),
+            &ctx,
+            &op,
+            Some("k-1"),
+            json!({"query": "other"}),
+        )
         .unwrap();
     match conflict {
         ActionOutcome::Refused(err) => assert_eq!(err.code, ActionErrorCode::KeyConflict),
@@ -184,11 +203,19 @@ fn async_idempotency_recovers_matching_key_and_isolates_sessions() {
     // A fresh broker instance recovers the finished result from the durable journal.
     let restarted = Arc::new(ActionBroker::new());
     let recovered = restarted
-        .submit(&ctx, &handler, Some("k-1"), json!({"query": "inbox"}))
+        .submit(
+            &id,
+            Some("read"),
+            Some("p-idem"),
+            &ctx,
+            &op,
+            Some("k-1"),
+            json!({"query": "inbox"}),
+        )
         .unwrap();
     let recovered_inv = match recovered {
-        ActionOutcome::Async { invocation, .. } => invocation,
-        _ => panic!("expected journal-recovered async outcome"),
+        ActionOutcome::Admitted { invocation, .. } => invocation,
+        _ => panic!("expected journal-recovered outcome"),
     };
     assert_eq!(wait_for_terminal_state(&recovered_inv), "succeeded");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -199,18 +226,19 @@ fn interrupted_async_admission_recovers_as_unknown_without_replay() {
     let dir = TempDir::new().unwrap();
     let ctx = test_ctx(&dir, "sess-crash");
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler: Arc<dyn ActionHandler> = Arc::new(DummyHandler {
-        spec: spec(
-            "gmail.send_message",
-            json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
-            Effect::external_mutate(),
-        ),
+    let id: ActionId = "gmail.send_message".parse().unwrap();
+    let op: Arc<dyn Operation> = Arc::new(DummyOp {
+        schema: json!({
+            "type": "object",
+            "required": ["to"],
+            "properties": {"to": {"type": "string"}}
+        }),
         calls: Arc::clone(&calls),
     });
 
     // Simulate a durable admission recorded before a crash (no ACTION_FINISHED).
     let input = json!({"to": "a@example.test"});
-    let (input_id, input_obj) = super::make_object("input", input.clone()).unwrap();
+    let (input_id, input_obj) = make_object("input", input.clone()).unwrap();
     let invocation_id = blake3::hash(
         serde_json::to_vec(&json!([ctx.session, "gmail.send_message", "send-1"]))
             .unwrap()
@@ -218,8 +246,9 @@ fn interrupted_async_admission_recovers_as_unknown_without_replay() {
     )
     .to_hex()
     .to_string();
-    ctx.persist(&input_id, input_obj).unwrap();
-    ctx.record(
+    persist_object(&ctx, &input_id, input_obj).unwrap();
+    record_event(
+        &ctx,
         ACTION_ADMITTED,
         &invocation_id,
         json!({
@@ -234,11 +263,19 @@ fn interrupted_async_admission_recovers_as_unknown_without_replay() {
 
     let restarted = Arc::new(ActionBroker::new());
     let outcome = restarted
-        .submit(&ctx, &handler, Some("send-1"), input)
+        .submit(
+            &id,
+            Some("write"),
+            Some("p-crash"),
+            &ctx,
+            &op,
+            Some("send-1"),
+            input,
+        )
         .unwrap();
     let inv = match outcome {
-        ActionOutcome::Async { invocation, .. } => invocation,
-        _ => panic!("expected async recovery handle"),
+        ActionOutcome::Admitted { invocation, .. } => invocation,
+        _ => panic!("expected recovery handle"),
     };
     assert_eq!(wait_for_terminal_state(&inv), "unknown");
     assert_eq!(

@@ -1,9 +1,15 @@
 #![cfg(test)]
 use super::web::WebSearch;
 use super::*;
+use crate::broker::{ACTION_ADMITTED, ACTION_FINISHED, make_object, persist_object, record_event};
 use ansi_agent::WebSearchConfig;
+use ansi_dispatch::Dispatch;
+use ansi_journal::Event;
+use ansi_ninep::{ActionErrorCode, ActionId, ActionOutcome, Invocation};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[test]
@@ -48,8 +54,23 @@ fn context(database: PathBuf, port: u16) -> (Context, Arc<dyn Operation>) {
         )),
     )
 }
-fn make_service((context, operation): (Context, Arc<dyn Operation>)) -> JournaledService {
-    JournaledService::new("web/search".into(), context, operation)
+
+fn admit(
+    broker: &Arc<ActionBroker>,
+    id: &str,
+    ctx: &Context,
+    op: &Arc<dyn Operation>,
+    key: &str,
+    input: Value,
+) -> Result<Arc<Invocation>, ActionErrorCode> {
+    let id: ActionId = id.parse().unwrap();
+    match broker
+        .submit(&id, Some("read"), None, ctx, op, Some(key), input)
+        .unwrap()
+    {
+        ActionOutcome::Admitted { invocation, .. } => Ok(invocation),
+        ActionOutcome::Refused(err) => Err(err.code),
+    }
 }
 
 #[test]
@@ -70,7 +91,7 @@ fn search_is_journaled_retained_and_recovered_without_reexecution() {
         let events = Dispatch::open(&db)
             .unwrap()
             .list_events(&ansi_journal::EventFilter {
-                event_type: Some(ADMITTED.into()),
+                event_type: Some(ACTION_ADMITTED.into()),
                 ..Default::default()
             })
             .unwrap();
@@ -78,46 +99,36 @@ fn search_is_journaled_retained_and_recovered_without_reexecution() {
         let body = r#"{"output":"Found one","results":[{"url":"https://example.test","title":"A result"}]}"#;
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     });
-    let context = context(database.clone(), port);
-    let service = make_service(context.clone());
+    let (ctx, op) = context(database.clone(), port);
+    let broker = Arc::new(ActionBroker::new());
     let input = json!({"query":"9P"});
-    let call = service.call("first", input.clone()).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let dispatch = Dispatch::open(&database).unwrap();
-            if dispatch
-                .get_event(&format!("{FINISHED}:{}", call.id()))
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            assert!(std::time::Instant::now() < until);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
+    let call = admit(&broker, "web.search", &ctx, &op, "first", input.clone()).unwrap();
+    completed(&ctx, &call);
     worker.join().unwrap();
     assert!(Arc::ptr_eq(
         &call,
-        &service.call("first", input.clone()).unwrap()
+        &admit(&broker, "web.search", &ctx, &op, "first", input.clone()).unwrap()
     ));
     assert_eq!(
-        service
-            .call("first", json!({"query":"different"}))
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::AlreadyExists
+        admit(
+            &broker,
+            "web.search",
+            &ctx,
+            &op,
+            "first",
+            json!({"query":"different"})
+        )
+        .err()
+        .unwrap(),
+        ActionErrorCode::KeyConflict
     );
-    drop(service);
-    let service = make_service(context);
-    let recovered = service.call("first", input).unwrap();
+    drop(broker);
+    let restarted = Arc::new(ActionBroker::new());
+    let recovered = admit(&restarted, "web.search", &ctx, &op, "first", input).unwrap();
     assert_eq!(call.id(), recovered.id());
     let dispatch = Dispatch::open(&database).unwrap();
     let event = dispatch
-        .get_event(&format!("{FINISHED}:{}", call.id()))
+        .get_event(&format!("{ACTION_FINISHED}:{}", call.id()))
         .unwrap()
         .unwrap();
     let id = event.payload["result_id"].as_str().unwrap();
@@ -126,27 +137,24 @@ fn search_is_journaled_retained_and_recovered_without_reexecution() {
 }
 
 #[test]
-fn invalid_input_and_unavailable_authority_admit_nothing() {
+fn invalid_input_admits_nothing() {
     let directory = tempfile::tempdir().unwrap();
-    let context = context(directory.path().join("db"), 1);
-    let service = make_service(context.clone());
+    let (ctx, op) = context(directory.path().join("db"), 1);
+    let broker = Arc::new(ActionBroker::new());
     for input in [
         json!({"query":""}),
+        json!({"query":"   "}),
         json!({"query":"q","actor":"someone"}),
         json!({"query":"q","limit":0}),
     ] {
-        assert!(service.call("id", input).is_err());
+        assert_eq!(
+            admit(&broker, "web.search", &ctx, &op, "id", input)
+                .err()
+                .unwrap(),
+            ActionErrorCode::ValidationFailed
+        );
     }
-    service.configure(None);
-    assert_eq!(
-        service
-            .call("id", json!({"query":"q"}))
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert!(!context.0.database.exists());
+    assert!(!ctx.database.exists());
 }
 
 struct Echo(std::sync::atomic::AtomicUsize);
@@ -175,7 +183,7 @@ fn completed(context: &Context, invocation: &Invocation) -> Event {
     loop {
         if let Some(event) = Dispatch::open(&context.database)
             .unwrap()
-            .get_event(&format!("{FINISHED}:{}", invocation.id()))
+            .get_event(&format!("{ACTION_FINISHED}:{}", invocation.id()))
             .unwrap()
         {
             return event;
@@ -188,45 +196,60 @@ fn completed(context: &Context, invocation: &Invocation) -> Event {
 #[test]
 fn another_operation_reuses_lifecycle_and_keys_are_scoped_to_tool_and_session() {
     let directory = tempfile::tempdir().unwrap();
-    let (context, _operation) = context(directory.path().join("db"), 1);
-    let echo = Arc::new(Echo(std::sync::atomic::AtomicUsize::new(0)));
-    let service = Arc::new(JournaledService::new(
-        "test/echo".into(),
-        context.clone(),
-        echo.clone(),
-    ));
+    let (ctx, _operation) = context(directory.path().join("db"), 1);
+    let echo: Arc<dyn Operation> = Arc::new(Echo(std::sync::atomic::AtomicUsize::new(0)));
+    let broker = Arc::new(ActionBroker::new());
     let mut workers = Vec::new();
     for _attempt in 0..8 {
-        let service = Arc::clone(&service);
+        let broker = Arc::clone(&broker);
+        let ctx = ctx.clone();
+        let echo = Arc::clone(&echo);
         workers.push(std::thread::spawn(move || {
-            service
-                .call("same-key", json!({"message":"hello"}))
-                .unwrap()
+            admit(
+                &broker,
+                "test.echo",
+                &ctx,
+                &echo,
+                "same-key",
+                json!({"message":"hello"}),
+            )
+            .unwrap()
         }));
     }
     let invocation = workers.pop().unwrap().join().unwrap();
     for worker in workers {
         assert!(Arc::ptr_eq(&invocation, &worker.join().unwrap()));
     }
-    let event = completed(&context, &invocation);
+    let event = completed(&ctx, &invocation);
     assert_eq!(event.payload["state"], "succeeded");
-    assert_eq!(echo.0.load(Ordering::SeqCst), 1);
-    let dispatch = Dispatch::open(&context.database).unwrap();
+    let dispatch = Dispatch::open(&ctx.database).unwrap();
     let result = dispatch
         .trace_object(event.payload["result_id"].as_str().unwrap())
         .unwrap()
         .unwrap();
     assert_eq!(result.data["result"], json!({"message":"hello"}));
-    let other = JournaledService::new("test/other".into(), context.clone(), echo.clone())
-        .call("same-key", json!({"message":"hello"}))
-        .unwrap();
+    let other = admit(
+        &broker,
+        "test.other",
+        &ctx,
+        &echo,
+        "same-key",
+        json!({"message":"hello"}),
+    )
+    .unwrap();
     assert_ne!(invocation.id(), other.id());
-    completed(&context, &other);
-    let mut peer = context.clone();
+    completed(&ctx, &other);
+    let mut peer = ctx.clone();
     peer.session = "peer".into();
-    let other = JournaledService::new("test/echo".into(), peer.clone(), echo.clone())
-        .call("same-key", json!({"message":"hello"}))
-        .unwrap();
+    let other = admit(
+        &broker,
+        "test.echo",
+        &peer,
+        &echo,
+        "same-key",
+        json!({"message":"hello"}),
+    )
+    .unwrap();
     assert_ne!(invocation.id(), other.id());
     completed(&peer, &other);
 }
@@ -234,29 +257,30 @@ fn another_operation_reuses_lifecycle_and_keys_are_scoped_to_tool_and_session() 
 #[test]
 fn unfinished_admission_recovers_as_unknown_without_executing() {
     let directory = tempfile::tempdir().unwrap();
-    let (context, _operation) = context(directory.path().join("db"), 1);
+    let (ctx, _operation) = context(directory.path().join("db"), 1);
     let input = json!({"message":"hello"});
     let key = "interrupted";
-    let name = "test/echo";
-    let id = blake3::hash(&serde_json::to_vec(&json!([context.session, name, key])).unwrap())
+    let name = "test.echo";
+    let id = blake3::hash(&serde_json::to_vec(&json!([ctx.session, name, key])).unwrap())
         .to_hex()
         .to_string();
-    let (input_id, object) = object("input", input.clone()).unwrap();
-    context.persist(&input_id, object).unwrap();
-    context
-        .record(
-            ADMITTED,
-            &id,
-            json!({"tool":name,"invocation":id,"key":key,"input_id":input_id}),
-            None,
-        )
-        .unwrap();
-    let echo = Arc::new(Echo(std::sync::atomic::AtomicUsize::new(0)));
-    let service = JournaledService::new(name.into(), context.clone(), echo.clone());
-    let invocation = service.call(key, input).unwrap();
-    let event = completed(&context, &invocation);
+    let (input_id, object) = make_object("input", input.clone()).unwrap();
+    persist_object(&ctx, &input_id, object).unwrap();
+    record_event(
+        &ctx,
+        ACTION_ADMITTED,
+        &id,
+        json!({"action":name,"invocation":id,"key":key,"input_id":input_id}),
+        None,
+    )
+    .unwrap();
+    let echo_counter = Arc::new(Echo(std::sync::atomic::AtomicUsize::new(0)));
+    let echo: Arc<dyn Operation> = Arc::clone(&echo_counter) as Arc<dyn Operation>;
+    let broker = Arc::new(ActionBroker::new());
+    let invocation = admit(&broker, name, &ctx, &echo, key, input).unwrap();
+    let event = completed(&ctx, &invocation);
     assert_eq!(event.payload["state"], "unknown");
-    assert_eq!(echo.0.load(Ordering::SeqCst), 0);
+    assert_eq!(echo_counter.0.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -7,11 +7,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-action = { path = "../action" }
 async-trait.workspace = true
+jsonschema.workspace = true
+rs9p.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rs9p.workspace = true
+signal-hook.workspace = true
 tokio = { workspace = true, features = ["rt", "io-util", "net", "sync", "time", "macros"] }
 uuid.workspace = true
 

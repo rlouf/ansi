@@ -56,57 +56,59 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn run_mounted_invoke(is_call: bool, arguments: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    let argv: Vec<String> = arguments
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let root = std::env::var_os("ANSI_INVOKE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/agent"));
+    let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
+    let code = if is_call {
+        ansi_ninep::invoke::run_call_process(&transport, &argv)
+    } else {
+        ansi_ninep::invoke::run_invoke_process(&transport, &argv)
+    };
+    std::process::exit(i32::from(code));
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+
+    let mut arguments = std::env::args_os();
+    let program = arguments.next();
+    let program_name = program
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name());
+    if program_name == Some(OsStr::new("ansi-invoke")) || program_name == Some(OsStr::new("call")) {
+        run_mounted_invoke(program_name == Some(OsStr::new("call")), arguments);
+    }
+    let mode = arguments.next();
+    if mode.as_deref() == Some(OsStr::new("--invoke"))
+        || mode.as_deref() == Some(OsStr::new("--call"))
+    {
+        run_mounted_invoke(mode.as_deref() == Some(OsStr::new("--call")), arguments);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_linux(mode, arguments))
+}
+
+#[cfg(target_os = "linux")]
+async fn run_linux(
+    mode: Option<std::ffi::OsString>,
+    mut arguments: std::env::ArgsOs,
+) -> Result<(), Box<dyn Error>> {
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use std::{ffi::OsStr, io, path::PathBuf};
     use tokio::net::UnixListener;
     use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
-    let mut arguments = std::env::args_os();
-    let program = arguments.next();
-    if program
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        == Some(OsStr::new("ansi-invoke"))
-    {
-        let argv: Vec<String> = arguments
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let root = std::env::var_os("ANSI_INVOKE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/agent"));
-        let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
-        let code = ansi_ninep::invoke::run_invoke(
-            &transport,
-            &argv,
-            &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        );
-        std::process::exit(i32::from(code));
-    }
-    let mode = arguments.next();
     let Some(mode) = mode else {
         return controller::run().await;
     };
-    if mode == OsStr::new("--invoke") {
-        let argv: Vec<String> = arguments
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let root = std::env::var_os("ANSI_INVOKE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/agent"));
-        let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
-        let code = ansi_ninep::invoke::run_invoke(
-            &transport,
-            &argv,
-            &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        );
-        std::process::exit(i32::from(code));
-    }
     if mode == OsStr::new("prepare-oci") {
         return controller::run().await;
     }

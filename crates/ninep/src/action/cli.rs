@@ -1,8 +1,4 @@
 //! Deterministic mapping between [`ActionSpec`] JSON Schemas and Unix CLI flags.
-//!
-//! Generating command-line parsing and `--help` output straight from
-//! [`ActionSpec`] eliminates per-plugin CLI code and guarantees every action
-//! shares identical argument, quoting, null, and `--ansi-*` option rules.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -10,12 +6,12 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Number, Value};
 
-use crate::{ActionId, ActionSpec, DeliverySemantics, Effect};
+use super::{ActionId, ActionSpec};
 
 /// Default interpreter path bind-mounted into every VM Bubblewrap sandbox.
 pub const GUEST_INVOKE_INTERPRETER: &str = "/run/ansi-invoke";
 
-/// Exit codes shared by `ansi-invoke` in the VM and leased host shells.
+/// Exit codes shared by `ansi-invoke` and `call` in the VM and leased host shells.
 pub mod exit_code {
     /// Action succeeded.
     pub const SUCCESS: u8 = 0;
@@ -61,21 +57,11 @@ pub struct ParsedCli {
 
 /// Error returned when command-line arguments cannot be mapped to the schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CliError {
-    message: String,
-}
-
-impl CliError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
+pub struct CliError(String);
 
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
+        formatter.write_str(&self.0)
     }
 }
 
@@ -83,13 +69,9 @@ impl std::error::Error for CliError {}
 
 #[derive(Clone, Debug)]
 struct FlagField {
-    /// Canonical JSON path segments (e.g. `["payload", "success"]`).
     path: Vec<String>,
-    /// Canonical CLI flag name without leading `--` (e.g. `"object-id"`, `"payload.success"`).
     cli_name: String,
-    /// Raw property schema.
     schema: Value,
-    /// Whether the field is listed as required in its parent schema.
     required: bool,
 }
 
@@ -105,9 +87,6 @@ enum ValueKind {
 }
 
 /// Renders the tiny static `Entry::Executable` stub for an action.
-///
-/// Keeping stubs constant avoids 9P VFS attribute/page cache churn when
-/// action schemas change across runs.
 #[must_use]
 pub fn render_stub(id: &ActionId, interpreter: &str) -> Vec<u8> {
     format!("#!{interpreter}\n# action: {id}\n# Run with --help or --ansi-describe for usage.\n")
@@ -118,12 +97,9 @@ pub fn render_stub(id: &ActionId, interpreter: &str) -> Vec<u8> {
 #[must_use]
 pub fn parse_stub_action_id(bytes: &[u8]) -> Option<ActionId> {
     let text = std::str::from_utf8(bytes).ok()?;
-    for line in text.lines() {
-        if let Some(raw) = line.strip_prefix("# action:") {
-            return raw.trim().parse().ok();
-        }
-    }
-    None
+    text.lines()
+        .find_map(|line| line.strip_prefix("# action:"))
+        .and_then(|raw| raw.trim().parse().ok())
 }
 
 /// Parses `args` against `spec.input_schema` without inserting unlisted defaults.
@@ -137,8 +113,7 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
     let mut by_alias: BTreeMap<String, usize> = BTreeMap::new();
     for (index, field) in fields.iter().enumerate() {
         by_alias.insert(field.cli_name.clone(), index);
-        let raw_dotted = field.path.join(".");
-        by_alias.entry(raw_dotted).or_insert(index);
+        by_alias.entry(field.path.join(".")).or_insert(index);
     }
 
     let mut mode = CliMode::Execute;
@@ -167,24 +142,24 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
             i += 1;
             continue;
         }
-        if let Some(val) = take_ansi_value(args, &mut i, "--ansi-key")? {
+        if let Some(val) = take_flag_value(args, &mut i, "--ansi-key")? {
             if val.is_empty() {
-                return Err(CliError::new("--ansi-key requires a non-empty value"));
+                return Err(CliError("--ansi-key requires a non-empty value".into()));
             }
             key = Some(val);
             continue;
         }
-        if let Some(val) = take_ansi_value(args, &mut i, "--ansi-output")? {
+        if let Some(val) = take_flag_value(args, &mut i, "--ansi-output")? {
             if val.is_empty() {
-                return Err(CliError::new("--ansi-output requires a non-empty path"));
+                return Err(CliError("--ansi-output requires a non-empty path".into()));
             }
             output = Some(PathBuf::from(val));
             continue;
         }
-        if let Some(val) = take_ansi_value(args, &mut i, "--ansi-input")? {
+        if let Some(val) = take_flag_value(args, &mut i, "--ansi-input")? {
             if val.is_empty() {
-                return Err(CliError::new(
-                    "--ansi-input requires a file path or '-' for stdin",
+                return Err(CliError(
+                    "--ansi-input requires a file path or '-' for stdin".into(),
                 ));
             }
             input_source = Some(val);
@@ -201,24 +176,22 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
             continue;
         }
         if token.starts_with("--ansi-") {
-            return Err(CliError::new(format!("unknown ANSI option: {token}")));
+            return Err(CliError(format!("unknown ANSI option: {token}")));
         }
 
         let Some(flag_body) = token.strip_prefix("--") else {
-            return Err(CliError::new(format!(
+            return Err(CliError(format!(
                 "unexpected positional argument {token:?}; pass named --flags or --ansi-input -"
             )));
         };
 
-        // Support explicit null syntax: `--field:null`
         if let Some(null_target) = flag_body.strip_suffix(":null") {
-            let normalized = normalize_cli_name(null_target);
             let &index = by_alias
-                .get(&normalized)
-                .ok_or_else(|| CliError::new(format!("unknown option --{null_target}")))?;
+                .get(&normalize_cli_name(null_target))
+                .ok_or_else(|| CliError(format!("unknown option --{null_target}")))?;
             let field = &fields[index];
             if !schema_allows_null(&field.schema) {
-                return Err(CliError::new(format!(
+                return Err(CliError(format!(
                     "--{} does not accept null",
                     field.cli_name
                 )));
@@ -229,19 +202,17 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
             continue;
         }
 
-        let (raw_name, inline_value) = match flag_body.split_once('=') {
-            Some((name, val)) => (name, Some(val)),
-            None => (flag_body, None),
-        };
-        let normalized = normalize_cli_name(raw_name);
-        let Some(&index) = by_alias.get(&normalized) else {
+        let (raw_name, inline_value) = flag_body
+            .split_once('=')
+            .map_or((flag_body, None), |(n, v)| (n, Some(v)));
+        let Some(&index) = by_alias.get(&normalize_cli_name(raw_name)) else {
             if raw_name.contains('.') {
-                return Err(CliError::new(format!(
+                return Err(CliError(format!(
                     "unknown or untyped dotted option --{raw_name}; pass JSON via --{} '{{...}}' or --ansi-input -",
                     raw_name.split('.').next().unwrap_or(raw_name)
                 )));
             }
-            return Err(CliError::new(format!("unknown option --{raw_name}")));
+            return Err(CliError(format!("unknown option --{raw_name}")));
         };
         let field = &fields[index];
         let kind = primary_kind(&field.schema);
@@ -249,7 +220,10 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
         let parsed_value = if kind == ValueKind::Boolean {
             if let Some(val) = inline_value {
                 parse_bool(val, &field.cli_name)?
-            } else if i + 1 < args.len() && matches!(args[i + 1].as_str(), "true" | "false") {
+            } else if args
+                .get(i + 1)
+                .is_some_and(|v| matches!(v.as_str(), "true" | "false"))
+            {
                 i += 1;
                 parse_bool(&args[i], &field.cli_name)?
             } else {
@@ -259,23 +233,18 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
             let raw_val = match inline_value {
                 Some(val) => val,
                 None => {
-                    if i + 1 >= args.len() {
-                        return Err(CliError::new(format!(
-                            "--{} requires a value",
-                            field.cli_name
-                        )));
-                    }
                     i += 1;
-                    args[i].as_str()
+                    args.get(i)
+                        .map(String::as_str)
+                        .ok_or_else(|| CliError(format!("--{} requires a value", field.cli_name)))?
                 }
             };
-            if kind == ValueKind::Array {
-                let item_schema = field.schema.get("items").unwrap_or(&Value::Null);
-                let item_kind = primary_kind(item_schema);
-                parse_scalar_or_json(raw_val, item_kind, &field.cli_name)?
+            let target_kind = if kind == ValueKind::Array {
+                primary_kind(field.schema.get("items").unwrap_or(&Value::Null))
             } else {
-                parse_scalar_or_json(raw_val, kind, &field.cli_name)?
-            }
+                kind
+            };
+            parse_scalar_or_json(raw_val, target_kind, &field.cli_name)?
         };
 
         set_nested(
@@ -300,16 +269,16 @@ pub fn parse_cli_args(spec: &ActionSpec, args: &[String]) -> Result<ParsedCli, C
         });
     }
     if input_source.is_some() && saw_action_flag {
-        return Err(CliError::new(
-            "--ansi-input cannot be combined with individual argument flags",
+        return Err(CliError(
+            "--ansi-input cannot be combined with individual argument flags".into(),
         ));
     }
     if force && output.is_none() {
-        return Err(CliError::new("--ansi-force requires --ansi-output"));
+        return Err(CliError("--ansi-force requires --ansi-output".into()));
     }
     if no_wait && output.is_some() {
-        return Err(CliError::new(
-            "--ansi-no-wait cannot be combined with --ansi-output",
+        return Err(CliError(
+            "--ansi-no-wait cannot be combined with --ansi-output".into(),
         ));
     }
 
@@ -330,15 +299,13 @@ pub fn render_help(spec: &ActionSpec, command_path: &str) -> String {
     let fields = collect_fields(&spec.input_schema);
     let mut out = String::new();
     let _ = write!(out, "Usage: {command_path}");
-    for field in &fields {
-        if field.required && field.path.len() == 1 {
-            let _ = write!(
-                out,
-                " --{} {}",
-                field.cli_name,
-                type_placeholder(&field.schema)
-            );
-        }
+    for field in fields.iter().filter(|f| f.required && f.path.len() == 1) {
+        let _ = write!(
+            out,
+            " --{} {}",
+            field.cli_name,
+            type_placeholder(&field.schema)
+        );
     }
     let _ = writeln!(out, " [OPTIONS]\n");
     if !spec.description.trim().is_empty() {
@@ -372,11 +339,9 @@ pub fn render_help(spec: &ActionSpec, command_path: &str) -> String {
     }
 
     let _ = writeln!(out, "Action: {}", spec.id);
-    if !spec.effects.is_empty() {
-        let formatted: Vec<String> = spec.effects.iter().map(format_effect).collect();
-        let _ = writeln!(out, "Effects: {}", formatted.join(", "));
+    if let Some(permission) = &spec.permission {
+        let _ = writeln!(out, "Permission: {permission}");
     }
-    let _ = writeln!(out, "Delivery: {}", format_delivery(spec.delivery));
     let _ = writeln!(
         out,
         "\nANSI options:\n  --ansi-key KEY         Stable idempotency key for safe recovery\n  --ansi-no-wait         Admit async invocation and print its receipt\n  --ansi-output FILE     Atomically save successful JSON output to FILE\n  --ansi-force           Allow replacing an existing --ansi-output file\n  --ansi-input FILE|-    Read complete JSON input object from FILE or stdin\n  --ansi-describe        Print the full machine-readable ActionSpec JSON\n  --ansi-help            Show this help message"
@@ -395,19 +360,18 @@ pub fn render_describe(spec: &ActionSpec) -> Result<String, serde_json::Error> {
     Ok(rendered)
 }
 
-fn take_ansi_value(
+fn take_flag_value(
     args: &[String],
     index: &mut usize,
     flag: &str,
 ) -> Result<Option<String>, CliError> {
     let token = &args[*index];
     if token == flag {
-        if *index + 1 >= args.len() {
-            return Err(CliError::new(format!("{flag} requires a value")));
-        }
-        *index += 1;
-        let val = args[*index].clone();
-        *index += 1;
+        let val = args
+            .get(*index + 1)
+            .cloned()
+            .ok_or_else(|| CliError(format!("{flag} requires a value")))?;
+        *index += 2;
         return Ok(Some(val));
     }
     if let Some(rest) = token.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
@@ -419,9 +383,8 @@ fn take_ansi_value(
 
 fn collect_fields(schema: &Value) -> Vec<FlagField> {
     let mut out = Vec::new();
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen = BTreeMap::new();
     collect_object_fields(schema, &[], 0, &mut out, &mut seen);
-    // Also surface top-level fields from discriminated `oneOf` / `anyOf` variants.
     for key in ["oneOf", "anyOf"] {
         if let Some(variants) = schema.get(key).and_then(Value::as_array) {
             for variant in variants {
@@ -454,11 +417,7 @@ fn collect_object_fields(
     for (name, prop_schema) in properties {
         let mut path = prefix.to_vec();
         path.push(name.clone());
-        let cli_name = path
-            .iter()
-            .map(|seg| seg.replace('_', "-"))
-            .collect::<Vec<_>>()
-            .join(".");
+        let cli_name = normalize_cli_name(&path.join("."));
         let is_required = required.contains(&name.as_str()) && prefix.is_empty();
         if let Some(&existing) = seen.get(&cli_name) {
             if is_required {
@@ -473,7 +432,6 @@ fn collect_object_fields(
                 required: is_required,
             });
         }
-        // Only expand dotted flags for statically typed nested objects.
         if primary_kind(prop_schema) == ValueKind::Object
             && prop_schema
                 .get("properties")
@@ -497,35 +455,31 @@ fn primary_kind(schema: &Value) -> ValueKind {
         if let Some(name) = ty.as_str() {
             return kind_from_name(name);
         }
-        if let Some(types) = ty.as_array() {
-            for entry in types {
-                if let Some(name) = entry.as_str()
-                    && name != "null"
-                {
-                    return kind_from_name(name);
-                }
-            }
+        if let Some(types) = ty.as_array()
+            && let Some(name) = types
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|&n| n != "null")
+        {
+            return kind_from_name(name);
         }
     }
-    if schema.get("const").is_some() {
-        return match schema.get("const") {
-            Some(Value::String(_)) => ValueKind::String,
-            Some(Value::Bool(_)) => ValueKind::Boolean,
-            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => ValueKind::Integer,
-            Some(Value::Number(_)) => ValueKind::Number,
-            _ => ValueKind::Any,
-        };
+    match schema.get("const") {
+        Some(Value::String(_)) => return ValueKind::String,
+        Some(Value::Bool(_)) => return ValueKind::Boolean,
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => return ValueKind::Integer,
+        Some(Value::Number(_)) => return ValueKind::Number,
+        _ => {}
     }
     if schema.get("enum").is_some() {
-        return ValueKind::String;
+        ValueKind::String
+    } else if schema.get("properties").is_some() {
+        ValueKind::Object
+    } else if schema.get("items").is_some() {
+        ValueKind::Array
+    } else {
+        ValueKind::Any
     }
-    if schema.get("properties").is_some() {
-        return ValueKind::Object;
-    }
-    if schema.get("items").is_some() {
-        return ValueKind::Array;
-    }
-    ValueKind::Any
 }
 
 fn kind_from_name(name: &str) -> ValueKind {
@@ -541,31 +495,27 @@ fn kind_from_name(name: &str) -> ValueKind {
 }
 
 fn schema_allows_null(schema: &Value) -> bool {
-    if let Some(ty) = schema.get("type") {
-        if ty.as_str() == Some("null") {
-            return true;
-        }
-        if let Some(arr) = ty.as_array()
-            && arr.iter().any(|v| v.as_str() == Some("null"))
-        {
-            return true;
-        }
+    if let Some(ty) = schema.get("type")
+        && (ty.as_str() == Some("null")
+            || ty
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null"))))
+    {
+        return true;
     }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(arr) = schema.get(key).and_then(Value::as_array)
-            && arr.iter().any(schema_allows_null)
-        {
-            return true;
-        }
-    }
-    false
+    ["anyOf", "oneOf"].iter().any(|key| {
+        schema
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(schema_allows_null))
+    })
 }
 
 fn parse_bool(raw: &str, cli_name: &str) -> Result<Value, CliError> {
     match raw {
         "true" => Ok(Value::Bool(true)),
         "false" => Ok(Value::Bool(false)),
-        other => Err(CliError::new(format!(
+        other => Err(CliError(format!(
             "--{cli_name} expects boolean 'true' or 'false', got {other:?}"
         ))),
     }
@@ -574,25 +524,20 @@ fn parse_bool(raw: &str, cli_name: &str) -> Result<Value, CliError> {
 fn parse_scalar_or_json(raw: &str, kind: ValueKind, cli_name: &str) -> Result<Value, CliError> {
     match kind {
         ValueKind::String => Ok(Value::String(raw.to_owned())),
-        ValueKind::Integer => {
-            let parsed: i64 = raw.parse().map_err(|_| {
-                CliError::new(format!("--{cli_name} expects an integer, got {raw:?}"))
-            })?;
-            Ok(Value::Number(Number::from(parsed)))
-        }
-        ValueKind::Number => {
-            let parsed: Number = serde_json::from_str(raw).map_err(|_| {
-                CliError::new(format!("--{cli_name} expects a number, got {raw:?}"))
-            })?;
-            Ok(Value::Number(parsed))
-        }
+        ValueKind::Integer => raw
+            .parse::<i64>()
+            .map(|n| Value::Number(Number::from(n)))
+            .map_err(|_| CliError(format!("--{cli_name} expects an integer, got {raw:?}"))),
+        ValueKind::Number => serde_json::from_str::<Number>(raw)
+            .map(Value::Number)
+            .map_err(|_| CliError(format!("--{cli_name} expects a number, got {raw:?}"))),
         ValueKind::Boolean => parse_bool(raw, cli_name),
         ValueKind::Object => {
             let val: Value = serde_json::from_str(raw).map_err(|error| {
-                CliError::new(format!("--{cli_name} expects a JSON object: {error}"))
+                CliError(format!("--{cli_name} expects a JSON object: {error}"))
             })?;
             if !val.is_object() {
-                return Err(CliError::new(format!(
+                return Err(CliError(format!(
                     "--{cli_name} expects a JSON object, got {raw:?}"
                 )));
             }
@@ -618,25 +563,20 @@ fn set_nested(
             let entry = map
                 .entry(first.clone())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            let Some(arr) = entry.as_array_mut() else {
-                return Err(CliError::new(format!(
-                    "conflicting non-array value for {first}"
-                )));
-            };
+            let arr = entry
+                .as_array_mut()
+                .ok_or_else(|| CliError(format!("conflicting non-array value for {first}")))?;
             arr.push(value);
         } else {
             map.insert(first.clone(), value);
         }
         return Ok(());
     }
-    let entry = map
+    let child = map
         .entry(first.clone())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(child) = entry.as_object_mut() else {
-        return Err(CliError::new(format!(
-            "cannot set nested field under non-object {first}"
-        )));
-    };
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| CliError(format!("cannot set nested field under non-object {first}")))?;
     set_nested(child, rest, value, append_array)
 }
 
@@ -655,26 +595,12 @@ fn type_placeholder(schema: &Value) -> &'static str {
     }
 }
 
-fn format_effect(effect: &Effect) -> String {
-    format!("{:?} ({:?})", effect.kind, effect.scope).to_lowercase()
-}
-
-fn format_delivery(delivery: DeliverySemantics) -> &'static str {
-    match delivery {
-        DeliverySemantics::Idempotent => "idempotent",
-        DeliverySemantics::IdempotentWithKey => "idempotent_with_key",
-        DeliverySemantics::ConnectorDeduplicated => "connector_deduplicated",
-        DeliverySemantics::AtLeastOnce => "at_least_once",
-        DeliverySemantics::UnsafeToRetry => "unsafe_to_retry",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ACTION_SPEC_VERSION, Effect};
+    use crate::action::ACTION_SPEC_VERSION;
 
     fn sample_spec() -> ActionSpec {
         ActionSpec {
@@ -701,9 +627,7 @@ mod tests {
                     "payload": { "type": "object" }
                 }
             }),
-            output_schema: None,
-            effects: vec![Effect::external_observe()],
-            delivery: DeliverySemantics::IdempotentWithKey,
+            permission: Some("read".to_owned()),
         }
     }
 
@@ -750,15 +674,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_untyped_dotted_flags_to_avoid_silent_mistyping() {
+    fn rejects_untyped_dotted_flags_and_round_trips_stub() {
         let spec = sample_spec();
-        let args = vec!["--payload.code".to_owned(), "0123".to_owned()];
-        let err = parse_cli_args(&spec, &args).unwrap_err();
+        let err = parse_cli_args(&spec, &["--payload.code".into(), "0123".into()]).unwrap_err();
         assert!(err.to_string().contains("untyped dotted option"));
-    }
 
-    #[test]
-    fn stub_round_trips_action_id() {
         let id: ActionId = "gmail.search_threads".parse().unwrap();
         let stub = render_stub(&id, GUEST_INVOKE_INTERPRETER);
         assert!(stub.starts_with(b"#!/run/ansi-invoke\n"));

@@ -2,18 +2,14 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ansi_action::{
-    ActionId, ActionReply, ActionRequest, DeliverySemantics, Effect, InvocationState,
-};
 use ansi_dispatch::Dispatch;
-use ansi_ninep::Entry;
+use ansi_ninep::{ActionId, ActionReply, ActionRequest, Entry, InvocationState};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::ActionCatalog;
-use super::tool_adapter::OperationAction;
-use crate::broker::{ActionBroker, ActionContext, ActionHandler};
-use crate::namespace::services::{Operation, Outcome};
+use crate::broker::ActionBroker;
+use crate::namespace::services::{Context, Operation, Outcome};
 
 struct FakeGmailSearchOp;
 
@@ -33,9 +29,8 @@ impl Operation for FakeGmailSearchOp {
         })
     }
 
-    fn validate(&self, input: &Value) -> io::Result<()> {
-        ansi_action::validate_input(&self.schema(), input)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
+    fn validate(&self, _input: &Value) -> io::Result<()> {
+        Ok(())
     }
 
     fn execute(&self, input: Value, _cancelled: Arc<AtomicBool>) -> io::Result<Outcome> {
@@ -54,20 +49,17 @@ fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
     let catalog = Arc::new(ActionCatalog::new());
 
     let id = ActionId::new("gmail", "search_threads").unwrap();
-    let handler: Arc<dyn ActionHandler> = Arc::new(OperationAction::new(
+    let ctx = Context::new("sess-gmail".to_owned(), "run-1".to_owned(), db);
+    catalog.register(
         id.clone(),
-        Arc::new(FakeGmailSearchOp),
-        vec![Effect::external_observe()],
-        DeliverySemantics::IdempotentWithKey,
-    ));
-    let ctx = ActionContext {
-        actor: "p-actor".to_owned(),
-        session: "sess-gmail".to_owned(),
-        run: "run-1".to_owned(),
-        database: db,
-        sink: None,
-    };
-    catalog.register(id.clone(), broker.wrap_action(ctx, handler));
+        broker.wrap_operation(
+            id.clone(),
+            Some("read".to_owned()),
+            Some("p-actor".to_owned()),
+            ctx,
+            Arc::new(FakeGmailSearchOp),
+        ),
+    );
 
     // Executable stub under /tools/gmail/search_threads
     let Entry::Directory(tools) = catalog.executable_tools_directory() else {
@@ -79,7 +71,10 @@ fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
     let Entry::Executable(stub) = gmail_tools.lookup("search_threads").unwrap().unwrap() else {
         unreachable!()
     };
-    assert_eq!(ansi_action::cli::parse_stub_action_id(&stub), Some(id));
+    assert_eq!(
+        ansi_ninep::action::cli::parse_stub_action_id(&stub),
+        Some(id)
+    );
 
     // Invoke via /.actions/gmail/search_threads/call
     let Entry::Directory(actions_root) = catalog.actions_directory() else {

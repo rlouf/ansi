@@ -678,7 +678,7 @@ fn mcp_mounts_are_scoped_and_revoked_cleanly() {
             }],
         )
         .unwrap();
-    let expected_id: ansi_action::ActionId = "example.inspect".parse().unwrap();
+    let expected_id: ansi_ninep::ActionId = "example.inspect".parse().unwrap();
     let catalog = environment.namespace.actors.lock().unwrap()["first"]
         .catalog
         .clone();
