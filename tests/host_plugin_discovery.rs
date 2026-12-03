@@ -18,6 +18,10 @@ struct Request {
 
 /// A fake authorization server and MCP endpoint on one port, routed by path.
 fn serve(register: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
+    serve_with_options(register, false)
+}
+
+fn serve_with_options(register: bool, require_iss: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -62,8 +66,15 @@ fn serve(register: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
                 path: path.clone(),
                 body: body.clone(),
             });
-            let (status, headers, reply) =
-                route(&routes_base, register, &method, &path, &body, bearer);
+            let (status, headers, reply) = route(
+                &routes_base,
+                register,
+                require_iss,
+                &method,
+                &path,
+                &body,
+                bearer,
+            );
             let mut response = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 reply.len()
@@ -84,6 +95,7 @@ fn serve(register: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
 fn route(
     base: &str,
     register: bool,
+    require_iss: bool,
     method: &str,
     path: &str,
     body: &str,
@@ -121,6 +133,9 @@ fn route(
             });
             if register {
                 metadata["registration_endpoint"] = json!(format!("{base}/register"));
+            }
+            if require_iss {
+                metadata["authorization_response_iss_parameter_supported"] = json!(true);
             }
             (200, Vec::new(), metadata.to_string())
         }
@@ -166,6 +181,22 @@ fn route(
 }
 
 fn complete_redirect(authorize_url: &str) -> bool {
+    complete_redirect_with_issuer(authorize_url, None)
+}
+
+fn percent_encode_issuer(issuer: &str) -> String {
+    let mut encoded = String::with_capacity(issuer.len());
+    for byte in issuer.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn complete_redirect_with_issuer(authorize_url: &str, issuer: Option<&str>) -> bool {
     let (_base, query) = authorize_url.split_once('?').unwrap();
     let mut redirect = None;
     let mut state = None;
@@ -182,13 +213,16 @@ fn complete_redirect(authorize_url: &str) -> bool {
     let redirect = redirect.expect("a redirect uri");
     assert!(redirect.starts_with("http://127.0.0.1:"), "{redirect}");
     let state = state.expect("a state");
+    let iss_suffix = issuer
+        .map(|value| format!("&iss={}", percent_encode_issuer(value)))
+        .unwrap_or_default();
     thread::spawn(move || {
         let (_scheme, rest) = redirect.split_once("://").unwrap();
         let (host, path) = rest.split_once('/').unwrap();
         let mut stream = std::net::TcpStream::connect(host).unwrap();
         write!(
             stream,
-            "GET /{path}?state={state}&code=the-code HTTP/1.1\r\nHost: {host}\r\n\r\n"
+            "GET /{path}?state={state}&code=the-code{iss_suffix} HTTP/1.1\r\nHost: {host}\r\n\r\n"
         )
         .unwrap();
         let mut response = String::new();
@@ -356,4 +390,63 @@ async fn fixed_endpoints_ask_for_offline_access_and_name_the_account() {
     assert_eq!(identity, "remi@example.test");
     let requests = requests.lock().unwrap();
     assert!(requests.iter().all(|request| request.path != "/register"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_with_required_rfc9207_issuer_completes_the_flow() {
+    let (base, _requests) = serve_with_options(true, true);
+    let issuer = base.clone();
+    let open = move |url: &str| complete_redirect_with_issuer(url, Some(&issuer));
+    let authorized = authorize(
+        OAuthProvider::Mcp,
+        &format!("{base}/mcp"),
+        None,
+        &["read".to_owned()],
+        &open,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("callback carrying matching iss succeeds");
+    let token = authorized.credentials.token_response.as_ref().unwrap();
+    assert_eq!(token.access_token().secret(), "at-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_missing_required_rfc9207_issuer_is_rejected() {
+    let (base, requests) = serve_with_options(true, true);
+    let error = authorize(
+        OAuthProvider::Mcp,
+        &format!("{base}/mcp"),
+        None,
+        &["read".to_owned()],
+        &complete_redirect,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("missing required iss is rejected");
+    assert!(
+        error.to_string().contains("missing required issuer"),
+        "{error}"
+    );
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|request| request.path != "/token"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_with_mismatched_rfc9207_issuer_is_rejected() {
+    let (base, requests) = serve_with_options(true, true);
+    let open = |url: &str| complete_redirect_with_issuer(url, Some("https://evil.example.test"));
+    let error = authorize(
+        OAuthProvider::Mcp,
+        &format!("{base}/mcp"),
+        None,
+        &["read".to_owned()],
+        &open,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("mismatched iss is rejected");
+    assert!(error.to_string().contains("issuer mismatch"), "{error}");
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|request| request.path != "/token"));
 }

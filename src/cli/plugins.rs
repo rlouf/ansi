@@ -607,12 +607,14 @@ fn connect(
         OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
     };
     let mut stderr = io::stderr().lock();
-    let _written = writeln!(
-        stderr,
-        "{} needs access to your {} account.",
-        manifest.name,
-        provider_name(provider)
-    );
+    let _written = match provider {
+        OAuthProvider::Google => writeln!(
+            stderr,
+            "{} needs access to your Google account.",
+            manifest.name,
+        ),
+        OAuthProvider::Mcp => writeln!(stderr, "{} needs access to your account.", manifest.name),
+    };
     let (authorized, identity) = block_on(async {
         let authorized = authorize(
             provider,
@@ -824,13 +826,6 @@ fn accounts(name: &str, format: OutputFormat) -> Result<u8, CliError> {
         println!("{account}");
     }
     Ok(0)
-}
-
-fn provider_name(provider: OAuthProvider) -> &'static str {
-    match provider {
-        OAuthProvider::Google => "Google",
-        OAuthProvider::Mcp => "the service",
-    }
 }
 
 fn access_summary(manifest: &ansi_plugin::PluginManifest) -> String {
