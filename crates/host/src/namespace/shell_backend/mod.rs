@@ -43,6 +43,7 @@ pub struct ShellBackend {
     root: Option<PathBuf>,
     vms: Mutex<BTreeMap<PathBuf, SharedVm>>,
     socket: PathBuf,
+    llm_proxy_socket: Option<PathBuf>,
 }
 
 struct SharedVm {
@@ -135,19 +136,28 @@ fn default_share_root(directory: &Path) -> PathBuf {
 impl ShellBackend {
     #[cfg(test)]
     pub fn for_test(executable: PathBuf, socket: PathBuf) -> Self {
-        Self::with_root(executable, socket, Some(PathBuf::from("/")))
+        Self::with_root(executable, socket, None, Some(PathBuf::from("/")))
     }
 
-    fn with_root(executable: PathBuf, socket: PathBuf, root: Option<PathBuf>) -> Self {
+    fn with_root(
+        executable: PathBuf,
+        socket: PathBuf,
+        llm_proxy_socket: Option<PathBuf>,
+        root: Option<PathBuf>,
+    ) -> Self {
         Self {
             executable,
             root,
             vms: Mutex::new(BTreeMap::new()),
             socket,
+            llm_proxy_socket,
         }
     }
 
-    pub fn from_environment(socket: PathBuf) -> io::Result<Option<Arc<Self>>> {
+    pub fn from_environment(
+        socket: PathBuf,
+        llm_proxy_socket: Option<PathBuf>,
+    ) -> io::Result<Option<Arc<Self>>> {
         let Some(executable) = controller_executable() else {
             return Ok(None);
         };
@@ -170,7 +180,12 @@ impl ShellBackend {
             }
             None => None,
         };
-        Ok(Some(Arc::new(Self::with_root(executable, socket, root))))
+        Ok(Some(Arc::new(Self::with_root(
+            executable,
+            socket,
+            llm_proxy_socket,
+            root,
+        ))))
     }
 
     fn resolve_workspace(&self, directory: &Path) -> io::Result<(PathBuf, String)> {
@@ -232,6 +247,7 @@ impl ShellBackend {
                 &self.executable,
                 &share_root,
                 &self.socket,
+                self.llm_proxy_socket.as_deref(),
             )?);
             vms.insert(
                 share_root.clone(),

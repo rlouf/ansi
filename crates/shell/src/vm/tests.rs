@@ -319,3 +319,31 @@ fn vm_resources_validate_bounds_and_apply_to_vfkit_arguments() {
         );
     }
 }
+
+#[test]
+fn vfkit_arguments_attach_third_vsock_channel_when_llm_proxy_is_configured() {
+    let root = TestDirectory::create();
+    let mut inputs = valid_inputs(root.path());
+    inputs.llm_proxy_socket = Some(inputs.nine_p_socket.clone());
+    let session = SessionPaths::create(&inputs).expect("session paths");
+    let llm_socket = session
+        .llm_proxy_socket
+        .as_ref()
+        .expect("session llm proxy socket");
+    let arguments = vfkit_arguments(&inputs, &session);
+    let expected = OsString::from(format!(
+        "virtio-vsock,port={LLM_PROXY_PORT},socketURL={}",
+        llm_socket.display()
+    ));
+    assert!(
+        arguments.contains(&expected),
+        "expected 3rd vsock channel {expected:?} in {arguments:?}"
+    );
+    assert!(
+        !arguments
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("virtio-net")),
+        "LLM proxy must never enable virtio-net"
+    );
+    session.remove().unwrap();
+}

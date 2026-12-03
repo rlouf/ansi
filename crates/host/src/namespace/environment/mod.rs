@@ -13,6 +13,7 @@ use std::time::Duration;
 pub(crate) struct Environment {
     shell: Arc<ShellBackend>,
     namespace: Arc<Namespace>,
+    _llm_proxy: Option<crate::llm_proxy::LlmProxy>,
 }
 impl Environment {
     /// Configures mounted authored-agent directories visible under `id`'s `/agents/`.
@@ -113,13 +114,25 @@ impl Environment {
             ));
         }
         let namespace = Namespace::shared(database)?;
-        let Some(shell) = ShellBackend::from_environment(namespace.server.socket().to_owned())?
+        let llm_config = crate::llm_proxy::LlmProxyConfig::from_environment();
+        let llm_proxy = if llm_config.is_empty() {
+            None
+        } else {
+            Some(crate::llm_proxy::LlmProxy::start(llm_config)?)
+        };
+        let llm_proxy_socket = llm_proxy.as_ref().map(|proxy| proxy.socket().to_path_buf());
+        let Some(shell) =
+            ShellBackend::from_environment(namespace.server.socket().to_owned(), llm_proxy_socket)?
         else {
             return Err(io::Error::other(
                 "VM execution is required; start ANSI through the CLI to prepare the VM",
             ));
         };
-        Ok(Arc::new(Self { shell, namespace }))
+        Ok(Arc::new(Self {
+            shell,
+            namespace,
+            _llm_proxy: llm_proxy,
+        }))
     }
     #[cfg(test)]
     pub(crate) fn for_test(database: &Path) -> Arc<Self> {
@@ -128,7 +141,11 @@ impl Environment {
             "/nonexistent-ansi-test-controller".into(),
             namespace.server.socket().to_owned(),
         ));
-        Arc::new(Self { shell, namespace })
+        Arc::new(Self {
+            shell,
+            namespace,
+            _llm_proxy: None,
+        })
     }
     /// Gives every session's actor the entries `mounts` names, such as `/agents`.
     pub(crate) fn mount_for_sessions(

@@ -66,7 +66,9 @@ pub(crate) fn sandboxed_shell_command_with_options(
 ) -> io::Result<Command> {
     let oci_env_path = Path::new(crate::GUEST_OCI_ROOTFS).join(".ansi-oci-env");
     let oci_env = read_oci_env_file(&oci_env_path);
-    sandboxed_shell_command_for_oci_with_options(workspace, actor, &oci_env, options)
+    let llm_proxy_socket = Path::new(crate::GUEST_LLM_PROXY_SOCKET);
+    let llm_proxy = llm_proxy_socket.exists().then_some(llm_proxy_socket);
+    sandboxed_shell_command_for_oci_with_options(workspace, actor, &oci_env, options, llm_proxy)
 }
 
 pub(crate) fn read_oci_env_file(path: &Path) -> Vec<(String, String)> {
@@ -123,6 +125,7 @@ pub(crate) fn sandboxed_shell_command_for_oci(
         actor,
         oci_env,
         &LaunchOptions::default(),
+        None,
     )
 }
 
@@ -131,6 +134,7 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
     actor: &Path,
     oci_env: &[(String, String)],
     options: &LaunchOptions,
+    llm_proxy_socket: Option<&Path>,
 ) -> io::Result<Command> {
     validate_sandbox_paths(workspace, actor)?;
     let mut command = Command::new(BWRAP_EXECUTABLE);
@@ -256,7 +260,26 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
     for (key, value) in &options.env {
         command.args(["--setenv", key, value]);
     }
+    if let Some(proxy_socket) = llm_proxy_socket {
+        command
+            .args([
+                "--ro-bind",
+                crate::GUEST_EXECUTOR_BIN,
+                "/usr/local/bin/ansi-guest-exec",
+                "--bind",
+            ])
+            .arg(proxy_socket)
+            .arg("/run/ansi-llm.sock");
+    }
     command.args(["--chdir", "/workspace", "--"]);
+    if llm_proxy_socket.is_some() {
+        command.args([
+            "/usr/local/bin/ansi-guest-exec",
+            "--sandbox-llm-proxy",
+            "/run/ansi-llm.sock",
+            "--",
+        ]);
+    }
     if options.command.is_empty() {
         command.args([BASH_EXECUTABLE, "--noprofile", "--norc"]);
     } else {

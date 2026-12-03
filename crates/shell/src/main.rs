@@ -5,6 +5,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod controller;
 #[cfg(any(test, target_os = "linux"))]
+mod llm_bridge;
+#[cfg(any(test, target_os = "linux"))]
 mod protocol;
 #[cfg(any(test, target_os = "linux"))]
 mod pty;
@@ -21,12 +23,17 @@ use std::io;
 
 const EXECUTOR_PORT: u32 = 1024;
 const NINE_P_PORT: u32 = 1025;
+const LLM_PROXY_PORT: u32 = 1026;
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_BWRAP: &str = "/usr/bin/bwrap";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_OCI_ROOTFS: &str = "/opt/ansi-oci-rootfs";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_ANSI_BIN: &str = "/opt/ansi-bin";
+#[cfg(any(test, target_os = "linux"))]
+const GUEST_EXECUTOR_BIN: &str = "/run/agent-runtime/executor";
+#[cfg(any(test, target_os = "linux"))]
+const GUEST_LLM_PROXY_SOCKET: &str = "/run/agent-9p/llm.sock";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_WORKSPACE_ROOT: &str = "/run/agent-workspaces";
 #[cfg(any(test, target_os = "linux"))]
@@ -93,21 +100,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
             .into());
         }
+        let llm_adapter = start_guest_llm_vsock_adapter(PathBuf::from(GUEST_LLM_PROXY_SOCKET))?;
         let address = VsockAddr::new(VMADDR_CID_HOST, EXECUTOR_PORT);
         let stream = VsockStream::connect(address).await?;
         fcntl(&stream, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         let (input, output) = tokio::io::split(stream);
         let workspace_root = PathBuf::from(GUEST_WORKSPACE_ROOT);
         let actor_root = PathBuf::from(GUEST_ACTOR_ROOT);
-        protocol::run(
+        let result = protocol::run(
             input,
             output,
             workspace_root,
             actor_root,
             shell::sandboxed_shell_command_with_options,
         )
-        .await?;
+        .await;
+        if let Some(handle) = llm_adapter {
+            handle.abort();
+        }
+        let _removed = std::fs::remove_file(GUEST_LLM_PROXY_SOCKET);
+        result?;
         return Ok(());
+    }
+
+    if mode == OsStr::new("--sandbox-llm-proxy") {
+        let Some(socket) = arguments.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--sandbox-llm-proxy requires a Unix socket path",
+            )
+            .into());
+        };
+        let mut command: Vec<String> = Vec::new();
+        for arg in arguments {
+            let text = arg.into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--sandbox-llm-proxy arguments must be UTF-8",
+                )
+            })?;
+            if command.is_empty() && text == "--" {
+                continue;
+            }
+            command.push(text);
+        }
+        let code =
+            llm_bridge::run_sandbox_llm_proxy(std::path::Path::new(&socket), &command).await?;
+        std::process::exit(code);
     }
 
     if mode == OsStr::new("--guest-9p-adapter") {
@@ -138,9 +177,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: ansi-shell [prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw | --guest | --guest-stdio | --guest-9p-adapter PATH]",
+        "usage: ansi-shell [prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw | --guest | --guest-stdio | --guest-9p-adapter PATH | --sandbox-llm-proxy SOCKET -- CMD...]",
     )
     .into())
+}
+
+#[cfg(target_os = "linux")]
+fn start_guest_llm_vsock_adapter(
+    socket_path: std::path::PathBuf,
+) -> std::io::Result<Option<tokio::task::JoinHandle<()>>> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use tokio::net::UnixListener;
+    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+
+    let _removed = std::fs::remove_file(&socket_path);
+    let listener = match UnixListener::bind(&socket_path) {
+        Ok(listener) => listener,
+        Err(_) => return Ok(None),
+    };
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut unix, _addr)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let address = VsockAddr::new(VMADDR_CID_HOST, LLM_PROXY_PORT);
+                let Ok(mut vsock) = VsockStream::connect(address).await else {
+                    return;
+                };
+                let _ = fcntl(&unix, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+                let _ = fcntl(&vsock, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+                let _ = bridge_streams(&mut unix, &mut vsock).await;
+            });
+        }
+    });
+    Ok(Some(handle))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

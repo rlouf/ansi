@@ -70,7 +70,7 @@ fn default_root_scopes_to_parent_shares_siblings_and_delegates() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let backend = ShellBackend::with_root(controller, root.join("unused.sock"), None);
+    let backend = ShellBackend::with_root(controller, root.join("unused.sock"), None, None);
     let out_alpha = backend
         .run(
             "s-alpha",
@@ -136,8 +136,12 @@ fn explicit_workspace_root_shares_one_vm_and_rejects_outside_paths() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let backend =
-        ShellBackend::with_root(controller, root.join("unused.sock"), Some(allowed.clone()));
+    let backend = ShellBackend::with_root(
+        controller,
+        root.join("unused.sock"),
+        None,
+        Some(allowed.clone()),
+    );
     let output = backend
         .run(
             "s-nested",

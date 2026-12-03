@@ -20,7 +20,7 @@ pub use client::{backend, interactive, observation};
 use journal::{context_state, session_facts, timeline};
 pub use journal::{event_types, journal_read, projection, session_index, session_request};
 use namespace::{environment, shell_backend};
-pub use namespace::{services, terminal};
+pub use namespace::{llm_proxy, services, terminal};
 pub use plugins::mcp;
 use project::skills;
 pub use project::{config as project_config, model, revision as project_revision};

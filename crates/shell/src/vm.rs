@@ -3,7 +3,7 @@
 //! arguments for `vfkit` (macOS) or QEMU/KVM (Linux).
 
 #[cfg(any(test, target_os = "macos"))]
-use crate::{EXECUTOR_PORT, NINE_P_PORT};
+use crate::{EXECUTOR_PORT, LLM_PROXY_PORT, NINE_P_PORT};
 #[cfg(any(test, target_os = "macos"))]
 use std::ffi::OsString;
 #[cfg(target_os = "macos")]
@@ -108,6 +108,7 @@ pub(crate) struct VmInputs {
     pub(crate) executor: PathBuf,
     pub(crate) workspace: PathBuf,
     pub(crate) nine_p_socket: PathBuf,
+    pub(crate) llm_proxy_socket: Option<PathBuf>,
     pub(crate) agent_uid: AgentUid,
     pub(crate) resources: VmResources,
 }
@@ -119,6 +120,13 @@ impl VmInputs {
         let oci_rootfs = required_path("MINIMAL_VM_OCI_ROOTFS")?;
         let executor = required_path("MINIMAL_VM_EXECUTOR")?;
         let nine_p_socket = required_path("MINIMAL_VM_9P_SOCKET")?;
+        let llm_proxy_socket = match env::var_os("MINIMAL_VM_LLM_PROXY_SOCKET") {
+            Some(path) if !path.is_empty() => Some(canonical_unix_socket_named(
+                Path::new(&path),
+                "MINIMAL_VM_LLM_PROXY_SOCKET",
+            )?),
+            _ => None,
+        };
         let resources = VmResources::from_environment()?;
         let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         let mut inputs = Self::for_agent(
@@ -130,6 +138,7 @@ impl VmInputs {
             nine_p_socket,
             agent_uid,
         )?;
+        inputs.llm_proxy_socket = llm_proxy_socket;
         inputs.resources = resources;
         Ok(inputs)
     }
@@ -170,6 +179,7 @@ impl VmInputs {
             executor,
             workspace,
             nine_p_socket,
+            llm_proxy_socket: None,
             agent_uid,
             resources: VmResources::default(),
         })
@@ -253,6 +263,7 @@ pub(crate) struct SessionPaths {
     pub(crate) root: PathBuf,
     pub(crate) socket: PathBuf,
     pub(crate) nine_p_socket: PathBuf,
+    pub(crate) llm_proxy_socket: Option<PathBuf>,
     pub(crate) runtime: PathBuf,
     pub(crate) executor: PathBuf,
 }
@@ -262,9 +273,14 @@ impl SessionPaths {
         let parent = std::env::temp_dir().canonicalize()?;
         let root = create_private_child(&parent, "ansi-shell-vm")?;
         let runtime = root.join("runtime");
+        let llm_proxy_socket = inputs
+            .llm_proxy_socket
+            .as_ref()
+            .map(|_| root.join("llm.sock"));
         let paths = Self {
             socket: root.join("executor.sock"),
             nine_p_socket: root.join("9p.sock"),
+            llm_proxy_socket,
             executor: runtime.join("executor"),
             root,
             runtime,
@@ -279,6 +295,9 @@ impl SessionPaths {
     fn initialize(&self, inputs: &VmInputs) -> io::Result<()> {
         validate_socket_path(&self.socket)?;
         validate_socket_path(&self.nine_p_socket)?;
+        if let Some(llm_proxy_socket) = &self.llm_proxy_socket {
+            validate_socket_path(llm_proxy_socket)?;
+        }
         create_private_directory(&self.runtime)?;
         copy_private_executable(&inputs.executor, &self.executor)?;
         fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
@@ -443,9 +462,13 @@ fn resolve_vfkit_with_fallback(
 }
 
 fn canonical_unix_socket(path: &Path) -> io::Result<PathBuf> {
+    canonical_unix_socket_named(path, "MINIMAL_VM_9P_SOCKET")
+}
+
+fn canonical_unix_socket_named(path: &Path, name: &str) -> io::Result<PathBuf> {
     let path = path.canonicalize()?;
     if !fs::metadata(&path)?.file_type().is_socket() {
-        return Err(invalid_input("MINIMAL_VM_9P_SOCKET must be a Unix socket"));
+        return Err(invalid_input(format!("{name} must be a Unix socket")));
     }
     validate_socket_path(&path)?;
     Ok(path)
@@ -556,18 +579,22 @@ fn vfkit_linux_arguments(
 pub(crate) fn vfkit_arguments(inputs: &VmInputs, session: &SessionPaths) -> Vec<OsString> {
     let AgentUid(uid) = inputs.agent_uid;
     let cmdline = format!("console=hvc0 rdinit=/init ansi.uid={uid}");
+    let mut devices = vec![
+        prefixed_path("virtio-blk,path=", &inputs.oci_rootfs, ""),
+        virtio_fs_device(&inputs.workspace, WORKSPACE_MOUNT_TAG),
+        virtio_fs_device(&session.runtime, RUNTIME_MOUNT_TAG),
+        virtio_vsock_device(EXECUTOR_PORT, &session.socket),
+        virtio_vsock_device(NINE_P_PORT, &session.nine_p_socket),
+    ];
+    if let Some(llm_proxy_socket) = &session.llm_proxy_socket {
+        devices.push(virtio_vsock_device(LLM_PROXY_PORT, llm_proxy_socket));
+    }
     vfkit_linux_arguments(
         inputs.resources,
         &inputs.kernel,
         &inputs.initrd,
         &cmdline,
-        [
-            prefixed_path("virtio-blk,path=", &inputs.oci_rootfs, ""),
-            virtio_fs_device(&inputs.workspace, WORKSPACE_MOUNT_TAG),
-            virtio_fs_device(&session.runtime, RUNTIME_MOUNT_TAG),
-            virtio_vsock_device(EXECUTOR_PORT, &session.socket),
-            virtio_vsock_device(NINE_P_PORT, &session.nine_p_socket),
-        ],
+        devices,
     )
 }
 

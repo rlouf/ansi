@@ -56,6 +56,7 @@ impl Controller {
         executable: &Path,
         workspace_root: &Path,
         socket: &Path,
+        llm_proxy_socket: Option<&Path>,
     ) -> io::Result<Self> {
         let mut command = Command::new(executable);
         command
@@ -64,6 +65,9 @@ impl Controller {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if let Some(llm_socket) = llm_proxy_socket {
+            command.env("MINIMAL_VM_LLM_PROXY_SOCKET", llm_socket);
+        }
         Self::spawn(command)
     }
 

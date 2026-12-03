@@ -85,6 +85,7 @@ fn parse_invocation(arguments: impl IntoIterator<Item = OsString>) -> io::Result
 }
 
 type NinePBridge = JoinHandle<io::Result<()>>;
+type LlmProxyBridge = JoinHandle<()>;
 
 async fn relay_nine_p(listener: UnixListener, service_socket: PathBuf) -> io::Result<()> {
     let (mut guest, _address) = listener.accept().await?;
@@ -94,6 +95,30 @@ async fn relay_nine_p(listener: UnixListener, service_socket: PathBuf) -> io::Re
         Ok((_guest_to_service, _service_to_guest)) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Relays concurrent guest LLM-proxy vsock connections to the host's
+/// allowlisted LLM reverse proxy Unix socket.
+async fn relay_llm_proxy(listener: UnixListener, host_proxy_socket: PathBuf) {
+    loop {
+        let Ok((mut guest, _address)) = listener.accept().await else {
+            break;
+        };
+        let target = host_proxy_socket.clone();
+        tokio::spawn(async move {
+            let Ok(mut host) = UnixStream::connect(&target).await else {
+                return;
+            };
+            let _relayed = tokio::io::copy_bidirectional(&mut guest, &mut host).await;
+        });
+    }
+}
+
+async fn stop_llm_proxy_bridge(bridge: Option<LlmProxyBridge>) {
+    if let Some(bridge) = bridge {
+        bridge.abort();
+        let _joined = bridge.await;
     }
 }
 
@@ -390,16 +415,29 @@ async fn run_session(inputs: &VmInputs, session: &SessionPaths) -> io::Result<()
         Ok(listener) => listener,
         Err(error) => return Err(error),
     };
+    let llm_proxy_bridge = match (&inputs.llm_proxy_socket, &session.llm_proxy_socket) {
+        (Some(host_socket), Some(guest_socket)) => {
+            let llm_listener = UnixListener::bind(guest_socket)?;
+            Some(tokio::spawn(relay_llm_proxy(
+                llm_listener,
+                host_socket.clone(),
+            )))
+        }
+        _ => None,
+    };
     let nine_p_bridge = tokio::spawn(relay_nine_p(nine_p_listener, inputs.nine_p_socket.clone()));
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(listener);
+            stop_llm_proxy_bridge(llm_proxy_bridge).await;
             let cleanup = stop_nine_p_bridge(nine_p_bridge).await;
             return combine(Err(error), cleanup);
         }
     };
-    drive_vm(listener, &mut child, nine_p_bridge).await
+    let result = drive_vm(listener, &mut child, nine_p_bridge).await;
+    stop_llm_proxy_bridge(llm_proxy_bridge).await;
+    result
 }
 
 async fn wait_for_preparation(child: &mut Child) -> io::Result<()> {

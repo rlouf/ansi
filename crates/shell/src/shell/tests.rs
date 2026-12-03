@@ -621,8 +621,9 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
             "http://127.0.0.1:4242/anthropic".to_owned(),
         )]),
     };
-    let command = sandboxed_shell_command_for_oci_with_options(workspace, actor, &[], &options)
-        .expect("bwrap command");
+    let command =
+        sandboxed_shell_command_for_oci_with_options(workspace, actor, &[], &options, None)
+            .expect("bwrap command");
     let args: Vec<&OsStr> = command.as_std().get_args().collect();
     let separator = args
         .iter()
@@ -651,4 +652,40 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
                 OsStr::new("http://127.0.0.1:4242/anthropic"),
             ]
     }));
+
+    // When an LLM proxy socket is available, bwrap bind-mounts it and wraps the
+    // target command with `--sandbox-llm-proxy` while keeping `--unshare-net`.
+    let proxied = sandboxed_shell_command_for_oci_with_options(
+        workspace,
+        actor,
+        &[],
+        &options,
+        Some(Path::new("/run/agent-9p/llm.sock")),
+    )
+    .expect("proxied bwrap command");
+    let proxied_args: Vec<&OsStr> = proxied.as_std().get_args().collect();
+    assert!(proxied_args.contains(&OsStr::new("--unshare-net")));
+    assert!(proxied_args.windows(3).any(|window| {
+        window
+            == [
+                OsStr::new("--bind"),
+                OsStr::new("/run/agent-9p/llm.sock"),
+                OsStr::new("/run/ansi-llm.sock"),
+            ]
+    }));
+    let sep = proxied_args
+        .iter()
+        .position(|arg| *arg == OsStr::new("--"))
+        .expect("-- separator");
+    assert_eq!(
+        &proxied_args[sep + 1..],
+        [
+            OsStr::new("/usr/local/bin/ansi-guest-exec"),
+            OsStr::new("--sandbox-llm-proxy"),
+            OsStr::new("/run/ansi-llm.sock"),
+            OsStr::new("--"),
+            OsStr::new("claude"),
+            OsStr::new("--dangerously-skip-permissions"),
+        ]
+    );
 }

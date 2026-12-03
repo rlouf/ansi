@@ -71,6 +71,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
             namespace.server.socket().to_owned(),
         )),
         namespace,
+        _llm_proxy: None,
     });
     let run = |id: &str, directory: &Path, command: &str| {
         backend
@@ -659,6 +660,7 @@ fn mcp_mounts_are_scoped_and_old_handles_lose_admission_after_revocation() {
             namespace.server.socket().to_owned(),
         )),
         namespace,
+        _llm_proxy: None,
     };
     let context = Context {
         session: "first".into(),

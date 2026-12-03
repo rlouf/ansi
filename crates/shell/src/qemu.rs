@@ -164,6 +164,9 @@ pub(crate) async fn session_command(
     arguments.extend(["-device".into(), "virtio-serial-pci".into()]);
     channel(&mut arguments, "ansi-executor", &paths.socket)?;
     channel(&mut arguments, "ansi-9p", &paths.nine_p_socket)?;
+    if let Some(llm_proxy_socket) = &paths.llm_proxy_socket {
+        channel(&mut arguments, "ansi-llm", llm_proxy_socket)?;
+    }
     command(arguments)
 }
 
