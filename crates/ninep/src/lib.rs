@@ -221,6 +221,19 @@ impl Server {
             .mount(actor, name, entry)
     }
 
+    /// Mounts a dynamic entry at `/ACTOR/NAME`, replacing any existing entry
+    /// of the same name in the actor's root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names or missing actors.
+    pub fn mount_replace(&self, actor: &str, name: &str, entry: Entry) -> io::Result<()> {
+        self.tree
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .mount_replace(actor, name, entry)
+    }
+
     /// Mounts an entry at the root of the tree for clients attached through
     /// a named socket: what the host offers a trusted client beside the
     /// actors, such as its journal. A mount of the same name is replaced.

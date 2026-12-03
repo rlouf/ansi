@@ -23,6 +23,20 @@ fn actors_have_distinct_identity_and_stable_partial_reads() {
 }
 
 #[test]
+fn file_entries_report_read_only_mode_and_exact_size() {
+    let mut tree = Tree::new();
+    tree.add_actor("a", "help\n").unwrap();
+    let doc: Arc<[u8]> = Arc::from(b"skill body\n".as_slice());
+    tree.mount("a", "doc", Entry::File(Arc::clone(&doc)))
+        .unwrap();
+    let actor = tree.walk(0, "a").unwrap();
+    let node = tree.walk(actor, "doc").unwrap();
+    let stat = tree.stat(node);
+    assert_eq!(stat.mode, 0o100444);
+    assert_eq!(stat.size, doc.len() as u64);
+}
+
+#[test]
 fn executable_entries_report_read_execute_mode_and_exact_size() {
     let mut tree = Tree::new();
     tree.add_actor("a", "help\n").unwrap();

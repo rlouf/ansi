@@ -308,3 +308,31 @@ fn root_mounts_are_for_named_connections_and_the_root_is_unlistable_privately() 
         "an actor's name is not a mount point"
     );
 }
+
+#[test]
+fn mount_replace_swaps_an_existing_actor_entry_with_a_dynamic_listing() {
+    let directory = TempDir::new().expect("socket directory");
+    let server = Server::bind(directory.path().join("view.sock")).expect("server binds");
+    server.add_actor("p-5", "help\n").expect("actor");
+
+    let pages: Pages = Arc::default();
+    pages
+        .lock()
+        .expect("pages")
+        .insert("guide".to_owned(), "read me".to_owned());
+    server
+        .mount_replace(
+            "p-5",
+            "skills",
+            Entry::Directory(Arc::new(Notebook(Arc::clone(&pages)))),
+        )
+        .expect("mount_replace swaps stub skills directory");
+
+    let mut client = Client::connect(server.socket(), "p-5").expect("client");
+    assert_eq!(client.list("skills").expect("list"), ["new", "guide"]);
+    assert_eq!(client.read("skills/guide").expect("read"), b"read me\n");
+    assert!(
+        client.read("skills/../../p-5").is_err(),
+        "actor confinement holds across replaced mounts"
+    );
+}

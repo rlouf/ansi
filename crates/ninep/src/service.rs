@@ -191,6 +191,8 @@ pub enum Entry {
     Directory(Arc<dyn Listing>),
     /// A mutable directory whose children can be created or removed.
     MutableDirectory(Arc<dyn MutableDirectory>),
+    /// A read-only regular file (`0o444`) with fixed bytes and exact `stat` size.
+    File(Arc<[u8]>),
     /// A read-only file computed on open.
     View(Arc<dyn View>),
     /// A readable and writable file committed atomically on flush or close.

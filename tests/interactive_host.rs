@@ -1261,8 +1261,14 @@ fn skills_are_listed_with_their_diagnostics_and_offered_to_the_model() {
     host.shutdown().expect("clean shutdown");
     let requests = fixture.requests();
     let prompt = system_prompt(&requests[0]);
-    assert!(prompt.contains("- tidy: Keeps things tidy. ("), "{prompt}");
-    assert!(prompt.contains("skills/tidy/SKILL.md"), "{prompt}");
+    assert!(
+        prompt.contains("- tidy: Keeps things tidy. (/skills/tidy/SKILL.md)"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains(&workspace.display().to_string()),
+        "system prompt must not leak host paths: {prompt}"
+    );
     assert!(!prompt.contains("A second tidy"), "{prompt}");
 }
 
@@ -1332,6 +1338,138 @@ fn a_declared_agent_naming_an_unknown_skill_is_refused() {
     .to_string();
     assert!(error.contains("nope"), "{error}");
     fixture.requests();
+}
+
+#[test]
+fn runtime_mounts_permitted_skills_over_9p_per_session() {
+    let fixture = Fixture::new(vec![
+        answer_stream(&["Mapped."]),
+        answer_stream(&["Plain."]),
+    ]);
+    let workspace = fixture.workspace();
+    write_skill(
+        &workspace,
+        "tidy",
+        "---\nname: tidy\ndescription: Keeps things tidy.\n---\nSort, then sweep.\n",
+    );
+    fs::create_dir_all(workspace.join("skills/tidy/references")).unwrap();
+    fs::write(
+        workspace.join("skills/tidy/references/checklist.md"),
+        "1. Sort\n2. Sweep\n",
+    )
+    .unwrap();
+
+    // Agent with a private skill plus an explicitly granted workspace skill.
+    let map_dir = workspace.join("agents/map");
+    fs::create_dir_all(map_dir.join("skills/private-notes")).unwrap();
+    fs::write(
+        map_dir.join("AGENT.md"),
+        "---\nname: Map\ndescription: Maps.\nskills: [tidy]\n---\nDraw maps.\n",
+    )
+    .unwrap();
+    fs::write(
+        map_dir.join("skills/private-notes/SKILL.md"),
+        "---\nname: private-notes\ndescription: Private map notes.\n---\nSecret map legend.\n",
+    )
+    .unwrap();
+
+    // Agent with no skills at all.
+    write_agent(
+        &workspace,
+        "plain",
+        "---\nname: Plain\ndescription: Plain.\nskills: []\n---\nDo plain things.\n",
+    );
+
+    let state_dir = fixture.root.path().join("state");
+    let server = ServedRuntime::start(&workspace, &state_dir);
+
+    let mut map_host = InteractiveHost::attach(
+        InteractiveConfig {
+            model: None,
+            workspace: workspace.clone(),
+            database: fixture.root.path().join("map-client.sqlite"),
+            agent: InteractiveAgent::Declared("map".to_owned()),
+            session: None,
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("map attaches");
+    text(&mut map_host, "go");
+    let map_session = map_host.session_name().to_owned();
+    map_host.shutdown().expect("clean shutdown");
+
+    let mut plain_host = InteractiveHost::attach(
+        InteractiveConfig {
+            model: None,
+            workspace: workspace.clone(),
+            database: fixture.root.path().join("plain-client.sqlite"),
+            agent: InteractiveAgent::Declared("plain".to_owned()),
+            session: None,
+            name: None,
+            step_budget: StepBudget::Unlimited,
+        },
+        &server.socket,
+    )
+    .expect("plain attaches");
+    text(&mut plain_host, "go");
+    let plain_session = plain_host.session_name().to_owned();
+    plain_host.shutdown().expect("clean shutdown");
+
+    // Inspect each session's live /skills tree over the 9P socket.
+    let mut map_9p = ansi_ninep::Client::attach(&server.socket, &map_session).unwrap();
+    assert_eq!(
+        map_9p.list("skills").unwrap(),
+        ["help", "private-notes", "tidy"]
+    );
+    let map_help = String::from_utf8(map_9p.read("skills/help").unwrap()).unwrap();
+    assert!(
+        map_help.contains("- private-notes: Private map notes. (/skills/private-notes/SKILL.md)"),
+        "{map_help}"
+    );
+    assert!(
+        map_help.contains("- tidy: Keeps things tidy. (/skills/tidy/SKILL.md)"),
+        "{map_help}"
+    );
+    assert!(
+        String::from_utf8(map_9p.read("skills/tidy/SKILL.md").unwrap())
+            .unwrap()
+            .contains("Sort, then sweep.")
+    );
+    assert_eq!(
+        String::from_utf8(map_9p.read("skills/tidy/references/checklist.md").unwrap()).unwrap(),
+        "1. Sort\n2. Sweep\n"
+    );
+    assert!(
+        String::from_utf8(map_9p.read("skills/private-notes/SKILL.md").unwrap())
+            .unwrap()
+            .contains("Secret map legend.")
+    );
+    assert!(map_9p.write("skills/tidy/SKILL.md", b"nope").is_err());
+
+    let mut plain_9p = ansi_ninep::Client::attach(&server.socket, &plain_session).unwrap();
+    assert_eq!(plain_9p.list("skills").unwrap(), ["help"]);
+    assert_eq!(
+        String::from_utf8(plain_9p.read("skills/help").unwrap()).unwrap(),
+        "No skills are mounted for this session.\n"
+    );
+    assert!(plain_9p.read("skills/tidy/SKILL.md").is_err());
+    assert!(plain_9p.read("skills/private-notes/SKILL.md").is_err());
+
+    let requests = fixture.requests();
+    let map_prompt = system_prompt(&requests[0]);
+    assert!(
+        map_prompt.contains("/skills/private-notes/SKILL.md"),
+        "{map_prompt}"
+    );
+    assert!(map_prompt.contains("/skills/tidy/SKILL.md"), "{map_prompt}");
+    assert!(
+        !map_prompt.contains(&workspace.display().to_string()),
+        "prompt must not leak host path: {map_prompt}"
+    );
+
+    drop(server);
 }
 
 #[test]

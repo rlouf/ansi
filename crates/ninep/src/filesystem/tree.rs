@@ -93,20 +93,33 @@ impl Tree {
         }
         let actor_node = self.insert(0, actor, Content::Directory(BTreeMap::new()));
         self.nodes[actor_node].actor = Some(actor_node);
-        self.insert(actor_node, "help", Content::File(help.as_bytes().to_vec()));
+        self.insert(
+            actor_node,
+            "help",
+            Content::File(Arc::from(help.as_bytes())),
+        );
         self.insert(
             actor_node,
             "self",
-            Content::File(format!("{actor}\n").into_bytes()),
+            Content::File(Arc::from(format!("{actor}\n").into_bytes())),
         );
         let skills = self.insert(actor_node, "skills", Content::Directory(BTreeMap::new()));
         self.insert(
             skills,
             "help",
-            Content::File(b"No skills are mounted in this initial backend.\n".to_vec()),
+            Content::File(Arc::from(
+                b"No skills are mounted in this initial backend.\n".as_slice(),
+            )),
         );
         let tools = self.insert(actor_node, "tools", Content::Directory(BTreeMap::new()));
-        self.insert(tools, "help", Content::File(b"No tool services are mounted in this initial backend. Use Bash to work with /workspace.\n".to_vec()));
+        self.insert(
+            tools,
+            "help",
+            Content::File(Arc::from(
+                b"No tool services are mounted in this initial backend. Use Bash to work with /workspace.\n"
+                    .as_slice(),
+            )),
+        );
         Ok(())
     }
 
@@ -164,9 +177,9 @@ impl Tree {
         let help = self
             .walk(tools, "help")
             .map_err(|error| io::Error::other(error.to_string()))?;
-        self.nodes[help].content = Content::File(
-            b"Read each /tools/SERVER/TOOL/help to discover mounted services.\n".to_vec(),
-        );
+        self.nodes[help].content = Content::File(Arc::from(
+            b"Read each /tools/SERVER/TOOL/help to discover mounted services.\n".as_slice(),
+        ));
         Ok(())
     }
 
@@ -204,6 +217,28 @@ impl Tree {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         self.insert(actor, name, content_of(entry));
+        Ok(())
+    }
+    /// Mounts an entry at `/ACTOR/NAME`, replacing any existing entry of the
+    /// same name while keeping its node identity inside the actor.
+    pub(crate) fn mount_replace(
+        &mut self,
+        actor: &str,
+        name: &str,
+        entry: Entry,
+    ) -> io::Result<()> {
+        valid_mount_name(name)?;
+        let actor = self
+            .walk(0, actor)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        match self.walk(actor, name) {
+            Ok(existing) => {
+                self.refresh(existing, content_of(entry));
+            }
+            Err(_absent) => {
+                self.insert(actor, name, content_of(entry));
+            }
+        }
         Ok(())
     }
     pub(super) fn insert(&mut self, parent: usize, name: &str, content: Content) -> usize {

@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help (or run `context --help`) to inspect /context/current.json, /context/pins.json, and /context/objects/<id>, or manage working memory through /context/ctl (`compact`, `restore`, `pin`, `unpin`). Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help and tool help/schema files. Use call SERVICE JSON for tools. Read /events/help to inspect the triggering event and stage downstream events, waits, or cancellations. Read /sessions/help to create and steer child sessions through files. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v0.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -48,6 +48,7 @@ pub(crate) struct Actor {
     pub(crate) binding: String,
     pub(crate) services: BTreeMap<(String, String), Arc<JournaledService>>,
     mcp_services: BTreeSet<(String, String)>,
+    skills: Arc<super::skills::SkillsDirectory>,
     context: Arc<super::context::ContextView>,
     events: Arc<super::events::EventsView>,
     agent_mounts: Arc<super::agent_mounts::AgentMountsDirectory>,
@@ -55,6 +56,20 @@ pub(crate) struct Actor {
 }
 
 impl Namespace {
+    /// Replaces the read-only `/skills` directory for one session with the
+    /// skills its active agent may use.
+    pub(crate) fn configure_skills(
+        &self,
+        id: &str,
+        skills: Vec<super::skills::MountedSkill>,
+    ) -> io::Result<()> {
+        let dir = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            Arc::clone(&self.actor(&mut actors, id)?.skills)
+        };
+        dir.replace(skills)
+    }
+
     /// Updates the mounted authored-agent directories visible under `/agents/<slug>`.
     pub(crate) fn configure_agent_mounts(
         &self,
@@ -305,6 +320,12 @@ impl Namespace {
         if !actors.contains_key(id) {
             let binding = format!("p-{}", uuid::Uuid::new_v4());
             self.server.add_actor(&binding, HELP)?;
+            let skills = Arc::new(super::skills::SkillsDirectory::default());
+            self.server.mount_replace(
+                &binding,
+                "skills",
+                ansi_ninep::Entry::Directory(skills.clone()),
+            )?;
             let context_backend = self.context_backend.lock().map_err(poison)?.clone();
             let context = Arc::new(super::context::ContextView::new(
                 id.to_owned(),
@@ -346,6 +367,7 @@ impl Namespace {
                     binding,
                     services: BTreeMap::new(),
                     mcp_services: BTreeSet::new(),
+                    skills,
                     context,
                     events,
                     agent_mounts,

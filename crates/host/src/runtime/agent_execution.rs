@@ -164,6 +164,26 @@ impl AgentExecutor {
                 "cannot initialize /context namespace: {error}"
             )));
         }
+        let mounted_skills = match crate::skills::collect_mounted_skills(
+            &task.agent,
+            &task.project_root,
+            &task.agent_assets.skill_roots,
+        ) {
+            Ok(skills) => skills,
+            Err(error) => {
+                let _cleared = self.environment.clear_events(&task.session_id);
+                return Err(execution_failed(error));
+            }
+        };
+        if let Err(error) = self
+            .environment
+            .configure_skills(&task.session_id, mounted_skills)
+        {
+            let _cleared = self.environment.clear_events(&task.session_id);
+            return Err(execution_failed(format!(
+                "cannot mount /skills namespace: {error}"
+            )));
+        }
         let prepared_bins = match PreparedBins::prepare(
             &self.environment,
             &task.session_id,

@@ -23,6 +23,15 @@ impl Environment {
     ) -> io::Result<()> {
         self.namespace.configure_agent_mounts(id, mounts)
     }
+
+    /// Mounts or updates the session's read-only `/skills` directory tree.
+    pub(crate) fn configure_skills(
+        &self,
+        id: &str,
+        skills: Vec<crate::services::skills::MountedSkill>,
+    ) -> io::Result<()> {
+        self.namespace.configure_skills(id, skills)
+    }
     /// Mounts or updates the session's optional read-only `/agent/bin` executables.
     pub(crate) fn configure_bins(
         &self,

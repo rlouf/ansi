@@ -275,6 +275,18 @@ impl Client {
     /// # Errors
     /// Returns path or transport errors.
     pub fn mode(&mut self, path: &str) -> io::Result<u32> {
+        Ok(self.getattr(path, GetAttrMask::MODE)?.mode)
+    }
+
+    /// Returns the reported byte size of `path`.
+    ///
+    /// # Errors
+    /// Returns path or transport errors.
+    pub fn size(&mut self, path: &str) -> io::Result<u64> {
+        Ok(self.getattr(path, GetAttrMask::SIZE)?.size)
+    }
+
+    fn getattr(&mut self, path: &str, req_mask: GetAttrMask) -> io::Result<rs9p::Stat> {
         let mut names = Vec::new();
         for name in path.trim_start_matches('/').split('/') {
             if name == "." || name == ".." {
@@ -287,15 +299,12 @@ impl Client {
         let fid = self.next;
         self.next += 1;
         self.walk(1, fid, &names)?;
-        let reply = self.exchange(FCall::TGetAttr {
-            fid,
-            req_mask: GetAttrMask::MODE,
-        });
+        let reply = self.exchange(FCall::TGetAttr { fid, req_mask });
         self.clunk(fid);
         let FCall::RGetAttr { stat, .. } = reply? else {
             return Err(io::Error::other("expected 9P getattr reply"));
         };
-        Ok(stat.mode)
+        Ok(stat)
     }
     /// Lists a directory's entry names in listing order.
     ///

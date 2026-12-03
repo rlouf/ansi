@@ -6,6 +6,7 @@ pub(crate) mod context;
 pub(crate) mod events;
 pub mod mcp;
 pub(crate) mod namespace;
+pub(crate) mod skills;
 mod tests;
 pub(crate) mod web;
 

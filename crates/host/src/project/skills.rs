@@ -4,12 +4,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ansi_manifest::{AgentSpec, parse_skill};
 
 use crate::project_revision::assets::{AgentAssets, AssetRef, load_executable_dir};
+use crate::services::skills::{MountedSkill, SKILLS_HELP_NAME, SkillFile, SkillNode};
 use ansi_interpreter::SkillSummary;
+
+const MAX_SKILL_TREE_DEPTH: usize = 16;
+const MAX_SKILL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SKILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The skills a workspace offers, and what discovery had to skip.
 #[derive(Clone, Debug, Default)]
@@ -70,6 +77,13 @@ pub fn discover_skills_with_private_roots(
                     continue;
                 }
             };
+            if skill.name == SKILLS_HELP_NAME {
+                catalog.diagnostics.push(format!(
+                    "{}: skill name {SKILLS_HELP_NAME:?} is reserved for /skills/{SKILLS_HELP_NAME}",
+                    path.display()
+                ));
+                continue;
+            }
             if let Some(earlier) = seen.get(&skill.name) {
                 catalog.diagnostics.push(format!(
                     "{}: skill {} is shadowed by {}",
@@ -151,19 +165,165 @@ pub fn collect_skill_bins(
     Ok(bins)
 }
 
+/// Collects the read-only `/skills/<name>/` directory trees for every skill
+/// permitted to `agent`, preserving scope precedence (agent -> project ->
+/// global -> plugin). Symlinks that escape the skill's canonical root or point
+/// to directories are skipped so a skill cannot expose outside host files or
+/// break unrelated sessions.
+pub(crate) fn collect_mounted_skills(
+    agent: &AgentSpec,
+    workspace: &Path,
+    private_roots: &[PathBuf],
+) -> Result<Vec<MountedSkill>, String> {
+    let catalog = discover_skills_with_private_roots(workspace, private_roots);
+    let mut mounted = Vec::new();
+    for skill in catalog
+        .skills
+        .iter()
+        .filter(|skill| skill_visible_to_agent(agent, skill))
+    {
+        let Some(skill_dir) = skill.path.parent() else {
+            continue;
+        };
+        let canonical = fs::canonicalize(skill_dir).map_err(|error| {
+            format!(
+                "cannot resolve skill {} directory '{}': {error}",
+                skill.name,
+                skill_dir.display()
+            )
+        })?;
+        let mut remaining_bytes = MAX_SKILL_TOTAL_BYTES;
+        let root = load_skill_node(&canonical, &canonical, &skill.name, 0, &mut remaining_bytes)?;
+        mounted.push(MountedSkill {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            root,
+        });
+    }
+    Ok(mounted)
+}
+
+fn load_skill_node(
+    skill_root: &Path,
+    dir: &Path,
+    skill_name: &str,
+    depth: usize,
+    remaining_bytes: &mut u64,
+) -> Result<SkillNode, String> {
+    if depth > MAX_SKILL_TREE_DEPTH {
+        return Err(format!(
+            "skill {skill_name} exceeds maximum directory depth ({MAX_SKILL_TREE_DEPTH})"
+        ));
+    }
+    let mut paths = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "cannot read skill {skill_name} directory '{}': {error}",
+            dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot inspect skill {skill_name} entry in '{}': {error}",
+                dir.display()
+            )
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    let mut node = SkillNode::default();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!(
+                "skill {skill_name} contains non-UTF-8 entry '{}'",
+                path.display()
+            ));
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "cannot inspect skill {skill_name} entry '{}': {error}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            // Never follow directory symlinks, broken symlinks, or symlinks
+            // escaping this skill's canonical root.
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !target.starts_with(skill_root) {
+                continue;
+            }
+            let Ok(target_meta) = fs::metadata(&target) else {
+                continue;
+            };
+            if !target_meta.is_file() {
+                continue;
+            }
+            let file = read_skill_file(&target, &target_meta, skill_name, remaining_bytes)?;
+            node.files.insert(name.to_owned(), file);
+            continue;
+        }
+        if meta.is_dir() {
+            let child = load_skill_node(skill_root, &path, skill_name, depth + 1, remaining_bytes)?;
+            node.dirs.insert(name.to_owned(), child);
+        } else if meta.is_file() {
+            let file = read_skill_file(&path, &meta, skill_name, remaining_bytes)?;
+            node.files.insert(name.to_owned(), file);
+        }
+    }
+    Ok(node)
+}
+
+fn read_skill_file(
+    path: &Path,
+    meta: &fs::Metadata,
+    skill_name: &str,
+    remaining_bytes: &mut u64,
+) -> Result<SkillFile, String> {
+    let size = meta.len();
+    if size > MAX_SKILL_FILE_BYTES {
+        return Err(format!(
+            "skill {skill_name} file '{}' exceeds {MAX_SKILL_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    if size > *remaining_bytes {
+        return Err(format!(
+            "skill {skill_name} exceeds total mounted size limit ({MAX_SKILL_TOTAL_BYTES} bytes)"
+        ));
+    }
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "cannot read skill {skill_name} file '{}': {error}",
+            path.display()
+        )
+    })?;
+    *remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
+    if meta.permissions().mode() & 0o111 != 0 {
+        Ok(SkillFile::Executable(Arc::from(bytes)))
+    } else {
+        Ok(SkillFile::Regular(Arc::from(bytes)))
+    }
+}
+
 pub fn skills_section(skills: &[&SkillSummary]) -> String {
     let mut section = String::new();
     if skills.is_empty() {
         return section;
     }
-    section
-        .push_str("\n\nSkills available in this workspace; read a skill's file before using it:\n");
+    section.push_str(
+        "\n\nSkills available under /skills; read /skills/<name>/SKILL.md before using a skill:\n",
+    );
     for skill in skills {
         section.push_str(&format!(
-            "- {}: {} ({})\n",
-            skill.name,
-            skill.description,
-            skill.path.display()
+            "- {}: {} (/skills/{}/SKILL.md)\n",
+            skill.name, skill.description, skill.name
         ));
     }
     section

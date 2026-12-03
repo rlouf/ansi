@@ -47,7 +47,7 @@ pub(crate) struct ActorFilesystem {
 #[derive(Clone)]
 enum Content {
     Directory(BTreeMap<String, usize>),
-    File(Vec<u8>),
+    File(Arc<[u8]>),
     Help(Arc<dyn Service>),
     Schema(Arc<dyn Service>),
     Call {
@@ -84,6 +84,7 @@ fn content_of(entry: Entry) -> Content {
             dir,
             children: BTreeMap::new(),
         },
+        Entry::File(bytes) => Content::File(bytes),
         Entry::View(view) => Content::View(view),
         Entry::MutableFile(file) => Content::MutableFile(file),
         Entry::Executable(bytes) => Content::Executable(bytes),
@@ -256,8 +257,7 @@ impl ActorFilesystem {
             Content::Directory(_) | Content::Listing { .. } | Content::MutableListing { .. } => {
                 return Err(Error::No(rs9p::errno::EISDIR));
             }
-            Content::File(bytes) => Arc::new(bytes),
-            Content::Executable(bytes) => Arc::new(bytes.to_vec()),
+            Content::File(bytes) | Content::Executable(bytes) => Arc::new(bytes.to_vec()),
             Content::MutableFile(file) => {
                 let buffered = fid
                     .state

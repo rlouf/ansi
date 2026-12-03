@@ -70,7 +70,14 @@ fn the_built_in_agent_sees_every_workspace_skill() {
     assert!(agent.skills_inherit);
     let instructions = instructions_with_skills(&agent, workspace.path());
     assert!(instructions.starts_with("Be brief."));
-    assert!(instructions.contains("release: Cuts a release."));
+    assert!(
+        instructions.contains("- release: Cuts a release. (/skills/release/SKILL.md)"),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains(&workspace.path().display().to_string()),
+        "prompt must not leak host workspace paths: {instructions}"
+    );
 }
 
 #[test]

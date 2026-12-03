@@ -93,7 +93,8 @@ session's VM sees at `/`.
 | `context/ctl` | control | one JSON command per line (at most 64 KiB): `compact`, `restore`, `pin`, or `unpin`; refused lines fail with no partial effect (§4.5) |
 | `context/objects/{object}` | file | one immutable trace object belonging to this session's prompt history. The directory is not listable: a client asks for a `b3:...` id it holds |
 | `events/` | directory | triggering event, publishable schemas, and staged event/wait/cancel proposals (§4.4) |
-| `skills/help` | file | the skills the session's agent may use |
+| `skills/help` | file | index of the skills the session's agent may use |
+| `skills/{name}/` | directory | read-only tree of one skill (`SKILL.md` and companion files), mounted while the session's agent may use it |
 | `tools/help` | file | the tool services mounted for the session |
 | `tools/{group}/{name}/` | directory | one tool service (§4.3), mounted while the session's agent may use it |
 | `agents/` | directory | authored agents mounted via `mounts:` (`agents/{slug}/{AGENT.md,bin,hooks,skills,sessions}`); empty when no mounts are declared |
@@ -203,5 +204,5 @@ ancestors up to `parent_cursor`).
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at
 both attach points after one turn, with its kind, generated names replaced
 by the placeholders of §1. `tests/namespace.rs` starts a runtime, walks it,
-and compares. Paths that are not listable, and tool services, which exist
-only while mounted, are specified above and not in the vector.
+and compares. Paths that are not listable, mounted skills, and tool services,
+which exist only while mounted, are specified above and not in the vector.
