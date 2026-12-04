@@ -417,7 +417,7 @@ ansi show request --last                 # exact model request for the last turn
 ansi show request SESSION --turn 2       # exact model request for a specific turn
 ansi show output --last                  # captured shell output for the last turn
 ansi agents                              # agents declared in agents/
-ansi events --session SESSION --limit 20 # journal events, one JSON object per line
+ansi events --session SESSION --limit 20 # journal events (--json for JSONL)
 ansi journal export [--output PATH]      # export a lossless, hash-chain-verified journal-v0 archive
 ansi journal import [PATH]               # import a journal-v0 archive across database base epochs
 ansi queue                               # queue items and their status

@@ -133,6 +133,7 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
     doctor_vm(&workspace, &mut push);
     doctor_agents(&workspace, &mut push);
     doctor_plugins(&workspace, &mut push);
+    doctor_skills(&workspace, &mut push);
     doctor_database(&database, &mut push);
 
     if format == OutputFormat::Json {
@@ -317,6 +318,28 @@ fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
 fn doctor_plugins(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
     for (name, status, detail) in crate::cli::plugins::offline_plugin_checks(workspace) {
         push(&name, status, detail);
+    }
+}
+
+fn doctor_skills(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
+    let catalog = crate::host::discover_skills(workspace);
+    if catalog.diagnostics.is_empty() {
+        push(
+            "skills",
+            "ok",
+            format!("{} usable skill(s)", catalog.skills.len()),
+        );
+    } else {
+        push(
+            "skills",
+            "warn",
+            format!(
+                "{} usable skill(s), {} diagnostic(s): {}",
+                catalog.skills.len(),
+                catalog.diagnostics.len(),
+                catalog.diagnostics.join("; ")
+            ),
+        );
     }
 }
 

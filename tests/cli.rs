@@ -1482,6 +1482,32 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
     assert_eq!(agents["agents"][0]["slug"], "map");
     assert_eq!(agents["agents"][0]["schedule_count"], 1);
 
+    let events_text = workspace
+        .command()
+        .args([
+            "events",
+            "--session",
+            &session,
+            "--type",
+            "ansi.tool_call.started",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        events_text.status.success(),
+        "stderr: {}",
+        stderr_of(&events_text)
+    );
+    let human_events = stdout_of(&events_text);
+    assert!(
+        human_events.contains("ansi.tool_call.started"),
+        "{human_events}"
+    );
+    assert!(
+        human_events.contains(&format!("session={session}")),
+        "{human_events}"
+    );
+
     let events = workspace
         .command()
         .args([
@@ -1490,6 +1516,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
             &session,
             "--type",
             "ansi.tool_call.started",
+            "--json",
         ])
         .output()
         .unwrap();

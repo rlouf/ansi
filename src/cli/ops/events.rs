@@ -1,7 +1,8 @@
 //! Event operational subcommands: `emit`, `tail`, `trace`, `root`, `descendants`, and `requeue`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write as _};
+use std::fmt::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::time::Duration;
 
 use ansi_journal::{Event, EventFilter};
@@ -40,20 +41,57 @@ pub(in crate::cli) fn run_events(args: EventsArgs, shared: SharedArgs) -> Result
         .map_err(session_backend_error)?;
     let mut stdout = io::stdout().lock();
     for event in events {
+        write_event_line(&mut stdout, &event, args.json)?;
+    }
+    Ok(0)
+}
+
+fn format_event_line(event: &Event) -> String {
+    let mut out = format!(
+        "#{}  {}  {}  source={}",
+        event.cursor.unwrap_or(0),
+        event.id,
+        event.event_type,
+        event.source
+    );
+    if let Some(session) = &event.session_id {
+        let _ = write!(out, "  session={session}");
+    }
+    if let Some(parent) = &event.caused_by {
+        let _ = write!(out, "  caused_by={parent}");
+    }
+    out
+}
+
+fn write_event_line(
+    stdout: &mut impl io::Write,
+    event: &Event,
+    json: bool,
+) -> Result<(), CliError> {
+    if json {
         writeln!(
             stdout,
             "{}",
-            serde_json::to_string(&event).map_err(io_error)?
+            serde_json::to_string(event).map_err(io_error)?
         )?;
+    } else {
+        writeln!(stdout, "{}", format_event_line(event))?;
     }
-    Ok(0)
+    Ok(())
 }
 
 fn run_events_emit(args: EventsEmitArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if args.event_type.trim().is_empty() {
         return Err(usage_error("event type must be non-empty"));
     }
-    let payload: Value = serde_json::from_str(&args.payload)
+    let raw_payload = if args.payload == "-" {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        args.payload
+    };
+    let payload: Value = serde_json::from_str(&raw_payload)
         .map_err(|error| usage_error(format!("invalid --payload JSON: {error}")))?;
     let Some(payload) = payload.as_object() else {
         return Err(usage_error("--payload must be a JSON object"));
@@ -123,11 +161,7 @@ fn run_events_tail(args: EventsTailArgs, shared: SharedArgs) -> Result<u8, CliEr
             if let Some(cursor) = event.cursor {
                 last_cursor = last_cursor.max(cursor);
             }
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(event).map_err(io_error)?
-            )?;
+            write_event_line(&mut stdout, event, args.json)?;
         }
         stdout.flush()?;
     }
@@ -158,14 +192,21 @@ fn run_events_tail(args: EventsTailArgs, shared: SharedArgs) -> Result<u8, CliEr
                 if line.is_empty() {
                     continue;
                 }
+                let parsed = serde_json::from_str::<Event>(line).ok();
                 if let Some(prefix) = prefix
-                    && let Ok(event) = serde_json::from_str::<Event>(line)
+                    && let Some(event) = &parsed
                     && !event.event_type.starts_with(prefix)
                 {
                     continue;
                 }
                 let mut stdout = io::stdout().lock();
-                writeln!(stdout, "{line}")?;
+                if args.json {
+                    writeln!(stdout, "{line}")?;
+                } else if let Some(event) = &parsed {
+                    writeln!(stdout, "{}", format_event_line(event))?;
+                } else {
+                    writeln!(stdout, "{line}")?;
+                }
                 stdout.flush()?;
             }
         }
@@ -190,11 +231,7 @@ fn run_events_tail(args: EventsTailArgs, shared: SharedArgs) -> Result<u8, CliEr
                     if let Some(cursor) = event.cursor {
                         last_cursor = last_cursor.max(cursor);
                     }
-                    writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::to_string(event).map_err(io_error)?
-                    )?;
+                    write_event_line(&mut stdout, event, args.json)?;
                 }
                 stdout.flush()?;
             }
