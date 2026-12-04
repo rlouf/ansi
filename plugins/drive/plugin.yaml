@@ -1,7 +1,6 @@
 name: drive
 version: 1
 description: Search and read Google Drive files, download their content.
-skill: SKILL.md
 mcp: https://drivemcp.googleapis.com/mcp/v1
 auth:
   provider: google

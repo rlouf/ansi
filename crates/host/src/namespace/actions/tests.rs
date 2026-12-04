@@ -60,14 +60,60 @@ fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
             Arc::new(FakeGmailSearchOp),
         ),
     );
+    catalog.set_group_help(
+        "gmail",
+        Some("Search and read Gmail.".to_owned()),
+        Some("Prefer minimal thread views before fetching full bodies.".to_owned()),
+    );
 
-    // Executable stub under /tools/gmail/search_threads
+    // /tools/help and /tools/gmail/help surface shared invocation flags and plugin help.
     let Entry::Directory(tools) = catalog.executable_tools_directory() else {
         unreachable!()
     };
+    let Entry::View(tools_help) = tools.lookup("help").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let tools_help_text = String::from_utf8(tools_help.read().unwrap()).unwrap();
+    assert!(
+        tools_help_text.contains("--ansi-input"),
+        "{tools_help_text}"
+    );
+    assert!(
+        tools_help_text.contains("/tools/gmail/help  Search and read Gmail."),
+        "{tools_help_text}"
+    );
+    assert!(
+        tools_help_text.contains("/tools/gmail/search_threads"),
+        "{tools_help_text}"
+    );
+
+    // Executable stub and group help under /tools/gmail/
     let Entry::Directory(gmail_tools) = tools.lookup("gmail").unwrap().unwrap() else {
         unreachable!()
     };
+    let gmail_tool_names: Vec<String> = gmail_tools
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(gmail_tool_names, vec!["help", "search_threads"]);
+    let Entry::View(gmail_help) = gmail_tools.lookup("help").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let gmail_help_text = String::from_utf8(gmail_help.read().unwrap()).unwrap();
+    assert!(
+        gmail_help_text.contains("/tools/gmail — Search and read Gmail."),
+        "{gmail_help_text}"
+    );
+    assert!(
+        gmail_help_text.contains("/tools/gmail/search_threads  Search Gmail threads."),
+        "{gmail_help_text}"
+    );
+    assert!(
+        gmail_help_text.contains("Prefer minimal thread views before fetching full bodies."),
+        "{gmail_help_text}"
+    );
     let Entry::Executable(stub) = gmail_tools.lookup("search_threads").unwrap().unwrap() else {
         unreachable!()
     };
@@ -76,13 +122,14 @@ fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
         Some(id)
     );
 
-    // Invoke via /.actions/gmail/search_threads/call
+    // Invoke via /.actions/gmail/search_threads/call (and /.actions/gmail has no help file)
     let Entry::Directory(actions_root) = catalog.actions_directory() else {
         unreachable!()
     };
     let Entry::Directory(gmail_actions) = actions_root.lookup("gmail").unwrap().unwrap() else {
         unreachable!()
     };
+    assert!(gmail_actions.lookup("help").unwrap().is_none());
     let Entry::Directory(search_dir) = gmail_actions.lookup("search_threads").unwrap().unwrap()
     else {
         unreachable!()

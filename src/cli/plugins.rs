@@ -17,27 +17,11 @@ use crate::host::plugins::{
 };
 
 /// The plugins that ship with ansi.
-const BUNDLED: &[(&str, &str, &str)] = &[
-    (
-        "drive",
-        include_str!("../../plugins/drive/plugin.yaml"),
-        include_str!("../../plugins/drive/SKILL.md"),
-    ),
-    (
-        "gmail",
-        include_str!("../../plugins/gmail/plugin.yaml"),
-        include_str!("../../plugins/gmail/SKILL.md"),
-    ),
-    (
-        "granola",
-        include_str!("../../plugins/granola/plugin.yaml"),
-        include_str!("../../plugins/granola/SKILL.md"),
-    ),
-    (
-        "linear",
-        include_str!("../../plugins/linear/plugin.yaml"),
-        include_str!("../../plugins/linear/SKILL.md"),
-    ),
+const BUNDLED: &[(&str, &str)] = &[
+    ("drive", include_str!("../../plugins/drive/plugin.yaml")),
+    ("gmail", include_str!("../../plugins/gmail/plugin.yaml")),
+    ("granola", include_str!("../../plugins/granola/plugin.yaml")),
+    ("linear", include_str!("../../plugins/linear/plugin.yaml")),
 ];
 
 /// `ansi plugins` arguments.
@@ -268,7 +252,7 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "mcp": manifest.mcp.as_deref(),
                 "provider": key.as_ref().map(ProviderKey::as_str),
                 "scopes": manifest.auth.as_ref().map(|a| a.scopes.as_slice()).unwrap_or(&[]),
-                "skill": plugin.skill_path(),
+                "help": plugin.help_path(),
                 "tools": tools,
                 "accounts": accounts,
                 "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
@@ -385,7 +369,7 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
 struct PluginSource {
     name: String,
     manifest: String,
-    skill: Option<(String, String)>,
+    help: Option<(String, String)>,
 }
 
 impl PluginSource {
@@ -406,49 +390,49 @@ impl PluginSource {
         let manifest = ansi_plugin::parse_manifest(&bytes).map_err(session_backend_error)?;
         let text = String::from_utf8(bytes)
             .map_err(|error| session_backend_error(format!("{}: {error}", path.display())))?;
-        let skill = match &manifest.skill {
-            Some(skill_name) => {
-                let skill_path = path.parent().unwrap_or(Path::new(".")).join(skill_name);
-                Some((skill_name.clone(), fs::read_to_string(&skill_path)?))
+        let help = match &manifest.help {
+            Some(help_name) => {
+                let help_path = path.parent().unwrap_or(Path::new(".")).join(help_name);
+                Some((help_name.clone(), fs::read_to_string(&help_path)?))
             }
             None => None,
         };
         Ok(Self {
             name: manifest.name.as_str().to_owned(),
             manifest: text,
-            skill,
+            help,
         })
     }
 
     fn from_directory(path: &Path) -> Result<Self, CliError> {
         let plugin = read_plugin(path).map_err(session_backend_error)?;
         let manifest = fs::read_to_string(path.join(MANIFEST_FILE))?;
-        let skill = match plugin.skill_path() {
-            Some(skill) => {
-                let file_name = skill
+        let help = match plugin.help_path() {
+            Some(help) => {
+                let file_name = help
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .unwrap_or("SKILL.md")
+                    .unwrap_or("HELP.md")
                     .to_owned();
-                Some((file_name, fs::read_to_string(&skill)?))
+                Some((file_name, fs::read_to_string(&help)?))
             }
             None => None,
         };
         Ok(Self {
             name: plugin.manifest.name.as_str().to_owned(),
             manifest,
-            skill,
+            help,
         })
     }
 
     fn bundled(name: &str) -> Result<Self, CliError> {
         let mut names = Vec::new();
-        for (bundled_name, manifest, skill) in BUNDLED {
+        for (bundled_name, manifest) in BUNDLED {
             if *bundled_name == name {
                 return Ok(Self {
                     name: (*bundled_name).to_owned(),
                     manifest: (*manifest).to_owned(),
-                    skill: Some(("SKILL.md".to_owned(), (*skill).to_owned())),
+                    help: None,
                 });
             }
             names.push(*bundled_name);
@@ -464,7 +448,7 @@ impl PluginSource {
         let target = root.join(&self.name);
         fs::create_dir_all(&target)?;
         fs::write(target.join(MANIFEST_FILE), self.manifest)?;
-        if let Some((file_name, text)) = self.skill {
+        if let Some((file_name, text)) = self.help {
             fs::write(target.join(file_name), text)?;
         }
         Ok(target)

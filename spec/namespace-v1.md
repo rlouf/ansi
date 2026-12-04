@@ -38,8 +38,9 @@ schema-derived CLI flags, `--help`, `--ansi-describe`, `--ansi-key`,
 
 | Path | Backing action | Purpose |
 |---|---|---|
-| `tools/help` | — | Summary listing of mounted external tools |
-| `tools/{group}/{name}` | `.actions/{group}/{name}` | Granted external tools (`web/search`, MCP plugins; async via `ActionBroker`) |
+| `tools/help` | — | Shared invocation guide and summary listing of mounted external tool groups |
+| `tools/{group}/help` | — | Group/plugin description, granted tool summaries, and optional plugin-authored help text |
+| `tools/{group}/{name}` | `.actions/{group}/{name}` | Granted external tools (`web/search`, MCP plugins; async via `ActionBroker`; `help` is reserved) |
 | `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
 | `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
 | `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous) |

@@ -336,11 +336,14 @@ Install one and connect an account once:
 ansi plugins install gmail
 ```
 
-In the VM, granted plugin tools are directly executable under `/tools/<plugin>/<tool>`;
-in a host shell attached to an ANSI session, `ansi-invoke` reaches the same 9P objects
+In the VM, granted plugin tools are directly executable under `/tools/<plugin>/<tool>`,
+with `/tools/help` documenting shared invocation flags and `/tools/<plugin>/help`
+describing that plugin's granted tools (and any optional plugin-authored `help:` file).
+In a host shell attached to an ANSI session, `ansi-invoke` reaches the same 9P objects
 through the shell's plugin lease with no mount:
 
 ```bash
+cat /tools/gmail/help
 /tools/gmail/search_threads --help
 /tools/gmail/search_threads --query "is:unread" --view THREAD_VIEW_MINIMAL
 /tools/gmail/search_threads --ansi-output search.json --ansi-input - <request.json

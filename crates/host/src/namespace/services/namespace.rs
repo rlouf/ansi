@@ -9,9 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help and /context/status to inspect working memory, or run /context/{compact,restore,pin,unpin} --help. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help and /context/status to inspect working memory, or run /context/{compact,restore,pin,unpin} --help. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help (and /tools/<plugin>/help) to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
 
-pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
+pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help (and /tools/<plugin>/help) to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v1.md`: what a
 /// client finds at the root and in a session, and what each file means. It
@@ -291,6 +291,19 @@ impl Namespace {
             .get(id)
             .is_some_and(|actor| !actor.catalog.list_ids().is_empty()))
     }
+
+    pub(crate) fn mounted_tool_groups(
+        &self,
+        id: &str,
+    ) -> io::Result<Vec<(String, Option<String>)>> {
+        Ok(self
+            .actors
+            .lock()
+            .map_err(poison)?
+            .get(id)
+            .map(|actor| actor.catalog.list_tool_groups())
+            .unwrap_or_default())
+    }
     pub(crate) fn shared(database: &Path) -> io::Result<Arc<Self>> {
         static NAMESPACES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Namespace>>>> = OnceLock::new();
         let database = std::path::absolute(database)?;
@@ -482,7 +495,19 @@ impl Namespace {
         context: Context,
         operation: Option<Arc<dyn Operation>>,
     ) -> io::Result<()> {
-        self.configure_tool_with_permission(group, name, context, operation, Some("read"))
+        let mounted = operation.is_some();
+        let session = context.session.clone();
+        self.configure_tool_with_permission(group, name, context, operation, Some("read"))?;
+        if mounted && group == "web" {
+            let mut actors = self.actors.lock().map_err(super::poison)?;
+            let actor = self.actor(&mut actors, &session)?;
+            actor.catalog.set_group_help(
+                "web",
+                Some("Search the web using ANSI's authenticated web client.".to_owned()),
+                None,
+            );
+        }
+        Ok(())
     }
 
     fn configure_tool_with_permission(
@@ -493,6 +518,12 @@ impl Namespace {
         operation: Option<Arc<dyn Operation>>,
         permission: Option<&str>,
     ) -> io::Result<()> {
+        if operation.is_some() && name == "help" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool name `help` is reserved for /tools/<group>/help",
+            ));
+        }
         let mut actors = self.actors.lock().map_err(super::poison)?;
         let actor = self.actor(&mut actors, &context.session)?;
         if let Some(op) = operation {
@@ -541,9 +572,15 @@ impl Namespace {
                 Some(tool.permission.name()),
             )?;
             let mut actors = self.actors.lock().map_err(super::poison)?;
-            self.actor(&mut actors, &context.session)?
-                .mcp_services
-                .insert((tool.server, tool.tool));
+            let actor = self.actor(&mut actors, &context.session)?;
+            if tool.server_description.is_some() || tool.server_help.is_some() {
+                actor.catalog.set_group_help(
+                    &tool.server,
+                    tool.server_description,
+                    tool.server_help,
+                );
+            }
+            actor.mcp_services.insert((tool.server, tool.tool));
         }
         Ok(())
     }

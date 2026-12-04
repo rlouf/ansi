@@ -61,7 +61,11 @@ impl SessionRunner for NativeRunner {
         };
         let mut gateway = model_gateway(task, &resolved_model)?;
         let capabilities = vec![ansi_agent::bash_capability_with_max_timeout(86_400.0)];
-        let invocation = agent_invocation(task, resolved_model, workspace_utf8)?;
+        let mounted_tools = turn
+            .environment
+            .mounted_tool_groups(&task.session_id)
+            .unwrap_or_default();
+        let invocation = agent_invocation(task, resolved_model, workspace_utf8, &mounted_tools)?;
         let Ok(runtime) = crate::io_runtime::io_runtime() else {
             return Err(execution_failed("the native agent runtime cannot start"));
         };

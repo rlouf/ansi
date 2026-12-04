@@ -1,7 +1,6 @@
 name: linear
 version: 1
 description: Read issues, projects, documents, and teams in Linear.
-skill: SKILL.md
 mcp: https://mcp.linear.app/mcp
 auth:
   scopes: [read]

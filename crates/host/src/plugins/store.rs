@@ -14,17 +14,17 @@ pub const MANIFEST_FILE: &str = "plugin.yaml";
 pub struct InstalledPlugin {
     /// The validated manifest.
     pub manifest: PluginManifest,
-    /// The directory holding the manifest and its skill.
+    /// The directory holding the manifest and its optional help file.
     pub directory: PathBuf,
 }
 
 impl InstalledPlugin {
-    /// Returns the plugin's skill file, when the manifest declares one.
-    pub fn skill_path(&self) -> Option<PathBuf> {
+    /// Returns the plugin's optional help file, when the manifest declares one.
+    pub fn help_path(&self) -> Option<PathBuf> {
         self.manifest
-            .skill
+            .help
             .as_ref()
-            .map(|skill| self.directory.join(skill))
+            .map(|help| self.directory.join(help))
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Without projecting skills into the session's 9P namespace, prompts would
 //! have to cite host filesystem paths that are unreachable inside the Linux VM
-//! (such as `~/.ansi/skills`, `~/.ansi/plugins`, or agent-private skill roots).
+//! (such as `~/.ansi/skills` or agent-private skill roots).
 //! Serving `/skills/help` and `/skills/<name>/...` directly lets every session
 //! discover and read its permitted skills uniformly through files, with writes
 //! refused at the 9P boundary and unpermitted skills absent (`ENOENT`).

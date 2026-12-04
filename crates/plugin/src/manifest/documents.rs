@@ -15,7 +15,7 @@ pub(super) struct ManifestDocument {
     pub(super) name: String,
     pub(super) version: u32,
     pub(super) description: String,
-    pub(super) skill: Option<String>,
+    pub(super) help: Option<String>,
     pub(super) mcp: Option<String>,
     pub(super) auth: Option<AuthDocument>,
     #[serde(default)]

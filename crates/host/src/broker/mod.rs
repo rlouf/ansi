@@ -1,7 +1,7 @@
 //! Host action broker: schema validation, durable admission, idempotent
 //! recovery, worker execution, and canonical journaling.
 //!
-//! Every external tool (`/tools/<group>/<name>` via `ansi-invoke` / `call` and
+//! Every external tool (`/tools/<group>/<name>` via `ansi-invoke` and
 //! `/.actions/<group>/<name>` over 9P) executes through [`ActionBroker`].
 
 use std::collections::BTreeMap;

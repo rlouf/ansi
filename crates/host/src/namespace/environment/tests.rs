@@ -678,6 +678,8 @@ fn mcp_mounts_are_scoped_and_revoked_cleanly() {
             context.clone(),
             vec![crate::plugins::service::MountedTool {
                 server: "example".into(),
+                server_description: Some("Example MCP plugin.".into()),
+                server_help: None,
                 tool: "inspect".into(),
                 permission: ansi_plugin::Permission::Read,
                 operation: Arc::new(HelperOperation),
@@ -707,6 +709,8 @@ fn mcp_mounts_are_scoped_and_revoked_cleanly() {
             context,
             vec![crate::plugins::service::MountedTool {
                 server: "example".into(),
+                server_description: Some("Example MCP plugin.".into()),
+                server_help: None,
                 tool: "inspect".into(),
                 permission: ansi_plugin::Permission::Read,
                 operation: Arc::new(HelperOperation),

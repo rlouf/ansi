@@ -21,20 +21,20 @@ const MAX_SKILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// The skills a workspace offers, and what discovery had to skip.
 #[derive(Clone, Debug, Default)]
 pub struct SkillCatalog {
-    /// Every usable skill, narrowest scope first (agent -> project -> global -> plugin).
+    /// Every usable skill, narrowest scope first (agent -> project -> global).
     pub skills: Vec<SkillSummary>,
     /// A `SKILL.md` that does not parse, or a name an earlier root already
     /// took, one line each.
     pub diagnostics: Vec<String>,
 }
 
-/// Discovers `skills/<name>/SKILL.md` in the workspace and under `~/.ansi`.
+/// Discovers `skills/<name>/SKILL.md` in the workspace and under `~/.ansi/skills`.
 pub fn discover_skills(workspace: &Path) -> SkillCatalog {
     discover_skills_with_private_roots(workspace, &[])
 }
 
 /// Discovers skills across optional agent-private roots (highest precedence),
-/// followed by `<workspace>/skills`, `~/.ansi/skills`, and `~/.ansi/plugins`.
+/// followed by `<workspace>/skills` and `~/.ansi/skills`.
 pub fn discover_skills_with_private_roots(
     workspace: &Path,
     private_roots: &[PathBuf],
@@ -46,7 +46,6 @@ pub fn discover_skills_with_private_roots(
     roots.push((workspace.join("skills"), "project"));
     if let Some(home) = std::env::var_os("HOME") {
         roots.push((PathBuf::from(&home).join(".ansi").join("skills"), "global"));
-        roots.push((PathBuf::from(&home).join(".ansi").join("plugins"), "plugin"));
     }
     let mut catalog = SkillCatalog::default();
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -167,7 +166,7 @@ pub fn collect_skill_bins(
 
 /// Collects the read-only `/skills/<name>/` directory trees for every skill
 /// permitted to `agent`, preserving scope precedence (agent -> project ->
-/// global -> plugin). Symlinks that escape the skill's canonical root or point
+/// global). Symlinks that escape the skill's canonical root or point
 /// to directories are skipped so a skill cannot expose outside host files or
 /// break unrelated sessions.
 pub(crate) fn collect_mounted_skills(
