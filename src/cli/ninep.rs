@@ -257,7 +257,7 @@ fn served_socket_required(shared: &SharedArgs) -> Result<PathBuf, CliError> {
     let database = shared.database()?;
     super::session::served_socket(&database)?.ok_or_else(|| {
         session_backend_error(
-            "no runtime is serving this database; start one with `ansi serve` or pass --socket",
+            "no runtime is serving this database; start one with `ansi runtime serve` or pass --socket",
         )
     })
 }

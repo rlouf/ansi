@@ -206,7 +206,7 @@ next `ansi '…'` continues the same session.
 The model reaches the journal through files. So does everyone else now.
 `attach` reads `/agents/self`, the session's own view in the shape a child
 already has. `ansi ls` and `ansi rename` reach a parent's `agents/new` or a
-session's `ctl` and reads a `status`; `ansi status` and `ansi stop` read
+session's `ctl` and reads a `status`; `ansi runtime status` and `ansi runtime stop` read
 the root's `status` and write its `ctl`. A person's shell, holding a
 plugin lease, attaches to the private socket with the lease's token as its
 name and reaches its session's tools the way the guest does. The protocol

@@ -276,17 +276,24 @@ impl ServedEnv {
     fn start_server(&mut self) {
         let child = self
             .cmd()
-            .arg("serve")
+            .args(["runtime", "serve"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         self.child = Some(child);
         let started = Instant::now();
-        while !self.cmd().arg("status").output().unwrap().status.success() {
+        while !self
+            .cmd()
+            .args(["runtime", "status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
-                "ansi serve timed out"
+                "ansi runtime serve timed out"
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -303,7 +310,7 @@ impl ServedEnv {
 impl Drop for ServedEnv {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = self.cmd().arg("stop").output();
+            let _ = self.cmd().args(["runtime", "stop"]).output();
             let _ = child.wait();
         }
     }

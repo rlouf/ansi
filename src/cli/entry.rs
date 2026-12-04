@@ -9,7 +9,9 @@ use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::acp::run_acp;
-use super::args::{Cli, CliSessionArgs, Command, SharedArgs, root_command};
+use super::args::{
+    Cli, CliSessionArgs, Command, RuntimeArgs, RuntimeCommand, SharedArgs, root_command,
+};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::init::{run_init, run_inline_onboarding};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
@@ -67,8 +69,9 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Spawn(_)
             | Command::Attach(_)
             | Command::Run(_)
-            | Command::Serve(_)
-            | Command::Restart,
+            | Command::Runtime(RuntimeArgs {
+                command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
+            }),
         ) => true,
         Some(
             Command::History(_)
@@ -76,8 +79,13 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Send(_)
             | Command::Wait(_)
             | Command::Completions(_)
-            | Command::Status(_)
-            | Command::Stop
+            | Command::Runtime(RuntimeArgs {
+                command:
+                    RuntimeCommand::Status(_)
+                    | RuntimeCommand::Stop
+                    | RuntimeCommand::Queue(_)
+                    | RuntimeCommand::Journal(_),
+            })
             | Command::Ls(_)
             | Command::Show(_)
             | Command::Rename(_)
@@ -87,8 +95,6 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Agents(_)
             | Command::Events(_)
             | Command::Doctor(_)
-            | Command::Journal(_)
-            | Command::Queue(_)
             | Command::NineP(_)
             | Command::Plugins(_),
         ) => false,
@@ -109,10 +115,12 @@ pub fn run_coding_cli() -> ExitCode {
             Err(error) => return report_result(Err(error)),
         }
         // Skip VM setup/re-exec when a live VM-enabled daemon already serves
-        // the target database (except `serve`/`restart`/`--ephemeral`, which
-        // launch a runtime of their own).
+        // the target database (except `runtime serve`/`runtime restart`/`--ephemeral`,
+        // which launch a runtime of their own).
         let needs_vm_launch = match &cli.command {
-            Some(Command::Serve(_) | Command::Restart) => true,
+            Some(Command::Runtime(RuntimeArgs {
+                command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
+            })) => true,
             _ if cli.session.persistence.ephemeral => true,
             _ => !live_daemon_available(&cli.shared),
         };
@@ -229,7 +237,10 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
     };
     let mut suggestion = None;
     let mut best_distance = usize::MAX;
-    for subcommand in Cli::command().get_subcommands() {
+    for subcommand in Cli::command()
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set())
+    {
         let name = subcommand.get_name();
         let distance = edit_distance(prompt, name);
         if distance <= tolerated_distance(name) && distance < best_distance {
@@ -340,10 +351,18 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             Ok(0)
         }
         Command::Acp(args) => run_acp(args, shared),
-        Command::Serve(args) => run_serve(args, shared),
-        Command::Status(args) => run_status(shared, OutputFormat::from_json_flag(args.json)),
-        Command::Stop => run_stop(shared),
-        Command::Restart => run_restart(shared),
+        Command::Runtime(args) => match args.command {
+            RuntimeCommand::Serve(args) => run_serve(args, shared),
+            RuntimeCommand::Status(args) => {
+                run_status(shared, OutputFormat::from_json_flag(args.json))
+            }
+            RuntimeCommand::Stop => run_stop(shared),
+            RuntimeCommand::Restart => run_restart(shared),
+            RuntimeCommand::Queue(args) => {
+                run_queue(shared, OutputFormat::from_json_flag(args.json))
+            }
+            RuntimeCommand::Journal(args) => run_journal(args, shared),
+        },
         Command::Ls(args) => run_ls(args, shared),
         Command::Show(args) => run_show(args, shared),
         Command::Rename(args) => run_rename(args, shared),
@@ -357,8 +376,6 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),
         Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),
-        Command::Journal(args) => run_journal(args, shared),
-        Command::Queue(args) => run_queue(shared, OutputFormat::from_json_flag(args.json)),
         Command::NineP(args) => run_ninep(args, shared),
     }
 }
@@ -465,18 +482,25 @@ mod tests {
             ("completons", "ansi completions"),
             ("renam", "ansi rename"),
             ("sho", "ansi show"),
-            ("sto", "ansi stop"),
             ("sent", "ansi send"),
-            ("restat", "ansi restart"),
+            ("runtme", "ansi runtime"),
         ] {
             assert!(guard(typo).unwrap_err().contains(expected), "{typo}");
         }
-        for prompt in ["is", "as", "what", "hello", "explain this repository"] {
+        for prompt in [
+            "is",
+            "as",
+            "what",
+            "hello",
+            "stop",
+            "status",
+            "explain this repository",
+        ] {
             guard(prompt).unwrap();
         }
-        let escaped = Cli::try_parse_from(["ansi", "--", "sto"]).unwrap();
+        let escaped = Cli::try_parse_from(["ansi", "--", "sho"]).unwrap();
         protect_root_command_typos(&escaped, true).unwrap();
-        let subcommand = Cli::try_parse_from(["ansi", "stop"]).unwrap();
+        let subcommand = Cli::try_parse_from(["ansi", "runtime", "stop"]).unwrap();
         protect_root_command_typos(&subcommand, false).unwrap();
     }
 }

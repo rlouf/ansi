@@ -52,7 +52,7 @@ impl Runtime {
         };
         runtime.server = runtime
             .command()
-            .arg("serve")
+            .args(["runtime", "serve"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -60,7 +60,7 @@ impl Runtime {
         let started = Instant::now();
         while !runtime
             .command()
-            .arg("status")
+            .args(["runtime", "status"])
             .output()
             .unwrap()
             .status
@@ -109,7 +109,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let _stopped = self.command().arg("stop").output();
+        let _stopped = self.command().args(["runtime", "stop"]).output();
         let _waited = self.server.wait();
     }
 }

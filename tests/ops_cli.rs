@@ -70,13 +70,20 @@ impl TestEnv {
     fn start_server(&self) -> RunningServer {
         let child = self
             .cmd()
-            .arg("serve")
+            .args(["runtime", "serve"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let started = Instant::now();
-        while !self.cmd().arg("status").output().unwrap().status.success() {
+        while !self
+            .cmd()
+            .args(["runtime", "status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "serve timed out"
@@ -105,7 +112,7 @@ impl Drop for RunningServer {
             .current_dir(&self.root)
             .arg("--session-store")
             .arg(&self.database)
-            .arg("stop")
+            .args(["runtime", "stop"])
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .stdin(Stdio::null())

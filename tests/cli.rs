@@ -67,7 +67,7 @@ export ANSI_SESSION=$_ANSI_SESSION
 typeset -g _ANSI_DATABASE=$ANSI_SESSION_STORE
 sh -c '"$ANSI_TEST_BINARY" __shell-host "$PWD" "$ANSI_SESSION_STORE"; :' > "$HOME/runtime.log" 2>&1 &!
 for attempt in {1..100}; do
-  command "$_ANSI_EXE" status >/dev/null 2>&1 && break
+  command "$_ANSI_EXE" runtime status >/dev/null 2>&1 && break
   sleep 0.02
 done
 ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "$@"; }
@@ -115,7 +115,7 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
     fn native_command(&self) -> Command {
         if !self
             .command()
-            .arg("status")
+            .args(["runtime", "status"])
             .output()
             .unwrap()
             .status
@@ -133,7 +133,7 @@ ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace
             for _attempt in 0..100 {
                 if self
                     .command()
-                    .arg("status")
+                    .args(["runtime", "status"])
                     .output()
                     .unwrap()
                     .status
@@ -203,7 +203,7 @@ impl Drop for Workspace {
                         .command()
                         .arg("--session-store")
                         .arg(&path)
-                        .arg("stop")
+                        .args(["runtime", "stop"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
@@ -251,7 +251,7 @@ fn concurrent_shell_turns_start_one_detached_runtime() {
     }
     let status = workspace
         .command()
-        .args(["status", "--json"])
+        .args(["runtime", "status", "--json"])
         .output()
         .unwrap();
     assert!(status.status.success(), "{}", stdout_of(&status));
@@ -282,11 +282,15 @@ fn concurrent_shell_turns_start_one_detached_runtime() {
         );
     }
     let before: Value = serde_json::from_slice(&status.stdout).unwrap();
-    let served = workspace.command().arg("serve").output().unwrap();
+    let served = workspace
+        .command()
+        .args(["runtime", "serve"])
+        .output()
+        .unwrap();
     assert!(served.status.success(), "{}", stderr_of(&served));
     let after = workspace
         .command()
-        .args(["status", "--json"])
+        .args(["runtime", "status", "--json"])
         .output()
         .unwrap();
     let after: Value = serde_json::from_slice(&after.stdout).unwrap();
@@ -331,15 +335,13 @@ fn help_surface_and_scoping() {
     let long = stdout_of(&command().arg("--help").output().unwrap());
     for expected in [
         "  completions",
-        "  serve",
-        "  status",
-        "  stop",
+        "  runtime",
+        "  acp",
         "  ls",
         "  show",
         "  rename",
         "  agents",
         "  events",
-        "  queue",
         "  spawn",
         "  attach",
         "  send",
@@ -361,8 +363,16 @@ fn help_surface_and_scoping() {
     ] {
         assert!(long.contains(expected), "missing {expected}\n{long}");
     }
+    assert!(!long.contains("  9p "), "{long}");
     let short = stdout_of(&command().arg("-h").output().unwrap());
     assert!(!short.contains("Examples:"));
+    assert!(!short.contains("  9p "), "{short}");
+    let ninep = stdout_of(&command().args(["9p", "--help"]).output().unwrap());
+    assert!(ninep.contains("follow"), "{ninep}");
+    let runtime = stdout_of(&command().args(["runtime", "--help"]).output().unwrap());
+    for expected in ["serve", "status", "stop", "restart", "queue", "journal"] {
+        assert!(runtime.contains(expected), "missing {expected}\n{runtime}");
+    }
     let completions = stdout_of(&command().args(["completions", "--help"]).output().unwrap());
     assert!(!completions.contains("--workspace"));
     assert!(completions.contains("source <(ansi completions bash)"));
@@ -410,7 +420,7 @@ fn administrative_commands_reject_session_options() {
     let output = command()
         .arg("--session-store")
         .arg(store.path().join("ansi.sqlite"))
-        .arg("status")
+        .args(["runtime", "status"])
         .output()
         .unwrap();
     assert_ne!(output.status.code(), Some(2), "{}", stderr_of(&output));
@@ -668,7 +678,7 @@ fn a_bound_session_rejects_a_second_client_before_reading_input() {
     assert_eq!(output.status.code(), Some(130), "{}", stderr_of(&output));
     let queue = workspace
         .command()
-        .args(["queue", "--json"])
+        .args(["runtime", "queue", "--json"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1530,7 +1540,7 @@ fn sessions_agents_events_and_queue_read_the_shared_database() {
 
     let queue = workspace
         .command()
-        .args(["queue", "--json"])
+        .args(["runtime", "queue", "--json"])
         .output()
         .unwrap();
     assert!(queue.status.success(), "stderr: {}", stderr_of(&queue));
@@ -1549,8 +1559,16 @@ fn serve_owns_the_runtime_until_stopped() {
         "---\nname: Map\ndescription: Maps the workspace.\nschedules:\n  - cron: \"30 21 * * 0\"\n---\nYou draw maps.\n",
     )
     .unwrap();
-    let stopped = workspace.command().arg("status").output().unwrap();
-    let restart = workspace.command().arg("restart").output().unwrap();
+    let stopped = workspace
+        .command()
+        .args(["runtime", "status"])
+        .output()
+        .unwrap();
+    let restart = workspace
+        .command()
+        .args(["runtime", "restart"])
+        .output()
+        .unwrap();
     assert!(restart.status.success(), "{}", stderr_of(&restart));
     assert!(stdout_of(&restart).contains("no restart needed"));
     assert_eq!(stopped.status.code(), Some(1));
@@ -1562,7 +1580,7 @@ fn serve_owns_the_runtime_until_stopped() {
 
     let mut server = workspace
         .command()
-        .arg("serve")
+        .args(["runtime", "serve"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1571,34 +1589,42 @@ fn serve_owns_the_runtime_until_stopped() {
         Duration::from_secs(10),
         "the server reports running",
         || {
-            let status = workspace.command().arg("status").output().unwrap();
+            let status = workspace
+                .command()
+                .args(["runtime", "status"])
+                .output()
+                .unwrap();
             status.status.success().then(|| stdout_of(&status))
         },
     );
     assert!(running.starts_with("Runtime: running\n"), "{running}");
     assert!(running.contains("map  Maps the workspace."), "{running}");
 
-    let again = workspace.command().arg("serve").output().unwrap();
+    let again = workspace
+        .command()
+        .args(["runtime", "serve"])
+        .output()
+        .unwrap();
     assert!(again.status.success(), "stderr: {}", stderr_of(&again));
     assert!(stdout_of(&again).starts_with("Runtime is already running."));
 
     let before = workspace
         .command()
-        .args(["status", "--json"])
+        .args(["runtime", "status", "--json"])
         .output()
         .unwrap();
     let before: Value = serde_json::from_slice(&before.stdout).unwrap();
     let restart = workspace
         .command()
         .current_dir(workspace.home.path())
-        .arg("restart")
+        .args(["runtime", "restart"])
         .output()
         .unwrap();
     assert!(restart.status.success(), "{}", stderr_of(&restart));
     assert!(server.wait().unwrap().success());
     let after = workspace
         .command()
-        .args(["status", "--json"])
+        .args(["runtime", "status", "--json"])
         .output()
         .unwrap();
     assert!(after.status.success(), "{}", stderr_of(&after));
@@ -1609,12 +1635,20 @@ fn serve_owns_the_runtime_until_stopped() {
     assert_eq!(before["state_dir"], after["state_dir"]);
     assert_eq!(before["project"], after["project"]);
 
-    let stop = workspace.command().arg("stop").output().unwrap();
+    let stop = workspace
+        .command()
+        .args(["runtime", "stop"])
+        .output()
+        .unwrap();
     assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
     assert_eq!(stdout_of(&stop), "Runtime is stopped.\n");
     let exit = server.wait().unwrap();
     assert!(exit.success());
-    let after = workspace.command().arg("status").output().unwrap();
+    let after = workspace
+        .command()
+        .args(["runtime", "status"])
+        .output()
+        .unwrap();
     assert_eq!(after.status.code(), Some(1));
     assert!(
         stdout_of(&after).starts_with("Runtime: stopped\n"),
@@ -1632,7 +1666,7 @@ fn a_repl_beside_a_server_attaches_to_it() {
     let workspace = Workspace::new(&server_model);
     let mut server = workspace
         .command()
-        .arg("serve")
+        .args(["runtime", "serve"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1641,7 +1675,11 @@ fn a_repl_beside_a_server_attaches_to_it() {
         Duration::from_secs(10),
         "the server reports running",
         || {
-            let status = workspace.command().arg("status").output().unwrap();
+            let status = workspace
+                .command()
+                .args(["runtime", "status"])
+                .output()
+                .unwrap();
             status.status.success().then_some(())
         },
     );
@@ -1663,7 +1701,11 @@ fn a_repl_beside_a_server_attaches_to_it() {
     assert_eq!(sessions.as_array().map(Vec::len), Some(1));
     assert_eq!(sessions[0]["preview"], "hello from the side");
 
-    let stop = workspace.command().arg("stop").output().unwrap();
+    let stop = workspace
+        .command()
+        .args(["runtime", "stop"])
+        .output()
+        .unwrap();
     assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
     assert!(server.wait().unwrap().success());
     server_model.finish(2);
@@ -1681,7 +1723,7 @@ fn status_follows_a_symlinked_state_directory() {
         .env("HOME", home.path())
         .arg("--session-store")
         .arg(link.join("ansi.sqlite"))
-        .arg("status")
+        .args(["runtime", "status"])
         .stdin(Stdio::null())
         .output()
         .unwrap();

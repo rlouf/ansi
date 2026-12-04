@@ -30,20 +30,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "init", "new", "models", "agents", "plugins", "events", "doctor",
         ],
     ),
-    (
-        "Runtime & Tooling",
-        &[
-            "serve",
-            "status",
-            "stop",
-            "restart",
-            "queue",
-            "journal",
-            "9p",
-            "acp",
-            "completions",
-        ],
-    ),
+    ("Runtime & Tooling", &["runtime", "acp", "completions"]),
 ];
 
 /// Builds the root clap [`clap::Command`] with grouped subcommand sections in
@@ -189,18 +176,11 @@ pub(super) enum Command {
     )]
     Acp(AcpArgs),
     #[command(
-        about = "Run the runtime for this workspace's agents in the foreground",
-        long_about = "Start the runtime over the shared database with the workspace's declared agents. Schedules fire, declared events route, and REPLs on this machine attach to it. Stop it with Ctrl-C or `ansi stop`."
+        about = "Manage the background runtime daemon, dispatch queue, and journal",
+        long_about = "Start, inspect, restart, or stop the durable runtime daemon, inspect its dispatch queue, or export and import the hash-chained journal.",
+        after_long_help = "Examples:\n  ansi runtime serve\n  ansi runtime status\n  ansi runtime stop\n  ansi runtime restart\n  ansi runtime queue\n  ansi runtime journal export > backup.jsonl"
     )]
-    Serve(ServeArgs),
-    #[command(about = "Report whether a runtime is serving and what it runs")]
-    Status(StatusArgs),
-    #[command(about = "Stop the runtime serving this database")]
-    Stop,
-    #[command(
-        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
-    )]
-    Restart,
+    Runtime(RuntimeArgs),
     #[command(
         about = "List the sessions of this workspace, most recent first",
         after_long_help = "Examples:\n  ansi ls\n  ansi ls --children SESSION\n  ansi ls --json"
@@ -238,14 +218,8 @@ pub(super) enum Command {
     #[command(about = "Check workspace config, models, VM, agents, plugins, skills, and journal")]
     Doctor(JsonArgs),
     #[command(
-        about = "Export or import the hash-chained journal as JSONL",
-        after_long_help = "Examples:\n  ansi journal export > backup.jsonl\n  ansi journal export --output backup.jsonl\n  ansi --session-store new.sqlite journal import backup.jsonl\n  ansi --session-store new.sqlite journal import < backup.jsonl"
-    )]
-    Journal(JournalArgs),
-    #[command(about = "List queue items and their status")]
-    Queue(JsonArgs),
-    #[command(
         name = "9p",
+        hide = true,
         about = "List, read, write, control, or follow files in the runtime's 9P namespace"
     )]
     NineP(NinePArgs),
@@ -379,7 +353,38 @@ pub(super) struct JsonArgs {
     pub(super) json: bool,
 }
 
-/// `ansi status` output selection.
+/// `ansi runtime`: manage the runtime daemon, dispatch queue, and journal.
+#[derive(Debug, Args)]
+pub(super) struct RuntimeArgs {
+    #[command(subcommand)]
+    pub(super) command: RuntimeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum RuntimeCommand {
+    #[command(
+        about = "Run the runtime for this workspace's agents in the foreground",
+        long_about = "Start the runtime over the shared database with the workspace's declared agents. Schedules fire, declared events route, and REPLs on this machine attach to it. Stop it with Ctrl-C or `ansi runtime stop`."
+    )]
+    Serve(ServeArgs),
+    #[command(about = "Report whether a runtime is serving and what it runs")]
+    Status(StatusArgs),
+    #[command(about = "Stop the runtime serving this database")]
+    Stop,
+    #[command(
+        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
+    )]
+    Restart,
+    #[command(about = "List queue items and their status")]
+    Queue(JsonArgs),
+    #[command(
+        about = "Export or import the hash-chained journal as JSONL",
+        after_long_help = "Examples:\n  ansi runtime journal export > backup.jsonl\n  ansi runtime journal export --output backup.jsonl\n  ansi --session-store new.sqlite runtime journal import backup.jsonl\n  ansi --session-store new.sqlite runtime journal import < backup.jsonl"
+    )]
+    Journal(JournalArgs),
+}
+
+/// `ansi runtime status` output selection.
 #[derive(Debug, Args)]
 pub(super) struct StatusArgs {
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
@@ -554,6 +559,8 @@ mod tests {
             );
         }
 
+        assert!(!long_help.contains("  9p "), "{long_help}");
+
         let short_help = command.render_help().to_string();
         assert!(!short_help.contains("Examples:"), "{short_help}");
 
@@ -570,5 +577,18 @@ mod tests {
             !completions_help.contains("Sessions & Interactive:"),
             "{completions_help}"
         );
+
+        let runtime_help = command
+            .find_subcommand_mut("runtime")
+            .expect("runtime subcommand")
+            .render_long_help()
+            .to_string();
+        for name in ["serve", "status", "stop", "restart", "queue", "journal"] {
+            assert!(
+                runtime_help.contains(name),
+                "runtime subcommand `{name}` missing from runtime help:\n{runtime_help}"
+            );
+        }
+        assert!(!runtime_help.contains("--workspace"), "{runtime_help}");
     }
 }

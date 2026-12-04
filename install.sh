@@ -277,12 +277,12 @@ if [ "$configure_zsh" -eq 1 ]; then
         fail 'Cannot prepare the zsh startup update.'
     mv -f "$startup_temporary" "$startup_file" || fail 'Cannot install the zsh startup update.'
     startup_temporary=
-    "$installed_binary" restart ||
-        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
+    "$installed_binary" runtime restart ||
+        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi runtime restart to retry.'
     printf 'Installed %s and configured %s. Open a new zsh and run `ansi init` (or `ansi`) to configure a model.\n' "$installed_binary" "$startup_directory/.zshrc"
 else
-    "$installed_binary" restart ||
-        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
+    "$installed_binary" runtime restart ||
+        fail 'ANSI was installed, but the runtime could not be restarted. Run ansi runtime restart to retry.'
     print_manual_setup "$installed_binary" "$install_root/bin"
 fi
 }
