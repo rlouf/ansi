@@ -23,8 +23,9 @@ use super::picker::{
     run_tool_picker,
 };
 use super::{
-    BUNDLED, available_plugins, credentials, directory, inspect_auth_status, installed, key_of,
-    plugin_scope, resolve_static_oauth_client, workspace_dir,
+    BUNDLED, available_plugin_inventory, credentials, directory, inspect_auth_status, installed,
+    invalid_plugin_fix_hint, key_of, lookup_plugin_or_invalid, plugin_scope, plugin_scope_for_dir,
+    resolve_static_oauth_client, workspace_dir,
 };
 use crate::host::plugins::{
     CredentialStore, ProviderKey, StoredCredential, authorize, discover, open_in_browser,
@@ -1342,15 +1343,21 @@ pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
 }
 
 pub(super) fn run_doctor(args: DoctorArgs) -> Result<u8, CliError> {
-    let plugins = match &args.name {
-        Some(name) => vec![installed(name)?],
-        None => available_plugins()?,
+    let (plugins, invalid) = match &args.name {
+        Some(name) => match lookup_plugin_or_invalid(name)? {
+            Ok(plugin) => (vec![plugin], Vec::new()),
+            Err(bad) => (Vec::new(), vec![bad]),
+        },
+        None => {
+            let inventory = available_plugin_inventory()?;
+            (inventory.plugins, inventory.invalid)
+        }
     };
     let store = credentials()?;
     let workspace = std::env::current_dir().ok();
     let format = OutputFormat::from_json_flag(args.json);
 
-    if plugins.is_empty() {
+    if plugins.is_empty() && invalid.is_empty() {
         if format == OutputFormat::Json {
             println!("{}", json!({"ok": true, "plugins": []}));
         } else {
@@ -1361,7 +1368,7 @@ pub(super) fn run_doctor(args: DoctorArgs) -> Result<u8, CliError> {
         return Ok(0);
     }
 
-    let results = block_on(async {
+    let mut results = block_on(async {
         let mut handles = Vec::with_capacity(plugins.len());
         for plugin in plugins {
             let store = store.clone();
@@ -1381,6 +1388,25 @@ pub(super) fn run_doctor(args: DoctorArgs) -> Result<u8, CliError> {
         }
         Ok::<_, CliError>(out)
     })?;
+
+    for bad in invalid {
+        let scope = plugin_scope_for_dir(&bad.directory);
+        let fix = invalid_plugin_fix_hint(&bad, scope);
+        results.push(json!({
+            "name": bad.name,
+            "scope": scope,
+            "status": "error",
+            "auth_status": "invalid_manifest",
+            "detail": format!("invalid manifest: {}", first_line(&bad.error)),
+            "fix": fix,
+        }));
+    }
+    results.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
 
     let all_ok = results.iter().all(|r| r["status"] == "ok");
     if format == OutputFormat::Json {

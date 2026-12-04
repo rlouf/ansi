@@ -766,3 +766,137 @@ fn plugins_list_reports_oauth_states_and_untrusted_workspace_stdio_and_remove_cl
         "remove should delete cached tool metadata"
     );
 }
+
+#[test]
+fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let database = home.path().join(".ansi/ansi.sqlite");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+
+    // 1. Add one healthy plugin via `add`.
+    let server = start_notes_mcp(Arc::new(AtomicBool::new(false)));
+    let add = ansi_cmd(&home, &workspace)
+        .args(["plugins", "add", &server.url(), "--yes"])
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{}", stderr_of(&add));
+
+    // 2. Plant an outdated bundled `linear` manifest with removed `skill:` field
+    //    and a broken custom plugin manifest.
+    let stale_linear = home.path().join(".ansi/plugins/linear");
+    fs::create_dir_all(&stale_linear).unwrap();
+    fs::write(
+        stale_linear.join("plugin.yaml"),
+        "name: linear\nversion: 1\ndescription: Old Linear.\nskill: SKILL.md\nmcp: https://mcp.linear.app/mcp\ntools:\n  list_issues: read\n",
+    )
+    .unwrap();
+    let broken_custom = home.path().join(".ansi/plugins/broken-custom");
+    fs::create_dir_all(&broken_custom).unwrap();
+    fs::write(broken_custom.join("plugin.yaml"), "name: [not valid yaml\n").unwrap();
+
+    // 3. `ansi plugins list` succeeds and renders both valid and invalid plugins inline.
+    let list = ansi_cmd(&home, &workspace)
+        .args(["plugins", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{}", stderr_of(&list));
+    let list_text = stdout_of(&list);
+    assert!(
+        list_text.contains("notes-mcp") && list_text.contains("no auth"),
+        "{list_text}"
+    );
+    assert!(
+        list_text.contains("linear")
+            && list_text.contains("invalid manifest")
+            && list_text.contains("ansi plugins install linear"),
+        "{list_text}"
+    );
+    assert!(
+        list_text.contains("broken-custom") && list_text.contains("invalid manifest"),
+        "{list_text}"
+    );
+
+    let list_json: Value = serde_json::from_str(&stdout_of(
+        &ansi_cmd(&home, &workspace)
+            .args(["plugins", "list", "--json"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    let entries = list_json.as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{list_json}");
+    let linear_row = entries.iter().find(|e| e["name"] == "linear").unwrap();
+    assert_eq!(linear_row["auth_status"], "invalid_manifest");
+    assert_eq!(linear_row["auth_ok"], false);
+    assert_eq!(linear_row["fix"], "ansi plugins install linear");
+
+    // 4. `ansi plugins doctor` checks valid plugins live AND reports invalid ones inline.
+    let doctor = ansi_cmd(&home, &workspace)
+        .args(["plugins", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!doctor.status.success());
+    let doc_json: Value = serde_json::from_str(&stdout_of(&doctor)).unwrap();
+    assert_eq!(doc_json["ok"], false);
+    let reports = doc_json["plugins"].as_array().unwrap();
+    assert_eq!(reports.len(), 3, "{doc_json}");
+    assert_eq!(
+        reports.iter().find(|r| r["name"] == "notes-mcp").unwrap()["status"],
+        "ok"
+    );
+    let linear_doc = reports.iter().find(|r| r["name"] == "linear").unwrap();
+    assert_eq!(linear_doc["status"], "error");
+    assert_eq!(linear_doc["auth_status"], "invalid_manifest");
+    assert_eq!(linear_doc["fix"], "ansi plugins install linear");
+
+    // Targeted `ansi plugins doctor linear --json` also emits structured JSON.
+    let one_doc = ansi_cmd(&home, &workspace)
+        .args(["plugins", "doctor", "linear", "--json"])
+        .output()
+        .unwrap();
+    assert!(!one_doc.status.success());
+    let one_json: Value = serde_json::from_str(&stdout_of(&one_doc)).unwrap();
+    assert_eq!(one_json["ok"], false);
+    assert_eq!(one_json["plugins"][0]["fix"], "ansi plugins install linear");
+
+    // 5. Top-level `ansi doctor --json` surfaces the invalid manifests as an error.
+    let top_doc = ansi_cmd(&home, &workspace)
+        .args([
+            "--session-store",
+            database.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!top_doc.status.success());
+    let top_json: Value = serde_json::from_str(&stdout_of(&top_doc)).unwrap();
+    let plugins_check = top_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "plugins")
+        .unwrap();
+    assert_eq!(plugins_check["status"], "error", "{plugins_check}");
+    assert!(
+        plugins_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("ansi plugins install linear"),
+        "{plugins_check}"
+    );
+
+    // 6. `ansi plugins remove broken-custom` cleans up an invalid global plugin without manual rm.
+    let rm_broken = ansi_cmd(&home, &workspace)
+        .args(["plugins", "remove", "broken-custom"])
+        .output()
+        .unwrap();
+    assert!(rm_broken.status.success(), "{}", stderr_of(&rm_broken));
+    assert!(!broken_custom.exists());
+    assert!(
+        stdout_of(&rm_broken).contains("had invalid manifest"),
+        "{}",
+        stdout_of(&rm_broken)
+    );
+}

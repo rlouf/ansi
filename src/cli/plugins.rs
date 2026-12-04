@@ -20,9 +20,9 @@ use clap::{Args, Subcommand};
 use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
-    CredentialStore, InstalledPlugin, ProviderKey, Registration, StoredCredential, authorize,
-    discover_plugins, google_identity, google_registration, open_in_browser, plugins_dir,
-    read_plugin,
+    CredentialStore, InstalledPlugin, InvalidPlugin, PluginInventory, ProviderKey, Registration,
+    StoredCredential, authorize, discover_plugin_inventory, google_identity, google_registration,
+    open_in_browser, plugins_dir, read_plugin,
     store::{HELP_FILE, MANIFEST_FILE},
     workspace_plugins_dir,
 };
@@ -241,7 +241,7 @@ pub(super) fn workspace_dir() -> Option<PathBuf> {
         .map(|cwd| workspace_plugins_dir(&cwd))
 }
 
-pub(super) fn available_plugins() -> Result<Vec<InstalledPlugin>, CliError> {
+pub(super) fn available_plugin_inventory() -> Result<PluginInventory, CliError> {
     let user_dir = directory()?;
     let project_dir = workspace_dir();
     let mut dirs: Vec<&Path> = Vec::new();
@@ -249,24 +249,77 @@ pub(super) fn available_plugins() -> Result<Vec<InstalledPlugin>, CliError> {
         dirs.push(dir);
     }
     dirs.push(&user_dir);
-    discover_plugins(&dirs).map_err(session_backend_error)
+    discover_plugin_inventory(&dirs).map_err(session_backend_error)
 }
 
 pub(super) fn plugin_scope(plugin: &InstalledPlugin) -> &'static str {
-    plugin_scope_in(plugin, workspace_dir().as_deref())
+    plugin_scope_dir(&plugin.directory, workspace_dir().as_deref())
 }
 
-fn plugin_scope_in(plugin: &InstalledPlugin, project_dir: Option<&Path>) -> &'static str {
+pub(super) fn plugin_scope_for_dir(dir: &Path) -> &'static str {
+    plugin_scope_dir(dir, workspace_dir().as_deref())
+}
+
+fn plugin_scope_dir(dir: &Path, project_dir: Option<&Path>) -> &'static str {
     if let Some(project_dir) = project_dir {
         let project_root =
             fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-        let plugin_dir =
-            fs::canonicalize(&plugin.directory).unwrap_or_else(|_| plugin.directory.clone());
+        let plugin_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if plugin_dir.starts_with(&project_root) {
             return "project";
         }
     }
     "global"
+}
+
+pub(super) fn invalid_plugin_fix_hint(invalid: &InvalidPlugin, scope: &str) -> String {
+    if BUNDLED.iter().any(|(name, _)| *name == invalid.name) {
+        return format!("ansi plugins install {}", invalid.name);
+    }
+    if scope == "project" {
+        return format!(
+            "fix or remove {}",
+            invalid.directory.join(MANIFEST_FILE).display()
+        );
+    }
+    format!(
+        "fix {} or run: ansi plugins remove {}",
+        invalid.directory.join(MANIFEST_FILE).display(),
+        invalid.name
+    )
+}
+
+pub(super) fn lookup_plugin_or_invalid(
+    name: &str,
+) -> Result<Result<InstalledPlugin, InvalidPlugin>, CliError> {
+    let validated = PluginName::new(name).map_err(|error| usage_error(error.to_string()))?;
+    if let Some(project_dir) = workspace_dir() {
+        let project_path = project_dir.join(validated.as_str());
+        if project_path.join(MANIFEST_FILE).is_file() {
+            return Ok(match read_plugin(&project_path) {
+                Ok(plugin) => Ok(plugin),
+                Err(error) => Err(InvalidPlugin {
+                    name: validated.as_str().to_owned(),
+                    directory: project_path,
+                    error: error.to_string(),
+                }),
+            });
+        }
+    }
+    let path = directory()?.join(validated.as_str());
+    if !path.join(MANIFEST_FILE).is_file() {
+        return Err(usage_error(format!(
+            "{validated} is not installed; run: ansi plugins install {validated}"
+        )));
+    }
+    Ok(match read_plugin(&path) {
+        Ok(plugin) => Ok(plugin),
+        Err(error) => Err(InvalidPlugin {
+            name: validated.as_str().to_owned(),
+            directory: path,
+            error: error.to_string(),
+        }),
+    })
 }
 
 pub(super) fn credentials() -> Result<CredentialStore, CliError> {
@@ -284,26 +337,6 @@ pub(super) fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
     }
     let path = directory()?.join(name.as_str());
     if !path.join(MANIFEST_FILE).is_file() {
-        return Err(usage_error(format!(
-            "{name} is not installed; run: ansi plugins install {name}"
-        )));
-    }
-    read_plugin(&path).map_err(session_backend_error)
-}
-
-fn installed_global(name: &str) -> Result<InstalledPlugin, CliError> {
-    let name = PluginName::new(name).map_err(|error| usage_error(error.to_string()))?;
-    let path = directory()?.join(name.as_str());
-    if !path.join(MANIFEST_FILE).is_file() {
-        if let Some(project_dir) = workspace_dir() {
-            let project_path = project_dir.join(name.as_str());
-            if project_path.join(MANIFEST_FILE).is_file() {
-                return Err(usage_error(format!(
-                    "{name} is a workspace plugin at {}; remove that directory directly",
-                    project_path.display()
-                )));
-            }
-        }
         return Err(usage_error(format!(
             "{name} is not installed; run: ansi plugins install {name}"
         )));
@@ -563,35 +596,54 @@ pub(super) fn offline_plugin_checks(workspace: &Path) -> Vec<(String, &'static s
     if let Some(dir) = user_dir.as_deref() {
         dirs.push(dir);
     }
-    let plugins = match discover_plugins(&dirs) {
-        Ok(plugins) => plugins,
+    let inventory = match discover_plugin_inventory(&dirs) {
+        Ok(inventory) => inventory,
         Err(error) => {
             return vec![("plugins".to_owned(), "error", error.to_string())];
         }
     };
-    if plugins.is_empty() {
+    if inventory.is_empty() {
         return vec![(
             "plugins".to_owned(),
             "ok",
             "no plugins installed".to_owned(),
         )];
     }
+
+    let mut invalid_notes = Vec::with_capacity(inventory.invalid.len());
+    for bad in &inventory.invalid {
+        let scope = plugin_scope_dir(&bad.directory, Some(&project_dir));
+        let fix = invalid_plugin_fix_hint(bad, scope);
+        invalid_notes.push(format!("{}: invalid manifest (fix: {fix})", bad.name));
+    }
+
     let Some(store) = CredentialStore::default_location() else {
+        if !invalid_notes.is_empty() {
+            return vec![(
+                "plugins".to_owned(),
+                "error",
+                format!(
+                    "{} invalid plugin manifest(s): {}",
+                    invalid_notes.len(),
+                    invalid_notes.join("; ")
+                ),
+            )];
+        }
         return vec![(
             "plugins".to_owned(),
             "warn",
             format!(
                 "{} plugin(s) installed, but HOME is not set for credentials",
-                plugins.len()
+                inventory.plugins.len()
             ),
         )];
     };
 
     let mut ready = 0usize;
-    let mut names = Vec::with_capacity(plugins.len());
+    let mut names = Vec::with_capacity(inventory.plugins.len());
     let mut issues = Vec::new();
-    for plugin in &plugins {
-        let scope = plugin_scope_in(plugin, Some(&project_dir));
+    for plugin in &inventory.plugins {
+        let scope = plugin_scope_dir(&plugin.directory, Some(&project_dir));
         let auth = inspect_auth_status(plugin, scope, &store);
         names.push(plugin.manifest.name.as_str());
         if auth.ok {
@@ -600,19 +652,32 @@ pub(super) fn offline_plugin_checks(workspace: &Path) -> Vec<(String, &'static s
             issues.push(format!("{}: {}", plugin.manifest.name, auth.label));
         }
     }
+
+    let total = inventory.plugins.len() + inventory.invalid.len();
+    if !invalid_notes.is_empty() {
+        let mut all_issues = invalid_notes;
+        all_issues.extend(issues);
+        return vec![(
+            "plugins".to_owned(),
+            "error",
+            format!(
+                "{ready}/{total} plugin(s) ready ({}; run `ansi plugins doctor` for details)",
+                all_issues.join("; ")
+            ),
+        )];
+    }
     if issues.is_empty() {
         vec![(
             "plugins".to_owned(),
             "ok",
-            format!("{} plugin(s) ready ({})", plugins.len(), names.join(", ")),
+            format!("{total} plugin(s) ready ({})", names.join(", ")),
         )]
     } else {
         vec![(
             "plugins".to_owned(),
             "warn",
             format!(
-                "{ready}/{} plugin(s) ready ({}; run `ansi plugins doctor` for details)",
-                plugins.len(),
+                "{ready}/{total} plugin(s) ready ({}; run `ansi plugins doctor` for details)",
                 issues.join("; ")
             ),
         )]
@@ -630,12 +695,22 @@ fn truncate_cell(text: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+struct ListEntry {
+    sort_key: String,
+    json: serde_json::Value,
+    name_col: String,
+    auth_col: String,
+    tools_col: String,
+    description_col: String,
+}
+
 fn list(format: OutputFormat) -> Result<u8, CliError> {
-    let plugins = available_plugins()?;
+    let inventory = available_plugin_inventory()?;
     let store = credentials()?;
-    let mut rows = Vec::with_capacity(plugins.len());
-    let mut table_rows: Vec<(String, String, String, String)> = Vec::with_capacity(plugins.len());
-    for plugin in &plugins {
+    let total = inventory.plugins.len() + inventory.invalid.len();
+    let mut entries: Vec<ListEntry> = Vec::with_capacity(total);
+
+    for plugin in &inventory.plugins {
         let key = key_of(&plugin.manifest);
         let accounts = match &key {
             Some(key) => store.accounts(key).map_err(session_backend_error)?,
@@ -687,13 +762,7 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
         } else {
             "-".to_owned()
         };
-        table_rows.push((
-            display_name,
-            auth_summary.label.clone(),
-            tools_col,
-            plugin.manifest.description.clone(),
-        ));
-        rows.push(serde_json::json!({
+        let row_json = serde_json::json!({
             "name": plugin.manifest.name.as_str(),
             "version": plugin.manifest.version,
             "description": plugin.manifest.description,
@@ -718,35 +787,79 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
                 "command": l.command,
                 "http": l.http,
             })),
-        }));
+        });
+        entries.push(ListEntry {
+            sort_key: plugin.manifest.name.as_str().to_owned(),
+            json: row_json,
+            name_col: display_name,
+            auth_col: auth_summary.label,
+            tools_col,
+            description_col: plugin.manifest.description.clone(),
+        });
     }
+
+    let mut invalid_fixes: Vec<(String, String)> = Vec::with_capacity(inventory.invalid.len());
+    for invalid in &inventory.invalid {
+        let scope = plugin_scope_for_dir(&invalid.directory);
+        let fix = invalid_plugin_fix_hint(invalid, scope);
+        let display_name = if scope == "project" {
+            format!("{} [project]", invalid.name)
+        } else {
+            invalid.name.clone()
+        };
+        let desc = cache::first_line(&invalid.error).to_owned();
+        let row_json = serde_json::json!({
+            "name": invalid.name,
+            "scope": scope,
+            "auth_status": "invalid_manifest",
+            "auth_ok": false,
+            "auth_label": "invalid manifest",
+            "tools_count": 0,
+            "error": invalid.error,
+            "fix": fix,
+            "directory": invalid.directory,
+        });
+        invalid_fixes.push((invalid.name.clone(), fix));
+        entries.push(ListEntry {
+            sort_key: invalid.name.clone(),
+            json: row_json,
+            name_col: display_name,
+            auth_col: "invalid manifest".to_owned(),
+            tools_col: "-".to_owned(),
+            description_col: desc,
+        });
+    }
+
+    entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+
     if format == OutputFormat::Json {
+        let rows: Vec<serde_json::Value> = entries.into_iter().map(|entry| entry.json).collect();
         println!("{}", serde_json::Value::Array(rows));
         return Ok(0);
     }
     let mut stdout = io::stdout().lock();
-    if table_rows.is_empty() {
+    if entries.is_empty() {
         writeln!(
             stdout,
             "no plugins installed; try: ansi plugins add <URL> or ansi plugins install linear"
         )?;
         return Ok(0);
     }
-    let name_w = table_rows
+    let name_w = entries
         .iter()
-        .map(|(n, _, _, _)| n.len())
+        .map(|entry| entry.name_col.len())
         .max()
         .unwrap_or(4)
         .max(4);
-    let auth_w = table_rows
+    let auth_w = entries
         .iter()
-        .map(|(_, a, _, _)| a.len())
+        .map(|entry| entry.auth_col.len())
         .max()
         .unwrap_or(4)
         .max(4);
-    let tools_w = table_rows
+    let tools_w = entries
         .iter()
-        .map(|(_, _, t, _)| t.len())
+        .map(|entry| entry.tools_col.len())
         .max()
         .unwrap_or(5)
         .max(5);
@@ -755,15 +868,25 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
         "{:<name_w$}  {:<auth_w$}  {:>tools_w$}  DESCRIPTION",
         "NAME", "AUTH", "TOOLS"
     )?;
-    for (name, auth_label, tools_col, description) in table_rows {
+    for entry in entries {
         writeln!(
             stdout,
             "{:<name_w$}  {:<auth_w$}  {:>tools_w$}  {}",
-            name,
-            auth_label,
-            tools_col,
-            truncate_cell(&description, 72)
+            entry.name_col,
+            entry.auth_col,
+            entry.tools_col,
+            truncate_cell(&entry.description_col, 72)
         )?;
+    }
+    if !invalid_fixes.is_empty() {
+        writeln!(
+            stdout,
+            "\n{} plugin(s) have invalid manifests (run `ansi plugins doctor` for full details):",
+            invalid_fixes.len()
+        )?;
+        for (name, fix) in invalid_fixes {
+            writeln!(stdout, "  {name}: {fix}")?;
+        }
     }
     Ok(0)
 }
@@ -1363,16 +1486,37 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
 }
 
 fn remove(name: &str) -> Result<u8, CliError> {
-    let plugin = installed_global(name)?;
-    fs::remove_dir_all(&plugin.directory)?;
-    cache::remove_tool_cache(plugin.manifest.name.as_str());
+    let validated = PluginName::new(name).map_err(|error| usage_error(error.to_string()))?;
+    let global_path = directory()?.join(validated.as_str());
+    if !global_path.join(MANIFEST_FILE).is_file() {
+        if let Some(project_dir) = workspace_dir() {
+            let project_path = project_dir.join(validated.as_str());
+            if project_path.join(MANIFEST_FILE).is_file() {
+                return Err(usage_error(format!(
+                    "{validated} is a workspace plugin at {}; remove that directory directly",
+                    project_path.display()
+                )));
+            }
+        }
+        return Err(usage_error(format!(
+            "{validated} is not installed; run: ansi plugins install {validated}"
+        )));
+    }
+    let parsed = read_plugin(&global_path).ok();
+    fs::remove_dir_all(&global_path)?;
+    cache::remove_tool_cache(validated.as_str());
     let store = credentials()?;
-    let _ = store.remove_webhook_secret(plugin.manifest.name.as_str());
-    let _ = store.remove_token(plugin.manifest.name.as_str());
+    let _ = store.remove_webhook_secret(validated.as_str());
+    let _ = store.remove_token(validated.as_str());
+    let Some(plugin) = parsed else {
+        println!("removed {validated} (had invalid manifest)");
+        return Ok(0);
+    };
     if let Some(key) = key_of(&plugin.manifest) {
         let connected = store.accounts(&key).map_err(session_backend_error)?;
         if !connected.is_empty() {
-            let siblings: Vec<String> = available_plugins()?
+            let siblings: Vec<String> = available_plugin_inventory()?
+                .plugins
                 .into_iter()
                 .filter(|other| {
                     other.manifest.name != plugin.manifest.name
@@ -1828,7 +1972,7 @@ fn report_connection(
         }
     }
     let mut siblings = Vec::new();
-    for other in available_plugins()? {
+    for other in available_plugin_inventory()?.plugins {
         if other.manifest.name != manifest.name && key_of(&other.manifest).as_ref() == Some(key) {
             siblings.push(other.manifest.name.as_str().to_owned());
         }

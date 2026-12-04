@@ -22,6 +22,35 @@ pub struct InstalledPlugin {
     pub directory: PathBuf,
 }
 
+/// A plugin directory whose `plugin.yaml` could not be read or validated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidPlugin {
+    /// Directory name used as the fallback plugin identifier.
+    pub name: String,
+    /// The directory holding the unreadable or invalid `plugin.yaml`.
+    pub directory: PathBuf,
+    /// The manifest read or parse failure message.
+    pub error: String,
+}
+
+/// All plugins found across a set of directories, separating valid installs
+/// from individual invalid manifests so callers can report bad files inline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginInventory {
+    /// Valid installed plugins, sorted by name with earlier directories winning.
+    pub plugins: Vec<InstalledPlugin>,
+    /// Invalid plugin directories, sorted by directory name.
+    pub invalid: Vec<InvalidPlugin>,
+}
+
+impl PluginInventory {
+    /// Returns `true` when neither valid nor invalid plugins were found.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty() && self.invalid.is_empty()
+    }
+}
+
 impl InstalledPlugin {
     /// Returns the plugin's `HELP.md` file when present beside `plugin.yaml`.
     pub fn help_path(&self) -> Option<PathBuf> {
@@ -67,6 +96,83 @@ pub fn plugins_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn workspace_plugins_dir(workspace: &Path) -> PathBuf {
     workspace.join("plugins")
+}
+
+/// Discovers plugins across multiple directories in precedence order,
+/// collecting individual invalid manifests in [`PluginInventory::invalid`]
+/// instead of aborting on the first bad `plugin.yaml`.
+///
+/// Earlier directories win when two directories declare a plugin with the same
+/// name. Missing directories are treated as empty; unreadable root directories
+/// return [`PluginStoreError`].
+///
+/// # Errors
+///
+/// Returns [`PluginStoreError`] when a search directory itself cannot be listed.
+pub fn discover_plugin_inventory(
+    directories: &[&Path],
+) -> Result<PluginInventory, PluginStoreError> {
+    let mut visited = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut plugins: BTreeMap<String, InstalledPlugin> = BTreeMap::new();
+    let mut invalid: BTreeMap<String, InvalidPlugin> = BTreeMap::new();
+
+    for &directory in directories {
+        let key = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        if !visited.insert(key) {
+            continue;
+        }
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(PluginStoreError::new(directory, error.to_string())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| PluginStoreError::new(directory, error.to_string()))?;
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
+            let manifest_path = path.join(MANIFEST_FILE);
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?")
+                .to_owned();
+            if seen_names.contains(&dir_name) {
+                continue;
+            }
+            match read_plugin(&path) {
+                Ok(plugin) => {
+                    let name = plugin.manifest.name.as_str().to_owned();
+                    if seen_names.insert(name.clone()) {
+                        plugins.insert(name, plugin);
+                    }
+                }
+                Err(error) => {
+                    seen_names.insert(dir_name.clone());
+                    invalid.insert(
+                        dir_name.clone(),
+                        InvalidPlugin {
+                            name: dir_name,
+                            directory: path,
+                            error: error.message,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(PluginInventory {
+        plugins: plugins.into_values().collect(),
+        invalid: invalid.into_values().collect(),
+    })
 }
 
 /// Discovers plugins across multiple directories in precedence order.

@@ -23,6 +23,6 @@ pub use service::{
     SOCKET_VARIABLE, ServiceConfig, ServiceError, ShellLease, TOKEN_VARIABLE, UnavailablePlugin,
 };
 pub use store::{
-    InstalledPlugin, PluginStoreError, discover_plugins, installed_plugins, plugins_dir,
-    read_plugin, workspace_plugins_dir,
+    InstalledPlugin, InvalidPlugin, PluginInventory, PluginStoreError, discover_plugin_inventory,
+    discover_plugins, installed_plugins, plugins_dir, read_plugin, workspace_plugins_dir,
 };
