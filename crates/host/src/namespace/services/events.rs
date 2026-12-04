@@ -188,6 +188,7 @@ impl EventsAction {
                 input_schema,
                 command_path: Some(format!("/events/{name}")),
                 permission: None,
+                synchronous: true,
             },
             control,
         }

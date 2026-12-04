@@ -167,6 +167,11 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
             "--ro-bind",
             crate::GUEST_EXECUTOR_BIN,
             "/run/ansi-invoke",
+            "--dir",
+            "/run/bin",
+            "--symlink",
+            "/run/ansi-invoke",
+            "/run/bin/ansi-invoke",
             "--perms",
             "1777",
             "--size",
@@ -196,7 +201,7 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
         .arg(actor)
         .args(["/agent", "--proc", "/proc", "--dev", "/dev", "--clearenv"]);
 
-    let mut path_value = "/usr/local/bin:/usr/bin:/bin".to_owned();
+    let mut path_value = "/usr/local/bin:/usr/bin:/bin:/run/bin".to_owned();
     for (key, value) in oci_env {
         if key == "PATH" {
             path_value = merge_oci_path(value);
@@ -294,7 +299,7 @@ fn merge_oci_path(image_path: &str) -> String {
         .split(':')
         .filter(|segment| !segment.is_empty())
         .collect();
-    for required in ["/usr/local/bin", "/usr/bin", "/bin"] {
+    for required in ["/usr/local/bin", "/usr/bin", "/bin", "/run/bin"] {
         if !segments.contains(&required) {
             segments.push(required);
         }

@@ -144,6 +144,7 @@ impl Action for Deferred {
             input_schema: json!({"type":"object"}),
             command_path: None,
             permission: None,
+            synchronous: false,
         }
     }
     fn invoke(&self, key: Option<&str>, input: Value) -> std::io::Result<ActionOutcome> {
@@ -470,6 +471,7 @@ fn action_discovery_refreshes_on_reopen_and_accepts_dotted_tool_names() {
                 input_schema: json!(!unavailable),
                 command_path: None,
                 permission: None,
+                synchronous: false,
             }
         }
         fn invoke(&self, _key: Option<&str>, _input: Value) -> std::io::Result<ActionOutcome> {

@@ -346,7 +346,7 @@ through the shell's plugin lease with no mount:
 cat /tools/gmail/help
 /tools/gmail/search_threads --help
 /tools/gmail/search_threads --query "is:unread" --view THREAD_VIEW_MINIMAL
-/tools/gmail/search_threads --ansi-output search.json --ansi-input - <request.json
+/tools/gmail/search_threads -o search.json --input - <request.json
 # Or from a leased host shell:
 ansi-invoke list
 ansi-invoke /tools/gmail/search_threads --query "is:unread"
@@ -365,7 +365,7 @@ plugins:
 ```
 
 Only tools covered by allowed policies are exposed. Read the tool's `--help` and
-`--ansi-describe` for fixed fields and limits; `ansi-invoke` does not insert defaults. Tools requiring
+`--describe` for fixed fields and limits; `ansi-invoke` does not insert defaults. Tools requiring
 human approval are not exposed through this interface. Changing grants revokes new
 admissions through existing handles. Credentials stay on the host, and MCP
 connections are shared across calls.

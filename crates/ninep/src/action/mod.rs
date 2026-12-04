@@ -196,6 +196,10 @@ pub struct ActionSpec {
     /// Optional permission class label (e.g. `"read"`, `"write"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
+    /// Whether this action completes synchronously in-band rather than
+    /// returning an asynchronous invocation receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synchronous: bool,
 }
 
 impl ActionSpec {

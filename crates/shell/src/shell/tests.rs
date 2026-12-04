@@ -94,6 +94,11 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
             "--ro-bind",
             "/run/agent-runtime/executor",
             "/run/ansi-invoke",
+            "--dir",
+            "/run/bin",
+            "--symlink",
+            "/run/ansi-invoke",
+            "/run/bin/ansi-invoke",
             "--perms",
             "1777",
             "--size",
@@ -135,7 +140,7 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
             "/dev/null",
             "--setenv",
             "PATH",
-            "/usr/local/bin:/usr/bin:/bin",
+            "/usr/local/bin:/usr/bin:/bin:/run/bin",
             "--setenv",
             "SHELL",
             "/bin/bash",
@@ -196,7 +201,7 @@ fn bubblewrap_oci_rootfs_binds_cached_ext4_and_merges_image_env() {
         ("RUSTUP_HOME".to_owned(), "/usr/local/rustup".to_owned()),
         (
             "PATH".to_owned(),
-            "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/bin"
                 .to_owned(),
         ),
     ];
