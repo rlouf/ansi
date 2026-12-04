@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ansi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-acp",
  "ansi-agent",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-acp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-host",
  "ansi-interpreter",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-executor",
  "ansi-journal",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-dispatch"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-journal",
  "ansi-substrate",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-executor"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rustix",
  "serde",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-agent",
  "ansi-dispatch",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-interpreter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-journal"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-substrate",
  "serde",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-manifest"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-substrate",
  "jsonschema",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-ninep"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "jsonschema",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-plugin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-substrate",
  "jsonschema",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-shell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-ninep",
  "ansi-shell-protocol",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-shell-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-substrate"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "ryu",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ansi-interpreter",
  "crossterm",
