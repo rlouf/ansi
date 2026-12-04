@@ -309,3 +309,25 @@ fn builtin_sync_actions_stay_out_of_tools_and_can_unregister_by_group() {
     catalog.unregister_group("context");
     assert!(actions_root.lookup("context").unwrap().is_none());
 }
+
+#[test]
+fn tools_help_lists_unavailable_tool_groups() {
+    let catalog = Arc::new(ActionCatalog::new());
+    catalog.set_unavailable_groups(vec![(
+        "gmail".to_owned(),
+        Some("Search and read Gmail.".to_owned()),
+        "gmail is not connected; run: ansi plugins connect gmail".to_owned(),
+    )]);
+    let Entry::Directory(tools) = catalog.executable_tools_directory() else {
+        unreachable!()
+    };
+    let Entry::View(help) = tools.lookup("help").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let text = String::from_utf8(help.read().unwrap()).unwrap();
+    assert!(text.contains("Unavailable tool groups:"), "{text}");
+    assert!(
+        text.contains("gmail (Search and read Gmail.) — gmail is not connected; run: ansi plugins connect gmail"),
+        "{text}"
+    );
+}

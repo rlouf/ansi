@@ -36,7 +36,7 @@ pub use interactive::{
     FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
 };
 pub use journal_read::JournalRead;
-pub use mcp::{McpError, McpPluginClient};
+pub use mcp::{McpError, McpPluginClient, McpServerMetadata, McpToolDescriptor};
 pub use model::codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use project_config::{ProjectConfig, VmConfig};
 pub use project_revision::{

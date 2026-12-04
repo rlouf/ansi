@@ -3280,3 +3280,203 @@ fn plugins_help_drops_stale_bang_syntax_and_missing_model_fails_before_vm() {
     assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     assert!(err.contains("[[models]]"), "{err}");
 }
+
+#[test]
+fn plugins_cli_supports_default_account_remove_disconnect_and_workspace_plugins() {
+    let home = tempfile::TempDir::new().unwrap();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let run_cli = |args: &[&str]| {
+        command()
+            .current_dir(workspace.path())
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Install bundled linear without connecting, then pre-populate two accounts in the credential store.
+    let install = run_cli(&["plugins", "install", "linear", "--no-connect"]);
+    assert!(install.status.success(), "{}", stderr_of(&install));
+    let store = ansi::host::plugins::CredentialStore::new(home.path().join(".ansi/credentials"));
+    let key = ansi::host::plugins::ProviderKey::of(
+        ansi_plugin::OAuthProvider::Mcp,
+        "https://mcp.linear.app/mcp",
+    );
+    for account in ["alice@example.test", "bob@example.test"] {
+        store
+            .write(
+                &key,
+                &ansi::host::plugins::StoredCredential {
+                    account: account.to_owned(),
+                    provider: ansi_plugin::OAuthProvider::Mcp,
+                    server: "https://mcp.linear.app/mcp".to_owned(),
+                    registration: ansi::host::plugins::Registration {
+                        client_id: "dyn".to_owned(),
+                        client_secret: None,
+                    },
+                    credentials: serde_json::json!({
+                        "client_id": "dyn",
+                        "granted_scopes": ["read"],
+                    }),
+                },
+            )
+            .unwrap();
+    }
+
+    // Set and show default account.
+    let set_default = run_cli(&["plugins", "default", "linear", "bob@example.test"]);
+    assert!(set_default.status.success(), "{}", stderr_of(&set_default));
+    let accounts = run_cli(&["plugins", "accounts", "linear"]);
+    assert!(accounts.status.success(), "{}", stderr_of(&accounts));
+    let accounts_text = stdout_of(&accounts);
+    assert!(
+        accounts_text.contains("bob@example.test (default)"),
+        "{accounts_text}"
+    );
+
+    // Removing the plugin keeps credentials and prints a working disconnect hint.
+    let remove = run_cli(&["plugins", "remove", "linear"]);
+    assert!(remove.status.success(), "{}", stderr_of(&remove));
+    let remove_out = stdout_of(&remove);
+    assert!(
+        remove_out.contains("ansi plugins disconnect mcp.linear.app"),
+        "{remove_out}"
+    );
+
+    // Disconnect works both by raw provider key and by removed bundled plugin name.
+    let disc_key = run_cli(&[
+        "plugins",
+        "disconnect",
+        "mcp.linear.app",
+        "--account",
+        "bob@example.test",
+    ]);
+    assert!(disc_key.status.success(), "{}", stderr_of(&disc_key));
+    let disc_bundled = run_cli(&["plugins", "disconnect", "linear"]);
+    assert!(
+        disc_bundled.status.success(),
+        "{}",
+        stderr_of(&disc_bundled)
+    );
+    assert!(store.accounts(&key).unwrap().is_empty());
+
+    // Workspace plugins under <workspace>/plugins/<name> are discovered and protected from `remove`.
+    let ws_plugin = workspace.path().join("plugins/custom");
+    std::fs::create_dir_all(&ws_plugin).unwrap();
+    std::fs::write(
+        ws_plugin.join("plugin.yaml"),
+        "name: custom\nversion: 1\ndescription: Project plugin.\nmcp: https://custom.example.test/mcp\ntools:\n  ping: read\n",
+    )
+    .unwrap();
+    let list = run_cli(&["plugins", "list"]);
+    assert!(list.status.success(), "{}", stderr_of(&list));
+    let list_text = stdout_of(&list);
+    assert!(list_text.contains("custom [project]"), "{list_text}");
+    let remove_ws = run_cli(&["plugins", "remove", "custom"]);
+    assert!(!remove_ws.status.success());
+    assert!(
+        stderr_of(&remove_ws).contains("workspace plugin"),
+        "{}",
+        stderr_of(&remove_ws)
+    );
+}
+
+#[test]
+fn plugins_cli_manages_bearer_tokens_no_auth_and_stdio_plugins() {
+    let home = tempfile::TempDir::new().unwrap();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let manifests = tempfile::TempDir::new().unwrap();
+
+    let bearer_yaml = manifests.path().join("my-api.yaml");
+    std::fs::write(
+        &bearer_yaml,
+        "name: my-api\nversion: 1\ndescription: Bearer API.\nmcp: https://api.example.test/mcp\nauth: bearer\nheaders:\n  X-Tenant: acme\ntools:\n  ping: read\n",
+    )
+    .unwrap();
+    let stdio_yaml = manifests.path().join("local-db.yaml");
+    std::fs::write(
+        &stdio_yaml,
+        "name: local-db\nversion: 1\ndescription: Local DB.\nmcp:\n  command: [\"echo\", \"hi\"]\n  env: [DB_URL]\ntools:\n  query: read\n",
+    )
+    .unwrap();
+    let open_yaml = manifests.path().join("open-local.yaml");
+    std::fs::write(
+        &open_yaml,
+        "name: open-local\nversion: 1\ndescription: Local open.\nmcp: http://127.0.0.1:8080/mcp\nauth: none\ntools:\n  ping: read\n",
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| {
+        command()
+            .current_dir(workspace.path())
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Install all three without browser interaction.
+    for path in [&bearer_yaml, &stdio_yaml, &open_yaml] {
+        let out = run_cli(&["plugins", "install", path.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+    }
+
+    let list_before = stdout_of(&run_cli(&["plugins", "list"]));
+    assert!(
+        list_before.contains("my-api") && list_before.contains("token not set"),
+        "{list_before}"
+    );
+    assert!(
+        list_before.contains("local-db") && list_before.contains("stdio"),
+        "{list_before}"
+    );
+    assert!(
+        list_before.contains("open-local") && list_before.contains("no auth"),
+        "{list_before}"
+    );
+
+    // Store bearer token via --token-stdin.
+    let mut child = command()
+        .current_dir(workspace.path())
+        .env("HOME", home.path())
+        .args(["plugins", "connect", "my-api", "--token-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"secret-tok-123\n")
+            .unwrap();
+    }
+    let connected = child.wait_with_output().unwrap();
+    assert!(connected.status.success(), "{}", stderr_of(&connected));
+
+    let show_json: Value = serde_json::from_str(&stdout_of(&run_cli(&[
+        "plugins", "show", "my-api", "--json",
+    ])))
+    .unwrap();
+    assert_eq!(show_json["auth"], "bearer");
+    assert_eq!(show_json["token_configured"], true);
+    assert_eq!(show_json["headers"], serde_json::json!(["x-tenant"]));
+
+    // Disconnect removes the stored static token.
+    let disc = run_cli(&["plugins", "disconnect", "my-api"]);
+    assert!(disc.status.success(), "{}", stderr_of(&disc));
+    assert!(
+        stdout_of(&disc).contains("removed stored token"),
+        "{}",
+        stdout_of(&disc)
+    );
+
+    let show_after: Value = serde_json::from_str(&stdout_of(&run_cli(&[
+        "plugins", "show", "my-api", "--json",
+    ])))
+    .unwrap();
+    assert_eq!(show_after["token_configured"], false);
+}

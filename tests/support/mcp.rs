@@ -33,6 +33,11 @@ impl Received {
     pub fn bearer(&self) -> Option<&str> {
         self.headers.get("authorization").map(String::as_str)
     }
+
+    /// Any request header by lowercase name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
 }
 
 /// What the server answers.

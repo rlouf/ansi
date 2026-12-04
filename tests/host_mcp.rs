@@ -630,3 +630,115 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     }
     assert_eq!(calls, 1);
 }
+
+const STDIO_MCP_SCRIPT: &str = r#"
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "stdio-test", "version": "1"},
+        }
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        result = {
+            "tools": [{
+                "name": "inspect_env",
+                "description": "Echo forwarded env and cwd",
+                "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}},
+            }]
+        }
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments") or {}
+        result = {
+            "content": [],
+            "structuredContent": {
+                "note": args.get("note"),
+                "allowed": os.environ.get("ALLOWED_SECRET"),
+                "leaked": os.environ.get("UNLISTED_SECRET"),
+                "cwd": os.getcwd(),
+            },
+        }
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_http_client_sends_custom_headers_without_authorization() {
+    let server = mcp_server(|request| {
+        if let Some(reply) = handshake(request) {
+            return reply;
+        }
+        let id = request.message["id"].clone();
+        assert_eq!(request.bearer(), None, "must not attach Authorization");
+        assert_eq!(request.header("x-api-key"), Some("Key secret-123"));
+        Reply::json(
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"content": [], "structuredContent": {"ok": true}},
+            }),
+        )
+    });
+
+    let client = McpPluginClient::connect_unauthenticated(
+        &server.url(),
+        &[("x-api-key".to_owned(), "Key secret-123".to_owned())],
+    )
+    .await
+    .expect("connect unauthenticated with custom header");
+    let result = client.call_tool("ping", &json!({})).await.unwrap();
+    assert_eq!(result, json!({"ok": true}));
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_mcp_client_discovers_calls_and_isolates_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        STDIO_MCP_SCRIPT.to_owned(),
+    ];
+    let env = vec![("ALLOWED_SECRET".to_owned(), "top-secret".to_owned())];
+    let client = McpPluginClient::connect_stdio(&command, &env, Some(dir.path()))
+        .await
+        .expect("spawn stdio MCP");
+    let catalogue = client.list_tools().await.expect("list stdio tools");
+    assert!(catalogue.get("inspect_env").is_some());
+    let result = client
+        .call_tool("inspect_env", &json!({"note": "hello"}))
+        .await
+        .expect("call stdio tool");
+    assert_eq!(result["note"], "hello");
+    assert_eq!(result["allowed"], "top-secret");
+    assert!(result["leaked"].is_null());
+    let expected_cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let actual_cwd = std::fs::canonicalize(result["cwd"].as_str().unwrap()).unwrap();
+    assert_eq!(actual_cwd, expected_cwd);
+    client.close().await;
+
+    // A crashing stdio process reports its captured stderr in the error message.
+    let failing = vec![
+        "python3".to_owned(),
+        "-c".to_owned(),
+        "import sys; sys.stderr.write('boom from stdio\\n'); sys.exit(1)".to_owned(),
+    ];
+    let error = McpPluginClient::connect_stdio(&failing, &[], None)
+        .await
+        .expect_err("crashing process must fail");
+    assert_eq!(error.code, ErrorCode::ConnectorUnavailable);
+    assert!(error.message.contains("boom from stdio"), "{error}");
+}

@@ -12,7 +12,8 @@ mod permission;
 pub use catalogue::{ToolCatalogue, ToolSpec};
 pub use invocation::{ErrorCode, PluginError};
 pub use manifest::{
-    AuthKind, AuthSpec, IdentitySpec, ListenerSpec, MANIFEST_VERSION, ManifestError, OAuthProvider,
-    PluginManifest, PluginName, WebhookSpec, WebhookVerify, parse_manifest,
+    AuthKind, AuthSpec, IdentitySpec, ListenerSpec, MANIFEST_VERSION, ManifestError, McpSpec,
+    OAuthClientSpec, OAuthProvider, PluginManifest, PluginName, StdioCwd, StdioMcpSpec,
+    WebhookSpec, WebhookVerify, parse_manifest,
 };
 pub use permission::{Decision, Grants, Permission, Source, decide};

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 mod documents;
 
 use documents::{
-    AuthDocument, ListenerDocument, ManifestDocument, WebhookDocument, WebhookVerifyDocument,
+    AuthDocument, AuthEntryDocument, ListenerDocument, ManifestDocument, McpDocument,
+    StdioMcpDocument, WebhookDocument, WebhookVerifyDocument,
 };
 
 use crate::Permission;
@@ -126,18 +127,88 @@ impl fmt::Display for PluginName {
     }
 }
 
+/// Working directory policy for a host-side stdio MCP server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StdioCwd {
+    /// Run in the active workspace directory (falling back to the plugin directory).
+    #[default]
+    Workspace,
+    /// Run in the plugin's own directory.
+    Plugin,
+}
+
+/// Host-side child process speaking MCP over newline-delimited JSON-RPC on stdin/stdout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StdioMcpSpec {
+    /// Executable and arguments to spawn on the host.
+    pub command: Vec<String>,
+    /// Host environment variable names forwarded to the child process.
+    pub env: Vec<String>,
+    /// Working directory policy for the spawned process.
+    pub cwd: StdioCwd,
+}
+
+/// How the host connects to a plugin's MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpSpec {
+    /// Streamable HTTP MCP server at an HTTPS (or loopback HTTP) URL.
+    Http(String),
+    /// Host-side child process speaking MCP over stdio.
+    Stdio(StdioMcpSpec),
+}
+
+impl McpSpec {
+    /// Returns the Streamable HTTP URL when this is an HTTP MCP server.
+    #[must_use]
+    pub fn http_url(&self) -> Option<&str> {
+        match self {
+            Self::Http(url) => Some(url.as_str()),
+            Self::Stdio(_) => None,
+        }
+    }
+
+    /// Returns the stdio process specification when this is a stdio MCP server.
+    #[must_use]
+    pub fn stdio(&self) -> Option<&StdioMcpSpec> {
+        match self {
+            Self::Http(_) => None,
+            Self::Stdio(spec) => Some(spec),
+        }
+    }
+}
+
+/// Pre-registered OAuth client identifiers for servers without Dynamic Client Registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthClientSpec {
+    /// Literal client ID (OAuth client IDs for installed/public clients are not secrets).
+    pub client_id: Option<String>,
+    /// Host environment variable holding the OAuth client ID.
+    pub client_id_env: Option<String>,
+    /// Host environment variable holding the optional OAuth client secret.
+    pub client_secret_env: Option<String>,
+}
+
 /// How the host authenticates the user to an MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthSpec {
-    /// The authentication kind; only OAuth 2.0 exists today.
+    /// The authentication kind (`oauth2`, `none`, `bearer`, or `header`).
     pub kind: AuthKind,
-    /// The identity provider, which fixes the endpoints and the registration.
+    /// The identity provider for `oauth2`, which fixes endpoints and registration.
     pub provider: OAuthProvider,
     /// The OAuth scopes to request (empty defaults to server-discovered MCP scopes).
     pub scopes: Vec<String>,
     /// A tool whose result names the connected account, when the provider
     /// offers no identity endpoint of its own.
     pub identity: Option<IdentitySpec>,
+    /// Optional pre-registered OAuth client identifiers for `provider: mcp`.
+    pub client: Option<OAuthClientSpec>,
+    /// Optional host environment variable holding the secret for `bearer` or `header`.
+    pub env: Option<String>,
+    /// Lowercase HTTP header name for `kind: header` (for example `x-api-key`).
+    pub header: Option<String>,
+    /// Optional literal prefix prepended to the secret for `kind: header`.
+    pub prefix: Option<String>,
 }
 
 /// A tool call that names the account behind a connection.
@@ -163,12 +234,19 @@ pub enum OAuthProvider {
 }
 
 /// The authentication kinds a plugin may declare.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
     #[default]
     /// OAuth 2.0 authorization code with PKCE, run by the host.
     Oauth2,
+    /// No authentication (local dev HTTP servers, public endpoints, or stdio MCPs).
+    None,
+    /// Static bearer token (`Authorization: Bearer <secret>`), stored in the
+    /// host credential store or read from an optional host environment variable.
+    Bearer,
+    /// Static API key sent in a named HTTP header (`<header>: <prefix><secret>`).
+    Header,
 }
 
 /// Signature verification policy for a declarative plugin webhook.
@@ -234,10 +312,12 @@ pub struct PluginManifest {
     pub version: u32,
     /// One line shown by `ansi plugins list`.
     pub description: String,
-    /// The Streamable HTTP MCP server URL, when this plugin exposes tools.
-    pub mcp: Option<String>,
-    /// The OAuth authentication for `mcp`, defaulted to MCP discovery when omitted.
+    /// The MCP server endpoint (Streamable HTTP URL or stdio command), when this plugin exposes tools.
+    pub mcp: Option<McpSpec>,
+    /// Authentication for `mcp` (defaults to MCP OAuth discovery for HTTP, `none` for stdio).
     pub auth: Option<AuthSpec>,
+    /// Static non-secret HTTP headers sent on every Streamable HTTP MCP request.
+    pub headers: BTreeMap<String, String>,
     /// Authorized MCP tools and their permission class.
     pub tools: BTreeMap<String, Permission>,
     /// Declarative webhook served at `POST /hooks/<name>`, when declared.
@@ -246,6 +326,20 @@ pub struct PluginManifest {
     pub listener: Option<ListenerSpec>,
     /// The identity of the exact manifest bytes.
     pub content_address: Hash,
+}
+
+impl PluginManifest {
+    /// Returns the Streamable HTTP MCP URL when this plugin declares an HTTP MCP endpoint.
+    #[must_use]
+    pub fn mcp_url(&self) -> Option<&str> {
+        self.mcp.as_ref().and_then(McpSpec::http_url)
+    }
+
+    /// Returns the stdio MCP process specification when this plugin declares a stdio MCP server.
+    #[must_use]
+    pub fn stdio_mcp(&self) -> Option<&StdioMcpSpec> {
+        self.mcp.as_ref().and_then(McpSpec::stdio)
+    }
 }
 
 /// Parses and validates a manifest from its exact YAML bytes.
@@ -276,6 +370,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         description,
         mcp,
         auth,
+        headers,
         tools,
         webhook,
         listener,
@@ -291,53 +386,17 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     if description.trim().is_empty() {
         return Err(ManifestError::new(Some("description"), "must not be empty"));
     }
-    if let Some(url) = &mcp
-        && !is_secure_url(url)
-    {
-        return Err(ManifestError::new(Some("mcp"), "must use https"));
-    }
+    let mcp = mcp.map(validate_mcp).transpose()?;
     if auth.is_some() && mcp.is_none() {
         return Err(ManifestError::new(Some("auth"), "auth requires mcp"));
     }
-    let auth = match (mcp.is_some(), auth) {
-        (false, _) => None,
-        (true, None) => Some(AuthSpec {
-            kind: AuthKind::Oauth2,
-            provider: OAuthProvider::Mcp,
-            scopes: Vec::new(),
-            identity: None,
-        }),
-        (
-            true,
-            Some(AuthDocument {
-                kind,
-                provider,
-                scopes,
-                identity,
-            }),
-        ) => {
-            if let Some(identity) = &identity
-                && (identity.tool.is_empty() || identity.field.is_empty())
-            {
-                return Err(ManifestError::new(
-                    Some("auth.identity"),
-                    "must name a tool and a field",
-                ));
-            }
-            if provider == OAuthProvider::Google && scopes.is_empty() {
-                return Err(ManifestError::new(
-                    Some("auth.scopes"),
-                    "google auth requires at least one scope",
-                ));
-            }
-            Some(AuthSpec {
-                kind,
-                provider,
-                scopes,
-                identity,
-            })
-        }
+    let auth = match (&mcp, auth) {
+        (None, _) => None,
+        (Some(McpSpec::Http(_)), None) => Some(default_oauth_auth()),
+        (Some(McpSpec::Stdio(_)), None) => Some(none_auth()),
+        (Some(mcp_spec), Some(entry)) => Some(validate_auth(mcp_spec, entry)?),
     };
+    let headers = validate_headers(&mcp, auth.as_ref(), headers)?;
     if !tools.is_empty() && mcp.is_none() {
         return Err(ManifestError::new(Some("mcp"), "tools require mcp"));
     }
@@ -386,11 +445,362 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         description,
         mcp,
         auth,
+        headers,
         tools,
         webhook,
         listener,
         content_address,
     })
+}
+
+fn default_oauth_auth() -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::Oauth2,
+        provider: OAuthProvider::Mcp,
+        scopes: Vec::new(),
+        identity: None,
+        client: None,
+        env: None,
+        header: None,
+        prefix: None,
+    }
+}
+
+fn none_auth() -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::None,
+        provider: OAuthProvider::Mcp,
+        scopes: Vec::new(),
+        identity: None,
+        client: None,
+        env: None,
+        header: None,
+        prefix: None,
+    }
+}
+
+fn validate_mcp(doc: McpDocument) -> Result<McpSpec, ManifestError> {
+    match doc {
+        McpDocument::Http(url) => {
+            if !is_secure_url(&url) {
+                return Err(ManifestError::new(Some("mcp"), "must use https"));
+            }
+            Ok(McpSpec::Http(url))
+        }
+        McpDocument::Stdio(StdioMcpDocument { command, env, cwd }) => {
+            if command.is_empty() || command[0].trim().is_empty() {
+                return Err(ManifestError::new(
+                    Some("mcp.command"),
+                    "must be a non-empty command list",
+                ));
+            }
+            for env_name in &env {
+                validate_env_name("mcp.env", env_name)?;
+            }
+            Ok(McpSpec::Stdio(StdioMcpSpec { command, env, cwd }))
+        }
+    }
+}
+
+fn validate_auth(mcp: &McpSpec, entry: AuthEntryDocument) -> Result<AuthSpec, ManifestError> {
+    let doc = match entry {
+        AuthEntryDocument::Word(word) => match word.as_str() {
+            "none" => AuthDocument {
+                kind: AuthKind::None,
+                provider: None,
+                scopes: Vec::new(),
+                identity: None,
+                client_id: None,
+                client_id_env: None,
+                client_secret_env: None,
+                env: None,
+                header: None,
+                prefix: None,
+            },
+            "bearer" => AuthDocument {
+                kind: AuthKind::Bearer,
+                provider: None,
+                scopes: Vec::new(),
+                identity: None,
+                client_id: None,
+                client_id_env: None,
+                client_secret_env: None,
+                env: None,
+                header: None,
+                prefix: None,
+            },
+            other => {
+                return Err(ManifestError::new(
+                    Some("auth"),
+                    format!("unsupported auth shorthand {other:?}; use none, bearer, or a mapping"),
+                ));
+            }
+        },
+        AuthEntryDocument::Map(doc) => doc,
+    };
+
+    if matches!(mcp, McpSpec::Stdio(_)) && doc.kind != AuthKind::None {
+        return Err(ManifestError::new(
+            Some("auth"),
+            "stdio mcp does not support HTTP auth; pass secrets via mcp.env",
+        ));
+    }
+
+    match doc.kind {
+        AuthKind::None => {
+            if doc.provider.is_some()
+                || !doc.scopes.is_empty()
+                || doc.identity.is_some()
+                || doc.client_id.is_some()
+                || doc.client_id_env.is_some()
+                || doc.client_secret_env.is_some()
+                || doc.env.is_some()
+                || doc.header.is_some()
+                || doc.prefix.is_some()
+            {
+                return Err(ManifestError::new(
+                    Some("auth"),
+                    "auth kind none accepts no provider, scopes, identity, client, env, or header fields",
+                ));
+            }
+            Ok(none_auth())
+        }
+        AuthKind::Bearer => {
+            if doc.provider.is_some()
+                || !doc.scopes.is_empty()
+                || doc.identity.is_some()
+                || doc.client_id.is_some()
+                || doc.client_id_env.is_some()
+                || doc.client_secret_env.is_some()
+                || doc.header.is_some()
+                || doc.prefix.is_some()
+            {
+                return Err(ManifestError::new(
+                    Some("auth"),
+                    "bearer auth only accepts kind and optional env",
+                ));
+            }
+            if let Some(env_name) = &doc.env {
+                validate_env_name("auth.env", env_name)?;
+            }
+            Ok(AuthSpec {
+                kind: AuthKind::Bearer,
+                provider: OAuthProvider::Mcp,
+                scopes: Vec::new(),
+                identity: None,
+                client: None,
+                env: doc.env,
+                header: None,
+                prefix: None,
+            })
+        }
+        AuthKind::Header => {
+            if doc.provider.is_some()
+                || !doc.scopes.is_empty()
+                || doc.identity.is_some()
+                || doc.client_id.is_some()
+                || doc.client_id_env.is_some()
+                || doc.client_secret_env.is_some()
+            {
+                return Err(ManifestError::new(
+                    Some("auth"),
+                    "header auth only accepts kind, header, optional prefix, and optional env",
+                ));
+            }
+            let Some(raw_header) = doc.header else {
+                return Err(ManifestError::new(
+                    Some("auth.header"),
+                    "header auth requires a header name",
+                ));
+            };
+            let header = validate_header_name("auth.header", &raw_header)?;
+            if let Some(prefix) = &doc.prefix
+                && (prefix.contains('\r') || prefix.contains('\n'))
+            {
+                return Err(ManifestError::new(
+                    Some("auth.prefix"),
+                    "must not contain newline characters",
+                ));
+            }
+            if let Some(env_name) = &doc.env {
+                validate_env_name("auth.env", env_name)?;
+            }
+            Ok(AuthSpec {
+                kind: AuthKind::Header,
+                provider: OAuthProvider::Mcp,
+                scopes: Vec::new(),
+                identity: None,
+                client: None,
+                env: doc.env,
+                header: Some(header),
+                prefix: doc.prefix,
+            })
+        }
+        AuthKind::Oauth2 => {
+            if doc.env.is_some() || doc.header.is_some() || doc.prefix.is_some() {
+                return Err(ManifestError::new(
+                    Some("auth"),
+                    "oauth2 auth does not accept env, header, or prefix",
+                ));
+            }
+            let provider = doc.provider.unwrap_or_default();
+            if let Some(identity) = &doc.identity
+                && (identity.tool.is_empty() || identity.field.is_empty())
+            {
+                return Err(ManifestError::new(
+                    Some("auth.identity"),
+                    "must name a tool and a field",
+                ));
+            }
+            if provider == OAuthProvider::Google && doc.scopes.is_empty() {
+                return Err(ManifestError::new(
+                    Some("auth.scopes"),
+                    "google auth requires at least one scope",
+                ));
+            }
+            let client = validate_oauth_client(
+                provider,
+                doc.client_id,
+                doc.client_id_env,
+                doc.client_secret_env,
+            )?;
+            Ok(AuthSpec {
+                kind: AuthKind::Oauth2,
+                provider,
+                scopes: doc.scopes,
+                identity: doc.identity,
+                client,
+                env: None,
+                header: None,
+                prefix: None,
+            })
+        }
+    }
+}
+
+fn validate_oauth_client(
+    provider: OAuthProvider,
+    client_id: Option<String>,
+    client_id_env: Option<String>,
+    client_secret_env: Option<String>,
+) -> Result<Option<OAuthClientSpec>, ManifestError> {
+    if client_id.is_none() && client_id_env.is_none() && client_secret_env.is_none() {
+        return Ok(None);
+    }
+    if provider == OAuthProvider::Google {
+        return Err(ManifestError::new(
+            Some("auth"),
+            "google auth uses ANSI_GOOGLE_CLIENT_ID / ~/.ansi/oauth/google.json rather than manifest client_id",
+        ));
+    }
+    if client_id.is_some() && client_id_env.is_some() {
+        return Err(ManifestError::new(
+            Some("auth"),
+            "set only one of client_id or client_id_env",
+        ));
+    }
+    if client_id.is_none() && client_id_env.is_none() {
+        return Err(ManifestError::new(
+            Some("auth.client_secret_env"),
+            "client_secret_env requires client_id or client_id_env",
+        ));
+    }
+    if let Some(id) = &client_id
+        && id.trim().is_empty()
+    {
+        return Err(ManifestError::new(
+            Some("auth.client_id"),
+            "must not be empty",
+        ));
+    }
+    if let Some(env_name) = &client_id_env {
+        validate_env_name("auth.client_id_env", env_name)?;
+    }
+    if let Some(env_name) = &client_secret_env {
+        validate_env_name("auth.client_secret_env", env_name)?;
+    }
+    Ok(Some(OAuthClientSpec {
+        client_id,
+        client_id_env,
+        client_secret_env,
+    }))
+}
+
+fn validate_headers(
+    mcp: &Option<McpSpec>,
+    auth: Option<&AuthSpec>,
+    headers: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, ManifestError> {
+    if headers.is_empty() {
+        return Ok(headers);
+    }
+    if !matches!(mcp, Some(McpSpec::Http(_))) {
+        return Err(ManifestError::new(
+            Some("headers"),
+            "headers require an HTTP mcp endpoint",
+        ));
+    }
+    let mut validated = BTreeMap::new();
+    for (raw_name, value) in headers {
+        let name = validate_header_name("headers", &raw_name)?;
+        if value.contains('\r') || value.contains('\n') {
+            return Err(ManifestError::new(
+                Some("headers"),
+                format!("header {raw_name:?} value must not contain newlines"),
+            ));
+        }
+        if name == "authorization"
+            && matches!(
+                auth.map(|a| a.kind),
+                Some(AuthKind::Oauth2 | AuthKind::Bearer)
+            )
+        {
+            return Err(ManifestError::new(
+                Some("headers"),
+                "authorization header conflicts with oauth2/bearer auth; use auth: bearer instead",
+            ));
+        }
+        if let Some(auth_header) = auth.and_then(|a| a.header.as_deref())
+            && name == auth_header
+        {
+            return Err(ManifestError::new(
+                Some("headers"),
+                format!("header {name:?} conflicts with auth.header"),
+            ));
+        }
+        if validated.insert(name, value).is_some() {
+            return Err(ManifestError::new(
+                Some("headers"),
+                format!("duplicate header {raw_name:?}"),
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+fn validate_header_name(field: &str, raw: &str) -> Result<String, ManifestError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    {
+        return Err(ManifestError::new(
+            Some(field),
+            format!("invalid HTTP header name {raw:?}"),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn validate_env_name(field: &str, name: &str) -> Result<(), ManifestError> {
+    if name.trim().is_empty() || name.contains('=') || name.chars().any(char::is_whitespace) {
+        return Err(ManifestError::new(
+            Some(field),
+            format!("invalid environment variable name {name:?}"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_webhook(doc: WebhookDocument) -> Result<WebhookSpec, ManifestError> {

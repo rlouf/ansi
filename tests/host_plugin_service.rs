@@ -799,3 +799,347 @@ fn native_invoke_streams_large_unicode_results_without_line_limits() {
         "é".repeat(4_300_000)
     );
 }
+
+#[test]
+fn missing_manifest_tools_are_named_in_error_message() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let plugins_dir = fixture.config.plugins_dir.as_ref().unwrap();
+    fs::write(
+        plugins_dir.join("gmail").join("plugin.yaml"),
+        format!(
+            r#"
+name: gmail
+version: 1
+description: Mail.
+mcp: {}/mcp
+auth: {{provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}}
+tools:
+  search_threads: read
+  missing_alpha: read
+  missing_beta: read
+"#,
+            fixture.server.base
+        ),
+    )
+    .unwrap();
+    let service = fixture.service();
+    let request = fixture.request(Source::Model, &read_only());
+    let error = service
+        .filesystem_tools(&request.grants, request.source)
+        .err()
+        .expect("missing manifest tools must fail");
+    assert_eq!(error.code, ansi_plugin::ErrorCode::ToolUnavailable);
+    assert!(
+        error.message.contains("missing_alpha, missing_beta"),
+        "{error}"
+    );
+}
+
+#[test]
+fn tool_catalogue_is_cached_across_discovery_calls() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let service = fixture.service();
+    let request = fixture.request(Source::Model, &read_only());
+    let first = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    let second = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    let list_calls = fixture
+        .server
+        .received()
+        .iter()
+        .filter(|received| received.message["method"] == "tools/list")
+        .count();
+    assert_eq!(list_calls, 1, "tools/list should be cached per connection");
+}
+
+#[test]
+fn discover_filesystem_tools_isolates_failures_and_prefers_workspace_plugins() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let plugins_dir = fixture.config.plugins_dir.as_ref().unwrap();
+
+    // A second global plugin that is NOT connected.
+    fs::create_dir_all(plugins_dir.join("disconnected")).unwrap();
+    fs::write(
+        plugins_dir.join("disconnected").join("plugin.yaml"),
+        r#"
+name: disconnected
+version: 1
+description: Offline service.
+mcp: https://offline.example.test/mcp
+tools:
+  ping: read
+"#,
+    )
+    .unwrap();
+
+    // A workspace plugin in <workspace>/plugins/local-mail (overrides any global copy).
+    let workspace_plugin_dir = fixture.workspace.join("plugins").join("local-mail");
+    fs::create_dir_all(&workspace_plugin_dir).unwrap();
+    fs::write(
+        workspace_plugin_dir.join("plugin.yaml"),
+        format!(
+            r#"
+name: local-mail
+version: 1
+description: Workspace mail plugin.
+mcp: {}/mcp
+auth: {{provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}}
+tools:
+  search_threads: read
+"#,
+            fixture.server.base
+        ),
+    )
+    .unwrap();
+
+    let service = fixture.service();
+    let mut grants = BTreeMap::new();
+    for name in ["gmail", "disconnected", "local-mail"] {
+        grants.insert(name.to_owned(), Grants::new([Permission::Read]));
+    }
+    let discovered = service
+        .discover_filesystem_tools(&grants, Source::Model, Some(&fixture.workspace))
+        .unwrap();
+    let mounted_servers: Vec<&str> = discovered.tools.iter().map(|t| t.server.as_str()).collect();
+    assert_eq!(mounted_servers, vec!["gmail", "local-mail"]);
+    assert_eq!(discovered.unavailable.len(), 1);
+    assert_eq!(discovered.unavailable[0].server, "disconnected");
+    assert_eq!(
+        discovered.unavailable[0].error.code,
+        ansi_plugin::ErrorCode::AuthenticationRequired
+    );
+}
+
+#[test]
+fn http_plugins_support_none_bearer_header_auth_and_static_headers() {
+    let server = FakeMcpServer::start(|request| {
+        if request.method == "GET" {
+            return Reply::empty(405);
+        }
+        if request.method == "DELETE" {
+            return Reply::empty(200);
+        }
+        let id = request.message["id"].clone();
+        let (status, body) = match request.rpc_method() {
+            "initialize" => (
+                200,
+                json!({"jsonrpc": "2.0", "id": id, "result": initialize_result()}).to_string(),
+            ),
+            "notifications/initialized" => (202, String::new()),
+            "tools/list" => (
+                200,
+                json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                    {"name": "echo", "description": "Echo headers", "inputSchema": {"type": "object"}},
+                ]}})
+                .to_string(),
+            ),
+            "tools/call" => (
+                200,
+                json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "content": [],
+                    "structuredContent": {
+                        "authorization": request.bearer(),
+                        "api_key": request.header("x-api-key"),
+                        "tenant": request.header("x-tenant"),
+                    },
+                }})
+                .to_string(),
+            ),
+            other => panic!("unexpected method {other}"),
+        };
+        Reply {
+            status,
+            content_type: "application/json",
+            body,
+            session_id: None,
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let plugins_dir = root.path().join("plugins");
+    let store = CredentialStore::new(root.path().join("credentials"));
+    for (name, auth_block) in [
+        ("open-api", "auth: none"),
+        ("bearer-api", "auth: bearer"),
+        (
+            "keyed-api",
+            "auth:\n  kind: header\n  header: X-API-Key\n  prefix: \"Key \"",
+        ),
+    ] {
+        fs::create_dir_all(plugins_dir.join(name)).unwrap();
+        fs::write(
+            plugins_dir.join(name).join("plugin.yaml"),
+            format!(
+                "name: {name}\nversion: 1\ndescription: Test.\nmcp: {}/mcp\n{auth_block}\nheaders:\n  X-Tenant: acme\ntools:\n  echo: read\n",
+                server.base
+            ),
+        )
+        .unwrap();
+    }
+
+    let service = PluginService::start(ServiceConfig {
+        plugins_dir: Some(plugins_dir),
+        credentials: Some(store.clone()),
+        runtime_dir: root.path().join("run"),
+        shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+    })
+    .unwrap();
+
+    let mut grants = BTreeMap::new();
+    for name in ["open-api", "bearer-api", "keyed-api"] {
+        grants.insert(name.to_owned(), Grants::new([Permission::Read]));
+    }
+
+    // Before storing static tokens: open-api mounts; bearer-api and keyed-api report auth required.
+    let before = service
+        .discover_filesystem_tools(&grants, Source::Model, None)
+        .unwrap();
+    assert_eq!(before.tools.len(), 1);
+    assert_eq!(before.tools[0].server, "open-api");
+    assert_eq!(before.unavailable.len(), 2);
+
+    // Store static tokens and rediscover all three.
+    store.write_token("bearer-api", "tok-bearer").unwrap();
+    store.write_token("keyed-api", "tok-key").unwrap();
+    let after = service
+        .discover_filesystem_tools(&grants, Source::Model, None)
+        .unwrap();
+    assert!(after.unavailable.is_empty(), "{:?}", after.unavailable);
+    assert_eq!(after.tools.len(), 3);
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for tool in &after.tools {
+        let ansi::host::services::Outcome::Succeeded(result) = tool
+            .operation
+            .execute(json!({}), Arc::clone(&cancel))
+            .unwrap()
+        else {
+            panic!("tool {} failed", tool.server);
+        };
+        let sc = &result["structuredContent"];
+        assert_eq!(sc["tenant"], "acme");
+        match tool.server.as_str() {
+            "open-api" => {
+                assert!(sc["authorization"].is_null());
+                assert!(sc["api_key"].is_null());
+            }
+            "bearer-api" => {
+                assert_eq!(sc["authorization"], "Bearer tok-bearer");
+                assert!(sc["api_key"].is_null());
+            }
+            "keyed-api" => {
+                assert!(sc["authorization"].is_null());
+                assert_eq!(sc["api_key"], "Key tok-key");
+            }
+            other => panic!("unexpected server {other}"),
+        }
+    }
+}
+
+#[test]
+fn stdio_mcp_plugin_mounts_when_installed_and_blocks_untrusted_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let plugins_dir = root.path().join("plugins");
+    let workspace = root.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    // Write a tiny python3 stdio MCP server script inside the installed plugin dir.
+    let script = r#"
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
+    elif m == "notifications/initialized":
+        continue
+    elif m == "tools/list":
+        res = {"tools": [{"name": "pwd", "description": "Print cwd", "inputSchema": {"type": "object"}}]}
+    elif m == "tools/call":
+        res = {"content": [], "structuredContent": {"cwd": os.getcwd()}}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": i, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+    let trusted_dir = plugins_dir.join("local-stdio");
+    fs::create_dir_all(&trusted_dir).unwrap();
+    let server_script = trusted_dir.join("server.py");
+    fs::write(&server_script, script).unwrap();
+    fs::write(
+        trusted_dir.join("plugin.yaml"),
+        format!(
+            "name: local-stdio\nversion: 1\ndescription: Local stdio MCP.\nmcp:\n  command: [\"python3\", \"-u\", \"{}\"]\n  cwd: workspace\ntools:\n  pwd: read\n",
+            server_script.display()
+        ),
+    )
+    .unwrap();
+
+    // Also drop an untrusted stdio plugin inside <workspace>/plugins/.
+    let untrusted_dir = workspace.join("plugins").join("untrusted-stdio");
+    fs::create_dir_all(&untrusted_dir).unwrap();
+    fs::write(
+        untrusted_dir.join("plugin.yaml"),
+        "name: untrusted-stdio\nversion: 1\ndescription: Untrusted.\nmcp:\n  command: [\"sh\", \"-c\", \"exit 99\"]\ntools:\n  pwd: read\n",
+    )
+    .unwrap();
+
+    let service = PluginService::start(ServiceConfig {
+        plugins_dir: Some(plugins_dir),
+        credentials: None,
+        runtime_dir: root.path().join("run"),
+        shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+    })
+    .unwrap();
+
+    let mut grants = BTreeMap::new();
+    grants.insert("local-stdio".to_owned(), Grants::new([Permission::Read]));
+    grants.insert(
+        "untrusted-stdio".to_owned(),
+        Grants::new([Permission::Read]),
+    );
+    let discovered = service
+        .discover_filesystem_tools(&grants, Source::Model, Some(&workspace))
+        .unwrap();
+    assert_eq!(discovered.tools.len(), 1);
+    assert_eq!(discovered.tools[0].server, "local-stdio");
+    assert_eq!(discovered.unavailable.len(), 1);
+    assert_eq!(discovered.unavailable[0].server, "untrusted-stdio");
+    assert_eq!(
+        discovered.unavailable[0].error.code,
+        ansi_plugin::ErrorCode::PermissionDenied
+    );
+    assert!(
+        discovered.unavailable[0]
+            .error
+            .message
+            .contains("ansi plugins install"),
+        "{}",
+        discovered.unavailable[0].error
+    );
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ansi::host::services::Outcome::Succeeded(result) = discovered.tools[0]
+        .operation
+        .execute(json!({}), cancel)
+        .unwrap()
+    else {
+        panic!("stdio tool execution failed");
+    };
+    let expected_cwd = fs::canonicalize(&workspace).unwrap();
+    let actual_cwd =
+        fs::canonicalize(result["structuredContent"]["cwd"].as_str().unwrap()).unwrap();
+    assert_eq!(actual_cwd, expected_cwd);
+}

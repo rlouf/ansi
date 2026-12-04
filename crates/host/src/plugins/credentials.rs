@@ -51,6 +51,24 @@ impl ProviderKey {
         }
     }
 
+    /// Validates a stored provider key such as `google` or `mcp.linear.app`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized == "."
+            || normalized == ".."
+            || normalized == "webhooks"
+            || normalized == "tokens"
+            || normalized.starts_with('.')
+            || normalized.contains('/')
+            || normalized.contains('\\')
+        {
+            return None;
+        }
+        Some(ProviderKey(normalized))
+    }
+
     /// Returns the key as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -228,6 +246,8 @@ impl CredentialStore {
 
     /// Removes one account's record and reports whether it existed.
     ///
+    /// Clears the provider's default account if it pointed at `account`.
+    ///
     /// # Errors
     ///
     /// Returns [`CredentialError`] when the file exists but cannot be removed.
@@ -235,11 +255,124 @@ impl CredentialStore {
         let path = self.path(provider, account);
         let lock = lock_path(&path);
         let _removed_lock = fs::remove_file(lock);
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(CredentialError::new(&path, error.to_string())),
+        };
+        if removed && self.default_account(provider)?.as_deref() == Some(account) {
+            let _ = self.clear_default_account(provider)?;
+        }
+        Ok(removed)
+    }
+
+    fn default_account_path(&self, provider: &ProviderKey) -> PathBuf {
+        self.root.join(provider.as_str()).join(".default")
+    }
+
+    /// Reads the configured default account for `provider`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the marker exists but cannot be read.
+    pub fn default_account(
+        &self,
+        provider: &ProviderKey,
+    ) -> Result<Option<String>, CredentialError> {
+        let path = self.default_account_path(provider);
+        match fs::read_to_string(&path) {
+            Ok(account) => Ok(Some(account.trim().to_owned()).filter(|s| !s.is_empty())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(CredentialError::new(&path, error.to_string())),
+        }
+    }
+
+    /// Sets the default account for `provider` (must already be connected).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when `account` is not connected or the
+    /// marker cannot be written.
+    pub fn set_default_account(
+        &self,
+        provider: &ProviderKey,
+        account: &str,
+    ) -> Result<(), CredentialError> {
+        let accounts = self.accounts(provider)?;
+        let path = self.default_account_path(provider);
+        if !accounts.iter().any(|known| known == account) {
+            return Err(CredentialError::new(
+                &path,
+                format!("{account} is not connected for {provider}"),
+            ));
+        }
+        let Some(directory) = path.parent() else {
+            return Err(CredentialError::new(&path, "has no parent directory"));
+        };
+        fs::create_dir_all(directory)
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        file.write_all(account.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        Ok(())
+    }
+
+    /// Clears the configured default account for `provider`, returning whether
+    /// one was set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the marker exists but cannot be removed.
+    pub fn clear_default_account(&self, provider: &ProviderKey) -> Result<bool, CredentialError> {
+        let path = self.default_account_path(provider);
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(CredentialError::new(&path, error.to_string())),
         }
+    }
+
+    /// Lists provider keys that currently have a credential directory on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the credential root cannot be read.
+    pub fn providers(&self) -> Result<Vec<ProviderKey>, CredentialError> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(CredentialError::new(&self.root, error.to_string())),
+        };
+        let mut providers = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some(key) = ProviderKey::parse(name) {
+                providers.push(key);
+            }
+        }
+        providers.sort();
+        Ok(providers)
     }
 
     fn webhook_secret_path(&self, plugin: &str) -> PathBuf {
@@ -305,6 +438,69 @@ impl CredentialStore {
         }
     }
 
+    fn token_path(&self, plugin: &str) -> PathBuf {
+        self.root.join("tokens").join(format!("{plugin}.secret"))
+    }
+
+    /// Reads the stored static bearer/API-key token for `plugin`, if configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the file exists but cannot be read.
+    pub fn read_token(&self, plugin: &str) -> Result<Option<String>, CredentialError> {
+        let path = self.token_path(plugin);
+        match fs::read_to_string(&path) {
+            Ok(token) => Ok(Some(token.trim().to_owned()).filter(|s| !s.is_empty())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(CredentialError::new(&path, error.to_string())),
+        }
+    }
+
+    /// Stores a static bearer/API-key token for `plugin` with owner-only (`0o600`) permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the directory or file cannot be written.
+    pub fn write_token(&self, plugin: &str, token: &str) -> Result<(), CredentialError> {
+        let path = self.token_path(plugin);
+        let Some(directory) = path.parent() else {
+            return Err(CredentialError::new(&path, "has no parent directory"));
+        };
+        fs::create_dir_all(directory)
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        file.write_all(token.trim().as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes the stored static token for `plugin`, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the file exists but cannot be removed.
+    pub fn remove_token(&self, plugin: &str) -> Result<bool, CredentialError> {
+        let path = self.token_path(plugin);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(CredentialError::new(&path, error.to_string())),
+        }
+    }
+
     /// Returns the store rmcp's manager reads and writes for one account.
     pub fn file_store(&self, provider: &ProviderKey, account: &str) -> FileCredentialStore {
         FileCredentialStore {
@@ -347,13 +543,20 @@ impl CredentialStore {
                     format!("{plugin} is not connected; run: ansi plugins connect {plugin}"),
                 )),
                 [only] => Ok(only.clone()),
-                several => Err(PluginError::new(
-                    ErrorCode::AccountAmbiguous,
-                    format!(
-                        "{plugin} has several accounts; pass --account with one of: {}",
-                        several.join(", ")
-                    ),
-                )),
+                several => {
+                    if let Ok(Some(default)) = self.default_account(provider)
+                        && accounts.iter().any(|known| known == &default)
+                    {
+                        return Ok(default);
+                    }
+                    Err(PluginError::new(
+                        ErrorCode::AccountAmbiguous,
+                        format!(
+                            "{plugin} has several accounts ({}); set a default with: ansi plugins default {plugin} <account>",
+                            several.join(", ")
+                        ),
+                    ))
+                }
             },
         }
     }

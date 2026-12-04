@@ -41,11 +41,19 @@ struct GroupMeta {
     extra_help: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct UnavailableGroup {
+    name: String,
+    description: Option<String>,
+    reason: String,
+}
+
 /// Dynamic per-actor registry of mounted actions and external tools.
 #[derive(Default)]
 pub struct ActionCatalog {
     entries: RwLock<BTreeMap<String, BTreeMap<String, MountedAction>>>,
     groups: RwLock<BTreeMap<String, GroupMeta>>,
+    unavailable: RwLock<Vec<UnavailableGroup>>,
 }
 
 impl ActionCatalog {
@@ -64,6 +72,26 @@ impl ActionCatalog {
     /// (its executable stub lives in its own `/<group>/<name>` directory).
     pub fn register_action(&self, id: ActionId, action: Arc<dyn Action>) {
         self.insert(id, action, false);
+    }
+
+    /// Replaces the list of granted external tool groups that failed to mount
+    /// (for example disconnected credentials or offline MCP servers) so
+    /// `/tools/help` can report why they are absent.
+    pub fn set_unavailable_groups(&self, groups: Vec<(String, Option<String>, String)>) {
+        let parsed = groups
+            .into_iter()
+            .map(|(name, description, reason)| UnavailableGroup {
+                name,
+                description: description
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty()),
+                reason: reason.trim().to_owned(),
+            })
+            .collect();
+        *self
+            .unavailable
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = parsed;
     }
 
     /// Sets the optional one-line description and extra plugin-authored help
@@ -393,6 +421,24 @@ impl View for ToolsHelpView {
         }
         if !any {
             out.push_str("No external tools are currently mounted in this session.\n");
+        }
+        let unavailable = self
+            .0
+            .unavailable
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !unavailable.is_empty() {
+            out.push_str("\nUnavailable tool groups:\n");
+            for group in unavailable.iter() {
+                match group.description.as_deref() {
+                    Some(desc) => {
+                        let _ = writeln!(out, "  {} ({desc}) — {}", group.name, group.reason);
+                    }
+                    None => {
+                        let _ = writeln!(out, "  {} — {}", group.name, group.reason);
+                    }
+                }
+            }
         }
         Ok(out.into_bytes())
     }

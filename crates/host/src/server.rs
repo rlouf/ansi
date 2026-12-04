@@ -279,7 +279,8 @@ impl ApplicationState {
     /// Returns [`RuntimeError`] when the plugin service is unavailable.
     pub(crate) fn lease_plugins(&self, session: &str, pid: u32) -> Result<Value, RuntimeError> {
         let plugins = self.runtime.plugins();
-        let installed = plugins.installed()?;
+        let workspace = self.workspace();
+        let installed = plugins.installed_for_workspace(Some(workspace))?;
         let mut grants = std::collections::BTreeMap::new();
         for plugin in &installed {
             grants.insert(
@@ -304,7 +305,9 @@ impl ApplicationState {
             event_id: None,
             journal: self.runtime.fact_journal(),
         };
-        let lease = plugins.service()?.lease_owned(request, pid)?;
+        let lease = plugins
+            .service()?
+            .lease_owned_for_workspace(request, pid, Some(workspace))?;
         Ok(json!({"lease_id": lease.id, "path": lease.path}))
     }
 
@@ -639,7 +642,10 @@ impl Server {
         .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
 
         let (listeners, http) = if start_http {
-            let installed = state.runtime().plugins().installed()?;
+            let installed = state
+                .runtime()
+                .plugins()
+                .installed_for_workspace(Some(state.workspace()))?;
             let supervisor = listeners::ListenerSupervisor::spawn(
                 &installed,
                 state.workspace(),
@@ -653,6 +659,7 @@ impl Server {
                 Some(http_config) => Some(
                     http::HttpBridge::start(
                         paths.socket().to_path_buf(),
+                        state.workspace().to_path_buf(),
                         state.runtime().plugins(),
                         http_config,
                         hook_sockets,

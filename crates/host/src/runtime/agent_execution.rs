@@ -283,16 +283,18 @@ impl AgentExecutor {
         }
 
         let plugins = plugin_lease_request(task, None, &self.database).map_err(execution_failed)?;
-        let tools = match &plugins {
-            Some((service, request)) => {
-                service
-                    .filesystem_tools(&request.grants, request.source)
-                    .map_err(|error| execution_failed(format!("cannot mount MCP tools: {error}")))?
-            }
-            None => Vec::new(),
+        let discovered = match &plugins {
+            Some((service, request)) => service
+                .discover_filesystem_tools(
+                    &request.grants,
+                    request.source,
+                    Some(&task.project_root),
+                )
+                .map_err(|error| execution_failed(format!("cannot mount MCP tools: {error}")))?,
+            None => crate::plugins::DiscoveredPlugins::default(),
         };
         self.environment
-            .configure_mcp(context, tools)
+            .configure_mcp_with_unavailable(context, discovered.tools, discovered.unavailable)
             .map_err(|error| execution_failed(format!("cannot mount MCP tools: {error}")))
     }
 }
