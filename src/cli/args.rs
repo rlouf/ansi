@@ -8,6 +8,7 @@ use clap_complete::Shell;
 
 use super::CliError;
 use super::acp::AcpArgs;
+use super::init::InitArgs;
 use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
 use super::ninep::NinePArgs;
 use super::ops::{AgentsArgs, EventsArgs, ModelsArgs};
@@ -24,7 +25,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Workspace & Plugins",
-        &["models", "agents", "plugins", "events", "doctor"],
+        &["init", "models", "agents", "plugins", "events", "doctor"],
     ),
     (
         "Runtime & Tooling",
@@ -212,6 +213,11 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi rename SESSION NAME"
     )]
     Rename(RenameArgs),
+    #[command(
+        about = "Configure a model provider (~/.ansi/models.toml) or initialize ./ansi.toml",
+        after_long_help = "Examples:\n  ansi init\n  ansi init --project\n  ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY\n  ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder"
+    )]
+    Init(InitArgs),
     #[command(
         about = "List configured model profiles or verify them with doctor",
         after_long_help = "Examples:\n  ansi models\n  ansi models --json\n  ansi models doctor\n  ansi models doctor claude"

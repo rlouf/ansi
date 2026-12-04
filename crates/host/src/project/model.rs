@@ -17,21 +17,28 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 pub mod codex_auth;
+mod config_store;
+pub mod providers;
 #[cfg(test)]
 mod tests;
 
-const CODEX_API: &str = "codex-responses";
-const CHAT_API: &str = "chat-completions";
-const ANTHROPIC_API: &str = "anthropic-messages";
-const DEFAULT_CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
-const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
-const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub use config_store::{save_local_profile, save_profile};
+
+pub(crate) const CODEX_API: &str = "codex-responses";
+pub(crate) const CHAT_API: &str = "chat-completions";
+pub(crate) const ANTHROPIC_API: &str = "anthropic-messages";
+pub(crate) const DEFAULT_CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+pub(crate) const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+pub(crate) const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
+pub(crate) const DEFAULT_GEMINI_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+pub(crate) const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_CHAT_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
-const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
-const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
-const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
+pub(crate) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub(crate) const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+pub(crate) const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
+pub(crate) const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 const VERIFY_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -705,68 +712,58 @@ fn default_profile(project_root: &Path) -> Result<ResolvedProfile, String> {
     Err(missing_model_message(&project_path, &local_path))
 }
 
+/// Reports whether `project_root` has no configured or auto-detected default
+/// model profile while existing config files remain syntactically valid.
+///
+/// Returns `false` when a default exists or when an existing config file is
+/// malformed (so callers surface the syntax error rather than starting setup).
+#[must_use]
+pub fn is_missing_default_profile(project_root: &Path) -> bool {
+    let project_path = project_config_path(project_root);
+    let Ok(project) = configured_profiles(&project_path) else {
+        return false;
+    };
+    if find_profile(project, None).is_some() {
+        return false;
+    }
+    let Ok(local_path) = model_config_path() else {
+        return false;
+    };
+    let Ok(local) = configured_profiles(&local_path) else {
+        return false;
+    };
+    if find_profile(local, None).is_some() {
+        return false;
+    }
+    auto_detected_profile().is_none()
+}
+
+/// Resolves credentials and runs the live verification probe against one draft
+/// profile before saving it, returning elapsed round-trip milliseconds on success.
+pub async fn verify_draft(draft: &providers::ProfileDraft) -> Result<u64, String> {
+    let profile = draft.to_model_profile();
+    let selection = resolve_profile_selection(&profile, "ansi-init", |k| env::var(k))?;
+    let started = Instant::now();
+    verify(&selection).await?;
+    Ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 fn auto_detected_profile() -> Option<ModelProfile> {
-    if env_var_present(ANTHROPIC_API_KEY_ENV) {
-        return Some(ModelProfile {
-            name: Some("anthropic".to_owned()),
-            model: Some("claude-sonnet-4-5".to_owned()),
-            url: Some(DEFAULT_ANTHROPIC_URL.to_owned()),
-            api: Some(ANTHROPIC_API.to_owned()),
-            api_key_env: Some(ANTHROPIC_API_KEY_ENV.to_owned()),
-            default: true,
-            ..ModelProfile::default()
-        });
-    }
-    if env_var_present(OPENAI_API_KEY_ENV) {
-        return Some(ModelProfile {
-            name: Some("openai".to_owned()),
-            model: Some("gpt-4.1".to_owned()),
-            url: Some(DEFAULT_OPENAI_URL.to_owned()),
-            api: Some(CHAT_API.to_owned()),
-            api_key_env: Some(OPENAI_API_KEY_ENV.to_owned()),
-            default: true,
-            ..ModelProfile::default()
-        });
-    }
-    if env_var_present(OPENROUTER_API_KEY_ENV) {
-        return Some(ModelProfile {
-            name: Some("openrouter".to_owned()),
-            model: Some("anthropic/claude-sonnet-4.5".to_owned()),
-            url: Some(DEFAULT_OPENROUTER_URL.to_owned()),
-            api: Some(CHAT_API.to_owned()),
-            api_key_env: Some(OPENROUTER_API_KEY_ENV.to_owned()),
-            default: true,
-            ..ModelProfile::default()
-        });
-    }
-    if codex_auth_file_present() {
-        return Some(ModelProfile {
-            name: Some("codex".to_owned()),
-            model: Some("gpt-5.3-codex".to_owned()),
-            url: Some(DEFAULT_CODEX_URL.to_owned()),
-            api: Some(CODEX_API.to_owned()),
-            default: true,
-            ..ModelProfile::default()
-        });
-    }
-    None
+    providers::auto_detect_default()
 }
 
 fn env_var_present(name: &str) -> bool {
     env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
-fn codex_auth_file_present() -> bool {
-    let Some(home) = env::var_os("HOME") else {
-        return false;
-    };
-    Path::new(&home).join(".codex/auth.json").is_file()
+pub(crate) fn codex_auth_file_present() -> bool {
+    codex_auth::default_auth_path().is_ok_and(|path| path.is_file())
 }
 
 fn missing_model_message(project_path: &Path, local_path: &Path) -> String {
     format!(
         "no default model profile is configured in {} or {}.\n\
-Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY (or sign in with Codex), \
+Run `ansi init` for guided setup, set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY (or sign in with Codex), \
 or add a default profile to {}:\n\n\
 [[models]]\n\
 name = \"claude\"\n\

@@ -240,6 +240,8 @@ name another one. `--model PROFILE` overrides either selection for the
 invocation (and subsequent turns in the same REPL process):
 
 ```sh
+ansi init                        # guided model setup (~/.ansi/models.toml)
+ansi init --project              # create a commit-safe ./ansi.toml for this workspace
 ansi models                      # list resolved profiles and credential readiness
 ansi models doctor               # verify credentials and probe endpoints live
 ansi 'Explain this project' --model qwen

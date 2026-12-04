@@ -53,7 +53,9 @@ impl TestEnv {
             .env_remove("ANSI_AGENT_EXECUTION")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY")
             .env_remove("OPENROUTER_API_KEY")
+            .env_remove("CODEX_HOME")
             .stdin(Stdio::null());
         command
     }
@@ -884,4 +886,216 @@ fn cli_models_doctor_probes_live_endpoint_and_reports_latency() {
     );
 
     server.finish(3);
+}
+
+#[test]
+fn cli_init_scripted_and_project_scaffolding_work_offline() {
+    let env = TestEnv::new();
+
+    // Unknown provider reports dynamically discovered provider IDs.
+    let bad = env
+        .cmd()
+        .args(["init", "--provider", "does-not-exist"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("codex"), "{bad_err}");
+    assert!(bad_err.contains("gemini"), "{bad_err}");
+    assert!(bad_err.contains("openai-compatible"), "{bad_err}");
+
+    // Scripted Anthropic setup using env var reference.
+    let first = env
+        .cmd()
+        .args([
+            "init",
+            "--provider",
+            "anthropic",
+            "--api-key-env",
+            "ANTHROPIC_API_KEY",
+            "--model",
+            "claude-sonnet-4-6",
+            "--no-verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Scripted Gemini setup reading API key from stdin, promoting to default.
+    let mut gemini_child = env
+        .cmd()
+        .args([
+            "init",
+            "--provider",
+            "gemini",
+            "--api-key-stdin",
+            "--model",
+            "gemini-2.5-pro",
+            "--no-verify",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        gemini_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"test-gemini-key\n")
+            .unwrap();
+    }
+    let gemini_out = gemini_child.wait_with_output().unwrap();
+    assert!(
+        gemini_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gemini_out.stderr)
+    );
+
+    // OpenAI-compatible normalizes base URL and derives "ollama" slug.
+    let ollama = env
+        .cmd()
+        .args([
+            "init",
+            "--provider",
+            "openai-compatible",
+            "--url",
+            "http://127.0.0.1:11434",
+            "--model",
+            "qwen3-coder",
+            "--no-default",
+            "--no-verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ollama.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ollama.stderr)
+    );
+
+    // `ansi models --json` reflects all three profiles with only gemini default.
+    let list = env.cmd().args(["models", "--json"]).output().unwrap();
+    assert!(list.status.success());
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "{rows}");
+    assert_eq!(arr[0]["name"], "claude");
+    assert_eq!(arr[0]["default"], false);
+    assert_eq!(arr[1]["name"], "gemini");
+    assert_eq!(arr[1]["default"], true);
+    assert_eq!(arr[1]["auth"]["ready"], true);
+    assert_eq!(arr[2]["name"], "ollama");
+    assert_eq!(arr[2]["url"], "http://127.0.0.1:11434/v1/chat/completions");
+    assert_eq!(arr[2]["default"], false);
+
+    // `ansi init --project --yes` scaffolds a valid commit-safe `./ansi.toml`.
+    fs::write(
+        env.root.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let proj = env
+        .cmd()
+        .args(["init", "--project", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        proj.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proj.stderr)
+    );
+    let toml_text = fs::read_to_string(env.root.path().join("ansi.toml")).unwrap();
+    assert!(toml_text.contains("rust:1-slim"), "{toml_text}");
+    assert!(!toml_text.contains("api_key ="), "{toml_text}");
+
+    // Refuses to overwrite without `--force`, overwrites with `--force`.
+    let clash = env
+        .cmd()
+        .args(["init", "--project", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(clash.status.code(), Some(2));
+    let forced = env
+        .cmd()
+        .args(["init", "--project", "--yes", "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+}
+
+#[test]
+fn cli_init_live_discovers_newest_model_and_verifies_endpoint() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // Expect 1 GET /v1/models + 1 POST /v1/chat/completions.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /v1/models") {
+                let body = r#"{"data":[{"id":"older-model","created":1700000000},{"id":"newest-model","created":1770000000}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            } else {
+                assert!(
+                    req.contains("\"newest-model\""),
+                    "expected newest model in verify request: {req}"
+                );
+                let body = support::answer_stream(&["ready."]);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        }
+    });
+
+    let env = TestEnv::new();
+    let out = env
+        .cmd()
+        .args([
+            "init",
+            "--provider",
+            "openai-compatible",
+            "--url",
+            &format!("http://{addr}"),
+            "--name",
+            "mock-live",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("newest-model"), "{stdout}");
+    assert!(stdout.contains("verified in"), "{stdout}");
+    handle.join().unwrap();
+
+    let list = env.cmd().args(["models", "--json"]).output().unwrap();
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows[0]["name"], "mock-live");
+    assert_eq!(rows[0]["model"], "newest-model");
 }
