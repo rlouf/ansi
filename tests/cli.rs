@@ -67,7 +67,7 @@ export ANSI_SESSION=$_ANSI_SESSION
 typeset -g _ANSI_DATABASE=$ANSI_SESSION_STORE
 sh -c '"$ANSI_TEST_BINARY" __shell-host "$PWD" "$ANSI_SESSION_STORE"; :' > "$HOME/runtime.log" 2>&1 &!
 for attempt in {1..100}; do
-  command "$_ANSI_EXE" status >/dev/null 2>&1 && break
+  command "$_ANSI_EXE" runtime status >/dev/null 2>&1 && break
   sleep 0.02
 done
 ansi() { command "$_ANSI_EXE" --shell-session "$_ANSI_SESSION" --shell-workspace "$_ANSI_WORKSPACE" "$@"; }
