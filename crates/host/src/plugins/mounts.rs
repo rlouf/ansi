@@ -8,6 +8,10 @@ use ansi_plugin::{Decision, Permission, decide};
 pub struct MountedTool {
     /// Names the installed plugin serving the operation.
     pub server: String,
+    /// One-line description of the plugin/group shown in `/tools/help` and `/tools/<server>/help`.
+    pub server_description: Option<String>,
+    /// Optional extra plugin-authored help text appended to `/tools/<server>/help`.
+    pub server_help: Option<String>,
     /// Names the remote MCP tool.
     pub tool: String,
     /// Host-declared permission class from the plugin manifest.
@@ -46,6 +50,11 @@ impl PluginService {
                 for installed in service.inner.installed().map_err(|error| {
                     PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
                 })? {
+                    let plugin_help = installed
+                        .help_path()
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty());
                     let manifest = installed.manifest;
                     let Some(grants) = grants.get(manifest.name.as_str()) else {
                         continue;
@@ -100,6 +109,8 @@ impl PluginService {
                         );
                         mounted.push(MountedTool {
                             server: manifest.name.to_string(),
+                            server_description: Some(manifest.description.clone()),
+                            server_help: plugin_help.clone(),
                             tool: name,
                             permission,
                             operation: Arc::new(operation),

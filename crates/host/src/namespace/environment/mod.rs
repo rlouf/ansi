@@ -232,6 +232,12 @@ impl Environment {
     ) -> io::Result<()> {
         self.namespace.configure_mcp(context, tools)
     }
+    pub(crate) fn mounted_tool_groups(
+        &self,
+        id: &str,
+    ) -> io::Result<Vec<(String, Option<String>)>> {
+        self.namespace.mounted_tool_groups(id)
+    }
     pub(crate) fn run(
         &self,
         id: &str,

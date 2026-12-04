@@ -10,6 +10,7 @@
 //! and forks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -17,12 +18,16 @@ use ansi_agent::{
     AgentInvocation, ContextState, PromptBuild, PromptComponent, TIMELINE_TAIL_LIMIT,
     estimated_component_tokens, harness_pin_info, matching_agent_pin, validate_b3_object_id,
 };
-use ansi_ninep::{Entry, Listing, View};
+use ansi_ninep::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
+    Control as _, Entry, Listing, View, validate_input,
+};
 use ansi_substrate::Object;
 use serde_json::{Value, json};
 
 use crate::context_state::{session_allowed_objects_after, session_context_state};
 use crate::journal_read::SharedReaders;
+use crate::namespace::actions::stub_entry;
 use crate::runtime::AgentEventSink;
 
 mod ctl;
@@ -32,32 +37,21 @@ const HELP: &str = "ANSI context namespace (/context)\n\n\
 Inspect and manage this session's working memory without mutating the underlying journal.\n\n\
 Files:\n\
   /context/help              This guide.\n\
-  /context/current.json      Last prepared model prompt: components (with b3:... object_id and estimated_tokens), active compactions, history selection, and token summary.\n\
+  /context/status            Tab-separated summary of prepared prompt components, ~tokens, pins, and previews.\n\
+  /context/pins              Tab-separated list of active harness and agent-authored pins.\n\
+  /context/current.json      Last prepared model prompt JSON: components (with b3:... object_id and estimated_tokens), active compactions, history selection, and token summary.\n\
   /context/pins.json         Active harness pins (created_by: \"harness\", inviolable) and agent pins (created_by: \"agent\").\n\
-  /context/ctl               Control file: write one JSON command per line and read one JSON reply on the same open handle (max 64 KiB/line).\n\
-  /context/objects/<b3:...>  Non-listable directory serving immutable trace objects belonging to this session.\n\n\
-Control commands (write to /context/ctl):\n\
-  {\"op\":\"compact\",\"components\":[\"2..5\"|\"3\"|\"b3:...\"],\"summary\":\"...\"}\n\
-      Replace completed non-pinned components (by 0-based index, inclusive range `start..end`, unique `b3:` prefix, or full `b3:...` object_id) with a derived compacted_context summary (max 16 KiB).\n\
-      Reply: {\"ok\":true,\"op\":\"compact\",\"object_id\":\"b3:...\",\"replaced\":[\"b3:...\"]}\n\
-      Notes: Harness pins cannot be compacted. Tool-call exchanges must keep assistant tool_calls paired with all matching tool_results, or compact a single tool_result on its own. Chained compactions are supported.\n\
-  {\"op\":\"restore\",\"object_id\":\"b3:...\"}\n\
-      Uncompact a derived compaction by its b3:... object_id (restore tip-first for chained compactions).\n\
-      Reply: {\"ok\":true,\"op\":\"restore\",\"object_id\":\"b3:...\",\"restored\":[\"b3:...\"]}\n\
-  {\"op\":\"pin\",\"object_id\":\"b3:...\",\"reason\":\"...\"}\n\
-      Pin a component so automatic transforms (StructuralTrim, DropOldest) never trim or drop it (`reason` optional, max 512 chars).\n\
-      Reply: {\"ok\":true,\"op\":\"pin\",\"object_id\":\"b3:...\"}\n\
-  {\"op\":\"unpin\",\"object_id\":\"b3:...\"}\n\
-      Remove an agent-authored pin (harness pins cannot be unpinned).\n\
-      Reply: {\"ok\":true,\"op\":\"unpin\",\"object_id\":\"b3:...\"}\n\n\
-Shell helper (`context --help` for full examples):\n\
-  context status\n\
-  context pins\n\
-  context show <object_id>\n\
-  context pin <object_id> [--reason TEXT]\n\
-  context unpin <object_id>\n\
-  context compact <object_id>... --summary TEXT|-\n\
-  context restore <object_id>\n";
+  /context/objects/<b3:...>  Non-listable directory serving immutable trace objects belonging to this session.\n\
+  /context/ctl               Raw JSONL control file (one JSON command per line, max 64 KiB/line).\n\n\
+Executable commands (run any with --help or --ansi-describe):\n\
+  /context/compact --components 2..5 --summary \"...\"\n\
+      Replace completed non-pinned components (0-based index, inclusive range `start..end`, unique `b3:` prefix, or full `b3:...` object_id; repeatable `--components`) with a derived summary (max 16 KiB).\n\
+  /context/restore --object-id b3:...\n\
+      Uncompact a derived compaction by its b3:... object_id or unique prefix (tip-first for chained compactions).\n\
+  /context/pin --object-id <id> [--reason \"...\"]\n\
+      Pin a component so automatic transforms never trim or drop it.\n\
+  /context/unpin --object-id <id>\n\
+      Remove an agent-authored pin (harness pins cannot be unpinned).\n";
 
 /// Connects `/context/ctl` mutations to the runtime actor's mailbox and
 /// `/context/objects/` lookups to the read-only journal reader pool.
@@ -105,6 +99,8 @@ pub(super) struct PreparedSnapshot {
     pub(super) elided_by_compaction: HashMap<String, Vec<PromptComponent>>,
     current_bytes: Vec<u8>,
     pins_bytes: Vec<u8>,
+    status_bytes: Vec<u8>,
+    pins_table_bytes: Vec<u8>,
 }
 
 impl ContextView {
@@ -221,7 +217,7 @@ impl ContextView {
             .allowed_objects
             .insert(prompt.prompt_object_id.clone());
 
-        let (current_bytes, pins_bytes) = render_documents(
+        let rendered = render_documents(
             &identity,
             &model_input,
             &history_value,
@@ -238,10 +234,165 @@ impl ContextView {
             max_output: prompt.model_input.max_tokens,
             components: prompt.components.clone(),
             elided_by_compaction: HashMap::new(),
-            current_bytes,
-            pins_bytes,
+            current_bytes: rendered.current_bytes,
+            pins_bytes: rendered.pins_bytes,
+            status_bytes: rendered.status_bytes,
+            pins_table_bytes: rendered.pins_table_bytes,
         });
         Ok(())
+    }
+
+    /// Returns the synchronous [`Action`]s backing `/context/{compact,restore,pin,unpin}`.
+    pub(crate) fn actions(&self) -> Vec<(ActionId, Arc<dyn Action>)> {
+        let control = Arc::new(ContextControl {
+            inner: Arc::clone(&self.inner),
+            ctl_lock: Arc::clone(&self.ctl_lock),
+        });
+        [
+            ContextAction::new(
+                "compact",
+                "Compact completed non-pinned context components into a derived summary.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["components", "summary"],
+                    "properties": {
+                        "components": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string", "minLength": 1 },
+                            "description": "Component selector (0-based index, start..end range, b3: prefix, or full object_id)"
+                        },
+                        "summary": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Summary replacing the selected components (max 16 KiB)"
+                        }
+                    }
+                }),
+                Arc::clone(&control),
+            ),
+            ContextAction::new(
+                "restore",
+                "Uncompact a derived compaction by its b3:... object_id or unique prefix.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["object_id"],
+                    "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Compaction b3:... object_id or unique prefix"
+                        }
+                    }
+                }),
+                Arc::clone(&control),
+            ),
+            ContextAction::new(
+                "pin",
+                "Pin a context component against automatic trimming or eviction.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["object_id"],
+                    "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Component index, unique b3: prefix, or full object_id"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "maxLength": 512,
+                            "description": "Optional reason for keeping this component pinned"
+                        }
+                    }
+                }),
+                Arc::clone(&control),
+            ),
+            ContextAction::new(
+                "unpin",
+                "Remove an agent-authored pin (harness pins cannot be unpinned).",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["object_id"],
+                    "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Component index, unique b3: prefix, or full object_id"
+                        }
+                    }
+                }),
+                control,
+            ),
+        ]
+        .into_iter()
+        .map(|action| (action.spec.id.clone(), Arc::new(action) as Arc<dyn Action>))
+        .collect()
+    }
+}
+
+struct ContextAction {
+    op: &'static str,
+    spec: ActionSpec,
+    control: Arc<ContextControl>,
+}
+
+impl ContextAction {
+    fn new(
+        op: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        control: Arc<ContextControl>,
+    ) -> Self {
+        let id = ActionId::new("context", op).expect("valid static context action id");
+        Self {
+            op,
+            spec: ActionSpec {
+                schema_version: ACTION_SPEC_VERSION,
+                id,
+                description: description.to_owned(),
+                input_schema,
+                command_path: Some(format!("/context/{op}")),
+                permission: None,
+            },
+            control,
+        }
+    }
+}
+
+impl Action for ContextAction {
+    fn spec(&self) -> ActionSpec {
+        self.spec.clone()
+    }
+
+    fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
+        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+            return Ok(ActionOutcome::Refused(error));
+        }
+        let Value::Object(mut payload) = input else {
+            return Ok(ActionOutcome::Refused(ActionError::validation(
+                "context command input must be a JSON object",
+                None,
+            )));
+        };
+        payload.insert("op".to_owned(), json!(self.op));
+        let mut line = serde_json::to_vec(&Value::Object(payload)).map_err(io::Error::other)?;
+        line.push(b'\n');
+        match self.control.write(&line) {
+            Ok(reply_bytes) => {
+                let value: Value =
+                    serde_json::from_slice(&reply_bytes).map_err(io::Error::other)?;
+                Ok(ActionOutcome::Sync(value))
+            }
+            Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
+                ActionErrorCode::Refused,
+                error.to_string(),
+            ))),
+        }
     }
 }
 
@@ -258,6 +409,20 @@ impl Listing for ContextView {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         Ok(vec![
             ("help".to_owned(), Entry::View(Arc::new(HelpView))),
+            (
+                "status".to_owned(),
+                Entry::View(Arc::new(Document {
+                    inner: Arc::clone(&self.inner),
+                    kind: DocumentKind::StatusTable,
+                })),
+            ),
+            (
+                "pins".to_owned(),
+                Entry::View(Arc::new(Document {
+                    inner: Arc::clone(&self.inner),
+                    kind: DocumentKind::PinsTable,
+                })),
+            ),
             (
                 "current.json".to_owned(),
                 Entry::View(Arc::new(Document {
@@ -285,6 +450,22 @@ impl Listing for ContextView {
                     inner: Arc::clone(&self.inner),
                 })),
             ),
+            (
+                "compact".to_owned(),
+                stub_entry(&ActionId::new("context", "compact").expect("valid id")),
+            ),
+            (
+                "restore".to_owned(),
+                stub_entry(&ActionId::new("context", "restore").expect("valid id")),
+            ),
+            (
+                "pin".to_owned(),
+                stub_entry(&ActionId::new("context", "pin").expect("valid id")),
+            ),
+            (
+                "unpin".to_owned(),
+                stub_entry(&ActionId::new("context", "unpin").expect("valid id")),
+            ),
         ])
     }
 }
@@ -300,6 +481,8 @@ impl View for HelpView {
 enum DocumentKind {
     Current,
     Pins,
+    StatusTable,
+    PinsTable,
 }
 
 struct Document {
@@ -311,11 +494,20 @@ impl View for Document {
     fn read(&self) -> io::Result<Vec<u8>> {
         let inner = self.inner.lock().map_err(super::poison)?;
         let Some(prepared) = inner.prepared.as_ref() else {
-            return Ok(crate::documents::line(&json!({"status": "not_prepared"})));
+            return match self.kind {
+                DocumentKind::Current | DocumentKind::Pins => {
+                    Ok(crate::documents::line(&json!({"status": "not_prepared"})))
+                }
+                DocumentKind::StatusTable | DocumentKind::PinsTable => {
+                    Ok(b"status: not_prepared\n".to_vec())
+                }
+            };
         };
         match self.kind {
             DocumentKind::Current => Ok(prepared.current_bytes.clone()),
             DocumentKind::Pins => Ok(prepared.pins_bytes.clone()),
+            DocumentKind::StatusTable => Ok(prepared.status_bytes.clone()),
+            DocumentKind::PinsTable => Ok(prepared.pins_table_bytes.clone()),
         }
     }
 }
@@ -437,7 +629,7 @@ pub(super) fn refresh_documents(inner: &mut ContextInner) -> io::Result<()> {
     let Some(prepared) = inner.prepared.as_mut() else {
         return Ok(());
     };
-    let (current_bytes, pins_bytes) = render_documents(
+    let rendered = render_documents(
         &prepared.identity,
         &prepared.model_input,
         &prepared.history,
@@ -446,9 +638,18 @@ pub(super) fn refresh_documents(inner: &mut ContextInner) -> io::Result<()> {
         &prepared.components,
         &state,
     )?;
-    prepared.current_bytes = current_bytes;
-    prepared.pins_bytes = pins_bytes;
+    prepared.current_bytes = rendered.current_bytes;
+    prepared.pins_bytes = rendered.pins_bytes;
+    prepared.status_bytes = rendered.status_bytes;
+    prepared.pins_table_bytes = rendered.pins_table_bytes;
     Ok(())
+}
+
+struct RenderedContextDocs {
+    current_bytes: Vec<u8>,
+    pins_bytes: Vec<u8>,
+    status_bytes: Vec<u8>,
+    pins_table_bytes: Vec<u8>,
 }
 
 fn render_documents(
@@ -459,10 +660,11 @@ fn render_documents(
     max_output: u64,
     components: &[PromptComponent],
     context_state: &ContextState,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
+) -> io::Result<RenderedContextDocs> {
     let mut rendered_components = Vec::with_capacity(components.len());
     let mut estimated_input: usize = 0;
     let mut pins = Vec::new();
+    let mut pin_by_index: Vec<&str> = Vec::with_capacity(components.len());
     let mut rendered_agent_pin_ids = BTreeSet::new();
 
     for (index, component) in components.iter().enumerate() {
@@ -476,6 +678,7 @@ fn render_documents(
         rendered_components.push(value);
 
         if let Some(info) = harness_pin_info(component) {
+            pin_by_index.push("harness");
             pins.push(json!({
                 "component_object_id": component.object_id,
                 "kind": component.kind,
@@ -487,6 +690,7 @@ fn render_documents(
         } else if let Some(pin) =
             matching_agent_pin(component, context_state).map_err(io::Error::other)?
         {
+            pin_by_index.push("agent");
             rendered_agent_pin_ids.insert(pin.object_id.clone());
             pins.push(json!({
                 "component_object_id": component.object_id,
@@ -496,6 +700,8 @@ fn render_documents(
                 "authority": "agent",
                 "reason": pin.reason,
             }));
+        } else {
+            pin_by_index.push("-");
         }
     }
     for pin in &context_state.pins {
@@ -524,6 +730,52 @@ fn render_documents(
         })
         .collect();
 
+    let prompt_id = identity
+        .get("prompt_object_id")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let mut status_table = String::new();
+    let _ = writeln!(
+        status_table,
+        "prompt: {prompt_id}  est_tokens: {estimated_input}  compactions: {}",
+        compactions.len()
+    );
+    let _ = writeln!(status_table, "IDX\tOBJECT_ID\tKIND\t~TOK\tPIN\tPREVIEW");
+    for (idx, comp) in rendered_components.iter().enumerate() {
+        let id = comp.get("object_id").and_then(Value::as_str).unwrap_or("-");
+        let kind = comp.get("kind").and_then(Value::as_str).unwrap_or("-");
+        let tok = comp
+            .get("estimated_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pin = pin_by_index.get(idx).copied().unwrap_or("-");
+        let raw_preview = comp
+            .pointer("/message/content")
+            .or_else(|| comp.pointer("/data/summary"))
+            .or_else(|| comp.pointer("/data/content"))
+            .or_else(|| comp.get("representation"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        let preview = sanitize_preview(&raw_preview);
+        let _ = writeln!(status_table, "{idx}\t{id}\t{kind}\t{tok}\t{pin}\t{preview}");
+    }
+
+    let mut pins_table = String::from("OBJECT_ID\tCREATED_BY\tSCOPE\tKIND\tREASON\n");
+    for pin in &pins {
+        let id = pin
+            .get("component_object_id")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let created_by = pin.get("created_by").and_then(Value::as_str).unwrap_or("-");
+        let scope = pin.get("scope").and_then(Value::as_str).unwrap_or("-");
+        let kind = pin.get("kind").and_then(Value::as_str).unwrap_or("-");
+        let reason = pin.get("reason").and_then(Value::as_str).unwrap_or("-");
+        let _ = writeln!(pins_table, "{id}\t{created_by}\t{scope}\t{kind}\t{reason}");
+    }
+
     let mut current = identity.clone();
     current["schema"] = json!("ansi.context.current.v1");
     current["model_input"] = model_input.clone();
@@ -543,10 +795,35 @@ fn render_documents(
     pinned["schema"] = json!("ansi.context.pins.v1");
     pinned["pins"] = Value::Array(pins);
 
-    Ok((
-        crate::documents::line(&current),
-        crate::documents::line(&pinned),
-    ))
+    Ok(RenderedContextDocs {
+        current_bytes: crate::documents::line(&current),
+        pins_bytes: crate::documents::line(&pinned),
+        status_bytes: status_table.into_bytes(),
+        pins_table_bytes: pins_table.into_bytes(),
+    })
+}
+
+fn sanitize_preview(raw: &str) -> String {
+    let mut collapsed = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    let count = collapsed.chars().count();
+    if count > 72 {
+        let truncated: String = collapsed.chars().take(69).collect();
+        format!("{truncated}...")
+    } else {
+        collapsed
+    }
 }
 
 #[cfg(test)]

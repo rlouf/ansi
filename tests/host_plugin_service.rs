@@ -377,21 +377,24 @@ fn web_server(status: &str, body: Value) -> (String, thread::JoinHandle<(String,
 }
 
 #[test]
-fn call_is_available_without_plugins_and_legacy_web_is_absent() {
+fn ansi_invoke_is_available_without_plugins_and_legacy_helpers_are_absent() {
     let fixture = Fixture::new();
     let service = fixture.service();
     let request = fixture.request(Source::Human, &[]);
     let (code, output, error) = fixture.run_shell(
         &service,
         request,
-        "call --list; test ! -e \"$(dirname \"$(command -v call)\")/web\"",
+        "ansi-invoke list; dir=$(dirname \"$(command -v ansi-invoke)\"); test ! -e \"$dir/web\" && test ! -e \"$dir/call\"",
     );
     assert_eq!(code, 0, "{error}");
-    assert!(output.is_empty());
+    assert!(
+        !output.lines().any(|line| line.starts_with("/tools/")),
+        "unexpected external tools: {output}"
+    );
 }
 
 #[test]
-fn web_search_through_call_is_shared_with_the_human_shell() {
+fn web_search_through_ansi_invoke_is_shared_with_the_human_shell() {
     let mut fixture = Fixture::new();
     let (endpoint, server) = web_server(
         "200 OK",
@@ -409,8 +412,9 @@ fn web_search_through_call_is_shared_with_the_human_shell() {
     let mut request = fixture.request(Source::Human, &[]);
     request.web_search = None;
     let (code, stdout, stderr) = fixture.run_shell(
-        &service, request,
-        r#"call /tools/web/search '{"query":"a quoted query","domains":["example.test"],"recency":2,"limit":1}'"#,
+        &service,
+        request,
+        r#"ansi-invoke /tools/web/search --query 'a quoted query' --domains example.test --recency 2 --limit 1"#,
     );
     assert_eq!(code, 0, "{stderr}");
     let result: Value = serde_json::from_str(&stdout).unwrap();
@@ -430,7 +434,7 @@ fn web_search_through_call_is_shared_with_the_human_shell() {
 }
 
 #[test]
-fn web_call_errors_leave_stdout_empty() {
+fn web_invoke_errors_leave_stdout_empty() {
     let mut fixture = Fixture::new();
     let (endpoint, server) =
         web_server("500 Internal Server Error", json!({"error":"unavailable"}));
@@ -439,7 +443,7 @@ fn web_call_errors_leave_stdout_empty() {
     let (code, stdout, stderr) = fixture.run_shell(
         &service,
         fixture.request(Source::Model, &[]),
-        r#"call /tools/web/search '{"query":"hello"}'"#,
+        r#"ansi-invoke /tools/web/search --query hello"#,
     );
     assert_ne!(code, 0);
     assert!(stdout.is_empty());
@@ -523,7 +527,7 @@ fn an_owned_lease_ends_with_its_process_or_by_its_id() {
     );
     assert!(
         PathBuf::from(file["path"].as_str().unwrap())
-            .join("call")
+            .join("ansi-invoke")
             .exists()
     );
 
@@ -577,26 +581,51 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let ninep = ansi_ninep::Server::bind(directory.path().join("tools.sock")).unwrap();
     ninep.add_actor("actor", "Read /tools/help").unwrap();
+    let broker = Arc::new(ansi::host::services::ActionBroker::new());
+    let action_id = ansi_ninep::ActionId::new(&tool.server, &tool.tool).unwrap();
+    let action = broker.wrap_operation(
+        action_id.clone(),
+        Some(tool.permission.name().to_owned()),
+        Some("actor".to_owned()),
+        ansi::host::services::Context::new(
+            "session".into(),
+            "run".into(),
+            directory.path().join("journal.sqlite"),
+        ),
+        Arc::clone(&tool.operation),
+    );
+    struct StaticDir(BTreeMap<String, ansi_ninep::Entry>);
+    impl ansi_ninep::Listing for StaticDir {
+        fn entries(&self) -> std::io::Result<Vec<(String, ansi_ninep::Entry)>> {
+            Ok(self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        fn lookup(&self, name: &str) -> std::io::Result<Option<ansi_ninep::Entry>> {
+            Ok(self.0.get(name).cloned())
+        }
+    }
+    let mut group_dir = BTreeMap::new();
+    group_dir.insert(
+        tool.tool.clone(),
+        ansi_ninep::action_entry(action, action_id.protocol_path()),
+    );
+    let mut actions_root = BTreeMap::new();
+    actions_root.insert(
+        tool.server.clone(),
+        ansi_ninep::Entry::Directory(Arc::new(StaticDir(group_dir))),
+    );
     ninep
-        .add_service(
+        .mount(
             "actor",
-            &tool.server,
-            &tool.tool,
-            Arc::new(ansi::host::services::JournaledService::for_session(
-                "gmail/search_threads".into(),
-                "session".into(),
-                "run".into(),
-                directory.path().join("journal.sqlite"),
-                Arc::clone(&tool.operation),
-            )),
+            ".actions",
+            ansi_ninep::Entry::Directory(Arc::new(StaticDir(actions_root))),
         )
         .unwrap();
-    let result = call_over_ninep(ninep.socket(), "actor/tools/gmail/search_threads", &input);
+    let result = call_over_ninep(ninep.socket(), "actor", &action_id.protocol_path(), &input);
     assert!(result["content"].is_array());
     let (status, _stdout, stderr) = fixture.run_shell(
         &service,
         request.clone(),
-        r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+        r#"printf '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
     );
     assert_eq!(status, 0, "{stderr}");
     let tools = service
@@ -621,117 +650,34 @@ fn filesystem_tools_share_auth_and_enforce_manifest_grants() {
     assert_eq!(calls[0]["params"]["arguments"], input);
 }
 
-fn call_over_ninep(socket: &std::path::Path, path: &str, input: &Value) -> Value {
-    use rs9p::{FCall, Msg};
-    use std::os::unix::net::UnixStream;
-    fn exchange(stream: &mut UnixStream, body: FCall) -> FCall {
-        let mut bytes = Vec::new();
-        rs9p::serialize::write_msg(&mut bytes, &Msg { tag: 1, body }).unwrap();
-        stream
-            .write_all(&(bytes.len() as u32 + 4).to_le_bytes())
-            .unwrap();
-        stream.write_all(&bytes).unwrap();
-        let mut size = [0; 4];
-        stream.read_exact(&mut size).unwrap();
-        let mut bytes = vec![0; u32::from_le_bytes(size) as usize - 4];
-        stream.read_exact(&mut bytes).unwrap();
-        rs9p::serialize::read_msg(&mut bytes.as_slice())
-            .unwrap()
-            .body
-    }
-    fn open(stream: &mut UnixStream, fid: u32, path: &str, flags: u32) {
-        let mut wnames = Vec::new();
-        for name in path.split('/') {
-            wnames.push(name.into());
-        }
-        let count = wnames.len();
-        let reply = exchange(
-            stream,
-            FCall::TWalk {
-                fid: 0,
-                newfid: fid,
-                wnames,
+fn call_over_ninep(
+    socket: &std::path::Path,
+    actor: &str,
+    protocol_path: &str,
+    input: &Value,
+) -> Value {
+    let mut client = ansi_ninep::Client::connect(socket, actor).unwrap();
+    let spec = client.describe_action(protocol_path).unwrap();
+    assert_eq!(
+        spec.input_schema,
+        json!({"type": "object", "required": ["query"]})
+    );
+    let reply = client
+        .invoke_action(
+            protocol_path,
+            &ansi_ninep::ActionRequest {
+                key: Some("ninep-key".into()),
+                input: input.clone(),
             },
-        );
-        let FCall::RWalk { wqids } = reply else {
-            panic!("{reply:?}");
-        };
-        assert_eq!(wqids.len(), count);
-        let reply = exchange(stream, FCall::TlOpen { fid, flags });
-        let FCall::RlOpen {
-            qid: _qid,
-            iounit: _iounit,
-        } = reply
-        else {
-            panic!("{reply:?}");
-        };
-    }
-    fn read(stream: &mut UnixStream, fid: u32) -> Vec<u8> {
-        let reply = exchange(
-            stream,
-            FCall::TRead {
-                fid,
-                offset: 0,
-                count: 8192,
-            },
-        );
-        let FCall::RRead { data } = reply else {
-            panic!("{reply:?}");
-        };
-        data.0
-    }
-    let mut stream = UnixStream::connect(socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        )
         .unwrap();
-    exchange(
-        &mut stream,
-        FCall::TVersion {
-            msize: 16384,
-            version: "9P2000.L".into(),
-        },
-    );
-    exchange(
-        &mut stream,
-        FCall::TAttach {
-            fid: 0,
-            afid: u32::MAX,
-            uname: "agent".into(),
-            aname: "".into(),
-            n_uname: 0,
-        },
-    );
-    open(&mut stream, 1, &format!("{path}/input.schema.json"), 0);
-    let schema: Value = serde_json::from_slice(&read(&mut stream, 1)).unwrap();
-    assert_eq!(schema, json!({"type": "object", "required": ["query"]}));
-    open(&mut stream, 2, &format!("{path}/call"), 2);
-    let request = format!("{}\n", json!({"id":"ninep-key", "input":input}));
-    let reply = exchange(
-        &mut stream,
-        FCall::TWrite {
-            fid: 2,
-            offset: 0,
-            data: rs9p::Data(request.into_bytes()),
-        },
-    );
-    let FCall::RWrite { count: _count } = reply else {
-        panic!("{reply:?}");
+    let ansi_ninep::ActionReply::Async { resource_path, .. } = reply else {
+        panic!("expected async reply: {reply:?}");
     };
-    let receipt = String::from_utf8(read(&mut stream, 2)).unwrap();
-    open(
-        &mut stream,
-        3,
-        &format!("actor{}/result", receipt.trim()),
-        0,
-    );
-    let result = serde_json::from_slice(&read(&mut stream, 3)).unwrap();
-    open(
-        &mut stream,
-        4,
-        &format!("actor{}/status", receipt.trim()),
-        0,
-    );
-    let status: Value = serde_json::from_slice(&read(&mut stream, 4)).unwrap();
+    let result =
+        serde_json::from_slice(&client.read(&format!("{resource_path}/result")).unwrap()).unwrap();
+    let status: Value =
+        serde_json::from_slice(&client.read(&format!("{resource_path}/status")).unwrap()).unwrap();
     assert_eq!(status["state"], "succeeded");
     result
 }
@@ -757,7 +703,7 @@ fn native_call_can_acquire_a_lease_inside_an_async_executor() {
             let (code, output, error) = fixture.run_shell(
                 &service,
                 request,
-                r#"call gmail/search_threads '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}'"#,
+                r#"printf '{"query":"hello","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
             );
             assert_eq!(code, 0, "{error}");
             assert_eq!(
@@ -770,35 +716,40 @@ fn native_call_can_acquire_a_lease_inside_an_async_executor() {
 }
 
 #[test]
-fn native_call_discovers_submits_recovers_and_saves_atomically() {
+fn native_invoke_discovers_submits_recovers_and_saves_atomically() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
     let request = fixture.request(Source::Model, &read_only());
     let run = |command: &str| fixture.run_shell(&service, request.clone(), command);
-    let (code, listing, error) = run("call --list");
+    let (code, listing, error) = run("ansi-invoke list");
     assert_eq!(code, 0, "{error}");
-    assert_eq!(listing, "/tools/gmail/search_threads\n");
-    let (code, schema, error) = run("call gmail/search_threads --schema");
+    assert!(
+        listing
+            .lines()
+            .any(|line| line == "/tools/gmail/search_threads"),
+        "{listing}"
+    );
+    let (code, schema, error) = run("ansi-invoke /tools/gmail/search_threads --ansi-describe");
     assert_eq!(code, 0, "{error}");
     assert!(schema.contains("\"query\""));
-    let command = r#"call gmail/search_threads --key saved '{"query":"hello"}'"#;
+    let command = r#"printf '{"query":"hello"}' | ansi-invoke /tools/gmail/search_threads --ansi-key saved --ansi-input -"#;
     let (code, first, error) = run(command);
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         serde_json::from_str::<Value>(&first).unwrap()["structuredContent"]["threads"][0]["id"],
         "18c4"
     );
-    let (code, output, error) = run(&format!("{command} -o result.json"));
+    let (code, output, error) = run(&format!("{command} --ansi-output result.json"));
     assert_eq!(code, 0, "{error}");
     assert!(output.is_empty());
     assert_eq!(
         fs::read_to_string(fixture.workspace.join("result.json")).unwrap(),
         first
     );
-    let (code, _output, _error) = run(&format!("{command} -o result.json"));
+    let (code, _output, _error) = run(&format!("{command} --ansi-output result.json"));
     assert_ne!(code, 0);
-    let (code, _output, error) = run(&format!("{command} -o result.json --force"));
+    let (code, _output, error) = run(&format!("{command} --ansi-output result.json --ansi-force"));
     assert_eq!(code, 0, "{error}");
     let mut calls = 0;
     for received in fixture.server.received() {
@@ -811,13 +762,14 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
         "invocations survive lease release and recover without replay"
     );
     let (code, receipt, error) = run(
-        r#"call gmail/search_threads --no-wait '{"query":"other","view":"THREAD_VIEW_MINIMAL"}'"#,
+        r#"printf '{"query":"other","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-no-wait --ansi-input -"#,
     );
     assert_eq!(code, 0, "{error}");
-    let (code, result, error) = run(&format!("call wait {}", receipt.trim()));
+    let (code, result, error) = run(&format!("ansi-invoke wait {}", receipt.trim()));
     assert_eq!(code, 0, "{error}");
     assert!(serde_json::from_str::<Value>(&result).unwrap()["content"].is_array());
-    let (code, _output, _error) = run(r#"call gmail/search_threads '123'"#);
+    let (code, _output, _error) =
+        run(r#"printf '123' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#);
     assert_ne!(code, 0);
     let (code, _output, _error) = run("command -v gmail");
     assert_ne!(code, 0, "plugin CLI must not be installed on PATH");
@@ -825,12 +777,15 @@ fn native_call_discovers_submits_recovers_and_saves_atomically() {
 }
 
 #[test]
-fn native_call_streams_large_unicode_results_without_line_limits() {
+fn native_invoke_streams_large_unicode_results_without_line_limits() {
     let fixture = Fixture::new();
     fixture.connect("remi@example.test");
     let service = fixture.service();
-    let (code, output, error) = fixture.run_shell(&service, fixture.request(Source::Model, &read_only()),
-        r#"call -o large.json gmail/search_threads '{"query":"large","view":"THREAD_VIEW_MINIMAL"}'"#);
+    let (code, output, error) = fixture.run_shell(
+        &service,
+        fixture.request(Source::Model, &read_only()),
+        r#"printf '{"query":"large","view":"THREAD_VIEW_MINIMAL"}' | ansi-invoke /tools/gmail/search_threads --ansi-output large.json --ansi-input -"#,
+    );
     assert_eq!(code, 0, "{error}");
     assert!(output.is_empty());
     let bytes = fs::read(fixture.workspace.join("large.json")).unwrap();

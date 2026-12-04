@@ -489,8 +489,8 @@ async fn native_mcp_client_preserves_catalogue_metadata_and_complete_error_resul
 
 #[test]
 fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
-    use ansi::host::services::{JournaledService, Operation, mcp::McpTool};
-    use ansi_ninep::Service;
+    use ansi::host::services::{ActionBroker, Context, Operation, mcp::McpTool};
+    use ansi_ninep::{ActionErrorCode, ActionId, ActionOutcome};
     use std::time::{Duration, Instant};
 
     let directory = tempfile::tempdir().unwrap();
@@ -551,28 +551,38 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
             "cancelled work must not be submitted"
         );
     }
-    let create = || {
-        Arc::new(JournaledService::for_session(
-            "fixture/inspect".into(),
-            "session".into(),
-            "run".into(),
-            database.clone(),
-            operation.clone(),
-        ))
-    };
-    let service = create();
-    let ninep = ansi_ninep::Server::bind(directory.path().join("9p.sock")).unwrap();
-    ninep.add_actor("actor", "test").unwrap();
-    ninep
-        .add_service("actor", "fixture", "inspect", service.clone())
+    let op: Arc<dyn Operation> = operation;
+    let id: ActionId = "fixture.inspect".parse().unwrap();
+    let ctx = Context::new("session".into(), "run".into(), database.clone());
+    let broker = Arc::new(ActionBroker::new());
+    let bad = broker
+        .submit(
+            &id,
+            Some("read"),
+            None,
+            &ctx,
+            &op,
+            Some("invalid"),
+            json!([]),
+        )
         .unwrap();
-    assert!(service.call("invalid", json!([])).is_err());
-    let call = service.call("key", json!({})).unwrap();
+    assert!(
+        matches!(bad, ActionOutcome::Refused(err) if err.code == ActionErrorCode::ValidationFailed)
+    );
+
+    let call = match broker
+        .submit(&id, Some("read"), None, &ctx, &op, Some("key"), json!({}))
+        .unwrap()
+    {
+        ActionOutcome::Admitted { invocation, .. } => invocation,
+        ActionOutcome::Refused(err) => panic!("unexpected refusal: {err:?}"),
+        ActionOutcome::Sync(_) => panic!("broker submissions are asynchronous"),
+    };
     let dispatch = ansi_dispatch::Dispatch::open(&database).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     let event = loop {
         if let Some(event) = dispatch
-            .get_event(&format!("ansi.filesystem.tool.finished:{}", call.id()))
+            .get_event(&format!("ansi.action.finished:{}", call.id()))
             .unwrap()
         {
             break event;
@@ -588,8 +598,29 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
     assert_eq!(result.data["result"]["content"][0]["data"], "aW1hZ2U=");
     assert_eq!(result.data["result"]["structuredContent"]["partial"], true);
     assert_eq!(result.data["result"]["_meta"]["request"], "42");
-    assert!(service.call("key", json!({"different":true})).is_err());
-    let recovered = create().call("key", json!({})).unwrap();
+    let conflict = broker
+        .submit(
+            &id,
+            Some("read"),
+            None,
+            &ctx,
+            &op,
+            Some("key"),
+            json!({"different":true}),
+        )
+        .unwrap();
+    assert!(
+        matches!(conflict, ActionOutcome::Refused(err) if err.code == ActionErrorCode::KeyConflict)
+    );
+    let restarted = Arc::new(ActionBroker::new());
+    let recovered = match restarted
+        .submit(&id, Some("read"), None, &ctx, &op, Some("key"), json!({}))
+        .unwrap()
+    {
+        ActionOutcome::Admitted { invocation, .. } => invocation,
+        ActionOutcome::Refused(err) => panic!("unexpected refusal: {err:?}"),
+        ActionOutcome::Sync(_) => panic!("broker submissions are asynchronous"),
+    };
     assert_eq!(recovered.id(), call.id());
     let mut calls = 0;
     for request in server.posted() {

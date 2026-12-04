@@ -47,15 +47,15 @@ rename SESSION NAME` names any session. `ansi show SESSION
 --turn N` replays a turn from the journal, and `ansi show request --last` shows the exact
 request a turn sent.
 
-An agent can inspect and manage its own working context through `/context/` (or the `context` helper inside the VM):
+An agent can inspect and manage its own working context directly through `/context/`:
 
 ```sh
-context status
-context pins
-context compact b3:... b3:... --summary "Checked test output; parser tests pass."
-context show b3:...
-context pin b3:... --reason "Keep API contract"
-context restore b3:...
+cat /context/status
+cat /context/pins
+/context/compact --components b3:... --components b3:... --summary "Checked test output; parser tests pass."
+cat /context/objects/b3:...
+/context/pin --object-id b3:... --reason "Keep API contract"
+/context/restore --object-id b3:...
 ```
 
 `current.json` describes the last prepared model call: provider-neutral messages
@@ -75,17 +75,18 @@ material remains reference material even when pinned. Harness pins cannot be
 compacted or unpinned, and automatic transforms (`StructuralTrim`, `DropOldest`)
 never trim or evict pinned components.
 
-`/context/ctl` accepts one JSON command per line (`compact`, `restore`, `pin`,
-`unpin`) and replies on the same open handle. Compactions replace completed,
-non-pinned components (including earlier completed steps of the current turn)
-with a derived `compacted_context` summary identified by its own `b3:...`
-`object_id` and linked to the originals via an `AgentCompaction:v1` substrate
-derivation, without ever mutating the underlying journal. Mutations take effect
-on the next model call in the same turn, persist across turns and restarts, and
-are inherited by forked sessions up to the fork cursor. `/context/objects/<id>`
-is a non-listable, session-confined directory for paging in immutable trace
-objects on demand without uncompacting. See `/context/help` and
-[the `context` helper contract](crates/shell/CONTEXT.md).
+`/context/compact`, `/context/restore`, `/context/pin`, and `/context/unpin`
+are directly executable commands (backed by the same underlying operations as
+`/context/ctl`). Compactions replace completed, non-pinned components
+(including earlier completed steps of the current turn) with a derived
+`compacted_context` summary identified by its own `b3:...` `object_id` and
+linked to the originals via an `AgentCompaction:v1` substrate derivation,
+without ever mutating the underlying journal. Mutations take effect on the next
+model call in the same turn, persist across turns and restarts, and are
+inherited by forked sessions up to the fork cursor. `/context/objects/<id>` is
+a non-listable, session-confined directory for paging in immutable trace objects
+on demand without uncompacting. See `/context/help` and
+[spec/namespace-v1.md](spec/namespace-v1.md).
 
 `current.json` and `pins.json` report `not_prepared` before the first model
 call. Snapshots update before each call (and after accepted `/context/ctl`
@@ -168,9 +169,9 @@ YOLO flag, command injection, or agent history import into your login shell.
 Send local output as evidence explicitly through stdin. The runtime retains
 agent commands and results for inspection.
 
-Services are reached from the agent's shell with `call /tools/...`. Profiles
-using `api = "codex-responses"` expose `call /tools/web/search`; search runs
-through the Responses endpoint. Provider credentials stay on the host.
+Services are reached directly from the agent's shell as executable commands under
+`/tools/...`. Profiles using `api = "codex-responses"` expose `/tools/web/search`;
+search runs through the Responses endpoint. Provider credentials stay on the host.
 
 On first use, ANSI prepares the VM before reading stdin, so piped evidence
 survives setup. The bundled VM supports Apple Silicon macOS and Linux with KVM. Other
@@ -289,8 +290,8 @@ Every turn has one action tool, Bash: the model reads, searches, edits, and runs
 by writing shell commands. It runs `/bin/bash --noprofile --norc -c`, without
 your dotfiles, in the turn's directory, with bounded capture and a timeout. The
 VM has no direct network interface, so web search and external services are
-reached through `call /tools/...` (such as `call /tools/web/search` on Codex
-Responses profiles and installed plugins), rather than extra model tools. A
+reached as executable commands under `/tools/...` (such as `/tools/web/search`
+on Codex Responses profiles and installed plugins), rather than extra model tools. A
 workspace may declare its own agents as Markdown files with YAML
 frontmatter under `agents/`:
 
@@ -335,20 +336,24 @@ Install one and connect an account once:
 ansi plugins install gmail
 ```
 
-Both the VM REPL and a host shell connected to an ANSI session use the same
-interface:
+In the VM, granted plugin tools are directly executable under `/tools/<plugin>/<tool>`,
+with `/tools/help` documenting shared invocation flags and `/tools/<plugin>/help`
+describing that plugin's granted tools (plus an optional `HELP.md` beside `plugin.yaml`).
+In a host shell attached to an ANSI session, `ansi-invoke` reaches the same 9P objects
+through the shell's plugin lease with no mount:
 
 ```bash
-call --list
-call /tools/gmail/search_threads --schema
-call /tools/gmail/search_threads '{"query":"is:unread","view":"THREAD_VIEW_MINIMAL"}'
-call -o search.json /tools/gmail/search_threads <request.json
+cat /tools/gmail/help
+/tools/gmail/search_threads --help
+/tools/gmail/search_threads --query "is:unread" --view THREAD_VIEW_MINIMAL
+/tools/gmail/search_threads --ansi-output search.json --ansi-input - <request.json
+# Or from a leased host shell:
+ansi-invoke list
+ansi-invoke /tools/gmail/search_threads --query "is:unread"
 ```
 
-In the VM, `call` operates on the mounted `/tools` files; in the host shell it
-reaches the same 9P objects through the shell's plugin lease, with no mount.
 Results can be filtered locally or saved without entering the model's context.
-[The command contract](crates/shell/CALL.md) has its options, recovery rules,
+[spec/namespace-v1.md](spec/namespace-v1.md) documents the flags, recovery rules,
 and exit codes.
 
 The built-in agent may use installed plugins. Declared agents select their grants:
@@ -359,8 +364,8 @@ plugins:
   linear: [read]
 ```
 
-Only tools covered by allowed policies are exposed. Read the service's help and
-schema for fixed fields and limits; `call` does not insert defaults. Tools requiring
+Only tools covered by allowed policies are exposed. Read the tool's `--help` and
+`--ansi-describe` for fixed fields and limits; `ansi-invoke` does not insert defaults. Tools requiring
 human approval are not exposed through this interface. Changing grants revokes new
 admissions through existing handles. Credentials stay on the host, and MCP
 connections are shared across calls.

@@ -70,10 +70,19 @@ impl SessionRunner for FakeExternalRunner {
         assert_eq!(trigger["type"], turn.task.event.event_type);
 
         if let Some((event_type, payload)) = &self.stage_event {
-            let line = format!("{}\n", json!({"type": event_type, "payload": payload}));
-            client
-                .call("events/publish", line.as_bytes())
+            let reply = client
+                .invoke_action(
+                    ".actions/events/publish",
+                    &ansi_ninep::ActionRequest {
+                        key: None,
+                        input: json!({"type": event_type, "payload": payload}),
+                    },
+                )
                 .expect("stage downstream event");
+            assert!(
+                matches!(reply, ansi_ninep::ActionReply::Sync { ok: true, .. }),
+                "expected sync event stage reply, got {reply:?}"
+            );
         }
 
         let mut metadata = Map::new();

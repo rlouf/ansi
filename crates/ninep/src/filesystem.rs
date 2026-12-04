@@ -2,13 +2,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{
-    Control, Entry, Invocation, Listing, MutableDirectory, MutableFile, Reader, Service, Stream,
-    View,
-};
+use crate::{Control, Entry, Listing, MutableDirectory, MutableFile, Reader, Stream, View};
 use rs9p::{Data, DirEntry, DirEntryData, Error, FCall, GetAttrMask, QIdType};
-use serde::Deserialize;
-use serde_json::Value;
 
 mod tree;
 use tree::MAX_LINE;
@@ -48,17 +43,6 @@ pub(crate) struct ActorFilesystem {
 enum Content {
     Directory(BTreeMap<String, usize>),
     File(Arc<[u8]>),
-    Help(Arc<dyn Service>),
-    Schema(Arc<dyn Service>),
-    Call {
-        service: Arc<dyn Service>,
-        parent: usize,
-        path: String,
-    },
-    Input(Arc<Invocation>),
-    Status(Arc<Invocation>),
-    Result(Arc<Invocation>),
-    Control(Arc<Invocation>),
     Listing {
         listing: Arc<dyn Listing>,
         children: BTreeMap<String, usize>,
@@ -180,24 +164,7 @@ impl ActorFilesystem {
         .content
         .clone();
         let is_mutable_file = matches!(content, Content::MutableFile(_));
-        let writable = match content {
-            Content::Call { .. }
-            | Content::Control(_)
-            | Content::Writable(_)
-            | Content::MutableFile(_) => true,
-            Content::Directory(_)
-            | Content::Listing { .. }
-            | Content::MutableListing { .. }
-            | Content::File(_)
-            | Content::Help(_)
-            | Content::Schema(_)
-            | Content::Input(_)
-            | Content::Status(_)
-            | Content::Result(_)
-            | Content::View(_)
-            | Content::Executable(_)
-            | Content::Stream(_) => false,
-        };
+        let writable = matches!(content, Content::Writable(_) | Content::MutableFile(_));
         if flags & 3 == 3 || (!is_mutable_file && flags & 0o2000 != 0) {
             return Err(Error::No(rs9p::errno::EINVAL));
         }
@@ -310,46 +277,12 @@ impl ActorFilesystem {
                 }
                 // Linux v9fs advances the open handle's file offset by the
                 // written request length before reading the reply on `exec 3<>`.
-                // Anchor reply reads to the first read offset, matching `Call`.
+                // Anchor reply reads to the first read offset.
                 let base = *state.read_base.get_or_insert(offset);
                 let Some(reply) = &state.reply else {
                     return Ok(FCall::RRead {
                         data: Data(Vec::new()),
                     });
-                };
-                return Ok(FCall::RRead {
-                    data: slice(reply, offset.saturating_sub(base), count),
-                });
-            }
-            Content::Help(service) => {
-                snapshot.unwrap_or_else(|| Arc::new(service.help().into_bytes()))
-            }
-            Content::Schema(service) => {
-                snapshot.unwrap_or_else(|| Arc::new(format!("{}\n", service.schema()).into_bytes()))
-            }
-            Content::Input(call) => Arc::new(call.input()),
-            Content::Status(call) => snapshot.unwrap_or_else(|| Arc::new(call.status())),
-            Content::Result(call) => match snapshot {
-                Some(bytes) => bytes,
-                None => call
-                    .result()
-                    .await
-                    .map_err(|_| Error::No(rs9p::errno::EIO))?,
-            },
-            Content::Control(_) => Arc::new(b"cancel\n".to_vec()),
-            Content::Call { service, .. } => {
-                if opened == Some(0) {
-                    return Ok(FCall::RRead {
-                        data: slice(service.help().as_bytes(), offset, count),
-                    });
-                }
-                let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.reply.is_none() {
-                    return Err(Error::No(rs9p::errno::EAGAIN));
-                }
-                let base = *state.read_base.get_or_insert(offset);
-                let Some(reply) = &state.reply else {
-                    return Err(Error::No(rs9p::errno::EAGAIN));
                 };
                 return Ok(FCall::RRead {
                     data: slice(reply, offset.saturating_sub(base), count),
@@ -444,23 +377,10 @@ impl ActorFilesystem {
         {
             return Err(Error::No(rs9p::errno::EROFS));
         }
-        match content {
-            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => {
-                Ok(FCall::RSetAttr)
-            }
-            Content::Directory(_)
-            | Content::Listing { .. }
-            | Content::MutableListing { .. }
-            | Content::File(_)
-            | Content::Help(_)
-            | Content::Schema(_)
-            | Content::Input(_)
-            | Content::Status(_)
-            | Content::Result(_)
-            | Content::View(_)
-            | Content::MutableFile(_)
-            | Content::Executable(_)
-            | Content::Stream(_) => Err(Error::No(rs9p::errno::EROFS)),
+        if matches!(content, Content::Writable(_)) {
+            Ok(FCall::RSetAttr)
+        } else {
+            Err(Error::No(rs9p::errno::EROFS))
         }
     }
 
@@ -539,67 +459,18 @@ impl ActorFilesystem {
             state.input.clear();
             return Err(Error::No(rs9p::errno::EINVAL));
         }
-        match content {
-            Content::Call {
-                service,
-                parent,
-                path,
-            } => {
-                let request: CallRequest = match serde_json::from_slice(&state.input) {
-                    Ok(request) => request,
-                    Err(_) => {
-                        state.input.clear();
-                        return Err(Error::No(rs9p::errno::EINVAL));
-                    }
-                };
-                if request.id.is_empty() || request.id.len() > 128 {
-                    state.input.clear();
-                    return Err(Error::No(rs9p::errno::EINVAL));
-                }
-                state.input.clear();
-                let invocation = service
-                    .call(&request.id, request.input)
-                    .map_err(service_error)?;
-                let reply = format!("{path}/{}\n", invocation.id());
-                self.tree
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .add_invocation(parent, invocation)?;
-                state.reply = Some(reply.into_bytes());
+        let Content::Writable(control) = content else {
+            return Err(Error::No(rs9p::errno::EROFS));
+        };
+        let line = std::mem::take(&mut state.input);
+        match control.write(&line) {
+            Ok(reply) => state.reply = Some(reply),
+            Err(error) => {
+                // The wire carries only an errno; the reason is left
+                // where the client reads next.
+                state.reply = Some(format!("{error}\n").into_bytes());
+                return Err(service_error(error));
             }
-            Content::Control(invocation) => {
-                if state.input != b"cancel\n" {
-                    state.input.clear();
-                    return Err(Error::No(rs9p::errno::EINVAL));
-                }
-                invocation.cancel();
-                state.reply = Some(Vec::new());
-            }
-            Content::Writable(control) => {
-                let line = std::mem::take(&mut state.input);
-                match control.write(&line) {
-                    Ok(reply) => state.reply = Some(reply),
-                    Err(error) => {
-                        // The wire carries only an errno; the reason is left
-                        // where the client reads next.
-                        state.reply = Some(format!("{error}\n").into_bytes());
-                        return Err(service_error(error));
-                    }
-                }
-            }
-            Content::Directory(_)
-            | Content::Listing { .. }
-            | Content::MutableListing { .. }
-            | Content::File(_)
-            | Content::Help(_)
-            | Content::Schema(_)
-            | Content::Input(_)
-            | Content::Status(_)
-            | Content::Result(_)
-            | Content::View(_)
-            | Content::MutableFile(_)
-            | Content::Executable(_)
-            | Content::Stream(_) => return Err(Error::No(rs9p::errno::EROFS)),
         }
         Ok(FCall::RWrite {
             count: data.0.len() as u32,
@@ -791,13 +662,6 @@ impl ActorFilesystem {
                 | Content::Listing { .. }
                 | Content::MutableListing { .. } => 4,
                 Content::File(_)
-                | Content::Help(_)
-                | Content::Schema(_)
-                | Content::Call { .. }
-                | Content::Input(_)
-                | Content::Status(_)
-                | Content::Result(_)
-                | Content::Control(_)
                 | Content::View(_)
                 | Content::MutableFile(_)
                 | Content::Executable(_)
@@ -882,13 +746,6 @@ impl ActorFilesystem {
         }
         Ok(FCall::RRead { data: Data(data) })
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CallRequest {
-    id: String,
-    input: Value,
 }
 
 /// Reads a stream at `offset`, parking until its reader has something

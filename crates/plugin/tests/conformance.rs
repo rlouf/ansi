@@ -71,7 +71,6 @@ const GMAIL: &str = r#"
 name: gmail
 version: 1
 description: Search and read Gmail, download attachments.
-skill: SKILL.md
 mcp: https://gmailmcp.googleapis.com/mcp/v1
 auth:
   provider: google
@@ -105,7 +104,10 @@ fn manifest_validation_rejects_inconsistent_declarations() {
             ),
             "auth.scopes",
         ),
-        (variant("skill: SKILL.md", "skill: ../SKILL.md"), "skill"),
+        (
+            variant("  search_threads:", "  help:"),
+            "reserved for /tools/<plugin>/help",
+        ),
         (
             variant("  search_threads:", "  bad/tool:"),
             "invalid tool name",

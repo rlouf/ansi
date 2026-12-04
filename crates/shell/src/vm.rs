@@ -300,8 +300,6 @@ impl SessionPaths {
         }
         create_private_directory(&self.runtime)?;
         copy_private_executable(&inputs.executor, &self.executor)?;
-        fs::write(self.runtime.join("call"), include_str!("call.sh"))?;
-        fs::write(self.runtime.join("context"), include_str!("context.sh"))?;
         Ok(())
     }
 

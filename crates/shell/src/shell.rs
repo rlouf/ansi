@@ -138,8 +138,6 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
 ) -> io::Result<Command> {
     validate_sandbox_paths(workspace, actor)?;
     let mut command = Command::new(BWRAP_EXECUTABLE);
-    let call_helper = format!("{}/call", crate::GUEST_ANSI_BIN);
-    let context_helper = format!("{}/context", crate::GUEST_ANSI_BIN);
     command
         .env_clear()
         .current_dir("/")
@@ -160,12 +158,6 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
             "--ro-bind",
             crate::GUEST_OCI_ROOTFS,
             "/",
-            "--ro-bind",
-            &call_helper,
-            "/usr/local/bin/call",
-            "--ro-bind",
-            &context_helper,
-            "/usr/local/bin/context",
             "--perms",
             "0755",
             "--size",

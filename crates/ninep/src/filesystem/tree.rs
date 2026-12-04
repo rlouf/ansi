@@ -123,91 +123,6 @@ impl Tree {
         Ok(())
     }
 
-    pub(crate) fn add_service(
-        &mut self,
-        actor: &str,
-        server: &str,
-        tool: &str,
-        service: Arc<dyn Service>,
-    ) -> io::Result<()> {
-        for name in [server, tool] {
-            if name.is_empty()
-                || name.len() > 128
-                || name == "."
-                || name == ".."
-                || !name.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-                })
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid service name",
-                ));
-            }
-        }
-        let actor = self
-            .walk(0, actor)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let tools = self
-            .walk(actor, "tools")
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let group = match self.walk(tools, server) {
-            Ok(group) => group,
-            Err(_) => self.insert(tools, server, Content::Directory(BTreeMap::new())),
-        };
-        if self.walk(group, tool).is_ok() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let node = self.insert(group, tool, Content::Directory(BTreeMap::new()));
-        self.insert(node, "help", Content::Help(Arc::clone(&service)));
-        self.insert(
-            node,
-            "input.schema.json",
-            Content::Schema(Arc::clone(&service)),
-        );
-        self.insert(
-            node,
-            "call",
-            Content::Call {
-                service,
-                parent: node,
-                path: format!("/tools/{server}/{tool}"),
-            },
-        );
-        let help = self
-            .walk(tools, "help")
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        self.nodes[help].content = Content::File(Arc::from(
-            b"Read each /tools/SERVER/TOOL/help to discover mounted services.\n".as_slice(),
-        ));
-        Ok(())
-    }
-
-    pub(super) fn add_invocation(
-        &mut self,
-        parent: usize,
-        invocation: Arc<Invocation>,
-    ) -> rs9p::Result<()> {
-        let id = invocation.id();
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(Error::No(rs9p::errno::EINVAL));
-        }
-        if self.walk(parent, id).is_ok() {
-            return Ok(());
-        }
-        let node = self.insert(parent, id, Content::Directory(BTreeMap::new()));
-        self.insert(node, "input", Content::Input(Arc::clone(&invocation)));
-        self.insert(node, "status", Content::Status(Arc::clone(&invocation)));
-        self.insert(node, "result", Content::Result(Arc::clone(&invocation)));
-        self.insert(node, "ctl", Content::Control(invocation));
-        Ok(())
-    }
-
     pub(crate) fn mount(&mut self, actor: &str, name: &str, entry: Entry) -> io::Result<()> {
         valid_mount_name(name)?;
         let actor = self
@@ -455,13 +370,6 @@ impl Tree {
                 QIdType::DIR
             }
             Content::File(_)
-            | Content::Help(_)
-            | Content::Schema(_)
-            | Content::Call { .. }
-            | Content::Input(_)
-            | Content::Status(_)
-            | Content::Result(_)
-            | Content::Control(_)
             | Content::View(_)
             | Content::MutableFile(_)
             | Content::Executable(_)
@@ -486,14 +394,8 @@ impl Tree {
                 1,
                 file.read().map(|bytes| bytes.len() as u64).unwrap_or(0),
             ),
-            Content::Call { .. } | Content::Control(_) | Content::Writable(_) => (0o100666, 1, 0),
-            Content::Input(call) => (0o100444, 1, call.input().len() as u64),
-            Content::Help(_)
-            | Content::Schema(_)
-            | Content::Status(_)
-            | Content::Result(_)
-            | Content::View(_)
-            | Content::Stream(_) => (0o100444, 1, 0),
+            Content::Writable(_) => (0o100666, 1, 0),
+            Content::View(_) | Content::Stream(_) => (0o100444, 1, 0),
         };
         let epoch = Time { sec: 0, nsec: 0 };
         Stat {

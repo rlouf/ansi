@@ -19,19 +19,7 @@ impl WebSearch {
 
 impl Operation for WebSearch {
     fn help(&self) -> String {
-        r#"Search the web using ANSI's authenticated web client.
-
-Read input.schema.json for arguments. Use JSON input with the call helper:
-
-call /tools/web/search '{"query":"Rust 9P servers"}'
-call -o /workspace/search.json --key search-1 /tools/web/search '{"query":"Rust 9P servers"}'
-
-call waits for completion and emits only successful result JSON. -o saves atomically and leaves stdout empty. JSON may also come from stdin. Reuse --key with identical input to recover an invocation; different input is rejected. Without --key each call starts fresh. Failures print the key and available invocation path to stderr for recovery.
-
-Interrupting call stops the local wait; it does not cancel remote work. Invocation directories contain input, status, result, and ctl. Write cancel followed by a newline to ctl to request cancellation. Inputs and results are retained in the journal and object store.
-
-The underlying descriptor protocol remains available: open call bidirectionally, write one JSON line {"id":"key","input":{...}}, and read the invocation path from the same descriptor. Opening alone has no effects; result blocks until completion.
-"#.into()
+        "Search the web using ANSI's authenticated web client.\n".into()
     }
 
     fn schema(&self) -> Value {

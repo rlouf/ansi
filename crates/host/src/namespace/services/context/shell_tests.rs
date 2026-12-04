@@ -1,39 +1,20 @@
-//! Exercises the VM `context` shell helper script (`crates/shell/src/context.sh`)
-//! via `tests/context_interface.sh` against a live 9P-served `ContextView`.
-
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
-use std::thread;
+//! Exercises `/context/{status,pins,compact,restore,pin,unpin}` directly via
+//! `ansi_ninep::invoke::run_invoke` against a live 9P-served `ContextView`.
 
 use ansi_agent::{AgentInvocation, PromptEnvironment, PromptTransform};
 use ansi_ninep::Client;
+use ansi_ninep::action::cli::exit_code;
+use ansi_ninep::invoke::{InvokeTransport, run_invoke};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 use crate::services::namespace::Namespace;
 
 #[test]
-fn context_shell_helper_interface_passes_against_live_context_view() {
+fn context_executable_commands_and_views_work_end_to_end() {
     let temp = TempDir::new().unwrap();
-    let bin_dir = temp.path().join("bin");
-    let ctx_dir = temp.path().join("context");
-    let objects_dir = ctx_dir.join("objects");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&objects_dir).unwrap();
-
-    let helper_path = bin_dir.join("context");
-    std::fs::write(
-        &helper_path,
-        include_str!("../../../../../../crates/shell/src/context.sh"),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&helper_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&helper_path, perms).unwrap();
-
     let namespace = Namespace::shared(&temp.path().join("ansi.sqlite")).unwrap();
-    let session = "shell-helper-session";
+    let session = "context-commands-session";
     let binding = namespace.binding(session).unwrap();
     let socket = namespace.server.socket().to_path_buf();
     let timeline: Vec<Map<String, Value>> = vec![
@@ -65,7 +46,7 @@ fn context_shell_helper_interface_passes_against_live_context_view() {
         .unwrap(),
     ];
     let invocation = AgentInvocation {
-        objective: "Run helper interface checks".to_owned(),
+        objective: "Run context tool checks".to_owned(),
         timeline: timeline.clone(),
         system_prompt: Some("You are a concise assistant.".to_owned()),
         allowed_capabilities: vec!["ansi.bash".parse().unwrap()],
@@ -94,96 +75,194 @@ fn context_shell_helper_interface_passes_against_live_context_view() {
         .publish_context(session, &prompt, &invocation)
         .unwrap();
 
-    let mut initial_client = Client::connect(&socket, &binding).unwrap();
-    std::fs::write(
-        ctx_dir.join("current.json"),
-        initial_client.read("context/current.json").unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        ctx_dir.join("pins.json"),
-        initial_client.read("context/pins.json").unwrap(),
-    )
-    .unwrap();
-    let current: Value =
-        serde_json::from_slice(&std::fs::read(ctx_dir.join("current.json")).unwrap()).unwrap();
-    for comp in current["components"].as_array().unwrap() {
-        if let Some(id) = comp["object_id"].as_str()
-            && let Ok(bytes) = initial_client.read(&format!("context/objects/{id}"))
-        {
-            std::fs::write(objects_dir.join(id), bytes).unwrap();
-        }
+    let mut client = Client::connect(&socket, &binding).unwrap();
+
+    // Read-only TSV views replace `context status` and `context pins`.
+    let status_out = String::from_utf8(client.read("context/status").unwrap()).unwrap();
+    assert!(status_out.contains("prompt: "), "{status_out}");
+    assert!(status_out.contains("OBJECT_ID"), "{status_out}");
+    let pins_out = String::from_utf8(client.read("context/pins").unwrap()).unwrap();
+    assert!(pins_out.contains("harness"), "{pins_out}");
+
+    // Executable stubs live directly under /context/.
+    for name in ["compact", "restore", "pin", "unpin"] {
+        let mode = client.mode(&format!("context/{name}")).unwrap();
+        assert_eq!(mode & 0o777, 0o555, "context/{name} must be executable");
     }
 
-    let pty = nix::pty::openpty(None, None).unwrap();
-    let mut termios = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
-    nix::sys::termios::cfmakeraw(&mut termios);
-    nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &termios).unwrap();
-    let slave_path = nix::unistd::ttyname(&pty.slave).unwrap();
-    std::os::unix::fs::symlink(&slave_path, ctx_dir.join("ctl")).unwrap();
+    let current: Value =
+        serde_json::from_slice(&client.read("context/current.json").unwrap()).unwrap();
+    let pins: Value = serde_json::from_slice(&client.read("context/pins.json").unwrap()).unwrap();
+    let harness_id = pins["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["created_by"] == "harness")
+        .unwrap()["component_object_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hist_user_id = current["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "user_message" && c["data"]["objective"].is_null())
+        .unwrap()["object_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let asst_id = current["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "assistant_message" && !c["message"]["tool_calls"].is_null())
+        .unwrap()["object_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tool_id = current["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "tool_result")
+        .unwrap()["object_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    let mut master_write = std::fs::File::from(pty.master);
-    let master_read = master_write.try_clone().unwrap();
-    let ctx_dir_bg = ctx_dir.clone();
-    let objects_dir_bg = objects_dir.clone();
+    let transport = InvokeTransport::NinepSocket {
+        socket,
+        actor: binding,
+    };
+    let invoke = |args: &[&str], stdin_bytes: &[u8]| -> (u8, String, String) {
+        let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let mut stdin = stdin_bytes;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_invoke(&transport, &argv, &mut stdin, &mut stdout, &mut stderr);
+        (
+            code,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    };
 
-    let bridge = thread::spawn(move || {
-        let mut client = Client::connect(&socket, &binding).unwrap();
-        let mut reader = BufReader::new(master_read);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            let reply = match client.call("context/ctl", line.as_bytes()) {
-                Ok(bytes) => {
-                    std::fs::write(
-                        ctx_dir_bg.join("current.json"),
-                        client.read("context/current.json").unwrap(),
-                    )
-                    .unwrap();
-                    std::fs::write(
-                        ctx_dir_bg.join("pins.json"),
-                        client.read("context/pins.json").unwrap(),
-                    )
-                    .unwrap();
-                    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
-                        && let Some(id) = parsed["object_id"].as_str()
-                        && let Ok(obj) = client.read(&format!("context/objects/{id}"))
-                    {
-                        std::fs::write(objects_dir_bg.join(id), obj).unwrap();
-                    }
-                    bytes
-                }
-                Err(error) => crate::documents::line(&json!({
-                    "ok": false,
-                    "error": error.to_string(),
-                })),
-            };
-            if master_write.write_all(&reply).is_err() || master_write.flush().is_err() {
-                break;
-            }
-            line.clear();
-        }
-    });
+    // --help renders /context/compact usage cleanly.
+    let (code, out, err) = invoke(&["/context/compact", "--help"], b"");
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    assert!(out.contains("Usage: /context/compact"), "{out}");
 
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+    // Usage / schema validation errors exit 2.
+    let (code, _, _) = invoke(&["/context/compact"], b"");
+    assert_eq!(code, exit_code::USAGE);
+    let (code, _, _) = invoke(&["/context/restore"], b"");
+    assert_eq!(code, exit_code::USAGE);
+
+    // Refusals (harness-pinned compact / unpin) exit 3 with clear diagnostics.
+    let (code, _, err) = invoke(
+        &[
+            "/context/compact",
+            "--components",
+            &harness_id,
+            "--summary",
+            "nope",
+        ],
+        b"",
     );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(include_str!("../../../../../../tests/context_interface.sh"))
-        .env("PATH", path_env)
-        .env("ANSI_CONTEXT_DIR", &ctx_dir)
-        .output()
-        .unwrap();
+    assert_eq!(code, exit_code::REFUSED);
+    assert!(err.to_lowercase().contains("harness-pinned"), "{err}");
 
-    drop(pty.slave);
-    let _joined = bridge.join();
+    let (code, _, err) = invoke(&["/context/unpin", "--object-id", &harness_id], b"");
+    assert_eq!(code, exit_code::REFUSED);
+    assert!(err.to_lowercase().contains("harness-pinned"), "{err}");
 
-    assert!(
-        output.status.success(),
-        "context_interface.sh failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    // Pin and unpin an agent-chosen component.
+    let (code, out, err) = invoke(
+        &[
+            "/context/pin",
+            "--object-id",
+            &hist_user_id,
+            "--reason",
+            "Keep initial request",
+        ],
+        b"",
     );
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    let pin_reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(pin_reply["ok"], true);
+    assert_eq!(pin_reply["op"], "pin");
+    assert_eq!(pin_reply["object_id"], hist_user_id);
+
+    let pins_after = String::from_utf8(client.read("context/pins").unwrap()).unwrap();
+    assert!(pins_after.contains(&hist_user_id), "{pins_after}");
+
+    // Agent-pinned component cannot be compacted until unpinned.
+    let (code, _, err) = invoke(
+        &[
+            "/context/compact",
+            "--components",
+            &hist_user_id,
+            "--summary",
+            "blocked",
+        ],
+        b"",
+    );
+    assert_eq!(code, exit_code::REFUSED);
+    assert!(err.to_lowercase().contains("pinned"), "{err}");
+
+    let (code, out, err) = invoke(&["/context/unpin", "--object-id", &hist_user_id], b"");
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    let unpin_reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(unpin_reply["ok"], true);
+
+    // Compact an inline tool exchange, page in elided bytes, then compact via --ansi-input -.
+    let (code, out, err) = invoke(
+        &[
+            "/context/compact",
+            "--components",
+            &asst_id,
+            "--components",
+            &tool_id,
+            "--summary",
+            "Ran diagnostic command.",
+        ],
+        b"",
+    );
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    let compact_reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(compact_reply["ok"], true);
+    let sum_id = compact_reply["object_id"].as_str().unwrap().to_owned();
+
+    let paged_tool: Value =
+        serde_json::from_slice(&client.read(&format!("context/objects/{tool_id}")).unwrap())
+            .unwrap();
+    assert_eq!(paged_tool["kind"], "tool_result");
+    let paged_sum: Value =
+        serde_json::from_slice(&client.read(&format!("context/objects/{sum_id}")).unwrap())
+            .unwrap();
+    assert_eq!(paged_sum["kind"], "compacted_context");
+
+    let stdin_payload = json!({
+        "components": [hist_user_id],
+        "summary": "Summary read from stdin"
+    })
+    .to_string();
+    let (code, out, err) = invoke(
+        &["/context/compact", "--ansi-input", "-"],
+        stdin_payload.as_bytes(),
+    );
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    let stdin_sum_id = serde_json::from_str::<Value>(&out).unwrap()["object_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Restore both compactions.
+    let (code, out, err) = invoke(&["/context/restore", "--object-id", &stdin_sum_id], b"");
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["ok"], true);
+
+    let (code, out, err) = invoke(&["/context/restore", "--object-id", &sum_id], b"");
+    assert_eq!(code, exit_code::SUCCESS, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["ok"], true);
 }

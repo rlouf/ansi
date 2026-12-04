@@ -85,12 +85,6 @@ fn bubblewrap_constructs_a_private_filesystem_view() {
             "--ro-bind",
             "/opt/ansi-oci-rootfs",
             "/",
-            "--ro-bind",
-            "/opt/ansi-bin/call",
-            "/usr/local/bin/call",
-            "--ro-bind",
-            "/opt/ansi-bin/context",
-            "/usr/local/bin/context",
             "--perms",
             "0755",
             "--size",
@@ -223,8 +217,12 @@ fn bubblewrap_oci_rootfs_binds_cached_ext4_and_merges_image_env() {
         "{args:?}"
     );
     assert!(
-        args.windows(3)
-            .any(|w| w == ["--ro-bind", "/opt/ansi-bin/call", "/usr/local/bin/call"]),
+        args.windows(3).any(|w| w
+            == [
+                "--ro-bind",
+                "/run/agent-runtime/executor",
+                "/run/ansi-invoke"
+            ]),
         "{args:?}"
     );
     assert!(

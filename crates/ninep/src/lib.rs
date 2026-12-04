@@ -1,8 +1,8 @@
-//! Serves actor views and host-provided services over 9P2000.L.
+//! Serves actor views and host-provided actions over 9P2000.L.
 //!
 //! The host supplies actor identities and content. This transport does not
 //! authenticate actors from pathnames or own runtime state. The host provides
-//! service execution and persistence, and decides which subtree each client
+//! action execution and persistence, and decides which subtree each client
 //! may see; the shared attachment is not an authentication boundary.
 //!
 //! Two kinds of socket serve one tree. The private socket attaches at the
@@ -13,8 +13,12 @@
 
 #![warn(missing_docs)]
 
-mod action;
-pub use action::{Action, ActionOutcome, action_entry};
+pub mod action;
+pub use action::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionIdError,
+    ActionOutcome, ActionReply, ActionRequest, ActionSpec, InvocationState, action_entry,
+    validate_input,
+};
 mod client;
 pub use client::{Client, Fid, Interrupter};
 mod filesystem;
@@ -22,8 +26,7 @@ pub mod invoke;
 mod server;
 mod service;
 pub use service::{
-    Control, Entry, Invocation, Listing, MutableDirectory, MutableFile, Reader, Service, Stream,
-    View, Wake,
+    Control, Entry, Invocation, Listing, MutableDirectory, MutableFile, Reader, Stream, View, Wake,
 };
 
 use std::io;
@@ -190,24 +193,6 @@ impl Server {
         if let Ok(mut tree) = self.tree.lock() {
             tree.unlink_actor(alias);
         }
-    }
-
-    /// Mounts a host-authorized service in one actor's tool namespace.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid names, missing actors, or duplicate mounts.
-    pub fn add_service(
-        &self,
-        actor: &str,
-        server: &str,
-        tool: &str,
-        service: Arc<dyn Service>,
-    ) -> io::Result<()> {
-        self.tree
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .add_service(actor, server, tool, service)
     }
 
     /// Mounts a dynamic entry at `/ACTOR/NAME`: a directory whose children the

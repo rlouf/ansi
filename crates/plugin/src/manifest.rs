@@ -234,8 +234,6 @@ pub struct PluginManifest {
     pub version: u32,
     /// One line shown by `ansi plugins list`.
     pub description: String,
-    /// The skill file beside the manifest, if any.
-    pub skill: Option<String>,
     /// The Streamable HTTP MCP server URL, when this plugin exposes tools.
     pub mcp: Option<String>,
     /// The OAuth authentication for `mcp`, defaulted to MCP discovery when omitted.
@@ -276,7 +274,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         name,
         version,
         description,
-        skill,
         mcp,
         auth,
         tools,
@@ -293,14 +290,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     }
     if description.trim().is_empty() {
         return Err(ManifestError::new(Some("description"), "must not be empty"));
-    }
-    if let Some(skill) = &skill
-        && (skill.is_empty() || skill.contains('/') || skill.contains('\\'))
-    {
-        return Err(ManifestError::new(
-            Some("skill"),
-            "must be a file name beside the manifest",
-        ));
     }
     if let Some(url) = &mcp
         && !is_secure_url(url)
@@ -373,6 +362,12 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         ));
     }
     for name in tools.keys() {
+        if name == "help" {
+            return Err(ManifestError::new(
+                Some("tools"),
+                "tool name `help` is reserved for /tools/<plugin>/help",
+            ));
+        }
         if name.is_empty()
             || name.len() > 128
             || name == "."
@@ -389,7 +384,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         name,
         version,
         description,
-        skill,
         mcp,
         auth,
         tools,

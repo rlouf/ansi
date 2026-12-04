@@ -20,12 +20,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ansi_dispatch::Dispatch;
-use ansi_ninep::{Control, Entry, Listing, View, Wake};
+use ansi_ninep::{
+    ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
+    Control, Entry, Listing, View, Wake, validate_input,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use crate::Projection;
 use crate::journal_read::SharedReaders;
+use crate::namespace::actions::stub_entry;
 use crate::runtime::{AgentProgress, RuntimeError};
 use crate::runtime_services::{Delegation, delegations};
 use crate::session_request::{Admission, SessionRequest};
@@ -45,10 +49,15 @@ pub(crate) type SessionControl =
     Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
 const HELP: &str = "/sessions holds this session at self and its children beside it, one \
 directory per child, named by the child's name or session id.\n\n\
-Create a child by writing one JSON line to /sessions/new: {\"objective\":\"...\"} with an \
-optional \"name\" and \"key\"; the reply is the child's path. The child starts on its \
-objective at once and inherits this session's agent, revision, and workspace unless the \
-record names agent, revision_id, and cwd of its own.\n\n\
+Executable commands (run any with --help or --ansi-describe):\n\
+  /sessions/spawn --objective \"...\" [--name NAME] [--agent SLUG] [--cwd PATH] [--key KEY]\n\
+      Create a child session (returns {\"id\":\"...\",\"path\":\"/sessions/<name-or-id>\"}).\n\
+  /sessions/send --session <name-or-id> --text \"...\" [--key KEY]\n\
+      Send a follow-up turn to a child session (or self).\n\
+  /sessions/cancel --session <name-or-id> [--cascade]\n\
+      Cancel active turns on a session.\n\
+  /sessions/answer --session <name-or-id> --text \"...\" [--question-id ID]\n\
+      Answer a pending question from a child session.\n\n\
 The turn is the unit. Each directory has turns/N/ for its turns, numbered from one: \
 input is the prompt, answer is the completed answer and a read of it waits until the \
 answer exists, status is queued, running, completed, cancelled, or failed, progress is \
@@ -56,23 +65,8 @@ what the turn reports while it runs, item.json and attempts are the runtime's re
 To wait for a child's answer, read turns/N/answer. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
 record, questions what its runs asked, and sessions/ its own children.\n\n\
-events is the session's journal, one event per line with its cursor, and the source \
-the other files are computed from. The offset of the first read is the cursor to \
-start after, 0 for the beginning; read on from there and a read at the end waits \
-for what comes next. While the file is open, what a running turn reports and the \
-journal does not keep is interleaved in order as lines without a cursor, each an \
-observation; a line {\"gap\":true} means some were missed. progress is those \
-transient lines alone, from the moment the file is opened.\n\n\
-ctl takes one JSON line with an op: send {\"text\"} queues a turn and the reply's \
-queued field names its number, queue item, and run; cancel {\"cascade\"?} cancels \
-active turns; answer {\"text\",\"question_id\"?} answers a question; claim_input, \
-wait_on, wait_off, and history_notice carry what the runtime's session control takes \
-for them. A session's first turn, sent to its own ctl, also names agent, revision_id, \
-and context.\n\n\
-A frontend states facts about its session through the same file: name {\"name\"} \
-names it or clears the name with null; fork {\"turn\"} forks it at a turn and the \
-reply names the new session; bind {\"workspace\"} binds a shell to it; command \
-{\"record\"} records one state of a command that shell ran. An agent cannot state them.\n";
+Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
+and direct 9P clients.\n";
 
 /// The `/agents` directory of one session.
 pub(crate) struct Agents {
@@ -232,6 +226,80 @@ impl Directories {
         }))
     }
 
+    /// Returns the synchronous [`Action`]s backing `/sessions/{spawn,send,cancel,answer}`.
+    pub(crate) fn actions(&self, session: &str) -> Vec<(ActionId, Arc<dyn Action>)> {
+        let agents = self.agents(session);
+        [
+            SessionAction::new(
+                "spawn",
+                "Create and start a child session.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["objective"],
+                    "properties": {
+                        "objective": { "type": "string", "minLength": 1, "description": "Initial prompt/objective for the child session" },
+                        "name": { "type": "string", "minLength": 1, "description": "Optional human-readable child name" },
+                        "agent": { "type": "string", "minLength": 1, "description": "Optional declared agent slug (defaults to parent's agent)" },
+                        "cwd": { "type": "string", "minLength": 1, "description": "Optional working directory (defaults to parent's cwd)" },
+                        "revision_id": { "type": "string", "minLength": 1, "description": "Optional project revision id" },
+                        "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" },
+                        "stdin": { "type": "string", "description": "Optional stdin evidence text" },
+                        "strict_filter": { "type": "boolean", "description": "Enable strict filter mode" }
+                    }
+                }),
+                Arc::clone(&agents),
+            ),
+            SessionAction::new(
+                "send",
+                "Queue a follow-up turn on a child session or self.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["session", "text"],
+                    "properties": {
+                        "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
+                        "text": { "type": "string", "minLength": 1, "description": "Prompt text to send" },
+                        "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" }
+                    }
+                }),
+                Arc::clone(&agents),
+            ),
+            SessionAction::new(
+                "cancel",
+                "Cancel active turns on a session.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["session"],
+                    "properties": {
+                        "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
+                        "cascade": { "type": "boolean", "description": "Also cancel child sessions recursively" }
+                    }
+                }),
+                Arc::clone(&agents),
+            ),
+            SessionAction::new(
+                "answer",
+                "Answer a pending question from a session.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["session", "text"],
+                    "properties": {
+                        "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
+                        "text": { "type": "string", "minLength": 1, "description": "Answer text" },
+                        "question_id": { "type": "string", "minLength": 1, "description": "Optional specific question id" }
+                    }
+                }),
+                agents,
+            ),
+        ]
+        .into_iter()
+        .map(|action| (action.spec.id.clone(), Arc::new(action) as Arc<dyn Action>))
+        .collect()
+    }
+
     /// The directory of `session` itself, as `/agents/self` shows it.
     ///
     /// # Errors
@@ -261,6 +329,12 @@ impl Listing for AgentsListing {
             ),
         ];
         if self.with_self {
+            for op in ["spawn", "send", "cancel", "answer"] {
+                entries.push((
+                    op.to_owned(),
+                    stub_entry(&ActionId::new("sessions", op).expect("valid id")),
+                ));
+            }
             entries.push(("self".to_owned(), agents.own()?));
         }
         for (name, child) in agents.read(|dispatch| agents.children(dispatch))? {
@@ -274,6 +348,9 @@ impl Listing for AgentsListing {
         match name {
             "help" => Ok(Some(Entry::View(Arc::new(Help)))),
             "new" => Ok(Some(Entry::Control(Arc::new(New(Arc::clone(agents)))))),
+            op @ ("spawn" | "send" | "cancel" | "answer") if self.with_self => Ok(Some(
+                stub_entry(&ActionId::new("sessions", op).expect("valid id")),
+            )),
             "self" if self.with_self => Ok(Some(agents.own()?)),
             other => Ok(agents.child(other)?.map(|child| agents.directory(child))),
         }
@@ -291,10 +368,8 @@ impl View for Help {
 /// `/agents/new`: admits a child of this session.
 struct New(Arc<Agents>);
 
-impl Control for New {
-    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
-        let record: Value = serde_json::from_slice(line)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+impl New {
+    fn admit(&self, record: &Value, fallback_key: Option<&str>) -> io::Result<(String, String)> {
         let objective = record
             .get("objective")
             .and_then(Value::as_str)
@@ -312,6 +387,7 @@ impl Control for New {
         let key = record
             .get("key")
             .and_then(Value::as_str)
+            .or(fallback_key)
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // A child inherits the revision, agent, and working directory of
@@ -359,7 +435,120 @@ impl Control for New {
                 .to_params(),
             )?;
         }
-        Ok(format!("/sessions/{}\n", name.unwrap_or(id)).into_bytes())
+        let path = format!("/sessions/{}", name.unwrap_or_else(|| id.clone()));
+        Ok((id, path))
+    }
+}
+
+impl Control for New {
+    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        let record: Value = serde_json::from_slice(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let (_id, path) = self.admit(&record, None)?;
+        Ok(format!("{path}\n").into_bytes())
+    }
+}
+
+struct SessionAction {
+    op: &'static str,
+    spec: ActionSpec,
+    agents: Arc<Agents>,
+}
+
+impl SessionAction {
+    fn new(
+        op: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        agents: Arc<Agents>,
+    ) -> Self {
+        let id = ActionId::new("sessions", op).expect("valid static session action id");
+        Self {
+            op,
+            spec: ActionSpec {
+                schema_version: ACTION_SPEC_VERSION,
+                id,
+                description: description.to_owned(),
+                input_schema,
+                command_path: Some(format!("/sessions/{op}")),
+                permission: None,
+            },
+            agents,
+        }
+    }
+
+    fn resolve_target(&self, raw: &str) -> Result<String, ActionError> {
+        let name = raw
+            .trim()
+            .trim_start_matches("/sessions/")
+            .trim_end_matches('/');
+        if name == "self" || name == self.agents.session {
+            return Ok(self.agents.session.clone());
+        }
+        match self.agents.child(name) {
+            Ok(Some(child)) => Ok(child.session_id),
+            Ok(None) => Err(ActionError::new(
+                ActionErrorCode::NotFound,
+                format!("unknown session {raw:?}"),
+            )),
+            Err(error) => Err(ActionError::new(
+                ActionErrorCode::Refused,
+                error.to_string(),
+            )),
+        }
+    }
+}
+
+impl Action for SessionAction {
+    fn spec(&self) -> ActionSpec {
+        self.spec.clone()
+    }
+
+    fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
+        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+            return Ok(ActionOutcome::Refused(error));
+        }
+        if self.op == "spawn" {
+            let new = New(Arc::clone(&self.agents));
+            return match new.admit(&input, key) {
+                Ok((id, path)) => Ok(ActionOutcome::Sync(json!({"id": id, "path": path}))),
+                Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
+                    ActionErrorCode::Refused,
+                    error.to_string(),
+                ))),
+            };
+        }
+        let target_raw = input
+            .get("session")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let target_id = match self.resolve_target(target_raw) {
+            Ok(id) => id,
+            Err(error) => return Ok(ActionOutcome::Refused(error)),
+        };
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!(self.op));
+        params.insert("id".to_owned(), json!(target_id));
+        if let Some(obj) = input.as_object() {
+            for (field, value) in obj {
+                if field != "session" {
+                    params.insert(field.clone(), value.clone());
+                }
+            }
+        }
+        if self.op == "send"
+            && !params.contains_key("key")
+            && let Some(key) = key
+        {
+            params.insert("key".to_owned(), json!(key));
+        }
+        match self.agents.act(params) {
+            Ok(reply) => Ok(ActionOutcome::Sync(reply)),
+            Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
+                ActionErrorCode::Refused,
+                error.to_string(),
+            ))),
+        }
     }
 }
 

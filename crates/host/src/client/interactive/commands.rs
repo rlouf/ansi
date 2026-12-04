@@ -160,9 +160,9 @@ impl InteractiveHost {
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         let mut prompt = String::from(
-            "Inspect `/context/current.json` and compact older completed turns using `/context/ctl` \
-             to free context window space while preserving key decisions, file paths, and open work. \
-             Briefly summarize what was compacted.",
+            "Inspect `/context/status` (or `/context/current.json`) and compact older completed turns \
+             using `/context/compact` to free context window space while preserving key decisions, \
+             file paths, and open work. Briefly summarize what was compacted.",
         );
         if let Some(focus) = focus {
             prompt.push_str("\n\nFocus on preserving: ");

@@ -1752,10 +1752,11 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         let mut client = Client::connect(&socket, &actor).expect("a 9P client attaches");
 
         let help = String::from_utf8(client.read("sessions/help").expect("help")).expect("utf-8");
+        assert!(help.contains("/sessions/spawn"), "{help}");
         assert!(help.contains("/sessions/new"), "{help}");
         assert_eq!(
             client.list("sessions").expect("list"),
-            ["help", "new", "self"]
+            ["help", "new", "spawn", "send", "cancel", "answer", "self"]
         );
 
         let receipt = client
@@ -1767,7 +1768,9 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         assert_eq!(receipt, b"/sessions/reviewer\n");
         assert_eq!(
             client.list("sessions").expect("list"),
-            ["help", "new", "self", "reviewer"]
+            [
+                "help", "new", "spawn", "send", "cancel", "answer", "self", "reviewer"
+            ]
         );
         assert_eq!(
             client.list("sessions/reviewer").expect("child listing"),
@@ -1874,7 +1877,7 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
     let mut client = Client::attach(&socket, &session).expect("a frontend attaches by session id");
     assert_eq!(
         client.list("sessions").expect("list"),
-        ["help", "new", "self"]
+        ["help", "new", "spawn", "send", "cancel", "answer", "self"]
     );
     assert_eq!(
         client

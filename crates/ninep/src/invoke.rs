@@ -3,29 +3,33 @@
 //!
 //! Having one interpreter compile into both sides of the VM boundary guarantees
 //! identical schema-driven argument parsing, `--help` / `--ansi-describe`
-//! rendering, atomic `--ansi-output` saving, and structured error handling
-//! whether `/.actions` is kernel-mounted or reached over a userspace 9P socket.
+//! rendering, atomic `--ansi-output` saving, signal recovery diagnostics, and
+//! structured error handling whether `/.actions` is kernel-mounted or reached
+//! over a userspace 9P socket.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ansi_action::cli::{
-    CliMode, exit_code, parse_cli_args, parse_stub_action_id, render_describe, render_help,
-};
-use ansi_action::{ActionError, ActionErrorCode, ActionId, ActionReply, ActionRequest, ActionSpec};
 use serde_json::Value;
 
 use crate::Client;
+use crate::action::cli::{
+    CliMode, exit_code, parse_cli_args, parse_stub_action_id, render_describe, render_help,
+};
+use crate::action::{
+    ActionError, ActionErrorCode, ActionId, ActionReply, ActionRequest, ActionSpec,
+};
 
 /// Default timeout for host-socket replies during action invocation.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How `ansi-invoke` reaches the session's 9P action and resource namespace.
+/// How `ansi-invoke` reaches the session's 9P action namespace.
 #[derive(Clone, Debug)]
 pub enum InvokeTransport {
-    /// Mounted filesystem inside the guest VM (typically `/agent` or `/`).
+    /// Mounted filesystem inside the guest VM (typically `/agent`).
     Mounted {
         /// Mount root directory containing `.actions/`.
         root: PathBuf,
@@ -39,6 +43,91 @@ pub enum InvokeTransport {
     },
 }
 
+#[derive(Default)]
+struct InterruptState {
+    key: Option<String>,
+    invocation: Option<String>,
+    is_wait: bool,
+}
+
+impl InterruptState {
+    fn write_diagnostics(&self, stderr: &mut dyn Write) {
+        if self.is_wait
+            && let Some(inv) = &self.invocation
+        {
+            let _ = writeln!(
+                stderr,
+                "ansi-invoke: invocation: {inv}; retry `ansi-invoke wait {inv}` to recover"
+            );
+        }
+        if let Some(key) = &self.key {
+            let _ = writeln!(stderr, "ansi-invoke: request key: {key}");
+            if let Some(inv) = &self.invocation {
+                let _ = writeln!(stderr, "ansi-invoke: invocation: {inv}");
+            }
+            let _ = writeln!(
+                stderr,
+                "ansi-invoke: recover with the same command, --ansi-key, and input; local interruption does not cancel remote work"
+            );
+        }
+    }
+}
+
+fn spawn_signal_guard() -> Arc<Mutex<InterruptState>> {
+    let state = Arc::new(Mutex::new(InterruptState::default()));
+    let watcher = Arc::clone(&state);
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ]) {
+        let _ = std::thread::Builder::new()
+            .name("ansi-invoke-sig".into())
+            .spawn(move || {
+                if signals.forever().next().is_some() {
+                    let guard = watcher.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut stderr = io::stderr().lock();
+                    let _ = writeln!(stderr, "ansi-invoke: interrupted; stopped the local wait");
+                    guard.write_diagnostics(&mut stderr);
+                    let _ = stderr.flush();
+                    std::process::exit(i32::from(exit_code::CANCELLED));
+                }
+            });
+    }
+    state
+}
+
+fn set_interrupt_state(
+    interrupt: Option<&Arc<Mutex<InterruptState>>>,
+    key: Option<String>,
+    invocation: Option<String>,
+    is_wait: bool,
+) {
+    if let Some(state) = interrupt {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.key = key;
+        guard.invocation = invocation;
+        guard.is_wait = is_wait;
+    }
+}
+
+/// Runs `ansi-invoke` in a standalone process with SIGINT/SIGTERM/SIGHUP recovery
+/// diagnostics, returning the process exit code.
+#[must_use]
+pub fn run_invoke_process(transport: &InvokeTransport, argv: &[String]) -> u8 {
+    let interrupt = spawn_signal_guard();
+    let stderr_is_tty = io::stderr().is_terminal();
+    run_invoke_inner(
+        transport,
+        argv,
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+        stderr_is_tty,
+        Some(&interrupt),
+    )
+}
+
 /// Runs `ansi-invoke` with `argv` (excluding program name `argv[0]`), writing
 /// stdout/stderr to the supplied streams and returning a process exit code.
 pub fn run_invoke(
@@ -48,31 +137,34 @@ pub fn run_invoke(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    run_invoke_inner(transport, argv, stdin, stdout, stderr, false, None)
+}
+
+fn run_invoke_inner(
+    transport: &InvokeTransport,
+    argv: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stderr_is_tty: bool,
+    interrupt: Option<&Arc<Mutex<InterruptState>>>,
+) -> u8 {
+    let Some((first, rest)) = argv.split_first() else {
+        let _ = writeln!(
+            stderr,
+            "usage: ansi-invoke <COMMAND_PATH|ACTION_ID> [ARGS...]\n       \
+             ansi-invoke list\n       \
+             ansi-invoke status|wait|cancel <RECEIPT_PATH> [--ansi-output FILE] [--ansi-force]"
+        );
+        return exit_code::USAGE;
+    };
+
     let mut backend = match Backend::connect(transport) {
         Ok(backend) => backend,
         Err(error) => {
             let _ = writeln!(stderr, "ansi-invoke: {error}");
             return exit_code::REFUSED;
         }
-    };
-    run_with_backend(&mut backend, argv, stdin, stdout, stderr)
-}
-
-fn run_with_backend(
-    backend: &mut Backend,
-    argv: &[String],
-    stdin: &mut dyn Read,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> u8 {
-    let Some((first, rest)) = argv.split_first() else {
-        let _ = writeln!(
-            stderr,
-            "usage: ansi-invoke <ACTION_PATH|ACTION_ID> [ARGS...]\n       \
-             ansi-invoke list\n       \
-             ansi-invoke status|wait|cancel <RECEIPT_PATH> [--ansi-output FILE] [--ansi-force]"
-        );
-        return exit_code::USAGE;
     };
 
     match first.as_str() {
@@ -81,18 +173,7 @@ fn run_with_backend(
                 let _ = writeln!(stderr, "ansi-invoke: list takes no arguments");
                 return exit_code::USAGE;
             }
-            return match backend.list_actions() {
-                Ok(ids) => {
-                    for id in ids {
-                        let _ = writeln!(stdout, "{}", id.tool_path());
-                    }
-                    exit_code::SUCCESS
-                }
-                Err(error) => {
-                    let _ = writeln!(stderr, "ansi-invoke: {error}");
-                    exit_code::REFUSED
-                }
-            };
+            return list_commands(&mut backend, stdout, stderr);
         }
         "status" => {
             let [receipt] = rest else {
@@ -126,7 +207,9 @@ fn run_with_backend(
                 }
             };
         }
-        "wait" => return run_wait(backend, rest, stdout, stderr),
+        "wait" => {
+            return run_wait(&mut backend, rest, stderr_is_tty, stdout, stderr, interrupt);
+        }
         _ => {}
     }
 
@@ -141,22 +224,23 @@ fn run_with_backend(
     let spec = match backend.describe_action(&action_id) {
         Ok(spec) => spec,
         Err(error) => {
-            let _ = writeln!(stderr, "ansi-invoke: {}: {error}", action_id.tool_path());
+            let _ = writeln!(stderr, "ansi-invoke: {first}: {error}");
             return exit_code::REFUSED;
         }
     };
+    let command_path = spec.command_path();
 
     let parsed = match parse_cli_args(&spec, rest) {
         Ok(parsed) => parsed,
         Err(error) => {
-            let _ = writeln!(stderr, "{}: {error}", action_id.tool_path());
+            let _ = writeln!(stderr, "{command_path}: {error}");
             return exit_code::USAGE;
         }
     };
 
     match parsed.mode {
         CliMode::Help => {
-            let _ = write!(stdout, "{}", render_help(&spec, &action_id.tool_path()));
+            let _ = write!(stdout, "{}", render_help(&spec, &command_path));
             return exit_code::SUCCESS;
         }
         CliMode::Describe => match render_describe(&spec) {
@@ -172,11 +256,18 @@ fn run_with_backend(
         CliMode::Execute => {}
     }
 
+    if let Some(dest) = parsed.output.as_deref()
+        && let Err(error) = precheck_output(dest, parsed.force)
+    {
+        let _ = writeln!(stderr, "ansi-invoke: {}: {error}", dest.display());
+        return exit_code::REFUSED;
+    }
+
     let input = match &parsed.input_source {
         Some(source) => match read_json_input(source, stdin) {
             Ok(value) => value,
             Err(error) => {
-                let _ = writeln!(stderr, "{}: {error}", action_id.tool_path());
+                let _ = writeln!(stderr, "{command_path}: {error}");
                 return exit_code::USAGE;
             }
         },
@@ -190,45 +281,84 @@ fn run_with_backend(
         key: Some(key.clone()),
         input,
     };
+    set_interrupt_state(interrupt, Some(key.clone()), None, false);
 
     let reply = match backend.invoke_action(&action_id, &request) {
         Ok(reply) => reply,
         Err(error) => {
-            let _ = writeln!(stderr, "{}: {error}", action_id.tool_path());
-            let _ = writeln!(
-                stderr,
-                "ansi-invoke: request key: {key}; retry with --ansi-key {key} to recover"
-            );
+            let _ = writeln!(stderr, "{command_path}: {error}");
+            let _ = writeln!(stderr, "ansi-invoke: request key: {key}");
             return exit_code::REFUSED;
         }
     };
 
     match reply {
-        ActionReply::Sync { result, .. } => deliver_json(
-            &result,
-            parsed.output.as_deref(),
-            parsed.force,
-            stdout,
-            stderr,
-        ),
+        ActionReply::Sync { result, .. } => {
+            set_interrupt_state(interrupt, None, None, false);
+            deliver_json(
+                &result,
+                parsed.output.as_deref(),
+                parsed.force,
+                stderr_is_tty,
+                stdout,
+                stderr,
+            )
+        }
         ActionReply::Async { resource_path, .. } => {
+            set_interrupt_state(
+                interrupt,
+                Some(key.clone()),
+                Some(resource_path.clone()),
+                false,
+            );
             if parsed.no_wait {
-                let _ = writeln!(stdout, "{resource_path}");
+                if let Err(error) = writeln!(stdout, "{resource_path}") {
+                    let _ = writeln!(stderr, "ansi-invoke: {error}");
+                    let _ = writeln!(stderr, "ansi-invoke: request key: {key}");
+                    let _ = writeln!(stderr, "ansi-invoke: invocation: {resource_path}");
+                    return exit_code::REFUSED;
+                }
                 return exit_code::SUCCESS;
             }
             wait_for_receipt(
-                backend,
+                &mut backend,
                 &resource_path,
                 Some(&key),
                 parsed.output.as_deref(),
                 parsed.force,
+                stderr_is_tty,
+                false,
                 stdout,
                 stderr,
             )
         }
         ActionReply::Refused { error, .. } => {
-            print_refusal(&action_id.tool_path(), &error, stderr);
+            set_interrupt_state(interrupt, None, None, false);
+            print_refusal(&command_path, &error, stderr);
             error_exit_code(error.code)
+        }
+    }
+}
+
+fn list_commands(backend: &mut Backend, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    match backend.list_actions() {
+        Ok(ids) => {
+            let mut paths = Vec::with_capacity(ids.len());
+            for id in ids {
+                let path = backend
+                    .describe_action(&id)
+                    .map_or_else(|_| id.tool_path(), |spec| spec.command_path());
+                paths.push(path);
+            }
+            paths.sort();
+            for path in paths {
+                let _ = writeln!(stdout, "{path}");
+            }
+            exit_code::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "ansi-invoke: {error}");
+            exit_code::REFUSED
         }
     }
 }
@@ -236,8 +366,10 @@ fn run_with_backend(
 fn run_wait(
     backend: &mut Backend,
     args: &[String],
+    stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    interrupt: Option<&Arc<Mutex<InterruptState>>>,
 ) -> u8 {
     let mut receipt: Option<String> = None;
     let mut output: Option<PathBuf> = None;
@@ -246,16 +378,15 @@ fn run_wait(
     while i < args.len() {
         match args[i].as_str() {
             "--ansi-output" | "-o" => {
-                if i + 1 >= args.len() {
+                let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ansi-invoke: --ansi-output requires a file path");
                     return exit_code::USAGE;
-                }
-                i += 1;
-                output = Some(PathBuf::from(&args[i]));
+                };
+                output = Some(PathBuf::from(val));
+                i += 2;
+                continue;
             }
-            "--ansi-force" | "--force" => {
-                force = true;
-            }
+            "--ansi-force" | "--force" => force = true,
             other if other.starts_with('-') => {
                 let _ = writeln!(stderr, "ansi-invoke: unknown wait option {other}");
                 return exit_code::USAGE;
@@ -278,38 +409,57 @@ fn run_wait(
         let _ = writeln!(stderr, "ansi-invoke: --ansi-force requires --ansi-output");
         return exit_code::USAGE;
     }
+    if let Some(dest) = output.as_deref()
+        && let Err(error) = precheck_output(dest, force)
+    {
+        let _ = writeln!(stderr, "ansi-invoke: {}: {error}", dest.display());
+        return exit_code::REFUSED;
+    }
+    set_interrupt_state(interrupt, None, Some(receipt.clone()), true);
     wait_for_receipt(
         backend,
         &receipt,
         None,
         output.as_deref(),
         force,
+        stderr_is_tty,
+        true,
         stdout,
         stderr,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_receipt(
     backend: &mut Backend,
     receipt: &str,
     key: Option<&str>,
     output: Option<&Path>,
     force: bool,
+    stderr_is_tty: bool,
+    is_wait: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
     let base = receipt.trim_end_matches('/');
-    let result_bytes = match backend.read_path(&format!("{base}/result")) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = writeln!(stderr, "ansi-invoke: {receipt}: {error}");
-            if let Some(k) = key {
-                let _ = writeln!(stderr, "ansi-invoke: request key: {k}");
-            }
+    let write_recovery = |stderr: &mut dyn Write| {
+        if is_wait {
             let _ = writeln!(
                 stderr,
                 "ansi-invoke: invocation: {receipt}; retry `ansi-invoke wait {receipt}` to recover"
             );
+        }
+        if let Some(k) = key {
+            let _ = writeln!(stderr, "ansi-invoke: request key: {k}");
+            let _ = writeln!(stderr, "ansi-invoke: invocation: {receipt}");
+        }
+    };
+
+    let result_bytes = match backend.read_path(&format!("{base}/result")) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = writeln!(stderr, "ansi-invoke: {receipt}: {error}");
+            write_recovery(stderr);
             return exit_code::REFUSED;
         }
     };
@@ -320,6 +470,7 @@ fn wait_for_receipt(
                 stderr,
                 "ansi-invoke: {receipt}: cannot read status: {error}"
             );
+            write_recovery(stderr);
             return exit_code::FAILED;
         }
     };
@@ -329,21 +480,26 @@ fn wait_for_receipt(
         .unwrap_or_else(|| "unknown".to_owned());
 
     match state.as_str() {
-        "succeeded" => deliver_bytes(&result_bytes, output, force, stdout, stderr),
+        "succeeded" => {
+            let code = deliver_bytes(&result_bytes, output, force, stderr_is_tty, stdout, stderr);
+            if code != exit_code::SUCCESS {
+                write_recovery(stderr);
+            }
+            code
+        }
         "cancelled" => {
             let _ = stderr.write_all(&result_bytes);
             let _ = writeln!(stderr, "ansi-invoke: invocation {receipt} was cancelled");
+            write_recovery(stderr);
             exit_code::CANCELLED
         }
         _failed_or_unknown => {
             let _ = stderr.write_all(&result_bytes);
-            if let Some(k) = key {
-                let _ = writeln!(stderr, "ansi-invoke: request key: {k}");
-            }
             let _ = writeln!(
                 stderr,
                 "ansi-invoke: invocation {receipt} ended in state {state}"
             );
+            write_recovery(stderr);
             exit_code::FAILED
         }
     }
@@ -376,10 +532,38 @@ fn read_json_input(source: &str, stdin: &mut dyn Read) -> io::Result<Value> {
     })
 }
 
+fn precheck_output(destination: &Path, force: bool) -> io::Result<()> {
+    if !force && fs::symlink_metadata(destination).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "already exists; use --ansi-force to replace it",
+        ));
+    }
+    if fs::metadata(destination).is_ok_and(|meta| meta.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "output destination is a directory",
+        ));
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let meta = fs::metadata(parent)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "output parent is not a directory",
+        ));
+    }
+    Ok(())
+}
+
 fn deliver_json(
     value: &Value,
     output: Option<&Path>,
     force: bool,
+    stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -391,13 +575,14 @@ fn deliver_json(
         }
     };
     bytes.push(b'\n');
-    deliver_bytes(&bytes, output, force, stdout, stderr)
+    deliver_bytes(&bytes, output, force, stderr_is_tty, stdout, stderr)
 }
 
 fn deliver_bytes(
     bytes: &[u8],
     output: Option<&Path>,
     force: bool,
+    stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -409,7 +594,12 @@ fn deliver_bytes(
         return exit_code::SUCCESS;
     };
     match publish_atomic(destination, bytes, force) {
-        Ok(()) => exit_code::SUCCESS,
+        Ok(()) => {
+            if stderr_is_tty {
+                let _ = writeln!(stderr, "Saved result to {}", destination.display());
+            }
+            exit_code::SUCCESS
+        }
         Err(error) => {
             let _ = writeln!(stderr, "ansi-invoke: {}: {error}", destination.display());
             exit_code::REFUSED
@@ -439,7 +629,18 @@ fn publish_atomic(destination: &Path, bytes: &[u8], force: bool) -> io::Result<(
     let publish_res = if force {
         fs::rename(&temp, destination)
     } else {
-        fs::hard_link(&temp, destination).and_then(|()| fs::remove_file(&temp))
+        fs::hard_link(&temp, destination)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "already exists; use --ansi-force to replace it",
+                    )
+                } else {
+                    error
+                }
+            })
+            .and_then(|()| fs::remove_file(&temp))
     };
     if let Err(error) = publish_res {
         let _ = fs::remove_file(&temp);
@@ -455,14 +656,11 @@ fn print_refusal(command: &str, error: &ActionError, stderr: &mut dyn Write) {
 const fn error_exit_code(code: ActionErrorCode) -> u8 {
     match code {
         ActionErrorCode::ValidationFailed | ActionErrorCode::InvalidKey => exit_code::USAGE,
-        ActionErrorCode::Denied
-        | ActionErrorCode::KeyConflict
-        | ActionErrorCode::NotFound
-        | ActionErrorCode::PreconditionFailed => exit_code::REFUSED,
+        ActionErrorCode::Refused | ActionErrorCode::KeyConflict | ActionErrorCode::NotFound => {
+            exit_code::REFUSED
+        }
         ActionErrorCode::Cancelled => exit_code::CANCELLED,
-        ActionErrorCode::ExecutionFailed
-        | ActionErrorCode::OutcomeUnknown
-        | ActionErrorCode::Internal => exit_code::FAILED,
+        ActionErrorCode::ExecutionFailed | ActionErrorCode::Internal => exit_code::FAILED,
     }
 }
 
@@ -476,7 +674,19 @@ impl Backend {
         match transport {
             InvokeTransport::Mounted { root } => Ok(Self::Mounted { root: root.clone() }),
             InvokeTransport::NinepSocket { socket, actor } => {
-                let client = Client::connect(socket, actor)?;
+                let client = Client::connect(socket, actor).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "this shell holds no plugin lease",
+                        )
+                    } else {
+                        io::Error::new(
+                            error.kind(),
+                            format!("cannot reach the tool namespace: {error}"),
+                        )
+                    }
+                })?;
                 client.set_reply_timeout(Some(REPLY_TIMEOUT))?;
                 Ok(Self::Ninep(client))
             }
@@ -487,8 +697,12 @@ impl Backend {
         let Self::Mounted { root } = self else {
             unreachable!()
         };
-        let rel = path.trim_start_matches('/');
-        root.join(rel)
+        if let Some(rest) = path.strip_prefix("/agent/")
+            && root == Path::new("/agent")
+        {
+            return root.join(rest);
+        }
+        root.join(path.trim_start_matches('/'))
     }
 
     fn list_actions(&mut self) -> io::Result<Vec<ActionId>> {
@@ -529,8 +743,8 @@ impl Backend {
         match self {
             Self::Ninep(client) => client.describe_action(&protocol_path),
             Self::Mounted { .. } => {
-                let file = self.resolve_mounted(&format!("{protocol_path}/action.json"));
-                let bytes = fs::read(file)?;
+                let bytes =
+                    fs::read(self.resolve_mounted(&format!("{protocol_path}/action.json")))?;
                 serde_json::from_slice(&bytes).map_err(io::Error::other)
             }
         }

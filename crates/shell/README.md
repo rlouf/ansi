@@ -39,10 +39,10 @@ network device and no host environment.
 
 The shell root is a cached read-only ext4 rootfs built from an OCI image
 (default `debian:trixie-slim`, or a custom `[vm]` image/packages/setup in
-`.ansi/config.toml`), with ANSI's `call` and `context` binaries overlaid at
-`/usr/local/bin`. The rootfs is mounted read-only; workspace scripts can still
-execute, and each session keeps private writable scratch directories (`/tmp`,
-`/run`, `/home/agent`, `/cache`).
+`.ansi/config.toml`), with ANSI's `/run/ansi-invoke` shebang interpreter bound
+from the guest executor binary. The rootfs is mounted read-only; workspace scripts
+can still execute, and each session keeps private writable scratch directories
+(`/tmp`, `/run`, `/home/agent`, `/cache`).
 
 ANSI downloads the micro-VM boot bundle, builds or downloads the guest
 executor, pulls and caches the OCI rootfs, and starts the controller itself;
@@ -84,8 +84,9 @@ skill's full instructions enter context only when the model reads its
 `SKILL.md`. Tools and the session's own view are served under `tools/` and
 `agents/` in the same directory.
 
-The kernel mount permits reads and writes without caching and keeps `nodev`,
-`nosuid`, and `noexec`. The provider must reject writes to passive files and
+The kernel mount permits reads and writes without caching and keeps `nodev`
+and `nosuid` (allowing `#!/run/ansi-invoke` executable stubs in the actor
+namespace). The provider must reject writes to passive files and
 accept them only on documented active interfaces; this runner transports file
 operations without interpreting them. A provider must tolerate the harmless
 `O_CREAT` that Bash `<>` sends on an existing active file without allocating

@@ -98,7 +98,11 @@ fn run_external_turn(
     let task = turn.task;
     let previous_external_id =
         lookup_external_session(turn.database, &task.session_id, kind.as_str());
-    let (objective, instructions) = build_turn_prompt(task);
+    let mounted_tools = turn
+        .environment
+        .mounted_tool_groups(&task.session_id)
+        .unwrap_or_default();
+    let (objective, instructions) = build_turn_prompt(task, &mounted_tools);
     let command = match kind {
         ExternalKind::Claude => build_claude_command(
             task,
@@ -407,9 +411,12 @@ fn emit_projected_steps(
     Ok(())
 }
 
-/// Builds the turn objective and unified instructions (skills + Plan 9
-/// namespace guide) for an external runner turn.
-fn build_turn_prompt(task: &AgentTask) -> (String, String) {
+/// Builds the turn objective and unified instructions (skills, mounted tools,
+/// and Plan 9 namespace guide) for an external runner turn.
+fn build_turn_prompt(
+    task: &AgentTask,
+    mounted_tools: &[(String, Option<String>)],
+) -> (String, String) {
     let objective = match timeline::user_message(&task.event) {
         Some(message) => message.to_owned(),
         None => {
@@ -431,6 +438,7 @@ fn build_turn_prompt(task: &AgentTask) -> (String, String) {
         &task.project_root,
         &task.agent_assets.skill_roots,
     );
+    instructions.push_str(&super::invocation::mounted_tools_section(mounted_tools));
     instructions.push_str("\n\n");
     instructions.push_str(PLAN9_RUNNER_GUIDE);
     if !task.agent.mounts.is_empty() {
@@ -446,10 +454,10 @@ fn build_turn_prompt(task: &AgentTask) -> (String, String) {
 pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
 - You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\
 - Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
-- Unified tools & MCP plugins: inspect `/tools/help` and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--ansi-describe` for usage).\n\
+- Unified tools & MCP plugins: inspect `/tools/help` (and `/tools/<plugin>/help`) and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--ansi-describe` for usage).\n\
 - Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
-- Events: inspect `/events/help` and `/events/trigger.json`; stage downstream events via `/events/publish`.\n\
-- Peer agents: inspect `/sessions/help`; delegate or wait by reading `/sessions/<id>/turns/<n>/answer`.\n\
+- Events: inspect `/events/help` and `/events/trigger.json`; run `/events/publish --help` to stage downstream events.\n\
+- Peer agents: inspect `/sessions/help`; run `/sessions/spawn --help` to delegate and read `/sessions/<id>/turns/<n>/answer` to wait.\n\
 - Host UTC clock: read `/now`.";
 
 fn build_claude_command(

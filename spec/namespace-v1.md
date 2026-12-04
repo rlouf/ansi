@@ -2,41 +2,53 @@
 
 Status: normative.
 
-This specification extends [`ansi-namespace-v0`](namespace-v0.md) by exposing
-granted external tools under `tools/{group}/{name}` as direct executable
+This specification extends [`ansi-namespace-v0`](namespace-v0.md) by projecting
+both granted external tools and built-in runtime actions as direct executable
 commands (`#!/run/ansi-invoke`) backed by a hidden 9P protocol tree under
 `.actions/{group}/{name}`.
 
-All other session directories (`context/`, `events/`, `sessions/`, `skills/`,
-`agents/`) and the entire trusted root namespace remain unchanged from
-`ansi-namespace-v0`.
+Standalone helper scripts (`call`, `context`) are removed; every read is a file
+and every action is an executable command inside its owning namespace directory.
 
 ## 1. Version
 
 `version` at the root and at the top of every session's namespace reads
 `ansi-namespace-v1\n`.
 
-## 2. Executable tools (`tools/`) and internal protocol (`.actions/`)
+## 2. Internal action protocol (`.actions/`)
 
-Each granted external tool (`web/search`, installed MCP plugin tools) is
-projected into two synchronized paths inside its session namespace:
+Every executable command in the session namespace is backed by a protocol
+directory under `.actions/{group}/{name}` (mounted inside `/agent/.actions/` in
+the VM and not symlinked at `/`):
 
 | Path | Kind | Meaning |
 |---|---|---|
-| `tools/help` | file | Summary listing of mounted tools |
-| `tools/{group}/{name}` | file (`0o555`) | Synthetic executable stub (`#!/run/ansi-invoke`) accepting schema-derived CLI flags, `--help`, `--ansi-describe`, `--ansi-key`, `--ansi-no-wait`, `--ansi-output`, and `--ansi-input` |
-| `.actions/{group}/{name}/action.json` | file | `ActionSpec` JSON document (`id`, `description`, `input_schema`, optional `output_schema`, `effects`, `delivery`) |
-| `.actions/{group}/{name}/call` | control | Accepts one JSON line `{"key"?:STRING,"input":VALUE}` (also accepting legacy `"id"` for `key`) and always replies with a structured JSON `ActionReply` envelope (`mode`: `sync`, `async`, or `refused`) |
-| `.actions/{group}/{name}/{invocation}/input` | file | Admitted canonical JSON input |
-| `.actions/{group}/{name}/{invocation}/status` | file | Lifecycle state (`running`, `succeeded`, `failed`, `cancelled`, `unknown`, `denied`) |
+| `.actions/{group}/{name}/action.json` | file | `ActionSpec` JSON document (`id`, `description`, `input_schema`, optional `command_path`, optional `permission`) |
+| `.actions/{group}/{name}/call` | control | Accepts one JSON line `{"key"?:STRING,"input":VALUE}` (also accepting legacy `"id"`) and replies with a structured JSON `ActionReply` (`mode`: `sync`, `async`, or `refused`) |
+| `.actions/{group}/{name}/{invocation}/input` | file | Admitted canonical JSON input (async actions) |
+| `.actions/{group}/{name}/{invocation}/status` | file | Lifecycle state (`running`, `succeeded`, `failed`, `cancelled`, `unknown`) |
 | `.actions/{group}/{name}/{invocation}/result` | stream | Terminal result JSON; a read blocks until terminal state |
 | `.actions/{group}/{name}/{invocation}/ctl` | control | Accepts `cancel` or `{"op":"cancel"}` |
 
-`.actions/` is mounted inside `/agent/.actions/` in the VM and is not symlinked
-at `/`, keeping the guest root namespace uncluttered while remaining accessible
-to `/run/ansi-invoke`, `call`, and 9P clients.
+## 3. Executable commands
 
-## 3. Conformance
+All executable stubs have mode `0o555` (`#!/run/ansi-invoke`) and accept
+schema-derived CLI flags, `--help`, `--ansi-describe`, `--ansi-key`,
+`--ansi-no-wait`, `--ansi-output`, `--ansi-force`, and `--ansi-input FILE|-`.
+
+| Path | Backing action | Purpose |
+|---|---|---|
+| `tools/help` | — | Shared invocation guide and summary listing of mounted external tool groups |
+| `tools/{group}/help` | — | Group/plugin description, granted tool summaries, and optional `HELP.md` text beside `plugin.yaml` |
+| `tools/{group}/{name}` | `.actions/{group}/{name}` | Granted external tools (`web/search`, MCP plugins; async via `ActionBroker`; `help` is reserved) |
+| `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
+| `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
+| `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous) |
+| `sessions/{spawn,send,cancel,answer}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
+
+The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.
+
+## 4. Conformance
 
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by

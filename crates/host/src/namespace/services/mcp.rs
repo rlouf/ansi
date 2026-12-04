@@ -1,31 +1,31 @@
 //! Adapts discovered MCP tools to the shared journaled operation interface.
 //!
 //! The host selects authorized tools and supplies an authenticated connection.
-//! Mounting uses the same [`super::JournaledService`] as native web search:
+//! Mounting uses the same [`super::ActionBroker`] as native web search:
 //!
 //! ```no_run
-//! use ansi_host::services::{JournaledService, mcp::McpTool};
+//! use ansi_host::services::{ActionBroker, Context, mcp::McpTool};
+//! use ansi_ninep::ActionId;
 //! use std::sync::Arc;
 //!
 //! let runtime = Arc::new(tokio::runtime::Runtime::new()?);
 //! let client = Arc::new(runtime.block_on(ansi_host::mcp::client::McpClient::connect(
 //!     "https://mcp.example.test", "host-managed-token", &[],
 //! ))?);
-//! let server = ansi_ninep::Server::bind("/tmp/ansi-tools.sock")?;
-//! server.add_actor("actor", "Read /tools/help")?;
+//! let broker = Arc::new(ActionBroker::new());
+//! let ctx = Context::new("session".into(), "run".into(), "/tmp/ansi.sqlite".into());
 //! for operation in McpTool::discover(client, runtime)? {
 //!     let name = operation.descriptor().name.to_string();
-//!     let service = JournaledService::for_session(
-//!         format!("example/{name}"), "session".into(), "run".into(),
-//!         "/tmp/ansi.sqlite".into(), Arc::new(operation),
+//!     let id = ActionId::new("example", &name)?;
+//!     let _action = broker.wrap_operation(
+//!         id, Some("read".into()), None, ctx.clone(), Arc::new(operation),
 //!     );
-//!     server.add_service("actor", "example", &name, Arc::new(service))?;
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! This exposes `/tools/example/TOOL` in the actor view. Local validation checks
-//! that arguments are an object; the MCP server validates its input schema.
+//! This exposes `/tools/example/TOOL` and `/.actions/example/TOOL` in the actor
+//! view. Schema validation runs once at [`super::ActionBroker`] admission.
 //! Tool errors retain the complete MCP result with failed status. Explicit
 //! cancellation stops local execution without promising remote cancellation;
 //! retries of that invocation recover its retained outcome instead of replaying.
@@ -101,11 +101,10 @@ impl McpTool {
 
 impl Operation for McpTool {
     fn help(&self) -> String {
-        format!(
-            "{}\n\n{}\n\nRead input.schema.json for arguments. Submit JSON through call. The result preserves the complete MCP response, including content, structuredContent, and isError.\n",
-            self.tool.name,
-            self.tool.description.as_deref().unwrap_or_default()
-        )
+        match self.tool.description.as_deref() {
+            Some(desc) if !desc.trim().is_empty() => format!("{}\n", desc.trim()),
+            _ => format!("{}\n", self.tool.name),
+        }
     }
 
     fn schema(&self) -> Value {
@@ -118,10 +117,6 @@ impl Operation for McpTool {
                 io::ErrorKind::InvalidInput,
                 "MCP arguments must be a JSON object",
             ));
-        }
-        let schema = self.schema();
-        if let Err(error) = ansi_action::validate_input(&schema, input) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, error.message));
         }
         Ok(())
     }

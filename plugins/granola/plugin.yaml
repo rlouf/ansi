@@ -1,7 +1,6 @@
 name: granola
 version: 1
 description: Read meeting notes and transcripts from Granola.
-skill: SKILL.md
 mcp: https://mcp.granola.ai/mcp
 auth:
   scopes: [mcp]

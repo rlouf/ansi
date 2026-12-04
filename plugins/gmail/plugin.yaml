@@ -1,7 +1,6 @@
 name: gmail
 version: 1
 description: Search and read Gmail, download attachments.
-skill: SKILL.md
 mcp: https://gmailmcp.googleapis.com/mcp/v1
 auth:
   provider: google

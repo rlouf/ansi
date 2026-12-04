@@ -351,36 +351,28 @@ impl Client {
             }
         }
     }
-    /// Submits a complete request frame and returns its invocation receipt.
-    ///
-    /// # Errors
-    /// Returns path, transport, or admission errors.
-    pub fn submit(&mut self, service: &str, frame: &[u8]) -> io::Result<Vec<u8>> {
-        self.call(&format!("{service}/call"), frame)
-    }
-
-    /// Reads a typed action's live [`ansi_action::ActionSpec`] from
+    /// Reads a typed action's live [`crate::ActionSpec`] from
     /// `<protocol_path>/action.json`.
     ///
     /// # Errors
     /// Returns path, transport, or JSON decode errors.
-    pub fn describe_action(&mut self, protocol_path: &str) -> io::Result<ansi_action::ActionSpec> {
+    pub fn describe_action(&mut self, protocol_path: &str) -> io::Result<crate::ActionSpec> {
         let path = format!("{}/action.json", protocol_path.trim_end_matches('/'));
         let bytes = self.read(&path)?;
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
-    /// Submits a typed [`ansi_action::ActionRequest`] to `<protocol_path>/call`
-    /// and returns the structured [`ansi_action::ActionReply`].
+    /// Submits a typed [`crate::ActionRequest`] to `<protocol_path>/call`
+    /// and returns the structured [`crate::ActionReply`].
     ///
     /// # Errors
     /// Returns path, transport, or JSON framing errors. Semantic refusals are
-    /// returned inside [`ansi_action::ActionReply::Refused`].
+    /// returned inside [`crate::ActionReply::Refused`].
     pub fn invoke_action(
         &mut self,
         protocol_path: &str,
-        request: &ansi_action::ActionRequest,
-    ) -> io::Result<ansi_action::ActionReply> {
+        request: &crate::ActionRequest,
+    ) -> io::Result<crate::ActionReply> {
         let mut frame = serde_json::to_vec(request).map_err(io::Error::other)?;
         frame.push(b'\n');
         let path = format!("{}/call", protocol_path.trim_end_matches('/'));
@@ -388,11 +380,11 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
-    /// Lists canonical [`ansi_action::ActionId`]s mounted under `/.actions`.
+    /// Lists canonical [`crate::ActionId`]s mounted under `/.actions`.
     ///
     /// # Errors
     /// Returns path or transport errors.
-    pub fn list_actions(&mut self) -> io::Result<Vec<ansi_action::ActionId>> {
+    pub fn list_actions(&mut self) -> io::Result<Vec<crate::ActionId>> {
         let mut ids = Vec::new();
         let groups = match self.list(".actions") {
             Ok(groups) => groups,
@@ -411,7 +403,7 @@ impl Client {
                 if name == "help" {
                     continue;
                 }
-                if let Ok(id) = ansi_action::ActionId::new(&group, &name) {
+                if let Ok(id) = crate::ActionId::new(&group, &name) {
                     ids.push(id);
                 }
             }
