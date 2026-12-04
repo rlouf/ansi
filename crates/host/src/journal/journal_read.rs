@@ -5,7 +5,7 @@
 //! namespace's root, and the [`RootClient`](crate::RootClient) implements
 //! this trait over them, so the same projections work over a forwarded
 //! socket on another machine. The runtime answers those files from
-//! [`SharedReaders`], a pool of read-only connections that never waits
+//! a shared pool of read-only connections (`SharedReaders`) that never waits
 //! behind the runtime actor's mailbox.
 
 use std::io;
