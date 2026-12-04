@@ -338,7 +338,7 @@ ansi plugins install gmail
 
 In the VM, granted plugin tools are directly executable under `/tools/<plugin>/<tool>`,
 with `/tools/help` documenting shared invocation flags and `/tools/<plugin>/help`
-describing that plugin's granted tools (and any optional plugin-authored `help:` file).
+describing that plugin's granted tools (plus an optional `HELP.md` beside `plugin.yaml`).
 In a host shell attached to an ANSI session, `ansi-invoke` reaches the same 9P objects
 through the shell's plugin lease with no mount:
 

@@ -13,7 +13,7 @@ use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
     CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, google_identity,
     google_registration, installed_plugins, open_in_browser, plugins_dir, read_plugin,
-    store::MANIFEST_FILE,
+    store::{HELP_FILE, MANIFEST_FILE},
 };
 
 /// The plugins that ship with ansi.
@@ -369,7 +369,7 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
 struct PluginSource {
     name: String,
     manifest: String,
-    help: Option<(String, String)>,
+    help: Option<String>,
 }
 
 impl PluginSource {
@@ -390,12 +390,11 @@ impl PluginSource {
         let manifest = ansi_plugin::parse_manifest(&bytes).map_err(session_backend_error)?;
         let text = String::from_utf8(bytes)
             .map_err(|error| session_backend_error(format!("{}: {error}", path.display())))?;
-        let help = match &manifest.help {
-            Some(help_name) => {
-                let help_path = path.parent().unwrap_or(Path::new(".")).join(help_name);
-                Some((help_name.clone(), fs::read_to_string(&help_path)?))
-            }
-            None => None,
+        let help_path = path.parent().unwrap_or(Path::new(".")).join(HELP_FILE);
+        let help = if help_path.is_file() {
+            Some(fs::read_to_string(&help_path)?)
+        } else {
+            None
         };
         Ok(Self {
             name: manifest.name.as_str().to_owned(),
@@ -408,14 +407,7 @@ impl PluginSource {
         let plugin = read_plugin(path).map_err(session_backend_error)?;
         let manifest = fs::read_to_string(path.join(MANIFEST_FILE))?;
         let help = match plugin.help_path() {
-            Some(help) => {
-                let file_name = help
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("HELP.md")
-                    .to_owned();
-                Some((file_name, fs::read_to_string(&help)?))
-            }
+            Some(help_path) => Some(fs::read_to_string(&help_path)?),
             None => None,
         };
         Ok(Self {
@@ -448,8 +440,8 @@ impl PluginSource {
         let target = root.join(&self.name);
         fs::create_dir_all(&target)?;
         fs::write(target.join(MANIFEST_FILE), self.manifest)?;
-        if let Some((file_name, text)) = self.help {
-            fs::write(target.join(file_name), text)?;
+        if let Some(text) = self.help {
+            fs::write(target.join(HELP_FILE), text)?;
         }
         Ok(target)
     }

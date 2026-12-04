@@ -9,22 +9,23 @@ use ansi_plugin::{PluginManifest, parse_manifest};
 /// The manifest file name inside a plugin directory.
 pub const MANIFEST_FILE: &str = "plugin.yaml";
 
+/// The optional help file name inside a plugin directory.
+pub const HELP_FILE: &str = "HELP.md";
+
 /// One plugin as installed on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledPlugin {
     /// The validated manifest.
     pub manifest: PluginManifest,
-    /// The directory holding the manifest and its optional help file.
+    /// The directory holding the manifest and optional `HELP.md`.
     pub directory: PathBuf,
 }
 
 impl InstalledPlugin {
-    /// Returns the plugin's optional help file, when the manifest declares one.
+    /// Returns the plugin's `HELP.md` file when present beside `plugin.yaml`.
     pub fn help_path(&self) -> Option<PathBuf> {
-        self.manifest
-            .help
-            .as_ref()
-            .map(|help| self.directory.join(help))
+        let path = self.directory.join(HELP_FILE);
+        path.is_file().then_some(path)
     }
 }
 

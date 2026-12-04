@@ -234,8 +234,6 @@ pub struct PluginManifest {
     pub version: u32,
     /// One line shown by `ansi plugins list`.
     pub description: String,
-    /// Optional help file beside the manifest, appended to `/tools/<plugin>/help`.
-    pub help: Option<String>,
     /// The Streamable HTTP MCP server URL, when this plugin exposes tools.
     pub mcp: Option<String>,
     /// The OAuth authentication for `mcp`, defaulted to MCP discovery when omitted.
@@ -276,7 +274,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         name,
         version,
         description,
-        help,
         mcp,
         auth,
         tools,
@@ -293,14 +290,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
     }
     if description.trim().is_empty() {
         return Err(ManifestError::new(Some("description"), "must not be empty"));
-    }
-    if let Some(help) = &help
-        && (help.is_empty() || help.contains('/') || help.contains('\\'))
-    {
-        return Err(ManifestError::new(
-            Some("help"),
-            "must be a file name beside the manifest",
-        ));
     }
     if let Some(url) = &mcp
         && !is_secure_url(url)
@@ -395,7 +384,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         name,
         version,
         description,
-        help,
         mcp,
         auth,
         tools,
