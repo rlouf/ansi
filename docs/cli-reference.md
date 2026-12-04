@@ -1,0 +1,113 @@
+# CLI Quick Reference
+
+Every command supports `--help` for detailed flags and examples. Most inspection and operational commands also support `--json` for scripting.
+
+Global flags accepted before subcommands:
+- `-C, --workspace PATH` — Target another workspace directory without `cd`.
+- `--session-store PATH` — Use a specific SQLite runtime database (default: `~/.ansi/ansi.sqlite`, or `ANSI_SESSION_STORE`).
+
+## Sessions & Interactive
+
+| Command | Purpose |
+|---|---|
+| `ansi` | Start a new interactive session in the REPL |
+| `ansi 'PROMPT'` | Run a single turn (answer on stdout, progress on stderr) |
+| `... \| ansi 'PROMPT'` | Pass piped stdin as separate evidence alongside the prompt |
+| `... \| ansi -` | Read the prompt instruction itself from stdin |
+| `ansi --continue ['PROMPT']` | Resume the most recently active session in this workspace |
+| `ansi --resume SESSION ['PROMPT']` | Resume a session by name, full ID, or unique ID prefix |
+| `ansi --name NAME` | Give a new session a memorable name |
+| `ansi --agent SLUG` | Run as a declared agent from `agents/` |
+| `ansi --model PROFILE` | Override the model with a named profile |
+| `ansi --instructions FILE` | Replace the built-in agent's instructions for one run |
+| `ansi --raw` | Bypass `~/.ansi/agents/default.md` and use the built-in agent |
+| `ansi --max-steps N` | Limit model calls for a turn |
+| `ansi --jsonl 'PROMPT'` | Stream structured JSONL runtime events |
+| `ansi --ephemeral` | Use a temporary session database discarded on exit |
+| `ansi run <claude\|codex\|bash> [-- ARGS]` | Launch Claude Code, Codex, or Bash interactively inside the VM |
+| `ansi attach SESSION` | Attach to a session's conversation and live progress |
+| `ansi attach --shell SESSION` | Take interactive control of a session's VM Bash shell (`Ctrl-]` returns control) |
+| `ansi ls [--all] [--children SESSION]` | List sessions (most recent first) |
+| `ansi show [SESSION] [--turn N \| --last]` | Replay a session or a specific turn |
+| `ansi show output [SESSION] [--turn N \| --last]` | Show captured shell output for a turn |
+| `ansi show request [SESSION] [--turn N \| --last]` | Show the exact prompt and tools sent to the model |
+| `ansi rename SESSION NAME` | Assign or update a session's name |
+| `ansi history [--session SESSION]` | Inspect recorded command history |
+
+## Background & Delegation
+
+| Command | Purpose |
+|---|---|
+| `ansi spawn [--name NAME] [--agent SLUG] [--model PROFILE] 'PROMPT'` | Start a background session and print its ID |
+| `ansi send SESSION 'TEXT'` | Queue a follow-up turn in an existing session |
+| `ansi send --steer SESSION 'TEXT'` | Inject guidance into an active turn before its next step |
+| `ansi wait SESSION` | Wait for the latest turn to complete and print its answer |
+| `ansi cancel SESSION [--cascade]` | Cancel active work (use `--cascade` to include child sessions) |
+
+## Workspace, Models & Plugins
+
+| Command | Purpose |
+|---|---|
+| `ansi init` | Guided setup for a model provider (`~/.ansi/models.toml`) |
+| `ansi init --project` | Create a commit-safe `./ansi.toml` with detected VM presets |
+| `ansi doctor` | Run health checks across config, model, VM, agents, plugins, skills, and journal |
+| `ansi models` | List resolved model profiles and credential readiness |
+| `ansi models doctor [PROFILE]` | Verify credentials and ping configured model endpoints live |
+| `ansi new agent <SLUG>` | Scaffold and validate `agents/<slug>.md` (`--dir`, `--global`, `--schedule`, `--on`, `--plugin`) |
+| `ansi new skill <NAME>` | Scaffold and validate `skills/<name>/SKILL.md` (`--bin`, `--global`) |
+| `ansi agents` | List declared workspace agents |
+| `ansi agents graph [--dot]` | Render the agent ↔ event choreography graph |
+| `ansi plugins add <URL \| NAME -- CMD>` | Add an HTTP or stdio MCP server interactively (zero YAML) |
+| `ansi plugins install <NAME \| PATH>` | Install a bundled (`linear`, `gmail`, `drive`, `granola`) or local plugin |
+| `ansi plugins list` | List installed plugins and auth readiness |
+| `ansi plugins show PLUGIN [--all]` | Inspect a plugin's tools, permissions, and accounts |
+| `ansi plugins configure PLUGIN` | Enable/disable tools or adjust `read`/`write` permissions |
+| `ansi plugins doctor [PLUGIN]` | Live connectivity, auth, and tool-drift checks |
+| `ansi plugins connect / disconnect / accounts / default / remove` | Manage plugin credentials and installation |
+| `ansi events [emit \| tail -f \| trace \| root \| descendants \| requeue]` | Inspect, emit, follow, trace, or retry journal events |
+
+## Runtime & Tooling
+
+| Command | Purpose |
+|---|---|
+| `ansi runtime serve` | Run the workspace runtime in the foreground (fires schedules and routes events) |
+| `ansi runtime status` | Report whether a runtime is active and what it is running |
+| `ansi runtime stop` | Stop the active runtime (and its VM) |
+| `ansi runtime restart` | Restart an active runtime (apply upgrades or VM setting changes) |
+| `ansi runtime queue` | List queued items and their status |
+| `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
+| `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
+| `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
+| `ansi 9p` | Low-level inspection of the runtime's 9P namespace |
+| `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
+
+## Interactive REPL Commands & Shortcuts
+
+| Input | Purpose |
+|---|---|
+| `/diff` | Show workspace `git diff` |
+| `/cost` | Show token usage |
+| `/model [PROFILE]` | Show or switch the active model profile |
+| `/compact [FOCUS]` | Compact earlier history into a summary |
+| `/fork TURN` | Fork the session from a completed turn number |
+| `/skills` | List available skills |
+| `/help` | Show REPL help |
+| `/quit` | Exit the REPL |
+| `Tab` | Complete input at the prompt, or expand the currently running command |
+| `Ctrl-C` | Cancel the running turn, or clear the current draft |
+| `Ctrl-D` | Exit the REPL |
+| `Ctrl-]` | Return control to the agent from `ansi attach --shell` (or detach `ansi run`) |
+
+## Common Environment Variables
+
+| Variable | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | Provider API keys (auto-detected when no profile is configured) |
+| `ANSI_SESSION_STORE` | Default path to the SQLite runtime database (default: `~/.ansi/ansi.sqlite`) |
+| `ANSI_VM_CPUS` | VM vCPU count (`1`–`64`, default `4`) |
+| `ANSI_VM_MEMORY_MIB` | VM memory in MiB (`256`–`65536`, default `4096`) |
+| `ANSI_VM_IMAGE` | Override the VM's OCI base image |
+| `ANSI_VFKIT` | Explicit path to `vfkit` on macOS |
+| `ANSI_SHELL_WORKSPACE_ROOT` | Explicit host directory shared with the VM |
+| `ANSI_INTERACTIVE_SLOTS`, `ANSI_SUBAGENT_SLOTS` | Override concurrent execution slot limits (defaults: `2` interactive, `8` subagents) |
+| `NO_COLOR` | Disable terminal colors when non-empty |

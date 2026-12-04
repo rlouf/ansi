@@ -29,7 +29,7 @@ The interactive REPL stays open between turns. First launch downloads and
 verifies the lightweight micro-VM kernel and initramfs bundle
 (`ansi-microvm-ARCH.tar.gz`) from the ANSI release, pulls the configured OCI
 image (default `debian:trixie-slim` with standard dev tools, or a custom
-`[vm].image` / `packages` / `setup` from `.ansi/config.toml`), and builds a
+`[vm].image` / `packages` / `setup` from `ansi.toml`), and builds a
 cached read-only ext4 rootfs under
 `${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH/`.
 Image preparation uses network access only when installing packages or running
@@ -54,6 +54,6 @@ namespace inside the shared VM.
 `ANSI_SHELL_WORKSPACE_ROOT` is unset, each VM mounts the workspace's parent
 directory instead of `/`. `ANSI_VM_CPUS` (`1`–`64`, default `4`) and
 `ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `4096`) configure the VM's vCPU
-count and memory (also configurable under `[vm]` in `.ansi/config.toml`).
+count and memory (also configurable under `[vm]` in `ansi.toml`).
 
 Launcher argument tests and setup tests run without KVM.

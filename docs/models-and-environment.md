@@ -1,0 +1,168 @@
+# Models & Workspace Environment
+
+ansi separates **personal credentials** from **shared project settings**:
+
+- **`~/.ansi/models.toml`** — Your personal model profiles and API keys (never committed to git).
+- **`./ansi.toml`** — Commit-safe project configuration: VM base image, OS packages, external runners, optional team model profiles (referencing env vars only), and optional HTTP ingress.
+
+Project profiles in `./ansi.toml` take precedence over personal profiles in `~/.ansi/models.toml` with the same name.
+
+## Connecting a model
+
+### Zero-config auto-detection
+
+If you haven't created a config file yet, ansi automatically checks for existing credentials in this order:
+
+1. `ANTHROPIC_API_KEY` (Anthropic Claude)
+2. `OPENAI_API_KEY` (OpenAI)
+3. `GEMINI_API_KEY` (Google Gemini)
+4. `OPENROUTER_API_KEY` (OpenRouter)
+5. `~/.codex/auth.json` (ChatGPT / Codex CLI login)
+
+If one is present, you can start using `ansi` immediately with no setup step.
+
+### Guided interactive setup (`ansi init`)
+
+To choose a specific provider, model, or local server (like Ollama or LM Studio), run:
+
+```sh
+ansi init
+```
+
+`ansi init` detects existing API keys, Codex logins, and local servers on `localhost`, fetches live model catalogs (newest first), lets you pick a model, verifies the connection live, and writes the profile to `~/.ansi/models.toml`.
+
+Supported providers:
+
+| Provider | `--provider` ID | Authentication |
+|---|---|---|
+| **ChatGPT / Codex** | `codex` | Browser OAuth (`~/.codex/auth.json`, works with ChatGPT Plus / Pro / Team) |
+| **Anthropic** | `anthropic` | API key (`ANTHROPIC_API_KEY` or saved in `~/.ansi/models.toml`) |
+| **OpenAI** | `openai` | API key (`OPENAI_API_KEY` or saved in `~/.ansi/models.toml`) |
+| **Google Gemini** | `gemini` | API key (`GEMINI_API_KEY` or saved in `~/.ansi/models.toml`) |
+| **OpenAI-compatible** | `openai-compatible` | OpenRouter, Ollama, LM Studio, llama.cpp, vLLM, or any custom base URL |
+
+### Non-interactive / scripted setup
+
+You can also configure a provider in one command (useful in dotfiles or automation):
+
+```sh
+ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY
+ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder
+```
+
+### Checking and testing profiles
+
+```sh
+ansi models              # List resolved profiles, source file, and credential status
+ansi models doctor       # Verify credentials and ping every configured endpoint live
+ansi models doctor claude
+```
+
+### Switching models
+
+Use any configured profile name (not a raw provider model ID):
+
+```sh
+# For a single run or REPL session
+ansi --model claude 'Audit this module'
+
+# Override a declared agent's model for one run
+ansi --agent reviewer --model codex 'Review the last commit'
+```
+
+Inside the interactive REPL, switch anytime with `/model PROFILE` (or type `/model` to see which profile is active).
+
+### Manual `models.toml` / `ansi.toml` format
+
+If you prefer editing TOML by hand, profiles live in `[[models]]` blocks:
+
+```toml
+[[models]]
+name = "claude"
+model = "claude-sonnet-4-6"
+api = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+default = true
+
+[[models]]
+name = "codex"
+model = "gpt-5.3-codex"
+api = "codex-responses"
+
+[[models]]
+name = "local"
+model = "qwen3-coder"
+url = "http://127.0.0.1:11434/v1/chat/completions"
+```
+
+Supported `api` values:
+- `chat-completions` *(default)* — OpenAI, Gemini, OpenRouter, Ollama, LM Studio, vLLM, and other OpenAI-compatible servers.
+- `anthropic-messages` — Anthropic Messages API (defaults to `https://api.anthropic.com/v1/messages` and `ANTHROPIC_API_KEY`).
+- `codex-responses` — ChatGPT / Codex Responses API (reuses and refreshes `~/.codex/auth.json`; also enables `/tools/web/search` inside the VM).
+
+Optional fields on `[[models]]`: `url`, `api_key_env`, `api_key` (use only in `~/.ansi/models.toml`, never commit), `thinking`, `default`, and `[models.headers]` for custom HTTP headers.
+
+---
+
+## Customizing the workspace VM (`ansi.toml`)
+
+Out of the box, ansi's Linux micro-VM uses a clean `debian:trixie-slim` development image with `bash`, `git`, `ripgrep`, `fd-find`, `jq`, `python3`, `patch`, `build-essential`, `pkg-config`, and `ca-certificates` baked in.
+
+If your project needs a specific language toolchain (Rust, Node.js, Python 3.12, Go), extra OS packages, or baked-in external runners (`claude`, `codex`), initialize a commit-safe `ansi.toml`:
+
+```sh
+ansi init --project
+```
+
+`ansi init --project` detects `Cargo.toml`, `pyproject.toml`, `requirements.txt`, `package.json`, and `go.mod`, suggests a matching OCI image, and asks whether to bake in external runners.
+
+### Example `ansi.toml`
+
+```toml
+[vm]
+image = "rust:1-slim"
+packages = ["ripgrep", "jq", "pkg-config", "libssl-dev"]
+runners = ["claude", "codex"]
+# setup = "cargo install cargo-nextest"
+cpus = 4
+memory_mib = 4096
+```
+
+**How this benefits your team:**
+- **Built once, cached locally.** ansi unpacks the OCI image, installs `packages` / `runners` / `setup` once, and caches the resulting read-only rootfs. Sessions boot fast without hitting the network again.
+- **Fast incremental builds.** `/cache` inside the VM persists across turns for Cargo, Go, and pip build caches.
+- **No host pollution.** Project dependencies stay inside the VM instead of colliding with whatever is installed on your laptop.
+
+### VM compute resources & overrides
+
+Defaults are **4 vCPUs** and **4096 MiB RAM**. You can adjust them in `[vm]` in `ansi.toml` or via environment variables (`ANSI_VM_CPUS` from `1` to `64`, `ANSI_VM_MEMORY_MIB` from `256` to `65536`).
+
+After changing VM settings or upgrading `ansi`, restart the running runtime so the new settings take effect:
+
+```sh
+ansi runtime restart
+```
+
+### Workspace sharing scope
+
+One lightweight VM serves all sessions in the runtime. By default, the VM shares the invoking workspace's parent directory with its trusted guest launcher so sibling projects can reuse the same VM without restarting — while each session's Bash shell is confined strictly to its own project at `/workspace`. Override the shared root with `ANSI_SHELL_WORKSPACE_ROOT` if needed.
+
+### Platform notes
+
+- **macOS (Apple Silicon):** Uses `vfkit` (resolved from `ANSI_VFKIT`, `PATH`, or Homebrew).
+- **Linux (`x86_64` and `aarch64`):** Uses QEMU with KVM (`/dev/kvm`). See [Linux VM setup](../crates/shell/LINUX.md) for prerequisites.
+- **Disposable runs:** Pass `ansi --ephemeral` whenever you want a run's sessions kept in a temporary database that is discarded on exit (commands still execute inside the VM).
+
+## Checking workspace health
+
+Run `ansi doctor` anytime to verify your entire setup in one command:
+
+```sh
+ansi doctor
+```
+
+It checks `ansi.toml`, your resolved model profile, VM readiness, declared agents and hooks, installed plugins, discovered skills, and the integrity of your local session journal.
+
+---
+
+**Next:** Give your agents access to external services safely in [Plugins & External Tools (MCP)](plugins.md).

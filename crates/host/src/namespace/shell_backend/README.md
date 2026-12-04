@@ -11,7 +11,7 @@ resolves `vfkit` from `ANSI_VFKIT`, `PATH`, or `/opt/homebrew/bin/vfkit` (instal
 it through Homebrew if needed), downloads and verifies the ~15 MB micro-VM
 kernel and initramfs bundle (`vmlinuz` + `initramfs.cpio.gz`), pulls the
 project's OCI image (default `debian:trixie-slim`, or a custom `[vm]` preset in
-`.ansi/config.toml`), and builds a cached read-only ext4 rootfs once under
+`ansi.toml`), and builds a cached read-only ext4 rootfs once under
 `~/Library/Caches/ansi/vm-v1`. Homebrew must already be installed when `vfkit`
 or build dependencies are missing. Source builds also automatically build the
 controller and Linux executor, installing Zig and cargo-zigbuild if needed.
@@ -22,7 +22,7 @@ through a file lock.
 Linux uses QEMU/KVM and requires QEMU (`qemu-system-x86` or `qemu-system-arm`)
 and `/dev/kvm` access. Its cache lives under
 `${XDG_CACHE_HOME:-$HOME/.cache}/ansi/vm-v1/linux-ARCH`.
-See [Linux launcher setup](../../../crates/shell/LINUX.md) for prerequisites.
+See [Linux launcher setup](../../../../shell/LINUX.md) for prerequisites.
 
 Sessions use `~/.ansi/ansi.sqlite` by default; `--session-store` chooses
 another store, `--continue` or `--resume` continues a recorded conversation,
@@ -37,7 +37,7 @@ The default OCI preset (`debian:trixie-slim`) bakes in `bash`, `git`, `jq`,
 `ripgrep`, `fd-find`, `python3`, `patch`, `build-essential`, `pkg-config`, and
 `ca-certificates` once into a cached read-only ext4 rootfs. Projects can pick
 any OCI image (`rust:1.86-slim`, `node:22-slim`, `python:3.12-slim`, etc.) plus
-extra `packages` and a `setup` script under `[vm]` in `.ansi/config.toml`.
+extra `packages` and a `setup` script under `[vm]` in `ansi.toml`.
 Explicit `MINIMAL_VM_OCI_ROOTFS` overrides remain caller-managed.
 
 The model stays on the host. Its Bash calls run in a persistent guest session,
@@ -77,7 +77,7 @@ For advanced use, `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`,
 deriving it from each workspace's parent directory. `ANSI_VM_CPUS` (`1`–`64`,
 default `4`) and `ANSI_VM_MEMORY_MIB` (`256`–`65536`, default `4096`) configure
 the VM's vCPU count and memory. These variables also allow an explicitly
-configured `ansi serve` process to use the backend. Backend selection is
+configured `ansi runtime serve` process to use the backend. Backend selection is
 host-wide and read at startup.
 
 ## Validation
@@ -118,4 +118,4 @@ receipt remains recoverable with the same key. The global admission bound is
 
 Executable stubs under `/tools/`, `/context/`, `/sessions/`, and `/events/`
 use `/run/ansi-invoke` and follow
-[spec/namespace-v1.md](../../../../spec/namespace-v1.md).
+[spec/namespace-v1.md](../../../../../spec/namespace-v1.md).
