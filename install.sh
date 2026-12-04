@@ -16,7 +16,7 @@ print_manual_setup() {
     installed_bin=$1
     bin_dir=$2
 
-    printf '%s\n' "Installed ${installed_bin}."
+    printf '%s\n' "Installed ${installed_bin}. Run \`ansi init\` (or \`ansi\`) to configure a model."
     case ${SHELL:-} in
         */fish | fish)
             printf '%s\n' \
@@ -279,7 +279,7 @@ if [ "$configure_zsh" -eq 1 ]; then
     startup_temporary=
     "$installed_binary" restart ||
         fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'
-    printf 'Installed %s and configured %s. Open a new zsh to use ANSI.\n' "$installed_binary" "$startup_directory/.zshrc"
+    printf 'Installed %s and configured %s. Open a new zsh and run `ansi init` (or `ansi`) to configure a model.\n' "$installed_binary" "$startup_directory/.zshrc"
 else
     "$installed_binary" restart ||
         fail 'ANSI was installed, but the runtime could not be restarted. Run ansi restart to retry.'

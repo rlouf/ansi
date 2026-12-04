@@ -7,6 +7,7 @@ mod acp;
 mod args;
 mod delegation;
 mod entry;
+mod init;
 mod inspect;
 mod ninep;
 mod observer;

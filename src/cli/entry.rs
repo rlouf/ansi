@@ -1,7 +1,7 @@
 //! Parses the command line and dispatches to the session runner or a subcommand.
 
 use std::env;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use clap::parser::ValueSource;
@@ -11,6 +11,7 @@ use clap_complete::Shell;
 use super::acp::run_acp;
 use super::args::{Cli, CliSessionArgs, Command, SharedArgs, root_command};
 use super::delegation::{delegates, run_cancel, run_delegation};
+use super::init::{run_init, run_inline_onboarding};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::ninep::run_ninep;
 use super::ops::{run_agents, run_doctor, run_events, run_models};
@@ -79,6 +80,7 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Ls(_)
             | Command::Show(_)
             | Command::Rename(_)
+            | Command::Init(_)
             | Command::Models(_)
             | Command::Agents(_)
             | Command::Events(_)
@@ -98,9 +100,11 @@ pub fn run_coding_cli() -> ExitCode {
             return report_result(Err(error));
         }
         // Fail fast on missing/invalid model configuration before downloading
-        // or building the VM image.
-        if let Err(error) = precheck_model_before_vm(&cli) {
-            return report_result(Err(error));
+        // or building the VM image — or launch inline setup in an interactive TTY.
+        match precheck_model_before_vm(&cli) {
+            Ok(None) => {}
+            Ok(Some(code)) => return ExitCode::from(code),
+            Err(error) => return report_result(Err(error)),
         }
         // Skip VM setup/re-exec when a live VM-enabled daemon already serves
         // the target database (except `serve`/`restart`/`--ephemeral`, which
@@ -142,7 +146,7 @@ fn live_daemon_available(shared: &SharedArgs) -> bool {
         .is_some()
 }
 
-fn precheck_model_before_vm(cli: &Cli) -> Result<(), CliError> {
+fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
     let (model_name, agent_slug, allow_default_global_agent) = match &cli.command {
         None => (
             cli.session.model.as_deref(),
@@ -155,23 +159,33 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<(), CliError> {
             true,
         ),
         Some(Command::Acp(args)) => (None, args.agent.as_deref(), true),
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     if agent_slug.is_some() && model_name.is_none() {
         // Declared agents may specify their own model profile; let normal load handle it.
-        return Ok(());
+        return Ok(None);
     }
     if allow_default_global_agent
         && model_name.is_none()
         && let Ok(Some(default_agent)) = crate::host::ProjectRevision::load_default_global_agent()
         && default_agent.spec.model.is_some()
     {
-        return Ok(());
+        return Ok(None);
     }
     let workspace = cli.shared.workspace()?;
+    if cli.command.is_none()
+        && model_name.is_none()
+        && agent_slug.is_none()
+        && !cli.session.jsonl
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && crate::host::model::is_missing_default_profile(&workspace)
+    {
+        return run_inline_onboarding(&workspace);
+    }
     let spec = model_name.map(ansi_manifest::ModelSpec::new);
     crate::host::model::selection(spec.as_ref(), &workspace)
-        .map(|_| ())
+        .map(|_| None)
         .map_err(|message| CliError::Session { message })
 }
 
@@ -335,6 +349,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
         }
+        Command::Init(args) => run_init(args, shared),
         Command::Models(args) => run_models(args, shared),
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),

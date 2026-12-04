@@ -21,8 +21,13 @@ use serde::Deserialize;
 
 use crate::io_runtime::io_runtime;
 
+const OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const OAUTH_REDIRECT_ADDR: &str = "127.0.0.1:1455";
+const OAUTH_REDIRECT_PATH: &str = "/auth/callback";
+const OAUTH_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+const OAUTH_SCOPE: &str = "openid profile email offline_access";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_RESPONSE_LIMIT: u64 = 1_048_576;
 const EXPIRY_MARGIN_SECONDS: u64 = 300;
@@ -296,6 +301,8 @@ struct RefreshResponse {
     id_token: Option<String>,
 }
 
+static CREDENTIAL_STORES: OnceLock<Mutex<BTreeMap<PathBuf, CredentialStore>>> = OnceLock::new();
+
 /// Returns credentials for the Codex CLI login, refreshing them when needed.
 ///
 /// Stores are kept per login path for the life of the process, so repeated
@@ -306,9 +313,8 @@ struct RefreshResponse {
 /// Returns [`CodexAuthError`] when the login cannot be located, read, or
 /// refreshed.
 pub fn codex_credentials() -> Result<CodexCredentials, CodexAuthError> {
-    static STORES: OnceLock<Mutex<BTreeMap<PathBuf, CredentialStore>>> = OnceLock::new();
     let path = default_auth_path()?;
-    let mut stores = STORES
+    let mut stores = CREDENTIAL_STORES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -316,6 +322,195 @@ pub fn codex_credentials() -> Result<CodexCredentials, CodexAuthError> {
         .entry(path.clone())
         .or_insert_with(|| CredentialStore::new(path));
     store.credentials()
+}
+
+/// Invalidates cached credentials for `path` so subsequent calls re-read disk.
+fn invalidate_cached(path: &Path) {
+    if let Some(stores) = CREDENTIAL_STORES.get()
+        && let Ok(mut guard) = stores.lock()
+        && let Some(store) = guard.get_mut(path)
+    {
+        store.invalidate();
+    }
+}
+
+/// Runs the OpenAI ChatGPT/Codex OAuth 2.0 PKCE login in the system browser
+/// and persists the resulting tokens to [`default_auth_path`] (`0600`).
+///
+/// # Errors
+///
+/// Returns [`CodexAuthError`] when the loopback listener cannot bind port
+/// `1455`, the browser callback fails or times out, or the token exchange or
+/// disk write fails.
+pub async fn login_via_browser(
+    output: &mut (dyn io::Write + Send),
+) -> Result<PathBuf, CodexAuthError> {
+    let path = default_auth_path()?;
+    let listener = std::net::TcpListener::bind(OAUTH_REDIRECT_ADDR).map_err(|error| {
+        CodexAuthError::Refresh {
+            message: format!(
+                "cannot listen on {OAUTH_REDIRECT_ADDR} for ChatGPT login callback ({error}); close any other running login or run `codex login`"
+            ),
+        }
+    })?;
+
+    let (pkce_challenge, pkce_verifier) = oauth2::PkceCodeChallenge::new_random_sha256();
+    let csrf = oauth2::CsrfToken::new_random();
+    let state = csrf.secret().clone();
+
+    let mut auth_url =
+        reqwest::Url::parse(OAUTH_AUTHORIZE_URL).map_err(|error| CodexAuthError::Refresh {
+            message: format!("invalid OAuth authorize URL: {error}"),
+        })?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", OAUTH_CLIENT_ID)
+        .append_pair("redirect_uri", OAUTH_REDIRECT_URI)
+        .append_pair("scope", OAUTH_SCOPE)
+        .append_pair("code_challenge", pkce_challenge.as_str())
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &state)
+        .append_pair("id_token_add_organizations", "true")
+        .append_pair("codex_cli_simplified_flow", "true");
+
+    let opened = crate::plugins::open_in_browser(auth_url.as_str());
+    if opened {
+        let _ = writeln!(
+            output,
+            "Opened browser for ChatGPT / Codex sign-in. Waiting for callback..."
+        );
+        let _ = writeln!(output, "If the browser did not open, visit:\n  {auth_url}");
+    } else {
+        let _ = writeln!(
+            output,
+            "Open this URL in your browser to sign in with ChatGPT / Codex:\n  {auth_url}"
+        );
+    }
+    let _ = output.flush();
+
+    let expected_state = state.clone();
+    let callback = tokio::task::spawn_blocking(move || {
+        crate::plugins::authorize::wait_for_callback_at(
+            &listener,
+            OAUTH_REDIRECT_PATH,
+            &expected_state,
+        )
+    })
+    .await
+    .map_err(|error| CodexAuthError::Refresh {
+        message: format!("OAuth callback worker failed: {error}"),
+    })?
+    .map_err(|error| CodexAuthError::Refresh {
+        message: error.to_string(),
+    })?;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REFRESH_TIMEOUT)
+        .timeout(REFRESH_TIMEOUT)
+        .build()
+        .map_err(|error| CodexAuthError::Refresh {
+            message: error.to_string(),
+        })?;
+    let mut form_url =
+        reqwest::Url::parse("http://localhost").expect("static placeholder URL must parse");
+    form_url.query_pairs_mut().extend_pairs(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", OAUTH_CLIENT_ID),
+        ("code", callback.code.as_str()),
+        ("code_verifier", pkce_verifier.secret().as_str()),
+        ("redirect_uri", OAUTH_REDIRECT_URI),
+    ]);
+    let form_body = form_url.query().unwrap_or_default().to_owned();
+    let response = client
+        .post(OAUTH_TOKEN_URL)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|error| CodexAuthError::Refresh {
+            message: format!("OAuth token exchange failed: {error}"),
+        })?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| CodexAuthError::Refresh {
+            message: format!("failed reading OAuth token response: {error}"),
+        })?;
+    if !status.is_success() {
+        let snippet = String::from_utf8_lossy(&bytes);
+        return Err(CodexAuthError::Refresh {
+            message: format!(
+                "OAuth token endpoint returned HTTP {}: {}",
+                status.as_u16(),
+                snippet.trim()
+            ),
+        });
+    }
+    let parsed: RefreshResponse =
+        serde_json::from_slice(&bytes).map_err(|error| CodexAuthError::Refresh {
+            message: format!("malformed OAuth token response: {error}"),
+        })?;
+    if parsed.access_token.trim().is_empty() {
+        return Err(CodexAuthError::Refresh {
+            message: String::from("OAuth token response did not contain an access token"),
+        });
+    }
+    let tokens = AuthTokens {
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token.unwrap_or_default(),
+        id_token: parsed.id_token,
+        account_id: None,
+    };
+    let resolved_account = account_id(&tokens).ok_or_else(|| CodexAuthError::Refresh {
+        message: String::from("OAuth login did not contain a ChatGPT account identifier"),
+    })?;
+
+    let mut token_map = serde_json::Map::new();
+    token_map.insert(
+        String::from("access_token"),
+        serde_json::Value::String(tokens.access_token),
+    );
+    if !tokens.refresh_token.is_empty() {
+        token_map.insert(
+            String::from("refresh_token"),
+            serde_json::Value::String(tokens.refresh_token),
+        );
+    }
+    if let Some(id_token) = tokens.id_token {
+        token_map.insert(
+            String::from("id_token"),
+            serde_json::Value::String(id_token),
+        );
+    }
+    token_map.insert(
+        String::from("account_id"),
+        serde_json::Value::String(resolved_account),
+    );
+    let document = serde_json::json!({
+        "tokens": token_map,
+        "last_refresh": jiff::Timestamp::now().to_string(),
+    });
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| invalid_login(&path, error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = open_lock(Path::new(&lock_path))?;
+    lock.lock().map_err(|error| invalid_login(&path, error))?;
+    let write_result = write_auth_document(&path, &document);
+    let _ = lock.unlock();
+    write_result?;
+    invalidate_cached(&path);
+    Ok(path)
 }
 
 fn is_expiring(expires_at: Option<u64>) -> bool {

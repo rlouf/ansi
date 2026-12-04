@@ -520,6 +520,16 @@ pub fn wait_for_callback(
     listener: &TcpListener,
     state: &str,
 ) -> Result<RedirectCallback, OAuthError> {
+    wait_for_callback_at(listener, "/callback", state)
+}
+
+/// Like [`wait_for_callback`], matching a caller-specified redirect path such
+/// as `"/auth/callback"`.
+pub(crate) fn wait_for_callback_at(
+    listener: &TcpListener,
+    expected_path: &str,
+    state: &str,
+) -> Result<RedirectCallback, OAuthError> {
     let deadline = SystemTime::now() + CALLBACK_TIMEOUT;
     loop {
         if SystemTime::now() > deadline {
@@ -531,7 +541,7 @@ pub fn wait_for_callback(
             continue;
         };
         let _timeout = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        match handle_redirect(stream, state) {
+        match handle_redirect(stream, expected_path, state) {
             Ok(Some(callback)) => return Ok(callback),
             Ok(None) => continue,
             Err(error) => return Err(error),
@@ -541,6 +551,7 @@ pub fn wait_for_callback(
 
 fn handle_redirect(
     mut stream: TcpStream,
+    expected_path: &str,
     state: &str,
 ) -> Result<Option<RedirectCallback>, OAuthError> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -556,7 +567,7 @@ fn handle_redirect(
         respond(&mut stream, 404, "Not the redirect.");
         return Ok(None);
     };
-    if path != "/callback" {
+    if path != expected_path {
         respond(&mut stream, 404, "Not the redirect.");
         return Ok(None);
     }

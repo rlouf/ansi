@@ -410,3 +410,155 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
     assert!(!chat_missing.ready);
     assert_eq!(chat_missing.detail, "env OPENAI_API_KEY");
 }
+
+#[test]
+fn provider_registry_lists_codex_first_includes_gemini_and_resolves_by_id() {
+    let ids: Vec<&str> = super::providers::all()
+        .into_iter()
+        .map(|provider| provider.id())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "codex",
+            "anthropic",
+            "openai",
+            "gemini",
+            "openai-compatible"
+        ]
+    );
+    for id in ids {
+        let resolved = super::providers::by_id(id).expect("provider must resolve by id");
+        assert_eq!(resolved.id(), id);
+    }
+    assert!(super::providers::by_id("GEMINI").is_some());
+    assert!(super::providers::by_id("nonexistent").is_none());
+}
+
+#[test]
+fn model_list_parsing_sorts_newest_first_for_timestamps_and_strips_prefix() {
+    let by_epoch = serde_json::json!({
+        "data": [
+            {"id": "older-model", "created": 1700000000},
+            {"id": "newest-model", "created": 1760000000, "name": "Newest Model"},
+            {"id": "middle-model", "created": 1730000000}
+        ]
+    });
+    let parsed = super::providers::parse_openai_model_list(&by_epoch, |_| true, false);
+    let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["newest-model", "middle-model", "older-model"]);
+    assert_eq!(parsed[0].display_name.as_deref(), Some("Newest Model"));
+
+    let by_iso = serde_json::json!({
+        "data": [
+            {"id": "claude-old", "created_at": "2024-10-22T00:00:00Z"},
+            {"id": "claude-new", "created_at": "2026-09-21T00:00:00Z", "display_name": "Claude New"}
+        ]
+    });
+    let iso_parsed = super::providers::parse_openai_model_list(&by_iso, |_| true, false);
+    assert_eq!(iso_parsed[0].id, "claude-new");
+    assert_eq!(iso_parsed[1].id, "claude-old");
+
+    let prefixed = serde_json::json!({
+        "data": [
+            {"id": "models/gemini-2.5-pro"},
+            {"id": "models/text-embedding-004"}
+        ]
+    });
+    let stripped =
+        super::providers::parse_openai_model_list(&prefixed, |id| id.starts_with("gemini-"), true);
+    assert_eq!(stripped.len(), 1);
+    assert_eq!(stripped[0].id, "gemini-2.5-pro");
+}
+
+#[test]
+fn openai_compatible_url_normalization_and_models_url_derivation() {
+    let provider = super::providers::by_id("openai-compatible").expect("openai-compatible");
+    assert_eq!(
+        provider
+            .normalize_url("https://openrouter.ai/api/v1")
+            .unwrap(),
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+    assert_eq!(
+        provider.normalize_url("http://127.0.0.1:11434").unwrap(),
+        "http://127.0.0.1:11434/v1/chat/completions"
+    );
+    assert_eq!(
+        provider
+            .normalize_url("https://api.example.com/v1/chat/completions/")
+            .unwrap(),
+        "https://api.example.com/v1/chat/completions"
+    );
+    assert!(provider.normalize_url("ftp://example.com").is_err());
+    assert_eq!(
+        provider.default_profile_name(Some("https://openrouter.ai/api/v1/chat/completions")),
+        "openrouter"
+    );
+    assert_eq!(
+        provider.default_profile_name(Some("http://127.0.0.1:11434/v1/chat/completions")),
+        "ollama"
+    );
+    assert_eq!(
+        provider.default_env_for_url(Some("https://openrouter.ai/api/v1/chat/completions")),
+        Some("OPENROUTER_API_KEY")
+    );
+    assert_eq!(
+        provider.default_env_for_url(Some("http://127.0.0.1:11434/v1/chat/completions")),
+        None
+    );
+}
+
+#[test]
+fn config_store_upserts_profiles_atomically_and_preserves_single_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("models.toml");
+
+    let first = super::providers::ProfileDraft {
+        name: "claude".to_owned(),
+        model: "claude-sonnet-4-6".to_owned(),
+        api: "anthropic-messages".to_owned(),
+        url: None,
+        api_key: None,
+        api_key_env: Some("ANTHROPIC_API_KEY".to_owned()),
+        default: true,
+    };
+    super::save_profile(&path, &first).expect("save first");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let second = super::providers::ProfileDraft {
+        name: "gemini".to_owned(),
+        model: "gemini-2.5-pro".to_owned(),
+        api: "chat-completions".to_owned(),
+        url: Some(super::DEFAULT_GEMINI_URL.to_owned()),
+        api_key: Some("secret-test-key".to_owned()),
+        api_key_env: None,
+        default: true,
+    };
+    super::save_profile(&path, &second).expect("save second");
+
+    let parsed = super::configured_profiles(&path).expect("re-parse");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].name.as_deref(), Some("claude"));
+    assert!(!parsed[0].default);
+    assert_eq!(parsed[1].name.as_deref(), Some("gemini"));
+    assert!(parsed[1].default);
+
+    // Updating an existing profile replaces it in place.
+    let updated_first = super::providers::ProfileDraft {
+        model: "claude-opus-4-6".to_owned(),
+        default: false,
+        ..first
+    };
+    super::save_profile(&path, &updated_first).expect("update first");
+    let parsed_again = super::configured_profiles(&path).expect("re-parse updated");
+    assert_eq!(parsed_again.len(), 2);
+    assert_eq!(parsed_again[0].model.as_deref(), Some("claude-opus-4-6"));
+    assert!(!parsed_again[0].default);
+    assert!(parsed_again[1].default);
+}
