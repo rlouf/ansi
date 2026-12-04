@@ -13,6 +13,70 @@ use super::ninep::NinePArgs;
 use super::ops::{AgentsArgs, EventsArgs};
 use super::serve::ServeArgs;
 
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Sessions & Interactive",
+        &["run", "attach", "ls", "show", "rename", "history"],
+    ),
+    (
+        "Background & Delegation",
+        &["spawn", "send", "wait", "cancel"],
+    ),
+    (
+        "Workspace & Plugins",
+        &["agents", "plugins", "events", "doctor"],
+    ),
+    (
+        "Runtime & Tooling",
+        &[
+            "serve",
+            "status",
+            "stop",
+            "restart",
+            "queue",
+            "journal",
+            "9p",
+            "acp",
+            "completions",
+        ],
+    ),
+];
+
+/// Builds the root clap [`clap::Command`] with grouped subcommand sections in
+/// its help output while keeping [`Cli::command`] unaltered for shell
+/// completion generation.
+pub(super) fn root_command() -> clap::Command {
+    use std::fmt::Write as _;
+
+    let cmd = <Cli as clap::CommandFactory>::command();
+    let width = COMMAND_GROUPS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0);
+    let mut groups = String::new();
+    for (index, (heading, names)) in COMMAND_GROUPS.iter().enumerate() {
+        if index > 0 {
+            groups.push('\n');
+        }
+        let _ = writeln!(groups, "{heading}:");
+        for name in *names {
+            let about = cmd
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let _ = writeln!(groups, "  {name:<width$}  {about}");
+        }
+    }
+    let template = format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\n{{all-args}}{{after-help}}"
+    );
+    cmd.help_template(template)
+        .mut_subcommands(|sub| sub.hide(true))
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ansi",
@@ -152,7 +216,7 @@ pub(super) enum Command {
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]
     Events(EventsArgs),
-    #[command(about = "Check workspace config, models, VM, agents, plugins, and journal")]
+    #[command(about = "Check workspace config, models, VM, agents, plugins, skills, and journal")]
     Doctor(JsonArgs),
     #[command(
         about = "Export or import the hash-chained journal as JSONL",
@@ -414,4 +478,78 @@ pub(super) struct PersistenceArgs {
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
     pub(super) ephemeral: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use clap::CommandFactory as _;
+
+    use super::{COMMAND_GROUPS, Cli, root_command};
+
+    #[test]
+    fn root_help_lists_every_subcommand_under_groups() {
+        let raw = Cli::command();
+        let real_subcommands: BTreeSet<&str> = raw
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(clap::Command::get_name)
+            .collect();
+        let grouped: BTreeSet<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        assert_eq!(
+            real_subcommands, grouped,
+            "COMMAND_GROUPS must match every visible subcommand in Command"
+        );
+
+        let mut command = root_command();
+        let long_help = command.render_long_help().to_string();
+        for heading in [
+            "Sessions & Interactive:",
+            "Background & Delegation:",
+            "Workspace & Plugins:",
+            "Runtime & Tooling:",
+            "Agent behavior:",
+            "Sessions:",
+            "Output:",
+            "Environment:",
+            "Examples:\n  ansi\n",
+        ] {
+            assert!(
+                long_help.contains(heading),
+                "missing {heading}\n{long_help}"
+            );
+        }
+        assert!(
+            !long_help.contains("\nCommands:\n"),
+            "root help should not render a duplicate Commands: section:\n{long_help}"
+        );
+        for name in &real_subcommands {
+            let needle = format!("  {name} ");
+            assert!(
+                long_help.contains(&needle),
+                "subcommand `{name}` missing from grouped root help:\n{long_help}"
+            );
+        }
+
+        let short_help = command.render_help().to_string();
+        assert!(!short_help.contains("Examples:"), "{short_help}");
+
+        let completions_help = command
+            .find_subcommand_mut("completions")
+            .expect("completions subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(
+            !completions_help.contains("--workspace"),
+            "{completions_help}"
+        );
+        assert!(
+            !completions_help.contains("Sessions & Interactive:"),
+            "{completions_help}"
+        );
+    }
 }

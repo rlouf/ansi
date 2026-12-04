@@ -684,6 +684,44 @@ pub(super) fn offline_plugin_checks(workspace: &Path) -> Vec<(String, &'static s
     }
 }
 
+/// Returns `(name, description)` for every installed MCP plugin in `workspace`
+/// or `~/.ansi/plugins` whose offline credentials are ready to mount under
+/// `/tools/<name>/`.
+pub(super) fn ready_mcp_plugins(workspace: &Path) -> Vec<(String, String)> {
+    let project_dir = workspace_plugins_dir(workspace);
+    let user_dir = plugins_dir();
+    let mut dirs: Vec<&Path> = Vec::new();
+    dirs.push(&project_dir);
+    if let Some(dir) = user_dir.as_deref() {
+        dirs.push(dir);
+    }
+    let Ok(inventory) = discover_plugin_inventory(&dirs) else {
+        return Vec::new();
+    };
+    let store = CredentialStore::default_location();
+    let mut mounted = Vec::new();
+    for plugin in inventory.plugins {
+        if plugin.manifest.mcp.is_none() {
+            continue;
+        }
+        let scope = plugin_scope_dir(&plugin.directory, Some(&project_dir));
+        let ready = match &store {
+            Some(store) => inspect_auth_status(&plugin, scope, store).ok,
+            None => matches!(
+                plugin.manifest.auth.as_ref().map(|auth| auth.kind),
+                None | Some(AuthKind::None)
+            ),
+        };
+        if ready {
+            mounted.push((
+                plugin.manifest.name.as_str().to_owned(),
+                plugin.manifest.description,
+            ));
+        }
+    }
+    mounted
+}
+
 struct ListEntry {
     sort_key: String,
     json: serde_json::Value,

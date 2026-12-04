@@ -42,6 +42,8 @@ pub(super) struct EventsArgs {
         help = "Limit the number of events"
     )]
     pub(super) limit: usize,
+    #[arg(long, help_heading = "Output", help = "Print JSONL instead of text")]
+    pub(super) json: bool,
 }
 
 /// Subcommands under `ansi events`.
@@ -69,7 +71,7 @@ pub(super) struct EventsEmitArgs {
         long,
         value_name = "JSON",
         default_value = "{}",
-        help = "Event payload as a JSON object"
+        help = "Event payload as a JSON object, or '-' to read from stdin"
     )]
     pub(super) payload: String,
     #[arg(long, value_name = "KEY", help = "Optional idempotency key")]
@@ -105,6 +107,8 @@ pub(super) struct EventsTailArgs {
     pub(super) limit: usize,
     #[arg(short = 'f', long, help = "Follow new events as they commit")]
     pub(super) follow: bool,
+    #[arg(long, help_heading = "Output", help = "Print JSONL instead of text")]
+    pub(super) json: bool,
 }
 
 #[derive(Debug, Args)]

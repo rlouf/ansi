@@ -63,7 +63,7 @@ pub use session_facts::{
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use session_request::{SessionEnvelope, SessionRequest};
 pub use shell_backend::configure_shell_controller;
-pub use skills::instructions_with_skills;
+pub use skills::{SkillCatalog, discover_skills, instructions_with_skills};
 
 /// Checks model profiles and verifies their endpoints before runtime startup.
 pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {

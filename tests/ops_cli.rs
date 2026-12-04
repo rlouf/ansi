@@ -260,8 +260,49 @@ fn cli_events_emit_stream_trace_root_descendants_and_agents_graph() {
         .unwrap();
     assert!(tail_out.status.success());
     let tail_text = String::from_utf8(tail_out.stdout).unwrap();
-    assert!(tail_text.contains("custom.ping"));
-    assert!(tail_text.contains("custom.pong"));
+    assert!(tail_text.contains("custom.ping"), "{tail_text}");
+    assert!(tail_text.contains("custom.pong"), "{tail_text}");
+    assert!(tail_text.contains("source="), "{tail_text}");
+
+    let tail_json_out = env
+        .cmd()
+        .args(["events", "tail", "--type", "custom.", "--json"])
+        .output()
+        .unwrap();
+    assert!(tail_json_out.status.success());
+    let tail_json_lines: Vec<Value> = String::from_utf8(tail_json_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(tail_json_lines.len(), 2);
+
+    // `ansi events emit --payload -` reads JSON payload from stdin.
+    let mut stdin_child = env
+        .cmd()
+        .args(["events", "emit", "custom.stdin", "--payload", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        stdin_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(br#"{"from":"stdin"}"#)
+            .unwrap();
+    }
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_emitted: Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert!(stdin_emitted["event_id"].as_str().is_some());
 }
 
 #[test]
@@ -314,6 +355,48 @@ fn cli_doctor_reports_workspace_health() {
         .find(|entry| entry["name"] == "vm")
         .expect("vm check present");
     assert_eq!(vm_check["status"], "ok");
+    let plugins_check = checks
+        .iter()
+        .find(|entry| entry["name"] == "plugins")
+        .expect("plugins check present");
+    assert_eq!(plugins_check["status"], "ok");
+    let skills_check = checks
+        .iter()
+        .find(|entry| entry["name"] == "skills")
+        .expect("skills check present");
+    assert_eq!(skills_check["status"], "ok");
+
+    // Broken skill and unconnected installed plugin surface as warnings in `ansi doctor`.
+    fs::create_dir_all(env.root.path().join("skills/broken")).unwrap();
+    fs::write(
+        env.root.path().join("skills/broken/SKILL.md"),
+        "not frontmatter\n",
+    )
+    .unwrap();
+    fs::create_dir_all(env.home.path().join(".ansi/plugins/gmail")).unwrap();
+    fs::write(
+        env.home.path().join(".ansi/plugins/gmail/plugin.yaml"),
+        include_str!("../plugins/gmail/plugin.yaml"),
+    )
+    .unwrap();
+    let warn_out = env.cmd().args(["doctor", "--json"]).output().unwrap();
+    assert!(warn_out.status.success());
+    let warn_doctor: Value = serde_json::from_slice(&warn_out.stdout).unwrap();
+    let warn_checks = warn_doctor["checks"].as_array().unwrap();
+    let warn_plugins = warn_checks
+        .iter()
+        .find(|entry| entry["name"] == "plugins")
+        .unwrap();
+    assert_eq!(warn_plugins["status"], "warn");
+    assert!(
+        warn_plugins["detail"].as_str().unwrap().contains("gmail"),
+        "{warn_plugins}"
+    );
+    let warn_skills = warn_checks
+        .iter()
+        .find(|entry| entry["name"] == "skills")
+        .unwrap();
+    assert_eq!(warn_skills["status"], "warn");
 
     // With ANTHROPIC_API_KEY set, doctor auto-detects the default model profile.
     let auto_out = env

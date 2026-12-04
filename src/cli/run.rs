@@ -3,7 +3,9 @@
 //! host-side LLM credential proxying.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _};
+use std::path::Path;
 
 use serde_json::json;
 use uuid::Uuid;
@@ -28,7 +30,8 @@ pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let session_id = args
         .session
         .unwrap_or_else(|| format!("run-{}-{}", args.runner.as_str(), Uuid::new_v4()));
-    let (command, env) = build_interactive_launch(args.runner, &args.args);
+    let instructions = build_runner_instructions(&workspace);
+    let (command, env) = build_interactive_launch(args.runner, &args.args, &instructions);
     let (rows, columns) = terminal_size();
     let initial = json!({
         "action": "attach",
@@ -51,9 +54,41 @@ pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
     attach_terminal_session(&terminal_socket, initial, &banner, true)
 }
 
+fn build_runner_instructions(workspace: &Path) -> String {
+    let skills: Vec<(String, String)> = crate::host::discover_skills(workspace)
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.description))
+        .collect();
+    let tools = super::plugins::ready_mcp_plugins(workspace);
+    format_runner_instructions(&skills, &tools)
+}
+
+fn format_runner_instructions(skills: &[(String, String)], tools: &[(String, String)]) -> String {
+    let mut out = crate::host::PLAN9_RUNNER_GUIDE.to_owned();
+    if !skills.is_empty() {
+        out.push_str(
+            "\n\nSkills available under /skills; read /skills/<name>/SKILL.md before using a skill:\n",
+        );
+        for (name, description) in skills {
+            let _ = writeln!(out, "- {name}: {description} (/skills/{name}/SKILL.md)");
+        }
+    }
+    if !tools.is_empty() {
+        out.push_str(
+            "\n\nTools available under /tools; read /tools/<group>/help or run /tools/<group>/<tool> --help:\n",
+        );
+        for (name, description) in tools {
+            let _ = writeln!(out, "- {name}: {description} (/tools/{name}/help)");
+        }
+    }
+    out
+}
+
 fn build_interactive_launch(
     runner: InteractiveRunner,
     extra_args: &[String],
+    instructions: &str,
 ) -> (Vec<String>, BTreeMap<String, String>) {
     let mut env = BTreeMap::new();
     let mut command = match runner {
@@ -74,7 +109,7 @@ fn build_interactive_launch(
                 "claude".to_owned(),
                 "--dangerously-skip-permissions".to_owned(),
                 "--append-system-prompt".to_owned(),
-                crate::host::PLAN9_RUNNER_GUIDE.to_owned(),
+                instructions.to_owned(),
             ]
         }
         InteractiveRunner::Codex => {
@@ -89,8 +124,7 @@ fn build_interactive_launch(
             );
             let dev_instructions = format!(
                 "developer_instructions={}",
-                serde_json::to_string(crate::host::PLAN9_RUNNER_GUIDE)
-                    .unwrap_or_else(|_| "\"\"".to_owned())
+                serde_json::to_string(instructions).unwrap_or_else(|_| "\"\"".to_owned())
             );
             vec![
                 "codex".to_owned(),
@@ -121,9 +155,14 @@ mod tests {
 
     #[test]
     fn builds_claude_interactive_launch_with_proxy_placeholder_and_plan9_guide() {
+        let instructions = format_runner_instructions(
+            &[("tidy".to_owned(), "Keeps things tidy.".to_owned())],
+            &[("gmail".to_owned(), "Search and read Gmail.".to_owned())],
+        );
         let (cmd, env) = build_interactive_launch(
             InteractiveRunner::Claude,
             &["--model".to_owned(), "sonnet".to_owned()],
+            &instructions,
         );
         assert_eq!(cmd[0], "claude");
         assert!(cmd.contains(&"--dangerously-skip-permissions".to_owned()));
@@ -134,6 +173,10 @@ mod tests {
         assert!(cmd[prompt_idx + 1].contains("Plan 9 OS"));
         assert!(cmd[prompt_idx + 1].contains("`/help`"));
         assert!(cmd[prompt_idx + 1].contains("`/workspace/AGENTS.md`"));
+        assert!(cmd[prompt_idx + 1].contains("- tidy: Keeps things tidy. (/skills/tidy/SKILL.md)"));
+        assert!(
+            cmd[prompt_idx + 1].contains("- gmail: Search and read Gmail. (/tools/gmail/help)")
+        );
         assert_eq!(
             &cmd[cmd.len() - 2..],
             &["--model".to_owned(), "sonnet".to_owned()]
@@ -150,7 +193,9 @@ mod tests {
 
     #[test]
     fn builds_codex_and_bash_interactive_launches() {
-        let (codex_cmd, codex_env) = build_interactive_launch(InteractiveRunner::Codex, &[]);
+        let instructions = format_runner_instructions(&[], &[]);
+        let (codex_cmd, codex_env) =
+            build_interactive_launch(InteractiveRunner::Codex, &[], &instructions);
         assert_eq!(codex_cmd[0], "codex");
         assert!(codex_cmd.contains(&"model_provider=\"ansi\"".to_owned()));
         assert!(
@@ -166,7 +211,7 @@ mod tests {
         );
 
         let (bash_cmd, bash_env) =
-            build_interactive_launch(InteractiveRunner::Bash, &["-i".to_owned()]);
+            build_interactive_launch(InteractiveRunner::Bash, &["-i".to_owned()], &instructions);
         assert_eq!(bash_cmd, vec!["/bin/bash", "--noprofile", "--norc", "-i"]);
         assert!(bash_env.is_empty());
     }

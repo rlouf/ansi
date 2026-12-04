@@ -9,7 +9,7 @@ use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::acp::run_acp;
-use super::args::{Cli, CliSessionArgs, Command, SharedArgs};
+use super::args::{Cli, CliSessionArgs, Command, SharedArgs, root_command};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::ninep::run_ninep;
@@ -49,7 +49,7 @@ pub fn run_coding_cli() -> ExitCode {
     {
         return report_result(run_shell_control(command, &arguments[2..]));
     }
-    let matches = Cli::command().get_matches_from(&arguments);
+    let matches = root_command().get_matches_from(&arguments);
     let cli = Cli::from_arg_matches(&matches).expect("clap matches must decode into the CLI");
     if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
         return report_result(Err(error));
