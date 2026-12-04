@@ -314,6 +314,7 @@ fn build_spec(id: &ActionId, permission: Option<&str>, operation: &dyn Operation
         input_schema: operation.schema(),
         command_path: None,
         permission: permission.map(str::to_owned),
+        synchronous: false,
     }
 }
 

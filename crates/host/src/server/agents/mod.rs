@@ -472,6 +472,7 @@ impl SessionAction {
                 input_schema,
                 command_path: Some(format!("/sessions/{op}")),
                 permission: None,
+                synchronous: true,
             },
             agents,
         }

@@ -9,9 +9,32 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(crate) const HELP: &str = "ANSI environment\n\nBash starts in /workspace (your project in the VM); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /context/help and /context/status to inspect working memory, or run /context/{compact,restore,pin,unpin} --help. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help (and /tools/<plugin>/help) to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host. Bash preserves its working directory and variables across turns in the VM.\n";
+pub(crate) const HELP: &str = "ANSI Plan 9 namespace (/)\n\n\
+  /workspace   Project files (read/write; check /workspace/AGENTS.md when present)\n\
+  /cache       Persistent Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX)\n\
+  /tmp         Private scratch space\n\
+  /self        This session's actor identity\n\
+  /now         Current host UTC clock (RFC 3339, refreshed on each open)\n\
+  /context/    Working memory (/context/help, /context/status, /context/pins, /context/{compact,restore,pin,unpin})\n\
+  /skills/     Granted skills (/skills/help, /skills/<name>/SKILL.md)\n\
+  /tools/      Granted external tools (/tools/help, /tools/<plugin>/help, /tools/<plugin>/<tool> --help)\n\
+  /events/     Triggering event and staged downstream events (/events/help, /events/{publish,wait,cancel})\n\
+  /sessions/   Child sessions and delegation (/sessions/help, /sessions/{spawn,send,cancel,answer})\n\
+  /agents/     Mounted authored agents when declared via `mounts:` (/agents/<slug>/)\n\n\
+Credentials stay on the host. Bash preserves its working directory and variables across turns.\n";
 
-pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 OS\n\nEverything is a file mounted at /. Your project is mounted read/write at /workspace (read /workspace/AGENTS.md when present); /cache holds isolated Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX) and /tmp is private scratch space. Read /now for the current host time in UTC (RFC 3339), refreshed on each open. Read /skills/help to list available skills and read /skills/<name>/SKILL.md. Read /tools/help (and /tools/<plugin>/help) to list mounted external tools and run any /tools/<plugin>/<tool> --help. Read /events/help and run /events/{publish,wait,cancel} --help. Read /sessions/help and run /sessions/{spawn,send,cancel,answer} --help. Mounted authored agents (when declared via `mounts:`) appear under /agents/<slug>/. Credentials remain on the host.\n";
+pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 namespace (/)\n\n\
+  /workspace   Project files (read/write; check /workspace/AGENTS.md when present)\n\
+  /cache       Persistent Linux build caches (CARGO_TARGET_DIR, GOCACHE, PIP_CACHE_DIR, PYTHONPYCACHEPREFIX)\n\
+  /tmp         Private scratch space\n\
+  /self        This session's actor identity\n\
+  /now         Current host UTC clock (RFC 3339, refreshed on each open)\n\
+  /skills/     Granted skills (/skills/help, /skills/<name>/SKILL.md)\n\
+  /tools/      Granted external tools (/tools/help, /tools/<plugin>/help, /tools/<plugin>/<tool> --help)\n\
+  /events/     Triggering event and staged downstream events (/events/help, /events/{publish,wait,cancel})\n\
+  /sessions/   Child sessions and delegation (/sessions/help, /sessions/{spawn,send,cancel,answer})\n\
+  /agents/     Mounted authored agents when declared via `mounts:` (/agents/<slug>/)\n\n\
+Credentials stay on the host.\n";
 
 /// The version of the namespace's layout, `spec/namespace-v1.md`: what a
 /// client finds at the root and in a session, and what each file means. It

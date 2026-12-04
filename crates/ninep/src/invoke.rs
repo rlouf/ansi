@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::Client;
 use crate::action::cli::{
     CliMode, exit_code, parse_cli_args, parse_stub_action_id, render_describe, render_help,
+    render_usage,
 };
 use crate::action::{
     ActionError, ActionErrorCode, ActionId, ActionReply, ActionRequest, ActionSpec,
@@ -116,6 +117,7 @@ fn set_interrupt_state(
 #[must_use]
 pub fn run_invoke_process(transport: &InvokeTransport, argv: &[String]) -> u8 {
     let interrupt = spawn_signal_guard();
+    let stdout_is_tty = io::stdout().is_terminal();
     let stderr_is_tty = io::stderr().is_terminal();
     run_invoke_inner(
         transport,
@@ -123,6 +125,7 @@ pub fn run_invoke_process(transport: &InvokeTransport, argv: &[String]) -> u8 {
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
+        stdout_is_tty,
         stderr_is_tty,
         Some(&interrupt),
     )
@@ -137,15 +140,17 @@ pub fn run_invoke(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    run_invoke_inner(transport, argv, stdin, stdout, stderr, false, None)
+    run_invoke_inner(transport, argv, stdin, stdout, stderr, false, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_invoke_inner(
     transport: &InvokeTransport,
     argv: &[String],
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    stdout_is_tty: bool,
     stderr_is_tty: bool,
     interrupt: Option<&Arc<Mutex<InterruptState>>>,
 ) -> u8 {
@@ -208,7 +213,15 @@ fn run_invoke_inner(
             };
         }
         "wait" => {
-            return run_wait(&mut backend, rest, stderr_is_tty, stdout, stderr, interrupt);
+            return run_wait(
+                &mut backend,
+                rest,
+                stdout_is_tty,
+                stderr_is_tty,
+                stdout,
+                stderr,
+                interrupt,
+            );
         }
         _ => {}
     }
@@ -234,6 +247,8 @@ fn run_invoke_inner(
         Ok(parsed) => parsed,
         Err(error) => {
             let _ = writeln!(stderr, "{command_path}: {error}");
+            let _ = writeln!(stderr, "{}", render_usage(&spec, &command_path));
+            let _ = writeln!(stderr, "Run `{command_path} --help` for full usage.");
             return exit_code::USAGE;
         }
     };
@@ -299,6 +314,7 @@ fn run_invoke_inner(
                 &result,
                 parsed.output.as_deref(),
                 parsed.force,
+                stdout_is_tty,
                 stderr_is_tty,
                 stdout,
                 stderr,
@@ -326,6 +342,7 @@ fn run_invoke_inner(
                 Some(&key),
                 parsed.output.as_deref(),
                 parsed.force,
+                stdout_is_tty,
                 stderr_is_tty,
                 false,
                 stdout,
@@ -366,6 +383,7 @@ fn list_commands(backend: &mut Backend, stdout: &mut dyn Write, stderr: &mut dyn
 fn run_wait(
     backend: &mut Backend,
     args: &[String],
+    stdout_is_tty: bool,
     stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -422,6 +440,7 @@ fn run_wait(
         None,
         output.as_deref(),
         force,
+        stdout_is_tty,
         stderr_is_tty,
         true,
         stdout,
@@ -436,6 +455,7 @@ fn wait_for_receipt(
     key: Option<&str>,
     output: Option<&Path>,
     force: bool,
+    stdout_is_tty: bool,
     stderr_is_tty: bool,
     is_wait: bool,
     stdout: &mut dyn Write,
@@ -481,20 +501,28 @@ fn wait_for_receipt(
 
     match state.as_str() {
         "succeeded" => {
-            let code = deliver_bytes(&result_bytes, output, force, stderr_is_tty, stdout, stderr);
+            let code = deliver_bytes(
+                &result_bytes,
+                output,
+                force,
+                stdout_is_tty,
+                stderr_is_tty,
+                stdout,
+                stderr,
+            );
             if code != exit_code::SUCCESS {
                 write_recovery(stderr);
             }
             code
         }
         "cancelled" => {
-            let _ = stderr.write_all(&result_bytes);
+            write_stderr_payload(&result_bytes, stderr);
             let _ = writeln!(stderr, "ansi-invoke: invocation {receipt} was cancelled");
             write_recovery(stderr);
             exit_code::CANCELLED
         }
         _failed_or_unknown => {
-            let _ = stderr.write_all(&result_bytes);
+            write_stderr_payload(&result_bytes, stderr);
             let _ = writeln!(
                 stderr,
                 "ansi-invoke: invocation {receipt} ended in state {state}"
@@ -502,6 +530,16 @@ fn wait_for_receipt(
             write_recovery(stderr);
             exit_code::FAILED
         }
+    }
+}
+
+fn write_stderr_payload(bytes: &[u8], stderr: &mut dyn Write) {
+    if bytes.is_empty() {
+        return;
+    }
+    let _ = stderr.write_all(bytes);
+    if !bytes.ends_with(b"\n") {
+        let _ = stderr.write_all(b"\n");
     }
 }
 
@@ -563,11 +601,17 @@ fn deliver_json(
     value: &Value,
     output: Option<&Path>,
     force: bool,
+    stdout_is_tty: bool,
     stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let mut bytes = match serde_json::to_vec(value) {
+    let encoded = if output.is_none() && stdout_is_tty {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    };
+    let mut bytes = match encoded {
         Ok(bytes) => bytes,
         Err(error) => {
             let _ = writeln!(stderr, "ansi-invoke: cannot encode result: {error}");
@@ -575,19 +619,31 @@ fn deliver_json(
         }
     };
     bytes.push(b'\n');
-    deliver_bytes(&bytes, output, force, stderr_is_tty, stdout, stderr)
+    deliver_bytes(&bytes, output, force, false, stderr_is_tty, stdout, stderr)
 }
 
 fn deliver_bytes(
     bytes: &[u8],
     output: Option<&Path>,
     force: bool,
+    stdout_is_tty: bool,
     stderr_is_tty: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
     let Some(destination) = output else {
-        if let Err(error) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        let formatted;
+        let to_write = if stdout_is_tty
+            && let Ok(value) = serde_json::from_slice::<Value>(bytes)
+            && let Ok(mut pretty) = serde_json::to_vec_pretty(&value)
+        {
+            pretty.push(b'\n');
+            formatted = pretty;
+            formatted.as_slice()
+        } else {
+            bytes
+        };
+        if let Err(error) = stdout.write_all(to_write).and_then(|()| stdout.flush()) {
             let _ = writeln!(stderr, "ansi-invoke: stdout write failed: {error}");
             return exit_code::REFUSED;
         }
@@ -651,6 +707,9 @@ fn publish_atomic(destination: &Path, bytes: &[u8], force: bool) -> io::Result<(
 
 fn print_refusal(command: &str, error: &ActionError, stderr: &mut dyn Write) {
     let _ = writeln!(stderr, "{command}: {}", error.message);
+    if error.code == ActionErrorCode::ValidationFailed {
+        let _ = writeln!(stderr, "Run `{command} --help` for full usage.");
+    }
 }
 
 const fn error_exit_code(code: ActionErrorCode) -> u8 {
@@ -790,5 +849,43 @@ impl Backend {
                 Ok(reply)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn delivers_pretty_json_on_tty_and_compact_when_piped() {
+        let value = json!({"a": 1, "b": true});
+        let mut piped = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            deliver_json(&value, None, false, false, false, &mut piped, &mut err),
+            exit_code::SUCCESS
+        );
+        assert_eq!(String::from_utf8(piped).unwrap(), "{\"a\":1,\"b\":true}\n");
+
+        let mut tty = Vec::new();
+        assert_eq!(
+            deliver_json(&value, None, false, true, false, &mut tty, &mut err),
+            exit_code::SUCCESS
+        );
+        let tty_text = String::from_utf8(tty).unwrap();
+        assert!(tty_text.contains("\n  \"a\": 1"), "{tty_text}");
+    }
+
+    #[test]
+    fn stderr_payload_helper_always_terminates_with_newline() {
+        let mut buf = Vec::new();
+        write_stderr_payload(br#"{"error":"boom"}"#, &mut buf);
+        assert_eq!(buf, b"{\"error\":\"boom\"}\n");
+
+        let mut buf_nl = Vec::new();
+        write_stderr_payload(b"{\"error\":\"boom\"}\n", &mut buf_nl);
+        assert_eq!(buf_nl, b"{\"error\":\"boom\"}\n");
     }
 }

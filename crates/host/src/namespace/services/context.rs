@@ -358,6 +358,7 @@ impl ContextAction {
                 input_schema,
                 command_path: Some(format!("/context/{op}")),
                 permission: None,
+                synchronous: true,
             },
             control,
         }

@@ -259,6 +259,7 @@ impl ansi_ninep::Action for FakeBuiltinSyncAction {
             input_schema: json!({"type": "object"}),
             command_path: Some("/context/compact".to_owned()),
             permission: None,
+            synchronous: true,
         }
     }
 
