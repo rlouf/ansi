@@ -57,17 +57,12 @@ pub(super) fn load_tool_cache(plugin_name: &str) -> PluginToolCache {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-/// Persists discovered MCP tool metadata for `plugin_name` (best-effort).
-pub(super) fn save_tool_cache(plugin_name: &str, descriptors: &[McpToolDescriptor]) {
-    let Some(path) = cache_path(plugin_name) else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
+/// Builds and persists discovered MCP tool metadata for `plugin_name` (best-effort),
+/// returning the in-memory cache so callers do not need to re-read disk.
+pub(super) fn save_tool_cache(
+    plugin_name: &str,
+    descriptors: &[McpToolDescriptor],
+) -> PluginToolCache {
     let mut cache = PluginToolCache::default();
     for tool in descriptors {
         cache.tools.insert(
@@ -79,13 +74,17 @@ pub(super) fn save_tool_cache(plugin_name: &str, descriptors: &[McpToolDescripto
             },
         );
     }
-    let Ok(bytes) = serde_json::to_vec_pretty(&cache) else {
-        return;
-    };
-    let tmp = parent.join(format!(".{plugin_name}.json.tmp"));
-    if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+    if let Some(path) = cache_path(plugin_name)
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && let Ok(bytes) = serde_json::to_vec_pretty(&cache)
+    {
+        let tmp = parent.join(format!(".{plugin_name}.json.tmp"));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
     }
+    cache
 }
 
 /// Removes any cached tool metadata for `plugin_name` (best-effort).
@@ -101,6 +100,21 @@ pub(super) fn first_line(text: &str) -> &str {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("")
+}
+
+/// Truncates `text` to at most `max_chars` characters, appending `…` when clipped.
+pub(super) fn truncate_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let prefix: String = text.chars().take(max_chars - 1).collect();
+    format!("{}…", prefix.trim_end())
 }
 
 /// Suggests an ANSI permission class for a remote MCP tool from its MCP

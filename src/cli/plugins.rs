@@ -684,17 +684,6 @@ pub(super) fn offline_plugin_checks(workspace: &Path) -> Vec<(String, &'static s
     }
 }
 
-fn truncate_cell(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars <= 1 {
-        return "…".to_owned();
-    }
-    let prefix: String = text.chars().take(max_chars - 1).collect();
-    format!("{}…", prefix.trim_end())
-}
-
 struct ListEntry {
     sort_key: String,
     json: serde_json::Value,
@@ -875,7 +864,7 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
             entry.name_col,
             entry.auth_col,
             entry.tools_col,
-            truncate_cell(&entry.description_col, 72)
+            cache::truncate_text(&entry.description_col, 72)
         )?;
     }
     if !invalid_fixes.is_empty() {
@@ -927,56 +916,8 @@ fn show(args: &ShowArgs) -> Result<u8, CliError> {
             .map_err(session_backend_error)?
             .is_some();
 
-    let mut cached = cache::load_tool_cache(manifest.name.as_str());
-    let mut live_tools: Option<Vec<McpToolDescriptor>> = None;
-    let missing_any_cached = manifest
-        .tools
-        .keys()
-        .any(|tool| !cached.tools.contains_key(tool.as_str()));
-
-    if manifest.mcp.is_some() {
-        let workspace = std::env::current_dir().ok();
-        let trusted = scope == "global";
-        if args.all || args.refresh {
-            let fetched = block_on(async {
-                let res: Result<Vec<McpToolDescriptor>, ansi_plugin::PluginError> = async {
-                    let live =
-                        live::connect_live_plugin(&plugin, workspace.as_deref(), &store, trusted)
-                            .await?;
-                    let descriptors = live.client.list_tool_descriptors().await;
-                    live.client.close().await;
-                    descriptors.map_err(ansi_plugin::PluginError::from)
-                }
-                .await;
-                res.map_err(|error| {
-                    session_backend_error(format!(
-                        "cannot inspect live tools for {}: {error}",
-                        manifest.name
-                    ))
-                })
-            })?;
-            cache::save_tool_cache(manifest.name.as_str(), &fetched);
-            cached = cache::load_tool_cache(manifest.name.as_str());
-            live_tools = Some(fetched);
-        } else if auth_summary.ok && missing_any_cached {
-            let maybe_fetched = block_on(async {
-                let res = tokio::time::timeout(Duration::from_secs(2), async {
-                    let live =
-                        live::connect_live_plugin(&plugin, workspace.as_deref(), &store, trusted)
-                            .await?;
-                    let descriptors = live.client.list_tool_descriptors().await;
-                    live.client.close().await;
-                    descriptors.map_err(ansi_plugin::PluginError::from)
-                })
-                .await;
-                Ok::<_, CliError>(res)
-            })?;
-            if let Ok(Ok(fetched)) = maybe_fetched {
-                cache::save_tool_cache(manifest.name.as_str(), &fetched);
-                cached = cache::load_tool_cache(manifest.name.as_str());
-            }
-        }
-    }
+    let (cached, live_tools) =
+        load_show_tool_metadata(&plugin, &store, scope, &auth_summary, args)?;
 
     let live_name_set: Option<BTreeSet<&str>> = live_tools
         .as_ref()
@@ -1200,40 +1141,21 @@ fn show(args: &ShowArgs) -> Result<u8, CliError> {
             enabled_rows.len(),
             manifest.name
         )?;
-        let tool_w = enabled_rows
+        let rows: Vec<(&str, &str, String)> = enabled_rows
             .iter()
-            .map(|(t, _, _, _)| t.len())
-            .max()
-            .unwrap_or(4)
-            .max(4);
-        let perm_w = enabled_rows
-            .iter()
-            .map(|(_, p, _, _)| p.len())
-            .max()
-            .unwrap_or(10)
-            .max(10);
-        writeln!(
-            stdout,
-            "  {:<tool_w$}  {:<perm_w$}  DESCRIPTION",
-            "TOOL", "PERMISSION"
-        )?;
-        for (tool, perm, desc, is_missing) in &enabled_rows {
-            let rendered_desc = if *is_missing {
-                format!(
-                    "[missing on server — run `ansi plugins configure {} --prune`]",
-                    manifest.name
-                )
-            } else if desc.is_empty() {
-                "-".to_owned()
-            } else {
-                truncate_cell(desc, 84)
-            };
-            writeln!(
-                stdout,
-                "  {:<tool_w$}  {:<perm_w$}  {}",
-                tool, perm, rendered_desc
-            )?;
-        }
+            .map(|(tool, perm, desc, is_missing)| {
+                let rendered_desc = if *is_missing {
+                    format!(
+                        "[missing on server — run `ansi plugins configure {} --prune`]",
+                        manifest.name
+                    )
+                } else {
+                    desc.clone()
+                };
+                (*tool, *perm, rendered_desc)
+            })
+            .collect();
+        write_tools_table(&mut stdout, "PERMISSION", &rows)?;
         if !any_description && !args.all && !args.refresh && manifest.mcp.is_some() {
             writeln!(
                 stdout,
@@ -1251,35 +1173,11 @@ fn show(args: &ShowArgs) -> Result<u8, CliError> {
                 "\navailable ({} disabled on this plugin)",
                 available_rows.len()
             )?;
-            let tool_w = available_rows
+            let rows: Vec<(&str, &str, String)> = available_rows
                 .iter()
-                .map(|(t, _, _)| t.len())
-                .max()
-                .unwrap_or(4)
-                .max(4);
-            let perm_w = available_rows
-                .iter()
-                .map(|(_, p, _)| p.len())
-                .max()
-                .unwrap_or(9)
-                .max(9);
-            writeln!(
-                stdout,
-                "  {:<tool_w$}  {:<perm_w$}  DESCRIPTION",
-                "TOOL", "SUGGESTED"
-            )?;
-            for (tool, suggested, desc) in &available_rows {
-                let rendered_desc = if desc.is_empty() {
-                    "-".to_owned()
-                } else {
-                    truncate_cell(desc, 84)
-                };
-                writeln!(
-                    stdout,
-                    "  {:<tool_w$}  {:<perm_w$}  {}",
-                    tool, suggested, rendered_desc
-                )?;
-            }
+                .map(|(tool, suggested, desc)| (tool.as_str(), *suggested, desc.clone()))
+                .collect();
+            write_tools_table(&mut stdout, "SUGGESTED", &rows)?;
             writeln!(
                 stdout,
                 "\nRun `ansi plugins configure {}` to enable tools or adjust permissions.",
@@ -1288,6 +1186,96 @@ fn show(args: &ShowArgs) -> Result<u8, CliError> {
         }
     }
     Ok(0)
+}
+
+fn load_show_tool_metadata(
+    plugin: &InstalledPlugin,
+    store: &CredentialStore,
+    scope: &str,
+    auth_summary: &AuthSummary,
+    args: &ShowArgs,
+) -> Result<(cache::PluginToolCache, Option<Vec<McpToolDescriptor>>), CliError> {
+    let manifest = &plugin.manifest;
+    let mut cached = cache::load_tool_cache(manifest.name.as_str());
+    if manifest.mcp.is_none() {
+        return Ok((cached, None));
+    }
+    let workspace = std::env::current_dir().ok();
+    let trusted = scope == "global";
+    if args.all || args.refresh {
+        let fetched = block_on(async {
+            live::fetch_live_descriptors(plugin, workspace.as_deref(), store, trusted)
+                .await
+                .map_err(|error| {
+                    session_backend_error(format!(
+                        "cannot inspect live tools for {}: {error}",
+                        manifest.name
+                    ))
+                })
+        })?;
+        cached = cache::save_tool_cache(manifest.name.as_str(), &fetched);
+        return Ok((cached, Some(fetched)));
+    }
+    let missing_any_cached = manifest
+        .tools
+        .keys()
+        .any(|tool| !cached.tools.contains_key(tool.as_str()));
+    if auth_summary.ok && missing_any_cached {
+        let fetched = block_on(async {
+            Ok::<_, CliError>(
+                live::fetch_live_descriptors_timeout(
+                    plugin,
+                    workspace.as_deref(),
+                    store,
+                    trusted,
+                    Duration::from_secs(2),
+                )
+                .await
+                .ok(),
+            )
+        })?;
+        if let Some(fetched) = fetched {
+            cached = cache::save_tool_cache(manifest.name.as_str(), &fetched);
+        }
+    }
+    Ok((cached, None))
+}
+
+fn write_tools_table(
+    stdout: &mut impl io::Write,
+    perm_header: &str,
+    rows: &[(&str, &str, String)],
+) -> io::Result<()> {
+    let tool_w = rows
+        .iter()
+        .map(|(tool, _, _)| tool.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let perm_w = rows
+        .iter()
+        .map(|(_, perm, _)| perm.len())
+        .max()
+        .unwrap_or(perm_header.len())
+        .max(perm_header.len());
+    writeln!(
+        stdout,
+        "  {:<tool_w$}  {:<perm_w$}  DESCRIPTION",
+        "TOOL", perm_header
+    )?;
+    for (tool, perm, desc) in rows {
+        let rendered_desc = if desc.is_empty() {
+            "-".to_owned()
+        } else {
+            cache::truncate_text(desc, 84)
+        };
+        writeln!(
+            stdout,
+            "  {:<tool_w$}  {:<perm_w$}  {}",
+            tool, perm, rendered_desc
+        )?;
+    }
+    Ok(())
 }
 
 /// What `ansi plugins install` does once the files are in place.
@@ -1918,32 +1906,31 @@ fn report_connection(
         let workspace = std::env::current_dir().ok();
         let trusted = plugin_scope(plugin) == "global";
         let fetched = block_on(async {
-            let res = tokio::time::timeout(Duration::from_secs(5), async {
-                let live =
-                    live::connect_live_plugin(plugin, workspace.as_deref(), store, trusted).await?;
-                let tools = live.client.list_tool_descriptors().await;
-                live.client.close().await;
-                tools.map_err(ansi_plugin::PluginError::from)
-            })
-            .await;
-            Ok::<_, CliError>(res)
+            Ok::<_, CliError>(
+                live::fetch_live_descriptors_timeout(
+                    plugin,
+                    workspace.as_deref(),
+                    store,
+                    trusted,
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok(),
+            )
         })
-        .ok();
-        match fetched {
-            Some(Ok(Ok(descriptors))) => {
-                cache::save_tool_cache(manifest.name.as_str(), &descriptors);
-                let live_names: BTreeSet<&str> =
-                    descriptors.iter().map(|t| t.name.as_str()).collect();
-                let missing: Vec<&str> = manifest
-                    .tools
-                    .keys()
-                    .filter(|t| !live_names.contains(t.as_str()))
-                    .map(String::as_str)
-                    .collect();
-                Some((descriptors.len(), missing))
-            }
-            _ => None,
-        }
+        .ok()
+        .flatten();
+        fetched.map(|descriptors| {
+            let _ = cache::save_tool_cache(manifest.name.as_str(), &descriptors);
+            let live_names: BTreeSet<&str> = descriptors.iter().map(|t| t.name.as_str()).collect();
+            let missing: Vec<&str> = manifest
+                .tools
+                .keys()
+                .filter(|t| !live_names.contains(t.as_str()))
+                .map(String::as_str)
+                .collect();
+            (descriptors.len(), missing)
+        })
     } else {
         None
     };

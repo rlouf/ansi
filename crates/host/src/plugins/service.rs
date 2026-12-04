@@ -21,15 +21,18 @@ use std::time::{Duration, Instant};
 
 use ansi_journal::DraftEvent;
 use ansi_plugin::{
-    AuthKind, AuthSpec, ErrorCode, Grants, McpSpec, PluginError, PluginManifest, Source, StdioCwd,
+    AuthKind, ErrorCode, Grants, McpSpec, PluginError, PluginManifest, Source, StdioCwd,
 };
-use rmcp::transport::auth::AuthClient;
 
 use serde_json::json;
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
-use super::store::{InstalledPlugin, PluginStoreError, discover_plugins, workspace_plugins_dir};
+use super::mcp::resolve_static_secret;
+use super::store::{
+    InstalledPlugin, PluginInventory, PluginStoreError, discover_plugin_inventory,
+    discover_plugins, workspace_plugins_dir,
+};
 use crate::mcp::McpPluginClient;
 
 /// The environment variable naming the namespace socket a shell's lease is
@@ -49,7 +52,6 @@ pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
 /// Roots are named by process and ordinal.
 const ROOT_PREFIX: &str = "ansi-plugins-";
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const TOOL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Records the service's facts in a journal.
@@ -514,6 +516,21 @@ impl LazyPluginService {
         installed_under(&self.config, workspace)
     }
 
+    /// Scans plugins across `<workspace>/plugins` (when supplied) and the
+    /// per-user plugin directory without failing on individual invalid
+    /// manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginStoreError`] only when a search directory cannot be
+    /// listed.
+    pub fn inventory_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<PluginInventory, PluginStoreError> {
+        inventory_under(&self.config, workspace)
+    }
+
     /// Returns the running service, starting it the first time.
     ///
     /// # Errors
@@ -564,6 +581,21 @@ fn installed_under(
         dirs.push(dir);
     }
     discover_plugins(&dirs)
+}
+
+fn inventory_under(
+    config: &ServiceConfig,
+    workspace: Option<&Path>,
+) -> Result<PluginInventory, PluginStoreError> {
+    let workspace_dir = workspace.map(workspace_plugins_dir);
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(dir) = workspace_dir.as_deref() {
+        dirs.push(dir);
+    }
+    if let Some(dir) = config.plugins_dir.as_deref() {
+        dirs.push(dir);
+    }
+    discover_plugin_inventory(&dirs)
 }
 
 /// Removes the roots left by services whose process died without
@@ -638,11 +670,11 @@ fn end_lease(token: &str, leased: Option<Leased>) {
 }
 
 impl Inner {
-    fn installed_for_workspace(
+    fn inventory_for_workspace(
         &self,
         workspace: Option<&Path>,
-    ) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        installed_under(&self.config, workspace)
+    ) -> Result<PluginInventory, PluginStoreError> {
+        inventory_under(&self.config, workspace)
     }
 
     fn is_trusted_plugin(&self, plugin_dir: &Path) -> bool {
@@ -831,15 +863,8 @@ impl Inner {
                     let manager = credentials
                         .manager(auth.provider, &key, &account, mcp_url)
                         .await?;
-                    let http = reqwest::Client::builder()
-                        .timeout(HTTP_TIMEOUT)
-                        .build()
-                        .map_err(|error| {
-                            PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
-                        })?;
-                    let authorized = AuthClient::new(http, manager);
                     let client =
-                        McpPluginClient::connect_with(authorized, mcp_url, &static_headers).await?;
+                        McpPluginClient::connect_oauth(mcp_url, manager, &static_headers).await?;
                     let conn = self.insert_connection(connection_key.clone(), client).await;
                     Ok((conn, connection_key))
                 }
@@ -893,43 +918,4 @@ impl Inner {
         let mut connections = self.connections.lock().await;
         connections.remove(connection_key);
     }
-}
-
-fn resolve_static_secret(
-    manifest: &PluginManifest,
-    auth: &AuthSpec,
-    credentials: Option<&CredentialStore>,
-) -> Result<String, PluginError> {
-    if let Some(env_name) = &auth.env
-        && let Ok(value) = std::env::var(env_name)
-    {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
-    }
-    if let Some(store) = credentials {
-        let stored = store.read_token(manifest.name.as_str()).map_err(|error| {
-            PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
-        })?;
-        if let Some(token) = stored {
-            return Ok(token);
-        }
-    }
-    let name = manifest.name.as_str();
-    let kind_label = match auth.kind {
-        AuthKind::Bearer => "a bearer token",
-        AuthKind::Header => "an API key",
-        AuthKind::Oauth2 | AuthKind::None => "credentials",
-    };
-    let hint = match &auth.env {
-        Some(env_name) => {
-            format!("set {env_name} or run: ansi plugins connect {name} --token <TOKEN>")
-        }
-        None => format!("run: ansi plugins connect {name} --token <TOKEN>"),
-    };
-    Err(PluginError::new(
-        ErrorCode::AuthenticationRequired,
-        format!("{name} requires {kind_label}; {hint}"),
-    ))
 }

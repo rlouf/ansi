@@ -83,15 +83,29 @@ impl PluginService {
                 "plugin runtime has stopped",
             )
         })?;
-        let installed = self
+        let inventory = self
             .inner
-            .installed_for_workspace(workspace)
+            .inventory_for_workspace(workspace)
             .map_err(|error| {
                 PluginError::new(ErrorCode::ConnectorUnavailable, error.to_string())
             })?;
 
+        let mut pre_unavailable = Vec::new();
+        for bad in inventory.invalid {
+            if grants.contains_key(&bad.name) {
+                pre_unavailable.push(UnavailablePlugin {
+                    server: bad.name,
+                    description: None,
+                    error: PluginError::new(
+                        ErrorCode::ConnectorUnavailable,
+                        format!("invalid manifest: {}", bad.error),
+                    ),
+                });
+            }
+        }
+
         let mut candidates = Vec::new();
-        for plugin in installed {
+        for plugin in inventory.plugins {
             let Some(plugin_grants) = grants.get(plugin.manifest.name.as_str()) else {
                 continue;
             };
@@ -123,7 +137,10 @@ impl PluginService {
             ));
         }
         if candidates.is_empty() {
-            return Ok(DiscoveredPlugins::default());
+            return Ok(DiscoveredPlugins {
+                tools: Vec::new(),
+                unavailable: pre_unavailable,
+            });
         }
 
         let runtime = Arc::clone(runtime);
@@ -156,7 +173,10 @@ impl PluginService {
                 tasks.push(task);
             }
 
-            let mut discovered = DiscoveredPlugins::default();
+            let mut discovered = DiscoveredPlugins {
+                tools: Vec::new(),
+                unavailable: pre_unavailable,
+            };
             for task in tasks {
                 match task.await {
                     Ok((_, _, Ok(tools))) => discovered.tools.extend(tools),
@@ -179,6 +199,9 @@ impl PluginService {
                     }
                 }
             }
+            discovered
+                .unavailable
+                .sort_by(|a, b| a.server.cmp(&b.server));
             let _sent = sender.send(discovered);
         });
         receiver.recv().map_err(|error| {

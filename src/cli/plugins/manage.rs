@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use super::cache::{first_line, save_tool_cache, suggest_permission};
-use super::live::connect_live_plugin;
+use super::live::{connect_live_plugin, fetch_live_descriptors};
 use super::manifest_io::{
     ManifestDraft, infer_plugin_name, parse_tool_permission, slugify_plugin_name, write_manifest,
 };
@@ -347,58 +347,386 @@ struct ResolvedAddTarget {
     discovered: DiscoveredServer,
 }
 
-pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
-    let store = credentials()?;
+enum TargetMode {
+    Http {
+        explicit_name: Option<String>,
+        url: String,
+    },
+    Stdio {
+        explicit_name: Option<String>,
+        command: Vec<String>,
+    },
+}
 
-    // Parse target/url/command into either HTTP or Stdio mode.
-    enum TargetMode {
-        Http {
-            explicit_name: Option<String>,
-            url: String,
-        },
-        Stdio {
-            explicit_name: Option<String>,
-            command: Vec<String>,
-        },
+fn auth_spec_none() -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::None,
+        provider: OAuthProvider::Mcp,
+        scopes: Vec::new(),
+        identity: None,
+        client: None,
+        env: None,
+        header: None,
+        prefix: None,
     }
+}
 
-    let mode = if !args.command.is_empty() {
+fn auth_spec_bearer(env: Option<String>) -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::Bearer,
+        env,
+        ..auth_spec_none()
+    }
+}
+
+fn auth_spec_header(header: String, prefix: Option<String>, env: Option<String>) -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::Header,
+        header: Some(header),
+        prefix,
+        env,
+        ..auth_spec_none()
+    }
+}
+
+fn auth_spec_oauth(scopes: Vec<String>, client: Option<OAuthClientSpec>) -> AuthSpec {
+    AuthSpec {
+        kind: AuthKind::Oauth2,
+        scopes,
+        client,
+        ..auth_spec_none()
+    }
+}
+
+async fn inspect_client(
+    client: McpPluginClient,
+) -> Result<DiscoveredServer, crate::host::McpError> {
+    let meta = client.server_metadata();
+    let tools = client.list_tool_descriptors().await;
+    client.close().await;
+    Ok(DiscoveredServer {
+        descriptors: tools?,
+        server_name: meta.name,
+        server_desc: meta.description,
+    })
+}
+
+fn parse_add_target(args: &AddArgs) -> Result<TargetMode, CliError> {
+    if !args.command.is_empty() {
         if args.url.is_some() {
             return Err(usage_error(
                 "cannot pass both an HTTP URL and a stdio command after `--`",
             ));
         }
-        TargetMode::Stdio {
+        return Ok(TargetMode::Stdio {
             explicit_name: args.target.clone(),
             command: args.command.clone(),
-        }
-    } else {
-        match (&args.target, &args.url) {
-            (Some(first), Some(second)) => TargetMode::Http {
-                explicit_name: Some(first.clone()),
-                url: second.clone(),
-            },
-            (Some(first), None) if looks_like_url(first) => TargetMode::Http {
-                explicit_name: None,
-                url: first.clone(),
-            },
-            (Some(first), None) => {
-                if BUNDLED.iter().any(|(name, _)| *name == first) {
-                    return Err(usage_error(format!(
-                        "{first} is a bundled plugin; run: ansi plugins install {first}"
-                    )));
-                }
+        });
+    }
+    match (&args.target, &args.url) {
+        (Some(first), Some(second)) => Ok(TargetMode::Http {
+            explicit_name: Some(first.clone()),
+            url: second.clone(),
+        }),
+        (Some(first), None) if looks_like_url(first) => Ok(TargetMode::Http {
+            explicit_name: None,
+            url: first.clone(),
+        }),
+        (Some(first), None) => {
+            if BUNDLED.iter().any(|(name, _)| *name == first) {
                 return Err(usage_error(format!(
-                    "expected an HTTPS/loopback URL or `-- <command>` after {first:?}\n  Example: ansi plugins add {first} https://mcp.example.com/mcp\n  Example: ansi plugins add {first} -- npx -y @modelcontextprotocol/server-example"
+                    "{first} is a bundled plugin; run: ansi plugins install {first}"
                 )));
             }
-            (None, _) => {
+            Err(usage_error(format!(
+                "expected an HTTPS/loopback URL or `-- <command>` after {first:?}\n  Example: ansi plugins add {first} https://mcp.example.com/mcp\n  Example: ansi plugins add {first} -- npx -y @modelcontextprotocol/server-example"
+            )))
+        }
+        (None, _) => Err(usage_error(
+            "specify an MCP URL or `-- <command>`\n  Example: ansi plugins add https://mcp.linear.app/mcp\n  Example: ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres",
+        )),
+    }
+}
+
+fn connect_stdio_target(
+    args: &AddArgs,
+    explicit_name: Option<String>,
+    command: Vec<String>,
+    static_headers: &BTreeMap<String, String>,
+) -> Result<ResolvedAddTarget, CliError> {
+    if args.auth != AddAuthMode::Auto && args.auth != AddAuthMode::None {
+        return Err(usage_error(
+            "stdio MCP plugins do not use HTTP auth; pass secrets with --env VAR",
+        ));
+    }
+    if !static_headers.is_empty() {
+        return Err(usage_error(
+            "--header only applies to HTTP MCP servers, not stdio",
+        ));
+    }
+    let cwd_mode: StdioCwd = args.cwd.into();
+    let current_dir = std::env::current_dir().ok();
+    let env_pairs: Vec<(String, String)> = args
+        .env
+        .iter()
+        .filter_map(|var| std::env::var(var).ok().map(|v| (var.clone(), v)))
+        .collect();
+    let discovered = block_on(async {
+        let client = McpPluginClient::connect_stdio(&command, &env_pairs, current_dir.as_deref())
+            .await
+            .map_err(session_backend_error)?;
+        inspect_client(client).await.map_err(session_backend_error)
+    })?;
+    let fallback_name = explicit_name.or_else(|| {
+        discovered
+            .server_name
+            .as_deref()
+            .and_then(slugify_plugin_name)
+            .or_else(|| {
+                command
+                    .iter()
+                    .rev()
+                    .find(|arg| !arg.starts_with('-'))
+                    .and_then(|arg| {
+                        let tail = arg.rsplit('/').next().unwrap_or(arg);
+                        let trimmed = tail
+                            .strip_prefix("server-")
+                            .or_else(|| tail.strip_prefix("mcp-server-"))
+                            .unwrap_or(tail);
+                        slugify_plugin_name(trimmed)
+                    })
+            })
+    });
+    Ok(ResolvedAddTarget {
+        mcp_spec: McpSpec::Stdio(StdioMcpSpec {
+            command,
+            env: args.env.clone(),
+            cwd: cwd_mode,
+        }),
+        auth_spec: auth_spec_none(),
+        provisional_name: fallback_name,
+        pending_token: None,
+        pending_oauth: None,
+        discovered,
+    })
+}
+
+fn connect_http_bearer(
+    url: &str,
+    auth_env: Option<&str>,
+    provided_token: Option<String>,
+    header_pairs: &[(String, String)],
+    prompt: &str,
+) -> Result<HttpConnectOutcome, CliError> {
+    let (secret, save_secret) = resolve_or_prompt_secret(auth_env, provided_token, prompt)?;
+    let discovered = block_on(async {
+        let client = McpPluginClient::connect(url, &secret, header_pairs)
+            .await
+            .map_err(session_backend_error)?;
+        inspect_client(client).await.map_err(session_backend_error)
+    })?;
+    Ok(HttpConnectOutcome {
+        auth_spec: auth_spec_bearer(auth_env.map(str::to_owned)),
+        pending_token: save_secret,
+        pending_oauth: None,
+        discovered,
+    })
+}
+
+fn connect_http_target(
+    args: &AddArgs,
+    url: &str,
+    header_pairs: &[(String, String)],
+    provided_token: Option<String>,
+    explicit_oauth_client: Option<&OAuthClientSpec>,
+    store: &CredentialStore,
+) -> Result<HttpConnectOutcome, CliError> {
+    let effective_auth = if args.auth_header.is_some() && args.auth == AddAuthMode::Auto {
+        AddAuthMode::Header
+    } else if (provided_token.is_some() || args.auth_env.is_some())
+        && args.auth == AddAuthMode::Auto
+    {
+        AddAuthMode::Bearer
+    } else if (explicit_oauth_client.is_some() || !args.scopes.is_empty())
+        && args.auth == AddAuthMode::Auto
+    {
+        AddAuthMode::Oauth2
+    } else {
+        args.auth
+    };
+
+    match effective_auth {
+        AddAuthMode::None => {
+            let discovered = block_on(async {
+                let client = McpPluginClient::connect_unauthenticated(url, header_pairs)
+                    .await
+                    .map_err(session_backend_error)?;
+                inspect_client(client).await.map_err(session_backend_error)
+            })?;
+            Ok(HttpConnectOutcome {
+                auth_spec: auth_spec_none(),
+                pending_token: None,
+                pending_oauth: None,
+                discovered,
+            })
+        }
+        AddAuthMode::Bearer => connect_http_bearer(
+            url,
+            args.auth_env.as_deref(),
+            provided_token,
+            header_pairs,
+            "Bearer token: ",
+        ),
+        AddAuthMode::Header => {
+            let Some(raw_header) = args.auth_header.as_deref() else {
                 return Err(usage_error(
-                    "specify an MCP URL or `-- <command>`\n  Example: ansi plugins add https://mcp.linear.app/mcp\n  Example: ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres",
+                    "--auth header requires --auth-header <HEADER_NAME>",
                 ));
+            };
+            let header_name = raw_header.trim().to_ascii_lowercase();
+            let (secret, save_secret) = resolve_or_prompt_secret(
+                args.auth_env.as_deref(),
+                provided_token,
+                &format!("API key ({header_name}): "),
+            )?;
+            let prefix = args.auth_prefix.clone();
+            let mut all_headers = header_pairs.to_vec();
+            all_headers.push((
+                header_name.clone(),
+                format!("{}{secret}", prefix.as_deref().unwrap_or("")),
+            ));
+            let discovered = block_on(async {
+                let client = McpPluginClient::connect_unauthenticated(url, &all_headers)
+                    .await
+                    .map_err(session_backend_error)?;
+                inspect_client(client).await.map_err(session_backend_error)
+            })?;
+            Ok(HttpConnectOutcome {
+                auth_spec: auth_spec_header(header_name, prefix, args.auth_env.clone()),
+                pending_token: save_secret,
+                pending_oauth: None,
+                discovered,
+            })
+        }
+        AddAuthMode::Oauth2 => run_add_oauth(
+            url,
+            &args.scopes,
+            explicit_oauth_client,
+            header_pairs,
+            store,
+        ),
+        AddAuthMode::Auto => {
+            // 1. Try unauthenticated connection first (zero friction for local dev servers).
+            let unauth = block_on(async {
+                let res: Result<DiscoveredServer, crate::host::McpError> = async {
+                    let client =
+                        McpPluginClient::connect_unauthenticated(url, header_pairs).await?;
+                    inspect_client(client).await
+                }
+                .await;
+                Ok::<_, CliError>(res)
+            })?;
+            match unauth {
+                Ok(discovered) => Ok(HttpConnectOutcome {
+                    auth_spec: auth_spec_none(),
+                    pending_token: None,
+                    pending_oauth: None,
+                    discovered,
+                }),
+                Err(err) if err.code == ErrorCode::AuthenticationRequired => {
+                    // 2. Check if the server advertises MCP OAuth discovery metadata.
+                    let has_oauth =
+                        block_on(async { Ok::<_, CliError>(discover(url).await.is_ok()) })?;
+                    if has_oauth {
+                        run_add_oauth(
+                            url,
+                            &args.scopes,
+                            explicit_oauth_client,
+                            header_pairs,
+                            store,
+                        )
+                    } else {
+                        // 3. Fall back to Bearer token (prompted with masked input on TTY).
+                        connect_http_bearer(
+                            url,
+                            args.auth_env.as_deref(),
+                            provided_token,
+                            header_pairs,
+                            &format!("Server requires authentication. Bearer token for {url}: "),
+                        )
+                    }
+                }
+                Err(other) => Err(session_backend_error(other)),
             }
         }
-    };
+    }
+}
+
+fn select_add_tools(
+    args: &AddArgs,
+    plugin_name: &PluginName,
+    descriptors: &[McpToolDescriptor],
+) -> Result<Option<BTreeMap<String, Permission>>, CliError> {
+    let mut items = build_picker_items(descriptors, &BTreeMap::new(), true);
+    if !args.allow.is_empty() {
+        for item in &mut items {
+            item.enabled = false;
+        }
+        for spec in &args.allow {
+            let suggested = items
+                .iter()
+                .find(|i| i.name == spec.split(':').next().unwrap_or(spec))
+                .map(|i| i.suggested)
+                .unwrap_or(Permission::Read);
+            let (tool_name, perm) = parse_tool_permission(spec, suggested)?;
+            let Some(item) = items.iter_mut().find(|i| i.name == tool_name) else {
+                return Err(usage_error(format!(
+                    "tool {tool_name:?} was not found on the remote MCP server"
+                )));
+            };
+            item.enabled = true;
+            item.permission = perm;
+        }
+    } else if args.read_only {
+        apply_preset(&mut items, ToolPreset::ReadOnly);
+    } else if args.read_write {
+        apply_preset(&mut items, ToolPreset::ReadWrite);
+    } else if args.all {
+        apply_preset(&mut items, ToolPreset::All);
+    } else if args.yes || !is_interactive_tty() {
+        let has_read = items.iter().any(|i| i.suggested == Permission::Read);
+        apply_preset(
+            &mut items,
+            if has_read {
+                ToolPreset::ReadOnly
+            } else {
+                ToolPreset::All
+            },
+        );
+    } else {
+        let title = format!("Configure tools for {plugin_name}");
+        if !run_tool_picker(&title, &mut items, true)? {
+            return Ok(None);
+        }
+    }
+
+    let mut tools = BTreeMap::new();
+    for item in items {
+        if item.enabled && !item.stale {
+            tools.insert(item.name, item.permission);
+        }
+    }
+    if tools.is_empty() {
+        return Err(usage_error(
+            "no tools selected; pass --all or --allow TOOL[:PERM] to select tools",
+        ));
+    }
+    Ok(Some(tools))
+}
+
+pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
+    let store = credentials()?;
+    let mode = parse_add_target(&args)?;
 
     let mut static_headers = BTreeMap::new();
     for raw in &args.headers {
@@ -441,339 +769,20 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
         None
     };
 
-    // Resolve connection, auth, and live tool descriptors.
     let resolved = match mode {
         TargetMode::Stdio {
             explicit_name,
             command,
-        } => {
-            if args.auth != AddAuthMode::Auto && args.auth != AddAuthMode::None {
-                return Err(usage_error(
-                    "stdio MCP plugins do not use HTTP auth; pass secrets with --env VAR",
-                ));
-            }
-            if !static_headers.is_empty() {
-                return Err(usage_error(
-                    "--header only applies to HTTP MCP servers, not stdio",
-                ));
-            }
-            let cwd_mode: StdioCwd = args.cwd.into();
-            let current_dir = std::env::current_dir().ok();
-            let mut env_pairs = Vec::new();
-            for var in &args.env {
-                if let Ok(value) = std::env::var(var) {
-                    env_pairs.push((var.clone(), value));
-                }
-            }
-            let discovered = block_on(async {
-                let client =
-                    McpPluginClient::connect_stdio(&command, &env_pairs, current_dir.as_deref())
-                        .await
-                        .map_err(session_backend_error)?;
-                let (server_name, server_desc) = extract_server_meta(&client);
-                let tools = client
-                    .list_tool_descriptors()
-                    .await
-                    .map_err(session_backend_error);
-                client.close().await;
-                Ok::<_, CliError>(DiscoveredServer {
-                    descriptors: tools?,
-                    server_name,
-                    server_desc,
-                })
-            })?;
-            let fallback_name = explicit_name.or_else(|| {
-                discovered
-                    .server_name
-                    .as_deref()
-                    .and_then(slugify_plugin_name)
-                    .or_else(|| {
-                        command
-                            .iter()
-                            .rev()
-                            .find(|arg| !arg.starts_with('-'))
-                            .and_then(|arg| {
-                                let tail = arg.rsplit('/').next().unwrap_or(arg);
-                                let trimmed = tail
-                                    .strip_prefix("server-")
-                                    .or_else(|| tail.strip_prefix("mcp-server-"))
-                                    .unwrap_or(tail);
-                                slugify_plugin_name(trimmed)
-                            })
-                    })
-            });
-            ResolvedAddTarget {
-                mcp_spec: McpSpec::Stdio(StdioMcpSpec {
-                    command,
-                    env: args.env.clone(),
-                    cwd: cwd_mode,
-                }),
-                auth_spec: AuthSpec {
-                    kind: AuthKind::None,
-                    provider: OAuthProvider::Mcp,
-                    scopes: Vec::new(),
-                    identity: None,
-                    client: None,
-                    env: None,
-                    header: None,
-                    prefix: None,
-                },
-                provisional_name: fallback_name,
-                pending_token: None,
-                pending_oauth: None,
-                discovered,
-            }
-        }
+        } => connect_stdio_target(&args, explicit_name, command, &static_headers)?,
         TargetMode::Http { explicit_name, url } => {
-            let effective_auth = if args.auth_header.is_some() && args.auth == AddAuthMode::Auto {
-                AddAuthMode::Header
-            } else if (provided_token.is_some() || args.auth_env.is_some())
-                && args.auth == AddAuthMode::Auto
-            {
-                AddAuthMode::Bearer
-            } else if (explicit_oauth_client.is_some() || !args.scopes.is_empty())
-                && args.auth == AddAuthMode::Auto
-            {
-                AddAuthMode::Oauth2
-            } else {
-                args.auth
-            };
-
-            let connect_http = |url: String,
-                                effective_auth: AddAuthMode,
-                                header_pairs: Vec<(String, String)>,
-                                provided_token: Option<String>|
-             -> Result<HttpConnectOutcome, CliError> {
-                match effective_auth {
-                    AddAuthMode::None => {
-                        let discovered = block_on(async {
-                            let client =
-                                McpPluginClient::connect_unauthenticated(&url, &header_pairs)
-                                    .await
-                                    .map_err(session_backend_error)?;
-                            let (server_name, server_desc) = extract_server_meta(&client);
-                            let tools = client
-                                .list_tool_descriptors()
-                                .await
-                                .map_err(session_backend_error);
-                            client.close().await;
-                            Ok::<_, CliError>(DiscoveredServer {
-                                descriptors: tools?,
-                                server_name,
-                                server_desc,
-                            })
-                        })?;
-                        Ok(HttpConnectOutcome {
-                            auth_spec: AuthSpec {
-                                kind: AuthKind::None,
-                                provider: OAuthProvider::Mcp,
-                                scopes: Vec::new(),
-                                identity: None,
-                                client: None,
-                                env: None,
-                                header: None,
-                                prefix: None,
-                            },
-                            pending_token: None,
-                            pending_oauth: None,
-                            discovered,
-                        })
-                    }
-                    AddAuthMode::Bearer => {
-                        let (secret, save_secret) = resolve_or_prompt_secret(
-                            args.auth_env.as_deref(),
-                            provided_token,
-                            "Bearer token: ",
-                        )?;
-                        let discovered = block_on(async {
-                            let client = McpPluginClient::connect(&url, &secret, &header_pairs)
-                                .await
-                                .map_err(session_backend_error)?;
-                            let (server_name, server_desc) = extract_server_meta(&client);
-                            let tools = client
-                                .list_tool_descriptors()
-                                .await
-                                .map_err(session_backend_error);
-                            client.close().await;
-                            Ok::<_, CliError>(DiscoveredServer {
-                                descriptors: tools?,
-                                server_name,
-                                server_desc,
-                            })
-                        })?;
-                        Ok(HttpConnectOutcome {
-                            auth_spec: AuthSpec {
-                                kind: AuthKind::Bearer,
-                                provider: OAuthProvider::Mcp,
-                                scopes: Vec::new(),
-                                identity: None,
-                                client: None,
-                                env: args.auth_env.clone(),
-                                header: None,
-                                prefix: None,
-                            },
-                            pending_token: save_secret,
-                            pending_oauth: None,
-                            discovered,
-                        })
-                    }
-                    AddAuthMode::Header => {
-                        let Some(raw_header) = args.auth_header.as_deref() else {
-                            return Err(usage_error(
-                                "--auth header requires --auth-header <HEADER_NAME>",
-                            ));
-                        };
-                        let header_name = raw_header.trim().to_ascii_lowercase();
-                        let (secret, save_secret) = resolve_or_prompt_secret(
-                            args.auth_env.as_deref(),
-                            provided_token,
-                            &format!("API key ({header_name}): "),
-                        )?;
-                        let prefix = args.auth_prefix.clone();
-                        let mut all_headers = header_pairs;
-                        all_headers.push((
-                            header_name.clone(),
-                            format!("{}{secret}", prefix.as_deref().unwrap_or("")),
-                        ));
-                        let discovered = block_on(async {
-                            let client =
-                                McpPluginClient::connect_unauthenticated(&url, &all_headers)
-                                    .await
-                                    .map_err(session_backend_error)?;
-                            let (server_name, server_desc) = extract_server_meta(&client);
-                            let tools = client
-                                .list_tool_descriptors()
-                                .await
-                                .map_err(session_backend_error);
-                            client.close().await;
-                            Ok::<_, CliError>(DiscoveredServer {
-                                descriptors: tools?,
-                                server_name,
-                                server_desc,
-                            })
-                        })?;
-                        Ok(HttpConnectOutcome {
-                            auth_spec: AuthSpec {
-                                kind: AuthKind::Header,
-                                provider: OAuthProvider::Mcp,
-                                scopes: Vec::new(),
-                                identity: None,
-                                client: None,
-                                env: args.auth_env.clone(),
-                                header: Some(header_name),
-                                prefix,
-                            },
-                            pending_token: save_secret,
-                            pending_oauth: None,
-                            discovered,
-                        })
-                    }
-                    AddAuthMode::Oauth2 => run_add_oauth(
-                        &url,
-                        &args.scopes,
-                        explicit_oauth_client.as_ref(),
-                        &header_pairs,
-                        &store,
-                    ),
-                    AddAuthMode::Auto => {
-                        // 1. Try unauthenticated connection first (zero friction for local dev servers).
-                        let unauth = block_on(async {
-                            let res: Result<DiscoveredServer, crate::host::McpError> = async {
-                                let client =
-                                    McpPluginClient::connect_unauthenticated(&url, &header_pairs)
-                                        .await?;
-                                let (server_name, server_desc) = extract_server_meta(&client);
-                                let tools = client.list_tool_descriptors().await;
-                                client.close().await;
-                                Ok(DiscoveredServer {
-                                    descriptors: tools?,
-                                    server_name,
-                                    server_desc,
-                                })
-                            }
-                            .await;
-                            Ok::<_, CliError>(res)
-                        })?;
-                        match unauth {
-                            Ok(discovered) => Ok(HttpConnectOutcome {
-                                auth_spec: AuthSpec {
-                                    kind: AuthKind::None,
-                                    provider: OAuthProvider::Mcp,
-                                    scopes: Vec::new(),
-                                    identity: None,
-                                    client: None,
-                                    env: None,
-                                    header: None,
-                                    prefix: None,
-                                },
-                                pending_token: None,
-                                pending_oauth: None,
-                                discovered,
-                            }),
-                            Err(err) if err.code == ErrorCode::AuthenticationRequired => {
-                                // 2. Check if the server advertises MCP OAuth discovery metadata.
-                                let has_oauth = block_on(async {
-                                    Ok::<_, CliError>(discover(&url).await.is_ok())
-                                })?;
-                                if has_oauth {
-                                    run_add_oauth(
-                                        &url,
-                                        &args.scopes,
-                                        explicit_oauth_client.as_ref(),
-                                        &header_pairs,
-                                        &store,
-                                    )
-                                } else {
-                                    // 3. Fall back to Bearer token (prompted with masked input on TTY).
-                                    let (secret, save_secret) = resolve_or_prompt_secret(
-                                        args.auth_env.as_deref(),
-                                        provided_token,
-                                        &format!(
-                                            "Server requires authentication. Bearer token for {url}: "
-                                        ),
-                                    )?;
-                                    let discovered = block_on(async {
-                                        let client =
-                                            McpPluginClient::connect(&url, &secret, &header_pairs)
-                                                .await
-                                                .map_err(session_backend_error)?;
-                                        let (server_name, server_desc) =
-                                            extract_server_meta(&client);
-                                        let tools = client
-                                            .list_tool_descriptors()
-                                            .await
-                                            .map_err(session_backend_error);
-                                        client.close().await;
-                                        Ok::<_, CliError>(DiscoveredServer {
-                                            descriptors: tools?,
-                                            server_name,
-                                            server_desc,
-                                        })
-                                    })?;
-                                    Ok(HttpConnectOutcome {
-                                        auth_spec: AuthSpec {
-                                            kind: AuthKind::Bearer,
-                                            provider: OAuthProvider::Mcp,
-                                            scopes: Vec::new(),
-                                            identity: None,
-                                            client: None,
-                                            env: args.auth_env.clone(),
-                                            header: None,
-                                            prefix: None,
-                                        },
-                                        pending_token: save_secret,
-                                        pending_oauth: None,
-                                        discovered,
-                                    })
-                                }
-                            }
-                            Err(other) => Err(session_backend_error(other)),
-                        }
-                    }
-                }
-            };
-
-            let outcome = connect_http(url.clone(), effective_auth, header_pairs, provided_token)?;
+            let outcome = connect_http_target(
+                &args,
+                &url,
+                &header_pairs,
+                provided_token,
+                explicit_oauth_client.as_ref(),
+                &store,
+            )?;
             let name = explicit_name
                 .or_else(|| infer_plugin_name(&url, outcome.discovered.server_name.as_deref()));
             ResolvedAddTarget {
@@ -832,63 +841,10 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
         )));
     }
 
-    // Select tools via explicit flags or interactive preset + picker.
-    let mut items = build_picker_items(&descriptors, &BTreeMap::new(), true);
-    if !args.allow.is_empty() {
-        for item in &mut items {
-            item.enabled = false;
-        }
-        for spec in &args.allow {
-            let suggested = items
-                .iter()
-                .find(|i| i.name == spec.split(':').next().unwrap_or(spec))
-                .map(|i| i.suggested)
-                .unwrap_or(Permission::Read);
-            let (tool_name, perm) = parse_tool_permission(spec, suggested)?;
-            let Some(item) = items.iter_mut().find(|i| i.name == tool_name) else {
-                return Err(usage_error(format!(
-                    "tool {tool_name:?} was not found on the remote MCP server"
-                )));
-            };
-            item.enabled = true;
-            item.permission = perm;
-        }
-    } else if args.read_only {
-        apply_preset(&mut items, ToolPreset::ReadOnly);
-    } else if args.read_write {
-        apply_preset(&mut items, ToolPreset::ReadWrite);
-    } else if args.all {
-        apply_preset(&mut items, ToolPreset::All);
-    } else if args.yes || !is_interactive_tty() {
-        // Default non-interactive selection: read-only tools if any, otherwise all.
-        let has_read = items.iter().any(|i| i.suggested == Permission::Read);
-        apply_preset(
-            &mut items,
-            if has_read {
-                ToolPreset::ReadOnly
-            } else {
-                ToolPreset::All
-            },
-        );
-    } else {
-        let title = format!("Configure tools for {}", plugin_name);
-        if !run_tool_picker(&title, &mut items, true)? {
-            println!("cancelled");
-            return Ok(0);
-        }
-    }
-
-    let mut tools = BTreeMap::new();
-    for item in &items {
-        if item.enabled && !item.stale {
-            tools.insert(item.name.clone(), item.permission);
-        }
-    }
-    if tools.is_empty() {
-        return Err(usage_error(
-            "no tools selected; pass --all or --allow TOOL[:PERM] to select tools",
-        ));
-    }
+    let Some(tools) = select_add_tools(&args, &plugin_name, &descriptors)? else {
+        println!("cancelled");
+        return Ok(0);
+    };
 
     let description = args
         .description
@@ -927,7 +883,7 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
     if let Some((key, record)) = pending_oauth {
         store.write(&key, &record).map_err(session_backend_error)?;
     }
-    save_tool_cache(plugin_name.as_str(), &descriptors);
+    let _ = save_tool_cache(plugin_name.as_str(), &descriptors);
 
     println!(
         "✓ Added {} ({} of {} tools enabled) in {}",
@@ -949,11 +905,6 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
         "  Inspect or change tools anytime: ansi plugins show {plugin_name} / ansi plugins configure {plugin_name}"
     );
     Ok(0)
-}
-
-fn extract_server_meta(client: &McpPluginClient) -> (Option<String>, Option<String>) {
-    let meta = client.server_metadata();
-    (meta.name, meta.description)
 }
 
 fn resolve_or_prompt_secret(
@@ -1045,30 +996,11 @@ fn run_add_oauth(
         let client = McpPluginClient::connect(url, &bearer_for_discovery, header_pairs)
             .await
             .map_err(session_backend_error)?;
-        let (server_name, server_desc) = extract_server_meta(&client);
-        let tools = client
-            .list_tool_descriptors()
-            .await
-            .map_err(session_backend_error);
-        client.close().await;
-        Ok::<_, CliError>(DiscoveredServer {
-            descriptors: tools?,
-            server_name,
-            server_desc,
-        })
+        inspect_client(client).await.map_err(session_backend_error)
     })?;
 
     Ok(HttpConnectOutcome {
-        auth_spec: AuthSpec {
-            kind: AuthKind::Oauth2,
-            provider: OAuthProvider::Mcp,
-            scopes: scopes.to_vec(),
-            identity: None,
-            client: client_spec.cloned(),
-            env: None,
-            header: None,
-            prefix: None,
-        },
+        auth_spec: auth_spec_oauth(scopes.to_vec(), client_spec.cloned()),
         pending_token: None,
         pending_oauth,
         discovered,
@@ -1152,19 +1084,13 @@ pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
 
     let descriptors: Option<Vec<McpToolDescriptor>> = if needs_live {
         let live_result = block_on(async {
-            let res: Result<Vec<McpToolDescriptor>, ansi_plugin::PluginError> = async {
-                let live =
-                    connect_live_plugin(&plugin, workspace.as_deref(), &store, trusted).await?;
-                let tools = live.client.list_tool_descriptors().await;
-                live.client.close().await;
-                tools.map_err(ansi_plugin::PluginError::from)
-            }
-            .await;
-            Ok::<_, CliError>(res)
+            Ok::<_, CliError>(
+                fetch_live_descriptors(&plugin, workspace.as_deref(), &store, trusted).await,
+            )
         })?;
         match live_result {
             Ok(tools) => {
-                save_tool_cache(manifest.name.as_str(), &tools);
+                let _ = save_tool_cache(manifest.name.as_str(), &tools);
                 Some(tools)
             }
             Err(error) => {

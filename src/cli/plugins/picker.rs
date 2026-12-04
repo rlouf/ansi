@@ -11,6 +11,7 @@ use crossterm::style::{Color, ResetColor, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
 
 use super::super::{CliError, usage_error};
+use super::cache::truncate_text;
 
 /// One selectable MCP tool in the interactive picker.
 #[derive(Clone, Debug)]
@@ -104,7 +105,9 @@ pub(super) fn read_secret_prompt(prompt: &str) -> Result<String, CliError> {
                         stderr.flush()?;
                     }
                 }
-                KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(ch)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     value.push(ch);
                     write!(stderr, "*")?;
                     stderr.flush()?;
@@ -130,7 +133,9 @@ pub(super) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool, Cli
     write!(stderr, "{prompt} {hint}: ")?;
     stderr.flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
     let answer = line.trim().to_ascii_lowercase();
     match answer.as_str() {
         "" => Ok(default_yes),
@@ -202,7 +207,9 @@ pub(super) fn run_tool_picker(
         write!(stderr, "Select preset [r/w/a/p] (default: {default_key}): ")?;
         stderr.flush()?;
         let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
         let choice = line.trim().to_ascii_lowercase();
         let choice = if choice.is_empty() {
             default_key
@@ -271,7 +278,8 @@ fn run_interactive_list(title: &str, items: &mut [PickerItem]) -> Result<bool, C
 
         let (cols, rows) = terminal::size().unwrap_or((100, 24));
         let width = usize::from(cols.max(40));
-        let list_height = usize::from(rows).saturating_sub(6).max(3);
+        let reserved = if notice.is_some() { 7 } else { 6 };
+        let list_height = usize::from(rows).saturating_sub(reserved).max(3);
         if cursor_pos < scroll_offset {
             scroll_offset = cursor_pos;
         } else if cursor_pos >= scroll_offset + list_height {
@@ -312,7 +320,9 @@ fn run_interactive_list(title: &str, items: &mut [PickerItem]) -> Result<bool, C
                     KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(false);
                     }
-                    KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char(ch)
+                        if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
                         filter.push(ch);
                     }
                     _ => {}
@@ -469,8 +479,8 @@ fn render_picker(
             };
             let prefix_len = 2 + 4 + name_width + 2 + 12 + 2;
             let desc_budget = width.saturating_sub(prefix_len);
-            let desc = truncate_str(&item.description, desc_budget);
-            let name_display = truncate_str(&item.name, name_width);
+            let desc = truncate_text(&item.description, desc_budget);
+            let name_display = truncate_text(&item.name, name_width);
 
             write!(stderr, "{pointer} [{mark}] {name_display:<name_width$}  ")?;
             execute!(stderr, SetForegroundColor(perm_color))?;
@@ -491,20 +501,4 @@ fn render_picker(
         "↑/↓ move · space toggle · p perm · r read-only · a all · n none · / filter · enter save · q cancel"
     )?;
     stderr.flush()
-}
-
-fn truncate_str(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }

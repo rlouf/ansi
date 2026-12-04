@@ -407,18 +407,24 @@ impl Runtime {
                 };
                 environment.configure_tool("web", "search", context.clone(), None)?;
                 let mut discovered = crate::plugins::DiscoveredPlugins::default();
-                if let Ok(installed) = plugins.installed_for_workspace(Some(workspace))
-                    && !installed.is_empty()
+                if let Ok(inventory) = plugins.inventory_for_workspace(Some(workspace))
+                    && !inventory.is_empty()
                     && let Ok(service) = plugins.service()
                 {
                     let mut grants = BTreeMap::new();
-                    for plugin in installed {
+                    for plugin in inventory.plugins {
                         grants.insert(
                             plugin.manifest.name.as_str().to_owned(),
                             ansi_plugin::Grants::new([
                                 ansi_plugin::Permission::Read,
                                 ansi_plugin::Permission::Write,
                             ]),
+                        );
+                    }
+                    for invalid in inventory.invalid {
+                        grants.insert(
+                            invalid.name,
+                            ansi_plugin::Grants::new([ansi_plugin::Permission::Read]),
                         );
                     }
                     if let Ok(found) = service.discover_filesystem_tools(
