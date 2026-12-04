@@ -132,6 +132,7 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
     doctor_model(&workspace, &mut push);
     doctor_vm(&workspace, &mut push);
     doctor_agents(&workspace, &mut push);
+    doctor_plugins(&workspace, &mut push);
     doctor_database(&database, &mut push);
 
     if format == OutputFormat::Json {
@@ -310,6 +311,12 @@ fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         }
         Ok(_) => {}
         Err(error) => push("global-agents", "error", error.to_string()),
+    }
+}
+
+fn doctor_plugins(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
+    for (name, status, detail) in crate::cli::plugins::offline_plugin_checks(workspace) {
+        push(&name, status, detail);
     }
 }
 

@@ -6,10 +6,37 @@ pub mod client;
 
 use ansi_plugin::{ErrorCode, PluginError, ToolCatalogue, ToolSpec};
 use client::model::{CallToolResult, ContentBlock};
+use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::Value;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
+
+const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Metadata for a single remote MCP tool including its human description and
+/// MCP safety annotations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolDescriptor {
+    /// Wire tool name advertised by the MCP server.
+    pub name: String,
+    /// Optional human-readable description from `tools/list`.
+    pub description: Option<String>,
+    /// Optional MCP `readOnlyHint` annotation.
+    pub read_only_hint: Option<bool>,
+    /// Optional MCP `destructiveHint` annotation.
+    pub destructive_hint: Option<bool>,
+}
+
+/// Server identity captured during the MCP `initialize` handshake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpServerMetadata {
+    /// Server name from `serverInfo.name`, when non-empty.
+    pub name: Option<String>,
+    /// Server description or title from `serverInfo`, when non-empty.
+    pub description: Option<String>,
+}
 
 /// Why an MCP exchange failed, classified for the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +148,24 @@ impl McpPluginClient {
         })
     }
 
+    /// Connects using a host-managed OAuth 2.0 [`AuthorizationManager`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the plugin classification of connection or initialization errors.
+    pub async fn connect_oauth(
+        url: &str,
+        manager: AuthorizationManager,
+        extra_headers: &[(String, String)],
+    ) -> Result<Self, McpError> {
+        let http = reqwest::Client::builder()
+            .timeout(OAUTH_HTTP_TIMEOUT)
+            .build()
+            .map_err(|error| McpError::new(ErrorCode::ConnectorUnavailable, error.to_string()))?;
+        let authorized = AuthClient::new(http, manager);
+        Self::connect_with(authorized, url, extra_headers).await
+    }
+
     /// Connects to a host-side stdio MCP child process.
     ///
     /// # Errors
@@ -134,6 +179,47 @@ impl McpPluginClient {
         Ok(Self {
             client: Arc::new(client::McpClient::connect_stdio(command, env, cwd).await?),
         })
+    }
+
+    /// Returns the server's `initialize` metadata (`serverInfo.name` and description/title).
+    #[must_use]
+    pub fn server_metadata(&self) -> McpServerMetadata {
+        let Some(peer) = self.client.peer_info() else {
+            return McpServerMetadata::default();
+        };
+        let Some(info) = peer.server_info.as_ref() else {
+            return McpServerMetadata::default();
+        };
+        let name = (!info.name.trim().is_empty()).then(|| info.name.clone());
+        let description = info
+            .description
+            .clone()
+            .or_else(|| info.title.clone())
+            .filter(|s| !s.trim().is_empty());
+        McpServerMetadata { name, description }
+    }
+
+    /// Returns MCP tool descriptors (including descriptions and safety annotations).
+    ///
+    /// # Errors
+    ///
+    /// Returns a plugin error when discovery fails.
+    pub async fn list_tool_descriptors(&self) -> Result<Vec<McpToolDescriptor>, McpError> {
+        let mut out = Vec::new();
+        for tool in self.client.list_tools().await? {
+            let (read_only_hint, destructive_hint) = tool
+                .annotations
+                .as_ref()
+                .map(|a| (a.read_only_hint, a.destructive_hint))
+                .unwrap_or((None, None));
+            out.push(McpToolDescriptor {
+                name: tool.name.into_owned(),
+                description: tool.description.map(|d| d.into_owned()),
+                read_only_hint,
+                destructive_hint,
+            });
+        }
+        Ok(out)
     }
 
     /// Projects the MCP tool catalogue into plugin command metadata.

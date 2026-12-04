@@ -152,7 +152,7 @@ pub(super) enum Command {
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]
     Events(EventsArgs),
-    #[command(about = "Check workspace config, models, VM, agents, and journal")]
+    #[command(about = "Check workspace config, models, VM, agents, plugins, and journal")]
     Doctor(JsonArgs),
     #[command(
         about = "Export or import the hash-chained journal as JSONL",
@@ -167,9 +167,9 @@ pub(super) enum Command {
     )]
     NineP(NinePArgs),
     #[command(
-        about = "Install, connect, and inspect external-service plugins",
-        long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Install a bundled plugin or local YAML manifest and connect credentials once; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
-        after_long_help = "Examples:\n  ansi plugins install linear\n  ansi plugins install ./github.yaml\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins connect github --webhook-secret SECRET\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
+        about = "Add, configure, inspect, and check external-service plugins",
+        long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Add any HTTP or stdio MCP server interactively without writing YAML, install bundled plugins, connect credentials once, inspect tools and permissions, or run live health checks; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
+        after_long_help = "Examples:\n  ansi plugins add https://mcp.example.com/mcp\n  ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres\n  ansi plugins install linear\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins show linear --all\n  ansi plugins configure linear\n  ansi plugins doctor\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
     )]
     Plugins(super::plugins::PluginsArgs),
 }

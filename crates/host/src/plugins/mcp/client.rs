@@ -354,6 +354,13 @@ impl McpClient {
         })
     }
 
+    /// Returns the server's `initialize` metadata (`serverInfo`, capabilities,
+    /// and instructions) captured during handshake, when available.
+    #[must_use]
+    pub fn peer_info(&self) -> Option<Arc<rmcp::model::ServerPeerInfo>> {
+        self.service.peer().peer_info()
+    }
+
     /// Lists every tool the server offers, following pagination.
     ///
     /// # Errors
