@@ -48,7 +48,7 @@ For the full high-level mental model, see **[How ansi Works](docs/how-ansi-think
 curl -fsSL https://raw.githubusercontent.com/rlouf/ansi/main/install.sh | sh
 ```
 
-Release binaries support **Apple Silicon macOS** (uses `vfkit`) and **Linux `x86_64`** (uses QEMU/KVM; see [Linux VM setup](crates/shell/LINUX.md)). No Rust toolchain is required. To build from a checkout instead (Rust 1.91+), run `./install.sh --source`.
+Release binaries support **Apple Silicon macOS** (uses `vfkit`) and **Linux `x86_64` and `aarch64`** (uses QEMU/KVM; see [Linux VM setup](crates/shell/LINUX.md)). No Rust toolchain is required. To build from a checkout instead (Rust 1.91+), run `./install.sh --source`.
 
 ### 2. Connect a model
 
@@ -84,6 +84,7 @@ ansi run claude                   # or run Claude Code inside ansi's sandboxed V
 | **[Models & Workspace Environment](docs/models-and-environment.md)** | Model profiles (`ansi init`, `ansi models`), OCI VM images, packages, and compute tuning (`ansi.toml`) |
 | **[Plugins & External Tools (MCP)](docs/plugins.md)** | Zero-YAML setup for HTTP & stdio MCP servers, bundled plugins, host-side credentials, and per-agent permissions |
 | **[Custom Agents, Skills & Automation](docs/agents-and-automation.md)** | Authoring `agents/*.md`, `skills/*/SKILL.md`, hooks, cron schedules, event routing, and `ansi runtime serve` |
+| **[Worked Examples](examples/README.md)** | Copy-ready starter workspaces for Rust projects with hooks, event-driven PR triage + webhooks, and Plan 9 agent mounts |
 | **[CLI Quick Reference](docs/cli-reference.md)** | Compact cheat sheet of all commands, REPL shortcuts, and environment variables |
 
 ### Under the hood

@@ -3,14 +3,19 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ansi::host::plugins::{CredentialStore, ProviderKey, Registration, StoredCredential};
 use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest, parse_manifest};
+use ansi_plugin_client::{CredentialStore, ProviderKey, Registration, StoredCredential};
 use rmcp::transport::auth::CredentialStore as RmcpStore;
 use serde_json::json;
 
-mod support;
-use support::now;
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_secs()
+}
 
 const LINEAR: &str = r#"
 name: linear
@@ -94,7 +99,7 @@ fn serve() -> (String, Arc<Mutex<Vec<Request>>>) {
                     .to_string(),
                 ),
                 ("POST", "/token") => {
-                    let form = ansi::host::plugins::authorize::parse_query(&body);
+                    let form = ansi_plugin_client::authorize::parse_query(&body);
                     let mut presented = None;
                     for (key, value) in &form {
                         if key == "refresh_token" {

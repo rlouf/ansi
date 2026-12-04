@@ -36,11 +36,10 @@ Image preparation uses network access only when installing packages or running
 a setup script; ordinary session VMs have no network device. Tools remain
 accessible through ANSI's host-provided filesystem.
 
-Release archives for Linux `x86_64` include `ansi-shell` and
+Release archives for Linux `x86_64` and `aarch64` include `ansi-shell` and
 `ansi-shell-guest` beside `ansi`. From a source checkout, setup builds the host
 controller and static musl guest automatically using Rust's bundled linker.
-Source builds also support Linux `aarch64`. Keep the three release executables
-together when installing them.
+Keep the three release executables together when installing them.
 
 QEMU boots the micro-VM directly with `-kernel` and `-initrd`, attaches the
 cached OCI ext4 rootfs read-only, and exports the workspace and runtime shares

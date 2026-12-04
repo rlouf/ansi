@@ -1,0 +1,25 @@
+[package]
+name = "ansi-plugin-client"
+description = "Host-side plugin inventory, OAuth authorization, credential storage, and HTTP/stdio MCP clients for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-plugin = { path = "../plugin" }
+async-trait.workspace = true
+oauth2.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

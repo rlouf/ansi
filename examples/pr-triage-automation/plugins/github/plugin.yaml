@@ -1,0 +1,7 @@
+name: github
+version: 1
+description: Receive and verify GitHub webhook deliveries.
+webhook:
+  verify: {hmac_sha256: X-Hub-Signature-256, prefix: "sha256="}
+  event: "github.{header:x-github-event}"
+  idempotency: "{header:x-github-delivery}"

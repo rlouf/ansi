@@ -3,9 +3,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use ansi::host::plugins::authorize::{Offline, authorize_fixed, identity_at, parse_query};
-use ansi::host::plugins::{Registration, authorize, discover};
 use ansi_plugin::OAuthProvider;
+use ansi_plugin_client::authorize::{Offline, authorize_fixed, identity_at, parse_query};
+use ansi_plugin_client::{Registration, authorize, discover};
 use oauth2::TokenResponse;
 use serde_json::{Value, json};
 

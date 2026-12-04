@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# Helper mounted read-only at /agent/bin/test-summary inside implementer's VM.
+if [ -f Cargo.toml ]; then
+    cargo test --quiet
+elif [ -f pyproject.toml ] || [ -f pytest.ini ]; then
+    pytest -q
+elif [ -f package.json ]; then
+    npm test --silent
+else
+    printf 'No recognized test runner found in %s\n' "$PWD" >&2
+    exit 1
+fi

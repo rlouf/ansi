@@ -56,10 +56,10 @@ case $url in
             printf '%s' "https://github.com/rlouf/ansi/releases/tag/${FIXTURE_TAG}"
         fi
         ;;
-    *.tar.gz.sha256)
+    */"${FIXTURE_ARCHIVE_NAME}".sha256)
         printf '%s  %s\\n' "$FIXTURE_SHA256" "$FIXTURE_ARCHIVE_NAME" > "$out"
         ;;
-    *.tar.gz)
+    */"${FIXTURE_ARCHIVE_NAME}")
         cp "$FIXTURE_ARCHIVE" "$out"
         ;;
     *)
@@ -184,8 +184,39 @@ esac
         result = self.run_installer(SHELL="/bin/bash")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Apple Silicon macOS (arm64)", result.stderr)
-        self.assertIn("Linux (x86_64 with glibc)", result.stderr)
+        self.assertIn("Linux (x86_64 and aarch64 with glibc)", result.stderr)
         self.assertIn("--source", result.stderr)
+
+    def test_release_install_linux_x86_64_and_aarch64(self):
+        for machine, target in (
+            ("x86_64", "x86_64-unknown-linux-gnu"),
+            ("aarch64", "aarch64-unknown-linux-gnu"),
+            ("arm64", "aarch64-unknown-linux-gnu"),
+        ):
+            with self.subTest(machine=machine, target=target):
+                self.write_uname("Linux", machine)
+                archive_name = f"ansi-0.1.0-{target}.tar.gz"
+                archive_path = self.root / archive_name
+                self.build_release_archive(archive_path)
+                sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+                install_root = self.root / f"install-{machine}"
+                log_path = self.root / f"ansi-{machine}.log"
+
+                result = self.run_installer(
+                    SHELL="/bin/bash",
+                    ANSI_INSTALL_ROOT=str(install_root),
+                    FIXTURE_ARCHIVE=str(archive_path),
+                    FIXTURE_ARCHIVE_NAME=archive_name,
+                    FIXTURE_SHA256=sha256,
+                    FIXTURE_LOG=str(log_path),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((install_root / "bin" / "ansi").is_file())
+                self.assertTrue((install_root / "bin" / "ansi-shell").is_file())
+                self.assertTrue((install_root / "bin" / "ansi-shell-guest").is_file())
+                self.assertEqual(
+                    log_path.read_text().splitlines(), ["--version", "runtime restart"]
+                )
 
     def test_release_install_under_bash(self):
         result = self.run_installer(SHELL="/bin/bash")
