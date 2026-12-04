@@ -13,6 +13,7 @@ use super::args::{Cli, CliSessionArgs, Command, SharedArgs, root_command};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::init::{run_init, run_inline_onboarding};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
+use super::new::run_new;
 use super::ninep::run_ninep;
 use super::ops::{run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
@@ -81,6 +82,7 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Show(_)
             | Command::Rename(_)
             | Command::Init(_)
+            | Command::New(_)
             | Command::Models(_)
             | Command::Agents(_)
             | Command::Events(_)
@@ -350,6 +352,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             run_plugins(args)
         }
         Command::Init(args) => run_init(args, shared),
+        Command::New(args) => run_new(args, shared),
         Command::Models(args) => run_models(args, shared),
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),

@@ -1099,3 +1099,215 @@ fn cli_init_live_discovers_newest_model_and_verifies_endpoint() {
     assert_eq!(rows[0]["name"], "mock-live");
     assert_eq!(rows[0]["model"], "newest-model");
 }
+
+#[test]
+fn cli_new_scaffolds_agents_and_skills_and_integrates_with_editor() {
+    let env = TestEnv::new();
+
+    // Flat workspace agent + scheduled/evented/plugin-granted agent.
+    let reviewer = env
+        .cmd()
+        .args(["new", "agent", "reviewer"])
+        .output()
+        .unwrap();
+    assert!(
+        reviewer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reviewer.stderr)
+    );
+    assert!(env.root.path().join("agents/reviewer.md").is_file());
+
+    // Duplicate without --force is rejected.
+    let dup = env
+        .cmd()
+        .args(["new", "agent", "reviewer"])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+
+    let nightly = env
+        .cmd()
+        .args([
+            "new",
+            "agent",
+            "nightly",
+            "--description",
+            "Nightly docs refresh",
+            "--schedule",
+            "0 9 * * 1",
+            "--on",
+            "github.push",
+            "--emits",
+            "docs.updated",
+            "--plugin",
+            "gmail:read,write",
+            "--runner",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nightly.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nightly.stderr)
+    );
+
+    // Directory-backed agent with bin/, hooks/, skills/.
+    let worker = env
+        .cmd()
+        .args(["new", "agent", "worker", "--dir"])
+        .output()
+        .unwrap();
+    assert!(
+        worker.status.success(),
+        "{}",
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    assert!(env.root.path().join("agents/worker/AGENT.md").is_file());
+    assert!(env.root.path().join("agents/worker/bin").is_dir());
+    assert!(env.root.path().join("agents/worker/hooks").is_dir());
+    assert!(env.root.path().join("agents/worker/skills").is_dir());
+
+    // Global default agent (`~/.ansi/agents/default.md`).
+    let global_default = env
+        .cmd()
+        .args(["new", "agent", "default", "--global"])
+        .output()
+        .unwrap();
+    assert!(
+        global_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&global_default.stderr)
+    );
+    assert!(env.home.path().join(".ansi/agents/default.md").is_file());
+
+    // Workspace skill with executable bin helper + reserved name rejection.
+    let skill = env
+        .cmd()
+        .args(["new", "skill", "code-review", "--bin"])
+        .output()
+        .unwrap();
+    assert!(
+        skill.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skill.stderr)
+    );
+    assert!(
+        env.root
+            .path()
+            .join("skills/code-review/SKILL.md")
+            .is_file()
+    );
+    let bin_path = env.root.path().join("skills/code-review/bin/code-review");
+    assert!(bin_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&bin_path).unwrap().permissions().mode() & 0o111;
+        assert_ne!(mode, 0, "skill bin helper must be executable");
+    }
+
+    let reserved = env.cmd().args(["new", "skill", "help"]).output().unwrap();
+    assert_eq!(reserved.status.code(), Some(2));
+
+    // Verify `ansi agents` and `ansi doctor` accept every scaffolded artifact cleanly.
+    let agents_out = env.cmd().args(["agents", "--json"]).output().unwrap();
+    assert!(
+        agents_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agents_out.stderr)
+    );
+    let agents_json: Value = serde_json::from_slice(&agents_out.stdout).unwrap();
+    let slugs: Vec<&str> = agents_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["slug"].as_str().unwrap())
+        .collect();
+    assert!(slugs.contains(&"reviewer"), "{slugs:?}");
+    assert!(slugs.contains(&"nightly"), "{slugs:?}");
+    assert!(slugs.contains(&"worker"), "{slugs:?}");
+
+    let doctor_out = env.cmd().args(["doctor", "--json"]).output().unwrap();
+    assert!(
+        doctor_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    let skills_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "skills")
+        .unwrap();
+    assert_eq!(skills_check["status"], "ok", "{skills_check}");
+    assert!(
+        skills_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("1 usable skill"),
+        "{skills_check}"
+    );
+
+    // Explicit `--edit` runs `$EDITOR` (with args) and re-validates on close.
+    let editor_script = env.home.path().join("fake-editor.sh");
+    fs::write(
+        &editor_script,
+        "#!/bin/sh\nif [ \"$1\" = \"--break\" ]; then\n  printf '%s\\n' '---' 'unknown_key: 1' '---' > \"$2\"\nelse\n  printf '%s\\n' \"$1\" >> \"$2\"\nfi\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&editor_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let edited = env
+        .cmd()
+        .env_remove("VISUAL")
+        .env(
+            "EDITOR",
+            format!("{} 'Custom instructions.'", editor_script.display()),
+        )
+        .args(["new", "agent", "edited", "--edit"])
+        .output()
+        .unwrap();
+    assert!(
+        edited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&edited.stderr)
+    );
+    let edited_text = fs::read_to_string(env.root.path().join("agents/edited.md")).unwrap();
+    assert!(
+        edited_text.contains("Custom instructions."),
+        "{edited_text}"
+    );
+
+    // Post-edit validation catches malformed frontmatter introduced in the editor.
+    let broken_edit = env
+        .cmd()
+        .env_remove("VISUAL")
+        .env("EDITOR", format!("{} --break", editor_script.display()))
+        .args(["new", "agent", "broken-edit", "--edit"])
+        .output()
+        .unwrap();
+    assert_eq!(broken_edit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&broken_edit.stderr).contains("validation error"),
+        "{}",
+        String::from_utf8_lossy(&broken_edit.stderr)
+    );
+    assert!(env.root.path().join("agents/broken-edit.md").is_file());
+
+    // `--edit` with no editor configured fails cleanly without leaving a partial file.
+    let no_editor = env
+        .cmd()
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .args(["new", "agent", "never-created", "--edit"])
+        .output()
+        .unwrap();
+    assert_eq!(no_editor.status.code(), Some(2));
+    assert!(!env.root.path().join("agents/never-created.md").exists());
+}

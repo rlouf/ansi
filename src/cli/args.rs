@@ -10,6 +10,7 @@ use super::CliError;
 use super::acp::AcpArgs;
 use super::init::InitArgs;
 use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
+use super::new::NewArgs;
 use super::ninep::NinePArgs;
 use super::ops::{AgentsArgs, EventsArgs, ModelsArgs};
 use super::serve::ServeArgs;
@@ -25,7 +26,9 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Workspace & Plugins",
-        &["init", "models", "agents", "plugins", "events", "doctor"],
+        &[
+            "init", "new", "models", "agents", "plugins", "events", "doctor",
+        ],
     ),
     (
         "Runtime & Tooling",
@@ -218,6 +221,11 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi init\n  ansi init --project\n  ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY\n  ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder"
     )]
     Init(InitArgs),
+    #[command(
+        about = "Create a new agent or skill from a validated starter template",
+        after_long_help = "Examples:\n  ansi new agent reviewer\n  ansi new agent nightly --schedule \"0 9 * * 1\"\n  ansi new agent default --global\n  ansi new skill code-review"
+    )]
+    New(NewArgs),
     #[command(
         about = "List configured model profiles or verify them with doctor",
         after_long_help = "Examples:\n  ansi models\n  ansi models --json\n  ansi models doctor\n  ansi models doctor claude"
