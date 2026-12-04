@@ -51,15 +51,13 @@ impl<T> Drop for Follower<T> {
     }
 }
 
-/// Follows `path` in `session`'s directory from `offset`. When `advance` is
-/// set the offset moves by the bytes read, as a journal is read; otherwise
-/// every read is at the same offset, as a transient file is.
+/// Follows `path` in `session`'s directory from `offset`, advancing the offset
+/// by the bytes read.
 pub(super) fn follow<T: Send + 'static>(
     namespace: &Path,
     session: &str,
     path: &'static str,
     mut offset: u64,
-    advance: bool,
     parse: impl Fn(&[u8]) -> Option<T> + Send + 'static,
 ) -> Result<Follower<T>, BackendError> {
     let mut client = Client::attach(namespace, session)?;
@@ -82,9 +80,7 @@ pub(super) fn follow<T: Send + 'static>(
                 if bytes.is_empty() {
                     return;
                 }
-                if advance {
-                    offset += bytes.len() as u64;
-                }
+                offset += bytes.len() as u64;
                 partial.extend_from_slice(&bytes);
                 while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = partial.drain(..=end).collect();

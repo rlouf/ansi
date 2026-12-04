@@ -16,11 +16,11 @@ use self::events::{
     wait_matched_event, wait_timed_out_event,
 };
 pub(super) use self::index::{index_deferred_publication, index_wait};
-pub(super) use self::load::load_waits;
 use self::load::{
     DEFERRED_PUBLICATION_COLUMNS, StoredDeferredPublication, StoredWait, WAIT_COLUMNS,
     load_deferred_publication, load_deferred_publications, load_wait,
 };
+pub(super) use self::load::{load_waits, load_waits_for_session};
 use super::journal::{append_runtime_event, entry_by_field, validate_distinct_runtime_identities};
 use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{

@@ -12,6 +12,7 @@ use crate::error::AgentRunError;
 use crate::invocation::AgentInvocation;
 use crate::model::{AbortSignal, Observation};
 use crate::result::AgentRunResult;
+use crate::trace::TraceBatch;
 
 use super::capabilities::{CapabilitySet, Route, RouteKind};
 use super::context_budget::context_budget_result;
@@ -22,9 +23,7 @@ use super::records::{
 };
 use super::schema::schema_violation;
 use super::tool_calls::{ParsedToolCall, ToolExecution, ToolOutcome};
-use super::tool_results::{
-    normalize_tool_result, tool_error, tool_result_status, validated_tool_result,
-};
+use super::tool_results::{tool_error, tool_result_status, validated_tool_result};
 use super::values::{
     control_handle, normalize_control_time, object, optional_text_param, text_param,
 };
@@ -67,12 +66,14 @@ impl<'a> AgentRunner<'a> {
                 Value::String(validated.route.id.to_string()),
             );
         }
+        let mut call_trace = TraceBatch::default();
         let call_object_id = record_tool_call_trace(
-            &mut result.trace,
+            &mut call_trace,
             &call_payload,
             projection.latest_assistant.as_deref(),
         )?;
-        self.record_trace(result)?;
+        let delta = result.trace.merge_delta(call_trace);
+        self.record_trace_delta(&delta)?;
         let call_event_id = parsed.call_id.clone();
         let call_draft = tool_draft(
             invocation,
@@ -158,9 +159,11 @@ impl<'a> AgentRunner<'a> {
         } else {
             "ansi.tool_call.completed"
         };
+        let mut result_trace = TraceBatch::default();
         let result_object_id =
-            record_tool_result_trace(&mut result.trace, &result_payload, &call_object_id)?;
-        self.record_trace(result)?;
+            record_tool_result_trace(&mut result_trace, &result_payload, &call_object_id)?;
+        let delta = result.trace.merge_delta(result_trace);
+        self.record_trace_delta(&delta)?;
         let result_draft = tool_draft(
             invocation,
             event_type,
@@ -278,7 +281,6 @@ impl<'a> AgentRunner<'a> {
                         }))
                     }
                 };
-                let tool_result = normalize_tool_result(tool_result, parsed.name.as_str());
                 let stop = tool_result.get("ok") == Some(&Value::Bool(true))
                     && tool_result.get("stop") == Some(&Value::Bool(true));
                 let effect = effect.map(|identity| EffectCompletionContext {
@@ -492,9 +494,12 @@ impl<'a> AgentRunner<'a> {
         Ok(retained_id)
     }
 
-    pub(super) fn record_trace(&mut self, result: &AgentRunResult) -> Result<(), AgentRunError> {
+    pub(super) fn record_trace_delta(&mut self, delta: &TraceBatch) -> Result<(), AgentRunError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
         self.draft_recorder
-            .record_trace(&result.trace)
+            .record_trace(delta)
             .map_err(AgentRunError::Failed)
     }
 }

@@ -366,8 +366,13 @@ pub(super) fn run_actor(config: ActorConfig) {
                 .map(Received::Command)
                 .unwrap_or(Received::Closed),
         };
-        let _renewed = renew_due_agents(&mut dispatch, &mut state);
-        let mut batch = Batch::default();
+        if matches!(received, Received::Closed) {
+            return;
+        }
+        let mut batch = Batch {
+            wake: renew_due_agents(&mut dispatch, &mut state).unwrap_or(false),
+            ..Batch::default()
+        };
         match received {
             Received::Command(command) => {
                 let mut commands = vec![command];
@@ -397,13 +402,10 @@ pub(super) fn run_actor(config: ActorConfig) {
                     .transpose()
                     .map(|count| count.unwrap_or(0) > 0)
                     .unwrap_or(false);
-                let renewed = renew_due_agents(&mut dispatch, &mut state).unwrap_or(false);
                 batch.refresh = true;
-                batch.wake |= scheduled || renewed;
+                batch.wake |= scheduled;
             }
-            Received::Closed => {
-                return;
-            }
+            Received::Closed => unreachable!("closed receiver returned above"),
         }
         let refreshed = if batch.refresh {
             refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())

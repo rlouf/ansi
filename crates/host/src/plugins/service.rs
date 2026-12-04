@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ansi_journal::DraftEvent;
@@ -175,10 +175,9 @@ struct Inner {
     config: ServiceConfig,
     root: PathBuf,
     leases: Mutex<BTreeMap<String, Leased>>,
-    shim_dirs: Mutex<BTreeMap<String, PathBuf>>,
+    shim_dir: Mutex<Option<PathBuf>>,
     namespaces: Mutex<BTreeMap<PathBuf, Arc<crate::services::namespace::Namespace>>>,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<Connection>>>,
-    stopping: AtomicBool,
 }
 
 /// The plugin service of one host process.
@@ -186,22 +185,6 @@ struct Inner {
 /// Dropping it ends every lease and removes its shim directories.
 pub struct PluginService {
     inner: Arc<Inner>,
-    runtime: Option<Arc<RuntimeOwner>>,
-}
-
-struct RuntimeOwner(Option<tokio::runtime::Runtime>);
-impl std::ops::Deref for RuntimeOwner {
-    type Target = tokio::runtime::Runtime;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("runtime is live until drop")
-    }
-}
-impl Drop for RuntimeOwner {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
 }
 
 impl fmt::Debug for PluginService {
@@ -218,8 +201,8 @@ impl PluginService {
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] when the directories or the runtime cannot
-    /// be created.
+    /// Returns [`ServiceError`] when the directories or the shared I/O runtime
+    /// cannot be created.
     pub fn start(config: ServiceConfig) -> Result<Arc<Self>, ServiceError> {
         sweep_stale_roots(&config.runtime_dir);
         let ordinal = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
@@ -228,24 +211,16 @@ impl PluginService {
             .join(format!("{ROOT_PREFIX}{}-{ordinal}", std::process::id()));
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("ansi-plugins")
-            .enable_all()
-            .build()?;
+        let _runtime = crate::io_runtime::io_runtime()?;
         let inner = Arc::new(Inner {
             config,
             root,
             leases: Mutex::new(BTreeMap::new()),
-            shim_dirs: Mutex::new(BTreeMap::new()),
+            shim_dir: Mutex::new(None),
             namespaces: Mutex::default(),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
-            stopping: AtomicBool::new(false),
         });
-        Ok(Arc::new(PluginService {
-            inner,
-            runtime: Some(Arc::new(RuntimeOwner(Some(runtime)))),
-        }))
+        Ok(Arc::new(PluginService { inner }))
     }
 
     /// Reads the installed plugins as they are now.
@@ -359,7 +334,7 @@ impl PluginService {
         }
         if request.source == Source::Model || !namespace.has_services(&request.session_id)? {
             let discovered = self
-                .discover_filesystem_tools(&request.grants, Source::Model, workspace)
+                .discover_filesystem_tools(&request.grants, request.source, workspace)
                 .map_err(io::Error::other)?;
             namespace.configure_mcp_with_unavailable(
                 request.tool_context.clone(),
@@ -460,6 +435,12 @@ impl LazyPluginService {
     /// Returns [`PluginStoreError`] when a manifest cannot be read.
     pub fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
         self.installed_for_workspace(None)
+    }
+
+    /// Reports whether `plugin_dir` lives inside the user's trusted installed
+    /// plugins directory rather than an untrusted project workspace.
+    pub(crate) fn is_trusted_plugin(&self, plugin_dir: &Path) -> bool {
+        is_trusted_plugin_dir(&self.config, plugin_dir)
     }
 
     /// Reads plugins discovered in `<workspace>/plugins` (when supplied) ahead
@@ -584,6 +565,15 @@ fn sweep_stale_roots(runtime_dir: &Path) {
     }
 }
 
+fn is_trusted_plugin_dir(config: &ServiceConfig, plugin_dir: &Path) -> bool {
+    let Some(root) = config.plugins_dir.as_deref() else {
+        return false;
+    };
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let dir = fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_path_buf());
+    dir.starts_with(&root)
+}
+
 fn process_is_dead(pid: i32) -> bool {
     match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
         Ok(()) => false,
@@ -593,10 +583,7 @@ fn process_is_dead(pid: i32) -> bool {
 }
 
 impl Drop for PluginService {
-    /// Stops from any thread, including one running another tokio runtime,
-    /// which forbids waiting for this one to wind down.
     fn drop(&mut self) {
-        self.inner.stopping.store(true, Ordering::SeqCst);
         let tokens: Vec<String> = self
             .inner
             .leases
@@ -608,9 +595,6 @@ impl Drop for PluginService {
         }
         if let Ok(mut connections) = self.inner.connections.try_lock() {
             connections.clear();
-        }
-        if let Some(runtime) = self.runtime.take() {
-            drop(runtime);
         }
         let _removed = fs::remove_dir_all(&self.inner.root);
     }
@@ -637,12 +621,7 @@ impl Inner {
     }
 
     fn is_trusted_plugin(&self, plugin_dir: &Path) -> bool {
-        let Some(root) = self.config.plugins_dir.as_deref() else {
-            return false;
-        };
-        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let dir = fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_path_buf());
-        dir.starts_with(&root)
+        is_trusted_plugin_dir(&self.config, plugin_dir)
     }
 
     /// Ends the leases of owners that are no longer running, which a shell
@@ -665,24 +644,20 @@ impl Inner {
         }
     }
 
-    /// Lays out, once per grant set, the directory of symlinks a shell with
-    /// those grants sees on its PATH.
+    /// Lays out, once per service, the directory containing the `ansi-invoke`
+    /// symlink that leased shells receive on their PATH.
     fn shim_dir(&self) -> io::Result<PathBuf> {
-        let names = ["ansi-invoke"];
-        let key = names.join(",");
-        let mut dirs = self
-            .shim_dirs
+        let mut cached = self
+            .shim_dir
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = dirs.get(&key) {
+        if let Some(existing) = cached.as_ref() {
             return Ok(existing.clone());
         }
-        let directory = self.root.join(format!("bin-{}", dirs.len()));
+        let directory = self.root.join("bin");
         fs::create_dir_all(&directory)?;
-        for name in &names {
-            std::os::unix::fs::symlink(&self.config.shim_executable, directory.join(name))?;
-        }
-        dirs.insert(key, directory.clone());
+        std::os::unix::fs::symlink(&self.config.shim_executable, directory.join("ansi-invoke"))?;
+        *cached = Some(directory.clone());
         Ok(directory)
     }
 }

@@ -60,10 +60,6 @@ pub(super) fn run_interactive(
                         continue;
                     }
                     LineAction::Submit(request) => request,
-                    LineAction::NoticeAndSubmit { notice, request } => {
-                        output.render(&InterpreterEvent::Notice(notice))?;
-                        request
-                    }
                 };
                 let action = {
                     let mut input = terminal.execution_input()?;

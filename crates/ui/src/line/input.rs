@@ -7,13 +7,6 @@ use ansi_interpreter::{InterpreterCommand, InterpreterRequest, ShowTarget};
 pub enum LineAction {
     /// Sends a request to the host.
     Submit(InterpreterRequest),
-    /// Displays a notice before sending a request.
-    NoticeAndSubmit {
-        /// Explains how the input was interpreted.
-        notice: String,
-        /// Carries the request.
-        request: InterpreterRequest,
-    },
     /// Displays local help.
     ShowHelp(String),
     /// Leaves the editor.
@@ -34,9 +27,7 @@ impl ReplInput {
     pub const fn consumes_turn(&self) -> bool {
         match self {
             Self::Text(_) => true,
-            Self::Action(
-                LineAction::Submit(request) | LineAction::NoticeAndSubmit { request, .. },
-            ) => request.consumes_turn(),
+            Self::Action(LineAction::Submit(request)) => request.consumes_turn(),
             Self::Action(LineAction::ShowHelp(_) | LineAction::Quit) => false,
         }
     }
@@ -73,6 +64,8 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
     }
     let action = if text == "/quit" {
         LineAction::Quit
+    } else if text.starts_with("/quit ") {
+        return Err(ParseReplInputError("/quit takes no arguments".into()));
     } else if text == "/help" {
         LineAction::ShowHelp(
             "/show [TURN | output [TURN] | request [TURN]] inspects turns · /diff shows workspace git diff\n\
@@ -82,16 +75,24 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
              Ctrl-O opens $VISUAL/$EDITOR · Ctrl-C cancels active output or clears the draft · Ctrl-D exits"
                 .into(),
         )
+    } else if text.starts_with("/help ") {
+        return Err(ParseReplInputError("/help takes no arguments".into()));
     } else if text == "/show" || text.starts_with("/show ") {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Show(
             parse_show_target(text.strip_prefix("/show").unwrap_or("").trim())?,
         )))
     } else if text == "/skills" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Skills))
+    } else if text.starts_with("/skills ") {
+        return Err(ParseReplInputError("/skills takes no arguments".into()));
     } else if text == "/diff" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Diff))
+    } else if text.starts_with("/diff ") {
+        return Err(ParseReplInputError("/diff takes no arguments".into()));
     } else if text == "/cost" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Cost))
+    } else if text.starts_with("/cost ") {
+        return Err(ParseReplInputError("/cost takes no arguments".into()));
     } else if text == "/model" || text.starts_with("/model ") {
         let profile = text.strip_prefix("/model").unwrap_or("").trim();
         let profile = if profile.is_empty() {
@@ -114,14 +115,8 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
             focus,
         )))
     } else if text == "/fork" || text.starts_with("/fork ") {
-        let turn = text
-            .strip_prefix("/fork ")
-            .unwrap_or("")
-            .trim()
-            .parse()
-            .map_err(|_| {
-                ParseReplInputError("use /fork TURN with a completed turn number".into())
-            })?;
+        let usage = || ParseReplInputError("use /fork TURN with a completed turn number".into());
+        let turn = parse_turn_number(text.strip_prefix("/fork").unwrap_or("").trim(), usage)?;
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Fork(turn)))
     } else {
         return Ok(Some(ReplInput::Text(input.to_owned())));
@@ -254,5 +249,11 @@ mod tests {
         assert!(parse_input("/show 0").is_err());
         assert!(parse_input("/show bogus").is_err());
         assert!(parse_input("/show output 1 extra").is_err());
+        assert!(parse_input("/fork 0").is_err());
+        assert!(parse_input("/diff extra").is_err());
+        assert!(parse_input("/cost extra").is_err());
+        assert!(parse_input("/skills extra").is_err());
+        assert!(parse_input("/help extra").is_err());
+        assert!(parse_input("/quit extra").is_err());
     }
 }

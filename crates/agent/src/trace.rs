@@ -35,24 +35,26 @@ pub struct TraceBatch {
 }
 
 impl TraceBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.derivations.is_empty()
+    }
+
     pub(crate) fn insert_object(&mut self, object: Object) -> Result<String, AgentError> {
         let id = object
             .content_address()
             .map_err(|error| AgentError::trace(error.to_string()))?
             .to_string();
-        let mut exists = false;
-        for row in &self.objects {
-            if row.id == id {
-                exists = true;
-                break;
-            }
-        }
-        if !exists {
-            self.objects.push(AddressedObject {
-                id: id.clone(),
-                object,
-            });
-            self.objects.sort_by(|left, right| left.id.cmp(&right.id));
+        if let Err(index) = self
+            .objects
+            .binary_search_by(|row| row.id.as_str().cmp(&id))
+        {
+            self.objects.insert(
+                index,
+                AddressedObject {
+                    id: id.clone(),
+                    object,
+                },
+            );
         }
         Ok(id)
     }
@@ -65,36 +67,54 @@ impl TraceBatch {
             .content_address()
             .map_err(|error| AgentError::trace(error.to_string()))?
             .to_string();
-        let mut exists = false;
-        for row in &self.derivations {
-            if row.id == id {
-                exists = true;
-                break;
-            }
-        }
-        if !exists {
-            self.derivations.push(AddressedDerivation {
-                id: id.clone(),
-                derivation,
-            });
-            self.derivations
-                .sort_by(|left, right| left.id.cmp(&right.id));
+        if let Err(index) = self
+            .derivations
+            .binary_search_by(|row| row.id.as_str().cmp(&id))
+        {
+            self.derivations.insert(
+                index,
+                AddressedDerivation {
+                    id: id.clone(),
+                    derivation,
+                },
+            );
         }
         Ok(id)
     }
 
-    pub(crate) fn merge(&mut self, other: TraceBatch) -> Result<(), AgentError> {
-        for AddressedObject { id: _id, object } in other.objects {
-            self.insert_object(object)?;
+    /// Merges already content-addressed values from `other` into `self` and
+    /// returns a [`TraceBatch`] containing only the entries newly added to `self`.
+    pub(crate) fn merge_delta(&mut self, other: TraceBatch) -> TraceBatch {
+        let mut delta = TraceBatch::default();
+        for entry in other.objects {
+            if let Err(index) = self
+                .objects
+                .binary_search_by(|row| row.id.as_str().cmp(&entry.id))
+            {
+                self.objects.insert(index, entry.clone());
+                if let Err(delta_index) = delta
+                    .objects
+                    .binary_search_by(|row| row.id.as_str().cmp(&entry.id))
+                {
+                    delta.objects.insert(delta_index, entry);
+                }
+            }
         }
-        for AddressedDerivation {
-            id: _id,
-            derivation,
-        } in other.derivations
-        {
-            self.insert_derivation(derivation)?;
+        for entry in other.derivations {
+            if let Err(index) = self
+                .derivations
+                .binary_search_by(|row| row.id.as_str().cmp(&entry.id))
+            {
+                self.derivations.insert(index, entry.clone());
+                if let Err(delta_index) = delta
+                    .derivations
+                    .binary_search_by(|row| row.id.as_str().cmp(&entry.id))
+                {
+                    delta.derivations.insert(delta_index, entry);
+                }
+            }
         }
-        Ok(())
+        delta
     }
 }
 

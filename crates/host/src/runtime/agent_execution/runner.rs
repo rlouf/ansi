@@ -38,13 +38,23 @@ pub(super) struct ExtraTool {
     pub(super) operation: Option<Arc<dyn Operation>>,
 }
 
+/// Runner-prepared state produced once before mounting tools and reused in
+/// [`SessionRunner::run_turn`].
+#[derive(Default)]
+pub(super) struct PreparedTurn {
+    pub(super) extra_tools: Vec<ExtraTool>,
+    pub(super) resolved_model: Option<crate::model::ModelSelection>,
+}
+
 /// Shared kernel-prepared turn inputs passed to a [`SessionRunner`].
 pub(super) struct RunnerTurn<'a> {
     pub(super) task: &'a AgentTask,
-    pub(super) database: &'a Path,
+    pub(super) readers: &'a Arc<crate::journal_read::SharedReaders>,
     pub(super) environment: &'a Arc<crate::environment::Environment>,
     pub(super) workspace: &'a Path,
     pub(super) path_prelude: Option<&'a str>,
+    pub(super) skill_catalog: &'a crate::skills::SkillCatalog,
+    pub(super) resolved_model: Option<&'a crate::model::ModelSelection>,
     pub(super) cancellation: &'a CancellationToken,
 }
 
@@ -64,9 +74,10 @@ pub(super) trait SessionRunner: Send + Sync {
     /// Reports the optional runtime surfaces this runner implements.
     fn capabilities(&self) -> RunnerCapabilities;
 
-    /// Returns runner-specific `/tools/` operations to mount for `task`.
-    fn extra_tools(&self, _task: &AgentTask) -> Result<Vec<ExtraTool>, AgentExecutionError> {
-        Ok(Vec::new())
+    /// Prepares runner-specific `/tools/` operations and reusable model state
+    /// for `task`.
+    fn prepare_turn(&self, _task: &AgentTask) -> Result<PreparedTurn, AgentExecutionError> {
+        Ok(PreparedTurn::default())
     }
 
     /// Executes one turn and returns its completion proposal.

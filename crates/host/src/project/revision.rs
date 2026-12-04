@@ -2,12 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_dispatch::{EventPattern, Route, SessionRule};
 use ansi_manifest::{AgentSpec, EventRegistry, parse_agent};
@@ -29,8 +27,6 @@ const ACTIVE_PROJECT_SCHEMA: &str = "ansi.active_project";
 const ACTIVE_PROJECT_VERSION: u64 = 4;
 const EXECUTOR_PROFILES_FILE: &str = "executors.yaml";
 const EXECUTOR_PROFILES_VERSION: u64 = 1;
-
-static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Reports a project-source or revision failure.
 #[derive(Debug)]
@@ -387,6 +383,8 @@ impl ProjectRevision {
             .into_iter()
             .filter(|(slug, assets)| agents.contains_key(slug) && !assets.is_empty())
             .collect();
+        ansi_manifest::validate_mount_graph(&agents)
+            .map_err(|error| ProjectError::new(error.to_string()))?;
         let unknown =
             crate::skills::unknown_skills_with_assets(&project_root, &agents, &agent_assets);
         if !unknown.is_empty() {
@@ -518,7 +516,9 @@ impl ProjectRevision {
                     executor_profile.provider()
                 )));
             }
-            if let Some(model) = &agent.model {
+            if agent.runner_kind().is_native()
+                && let Some(model) = &agent.model
+            {
                 crate::model::validate_profile(model, &self.project_root).map_err(|error| {
                     ProjectError::new(format!(
                         "active project '{}' has agent {:?} with unavailable model {:?}: {error}",
@@ -637,57 +637,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
         }
     }
 
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            ProjectError::new(format!(
-                "active project path has no UTF-8 name: {}",
-                path.display()
-            ))
-        })?;
-    let temporary = loop {
-        let id = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), id));
-        let opened = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate);
-        match opened {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(ProjectError::new(format!(
-                    "cannot create active project temporary file in '{}': {error}",
-                    parent.display()
-                )));
-            }
-        }
-    };
-    let (temporary_path, mut temporary_file) = temporary;
-    let result = temporary_file
-        .write_all(bytes)
-        .and_then(|()| temporary_file.sync_all())
-        .map_err(|error| {
-            ProjectError::new(format!(
-                "cannot write active project temporary file '{}': {error}",
-                temporary_path.display()
-            ))
-        });
-    drop(temporary_file);
-    if let Err(error) = result {
-        let _removed = fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-    fs::rename(&temporary_path, path).map_err(|error| {
-        let _removed = fs::remove_file(&temporary_path);
+    crate::fs_util::atomic_write(path, bytes, 0o600, false).map_err(|error| {
         ProjectError::new(format!(
             "cannot activate project '{}': {error}",
             path.display()
         ))
-    })?;
-    Ok(())
+    })
 }
 
 fn ensure_archive_directory(directory: &Path) -> Result<(), ProjectError> {

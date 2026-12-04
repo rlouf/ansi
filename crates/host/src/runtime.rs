@@ -37,7 +37,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::plugins::{LazyPluginService, LeaseRequest, PluginService, ServiceConfig};
+use crate::plugins::{LazyPluginService, PluginService, ServiceConfig};
 use crate::{
     CancellationToken, ProjectRevision, ProjectRevisionStore, Scheduler, SystemClock, UuidIdSource,
     model,
@@ -272,12 +272,18 @@ pub struct Runtime {
     executors: watch::Receiver<ExecutorViews>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
     plugins: Arc<LazyPluginService>,
+    readers: Arc<crate::journal_read::SharedReaders>,
 }
 
 impl Runtime {
     /// Returns the plugin service this runtime serves its shells with.
     pub fn plugins(&self) -> Arc<LazyPluginService> {
         Arc::clone(&self.plugins)
+    }
+
+    /// Returns the shared read-only journal connection pool for this runtime.
+    pub(crate) fn readers(&self) -> Arc<crate::journal_read::SharedReaders> {
+        Arc::clone(&self.readers)
     }
 
     /// Returns a journal that records a person's plugin facts as runtime
@@ -288,20 +294,32 @@ impl Runtime {
         })
     }
 
+    /// Returns an event sink routed through this runtime's actor mailbox.
+    pub(crate) fn event_sink(&self) -> AgentEventSink {
+        AgentEventSink {
+            sender: self.sender.clone(),
+        }
+    }
+
     /// Opens a durable Dispatch actor with the built-in Rust agent executor.
     pub fn start(
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
+        let readers = Arc::new(crate::journal_read::SharedReaders::new(
+            database_path.as_ref().to_path_buf(),
+        ));
+        let (agent_runner, environment) =
+            built_in_agent_runner(database_path.as_ref(), Arc::clone(&readers))?;
         let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::server(),
+            readers,
         )?;
-        runtime.mount_agents(&environment, database_path.as_ref())?;
-        runtime.configure_context(&environment, database_path.as_ref())?;
+        runtime.mount_agents(&environment)?;
+        runtime.configure_context(&environment)?;
         runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
@@ -317,15 +335,20 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let (agent_runner, environment) = built_in_agent_runner(database_path.as_ref())?;
+        let readers = Arc::new(crate::journal_read::SharedReaders::new(
+            database_path.as_ref().to_path_buf(),
+        ));
+        let (agent_runner, environment) =
+            built_in_agent_runner(database_path.as_ref(), Arc::clone(&readers))?;
         let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::interactive_only(),
+            readers,
         )?;
-        runtime.mount_agents(&environment, database_path.as_ref())?;
-        runtime.configure_context(&environment, database_path.as_ref())?;
+        runtime.mount_agents(&environment)?;
+        runtime.configure_context(&environment)?;
         runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
         Ok(runtime)
     }
@@ -336,9 +359,8 @@ impl Runtime {
     fn mount_agents(
         &self,
         environment: &crate::environment::Environment,
-        database: &Path,
     ) -> Result<(), RuntimeError> {
-        let directories = self.session_directories(database);
+        let directories = self.session_directories();
         environment
             .mount_for_sessions(Arc::new(move |session: &str| {
                 crate::services::namespace::SessionMounts {
@@ -354,15 +376,12 @@ impl Runtime {
     fn configure_context(
         &self,
         environment: &crate::environment::Environment,
-        database: &Path,
     ) -> Result<(), RuntimeError> {
         let backend = crate::services::context::ContextBackend {
             sink: AgentEventSink {
                 sender: self.sender.clone(),
             },
-            readers: Arc::new(crate::journal_read::SharedReaders::new(
-                database.to_path_buf(),
-            )),
+            readers: self.readers(),
         };
         environment
             .set_context_backend(backend)
@@ -450,8 +469,7 @@ impl Runtime {
     /// The directories of this runtime's sessions, as `/agents` shows them:
     /// what every actor mounts, and what the namespace root serves a trusted
     /// client under `sessions/`.
-    pub(crate) fn session_directories(&self, database: &Path) -> Arc<crate::agents::Directories> {
-        let database = database.to_path_buf();
+    pub(crate) fn session_directories(&self) -> Arc<crate::agents::Directories> {
         let control_sender = self.sender.clone();
         let control: crate::agents::SessionControl = Arc::new(move |params| {
             let (reply, receiver) = mpsc::channel();
@@ -462,7 +480,7 @@ impl Runtime {
                 .recv()
                 .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
         });
-        crate::agents::Directories::new(database, control, self.streams())
+        crate::agents::Directories::new(self.readers(), control, self.streams())
     }
 
     fn start_inner(
@@ -470,6 +488,7 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Option<Arc<AgentRunner>>,
         lanes: Lanes,
+        readers: Arc<crate::journal_read::SharedReaders>,
     ) -> Result<Self, RuntimeError> {
         let lanes = lanes.configured()?;
         let routes = revision.routes()?;
@@ -489,9 +508,9 @@ impl Runtime {
         let (sender, receiver) = mpsc::channel();
         // One signal wakes every read parked at the end of a session file,
         // whether a commit or an observation is what arrived.
-        let readers = ansi_ninep::Wake::new();
-        let (wake, _initial_receiver) = RuntimeWake::new(readers.clone());
-        let progress = ProgressSink::new(readers);
+        let readers_wake = ansi_ninep::Wake::new();
+        let (wake, _initial_receiver) = RuntimeWake::new(readers_wake.clone());
+        let progress = ProgressSink::new(readers_wake);
         let (views, executors) = watch::channel(ExecutorViews::default());
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
@@ -527,6 +546,7 @@ impl Runtime {
             executors,
             thread: Mutex::new(Some(thread)),
             plugins,
+            readers,
         })
     }
 
@@ -535,7 +555,16 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(database_path.as_ref(), revision, None, Lanes::server())
+        let readers = Arc::new(crate::journal_read::SharedReaders::new(
+            database_path.as_ref().to_path_buf(),
+        ));
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            None,
+            Lanes::server(),
+            readers,
+        )
     }
 
     #[cfg(test)]
@@ -561,7 +590,16 @@ impl Runtime {
         agent_runner: Arc<AgentRunner>,
         lanes: Lanes,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(database_path.as_ref(), revision, Some(agent_runner), lanes)
+        let readers = Arc::new(crate::journal_read::SharedReaders::new(
+            database_path.as_ref().to_path_buf(),
+        ));
+        Self::start_inner(
+            database_path.as_ref(),
+            revision,
+            Some(agent_runner),
+            lanes,
+            readers,
+        )
     }
 
     #[cfg(test)]
@@ -570,11 +608,15 @@ impl Runtime {
         revision: ProjectRevision,
         agent_runner: Arc<AgentRunner>,
     ) -> Result<Self, RuntimeError> {
+        let readers = Arc::new(crate::journal_read::SharedReaders::new(
+            database_path.as_ref().to_path_buf(),
+        ));
         Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::interactive_only(),
+            readers,
         )
     }
 

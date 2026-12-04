@@ -97,6 +97,7 @@ pub(super) type AgentRunner =
 pub(super) struct AgentExecutor {
     pub(super) _terminal: Option<Arc<crate::terminal::Server>>,
     pub(super) database: PathBuf,
+    pub(super) readers: Arc<crate::journal_read::SharedReaders>,
     pub(super) environment: Arc<crate::environment::Environment>,
     pub(super) runners: RunnerRegistry,
 }
@@ -127,8 +128,8 @@ impl AgentExecutor {
             .map_err(|error| {
                 execution_failed(format!("cannot configure /context namespace: {error}"))
             })?;
-        let extra_tools = runner.extra_tools(task)?;
-        self.mount_tools(task, extra_tools)?;
+        let prepared_turn = runner.prepare_turn(task)?;
+        self.mount_tools(task, prepared_turn.extra_tools)?;
 
         let queue_item_id = task
             .queue_item_id
@@ -148,17 +149,18 @@ impl AgentExecutor {
                 execution_failed(format!("cannot mount /events namespace: {error}"))
             })?;
 
-        let mounted_skills = match crate::skills::collect_mounted_skills(
-            &task.agent,
+        let skill_catalog = crate::skills::discover_skills_with_private_roots(
             &task.project_root,
             &task.agent_assets.skill_roots,
-        ) {
-            Ok(skills) => skills,
-            Err(error) => {
-                let _cleared = self.environment.clear_events(&task.session_id);
-                return Err(execution_failed(error));
-            }
-        };
+        );
+        let mounted_skills =
+            match crate::skills::collect_mounted_skills_from_catalog(&task.agent, &skill_catalog) {
+                Ok(skills) => skills,
+                Err(error) => {
+                    let _cleared = self.environment.clear_events(&task.session_id);
+                    return Err(execution_failed(error));
+                }
+            };
         if let Err(error) = self
             .environment
             .configure_skills(&task.session_id, mounted_skills)
@@ -172,7 +174,7 @@ impl AgentExecutor {
             &self.environment,
             &task.session_id,
             &task.agent,
-            &task.project_root,
+            &skill_catalog,
             &task.agent_assets,
         ) {
             Ok(bins) => bins,
@@ -184,9 +186,7 @@ impl AgentExecutor {
         let mounted_agents = crate::services::agent_mounts::build_agent_mounts(
             &task.agent.mounts,
             &task.project_root,
-            Arc::new(crate::journal_read::SharedReaders::new(
-                self.database.clone(),
-            )),
+            Arc::clone(&self.readers),
         );
         if let Err(error) = self
             .environment
@@ -200,10 +200,12 @@ impl AgentExecutor {
 
         let turn = RunnerTurn {
             task,
-            database: &self.database,
+            readers: &self.readers,
             environment: &self.environment,
             workspace: &base_directory,
             path_prelude: prepared_bins.path_prelude(),
+            skill_catalog: &skill_catalog,
+            resolved_model: prepared_turn.resolved_model.as_ref(),
             cancellation,
         };
         let outcome = match runner.run_turn(&turn) {
@@ -282,12 +284,13 @@ impl AgentExecutor {
                 .map_err(|error| execution_failed(error.to_string()))?;
         }
 
-        let plugins = plugin_lease_request(task, None, &self.database).map_err(execution_failed)?;
+        let plugins = discover_agent_plugins(task).map_err(execution_failed)?;
         let discovered = match &plugins {
-            Some((service, request)) => service
+            Some(plugins) => plugins
+                .service
                 .discover_filesystem_tools(
-                    &request.grants,
-                    request.source,
+                    &plugins.grants,
+                    ansi_plugin::Source::Model,
                     Some(&task.project_root),
                 )
                 .map_err(|error| execution_failed(format!("cannot mount MCP tools: {error}")))?,
@@ -364,6 +367,7 @@ fn attach_staged_controls(
 
 pub(super) fn built_in_agent_runner(
     database: &Path,
+    readers: Arc<crate::journal_read::SharedReaders>,
 ) -> Result<(Arc<AgentRunner>, Arc<crate::environment::Environment>), RuntimeError> {
     let database = std::path::absolute(database).map_err(|error| {
         RuntimeError::new(format!("cannot resolve the runtime database: {error}"))
@@ -378,6 +382,7 @@ pub(super) fn built_in_agent_runner(
     let executor = AgentExecutor {
         _terminal: Some(terminal),
         database,
+        readers,
         environment,
         runners: RunnerRegistry::with_defaults(),
     };

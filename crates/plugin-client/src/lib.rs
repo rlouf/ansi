@@ -19,7 +19,7 @@ pub use credentials::{
     CredentialError, CredentialStore, FileCredentialStore, PendingCredentialStore, ProviderKey,
     StoredCredential,
 };
-pub use mcp::{McpError, McpPluginClient, McpServerMetadata, McpToolDescriptor};
+pub use mcp::{ConnectionPlan, McpError, McpPluginClient, McpServerMetadata, McpToolDescriptor};
 pub use store::{
     InstalledPlugin, InvalidPlugin, PluginInventory, PluginStoreError, discover_plugin_inventory,
     discover_plugins, installed_plugins, plugins_dir, read_plugin, workspace_plugins_dir,

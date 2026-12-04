@@ -121,8 +121,16 @@ impl OciCache {
                 child_digest
             );
             let (bytes, resolved_digest) = fetch_manifest(&client, &child_url, &mut token).await?;
+            let actual_digest = sha256_digest(&bytes);
+            if actual_digest != child_digest {
+                return Err(OciError::new(format!(
+                    "OCI platform manifest digest mismatch: expected {child_digest}, got {actual_digest}"
+                )));
+            }
             manifest_bytes = bytes;
-            manifest_digest = resolved_digest.or_else(|| Some(child_digest.to_owned()));
+            manifest_digest = resolved_digest
+                .filter(|digest| digest == child_digest)
+                .or(Some(actual_digest));
             manifest = serde_json::from_slice(&manifest_bytes).map_err(|error| {
                 OciError::new(format!("invalid platform OCI manifest JSON: {error}"))
             })?;
@@ -349,6 +357,13 @@ fn extract_safe_env(config_json: &Value) -> Vec<String> {
         "SHELL",
         "HISTFILE",
         "TERM",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "CDPATH",
+        "IFS",
+        "GLOBIGNORE",
+        "ZDOTDIR",
         "CARGO_TARGET_DIR",
         "GOCACHE",
         "GOMODCACHE",
@@ -379,6 +394,7 @@ fn extract_safe_env(config_json: &Value) -> Vec<String> {
             || !key
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            || key.starts_with("LD_")
             || BLOCKED_KEYS.contains(&key)
         {
             continue;

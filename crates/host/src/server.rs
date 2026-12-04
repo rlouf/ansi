@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::builtin_agent::{INTERACTIVE_AGENT, built_in_agent};
-use crate::journal_read::JournalReaders;
+use crate::journal_read::SharedReaders;
 use crate::runtime_services::RuntimePaths;
 use crate::{ProjectRevision, Runtime, RuntimeError};
 use ansi_interpreter::StepBudget;
@@ -34,9 +34,6 @@ mod root;
 pub use local::LocalServer;
 pub use owned::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 
-/// Read-only connections answering journal reads beside the actor.
-const READER_CONNECTIONS: usize = 4;
-
 /// The runtime actor plus everything the namespace's root files answer with.
 pub struct ApplicationState {
     database: PathBuf,
@@ -45,7 +42,7 @@ pub struct ApplicationState {
     revision: Mutex<ProjectRevision>,
     revisions: super::ProjectRevisionStore,
     runtime: Runtime,
-    readers: JournalReaders,
+    readers: Arc<SharedReaders>,
 }
 
 impl ApplicationState {
@@ -113,7 +110,7 @@ impl ApplicationState {
             .map_err(|error| RuntimeError::new(format!("cannot resolve workspace: {error}")))?;
         revision.write(paths.active_project())?;
         let runtime = start(paths.dispatch(), revision.clone())?;
-        let readers = JournalReaders::open(paths.dispatch(), READER_CONNECTIONS)?;
+        let readers = runtime.readers();
         Ok(Self {
             database: paths.dispatch().to_path_buf(),
             workspace,
@@ -220,7 +217,7 @@ impl ApplicationState {
         }
         if crate::runtime::session_read_action(&params) {
             let executors = self.runtime.executor_views();
-            return self.readers.read(move |dispatch| {
+            return self.readers.read_runtime(|dispatch| {
                 crate::runtime::answer_session_read(dispatch, &executors, params)
             })?;
         }
@@ -293,11 +290,12 @@ impl ApplicationState {
         }
         let request = crate::plugins::LeaseRequest {
             session_id: session.to_owned(),
-            tool_context: crate::services::Context::new(
-                session.to_owned(),
-                "human".into(),
-                self.database.clone(),
-            ),
+            tool_context: crate::services::Context {
+                session: session.to_owned(),
+                run: "human".into(),
+                database: self.database.clone(),
+                sink: Some(self.runtime.event_sink()),
+            },
             source: ansi_plugin::Source::Human,
             source_label: "user".to_owned(),
             grants,
@@ -395,8 +393,7 @@ impl ApplicationState {
     }
 
     fn resolve_target_session(&self, selector: &str) -> Result<String, RuntimeError> {
-        let selector_owned = selector.to_owned();
-        let resolved = self.runtime.query(move |dispatch| {
+        let resolved = self.read_journal(|dispatch| {
             let projection = crate::Projection::new(dispatch);
             let names = projection.session_names()?;
             let mut ids = std::collections::BTreeSet::new();
@@ -409,11 +406,8 @@ impl ApplicationState {
             let candidates = ids
                 .iter()
                 .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
-            Ok::<_, ansi_dispatch::DispatchError>(crate::select_session(
-                candidates,
-                &selector_owned,
-            ))
-        })??;
+            Ok(crate::select_session(candidates, selector))
+        })?;
         match resolved {
             crate::Selection::Unique(id) => Ok(id),
             crate::Selection::Ambiguous => Err(RuntimeError::new(format!(
@@ -541,17 +535,12 @@ impl ApplicationState {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] when the pool is gone or the read fails.
+    /// Returns [`RuntimeError`] when no reader can open or the read fails.
     pub fn read_journal<T>(
         &self,
-        read: impl FnOnce(&ansi_dispatch::Dispatch) -> Result<T, ansi_dispatch::DispatchError>
-        + Send
-        + 'static,
-    ) -> Result<T, RuntimeError>
-    where
-        T: Send + 'static,
-    {
-        Ok(self.readers.read(read)??)
+        read: impl FnOnce(&ansi_dispatch::Dispatch) -> Result<T, ansi_dispatch::DispatchError>,
+    ) -> Result<T, RuntimeError> {
+        Ok(self.readers.read_runtime(read)??)
     }
 
     /// A retained revision by id: the active one, or one the store holds.
@@ -636,7 +625,7 @@ impl Server {
                 Arc::new(move || {
                     requests.send_replace(true);
                 }),
-                state.runtime().session_directories(paths.dispatch()),
+                state.runtime().session_directories(),
             ),
         )
         .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
@@ -648,6 +637,7 @@ impl Server {
                 .installed_for_workspace(Some(state.workspace()))?;
             let supervisor = listeners::ListenerSupervisor::spawn(
                 &installed,
+                |plugin_dir| state.runtime().plugins().is_trusted_plugin(plugin_dir),
                 state.workspace(),
                 paths.socket_dir(),
                 paths.socket(),

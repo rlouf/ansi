@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_agent::CodexCredentials;
@@ -301,12 +301,14 @@ struct RefreshResponse {
     id_token: Option<String>,
 }
 
-static CREDENTIAL_STORES: OnceLock<Mutex<BTreeMap<PathBuf, CredentialStore>>> = OnceLock::new();
+static CREDENTIAL_STORES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<CredentialStore>>>>> =
+    OnceLock::new();
 
 /// Returns credentials for the Codex CLI login, refreshing them when needed.
 ///
 /// Stores are kept per login path for the life of the process, so repeated
-/// runs reuse a parsed token until it nears expiry.
+/// runs reuse a parsed token until it nears expiry. The global map lock is
+/// released before performing file I/O or network token refresh.
 ///
 /// # Errors
 ///
@@ -314,23 +316,33 @@ static CREDENTIAL_STORES: OnceLock<Mutex<BTreeMap<PathBuf, CredentialStore>>> = 
 /// refreshed.
 pub fn codex_credentials() -> Result<CodexCredentials, CodexAuthError> {
     let path = default_auth_path()?;
-    let mut stores = CREDENTIAL_STORES
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
+    let store = {
+        let mut stores = CREDENTIAL_STORES
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            stores
+                .entry(path.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(CredentialStore::new(path)))),
+        )
+    };
+    let mut store = store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let store = stores
-        .entry(path.clone())
-        .or_insert_with(|| CredentialStore::new(path));
     store.credentials()
 }
 
 /// Invalidates cached credentials for `path` so subsequent calls re-read disk.
 fn invalidate_cached(path: &Path) {
-    if let Some(stores) = CREDENTIAL_STORES.get()
-        && let Ok(mut guard) = stores.lock()
-        && let Some(store) = guard.get_mut(path)
+    let store = CREDENTIAL_STORES
+        .get()
+        .and_then(|stores| stores.lock().ok())
+        .and_then(|guard| guard.get(path).cloned());
+    if let Some(store) = store
+        && let Ok(mut guard) = store.lock()
     {
-        store.invalidate();
+        guard.invalidate();
     }
 }
 
@@ -610,33 +622,11 @@ fn update_auth_document(
 }
 
 fn write_auth_document(path: &Path, document: &serde_json::Value) -> Result<(), CodexAuthError> {
-    let parent = path.parent().ok_or_else(|| CodexAuthError::InvalidLogin {
-        path: path.to_path_buf(),
-        message: String::from("credential path has no parent directory"),
-    })?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| invalid_login(path, error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|error| invalid_login(path, error))?;
-    }
-    serde_json::to_writer_pretty(&mut temporary, document)
-        .map_err(|error| invalid_login(path, error))?;
-    temporary
-        .write_all(b"\n")
-        .map_err(|error| invalid_login(path, error))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| invalid_login(path, error))?;
-    temporary
-        .persist(path)
-        .map_err(|error| invalid_login(path, error.error))?;
-    Ok(())
+    let mut bytes =
+        serde_json::to_vec_pretty(document).map_err(|error| invalid_login(path, error))?;
+    bytes.push(b'\n');
+    crate::fs_util::atomic_write(path, &bytes, 0o600, false)
+        .map_err(|error| invalid_login(path, error))
 }
 
 fn open_lock(path: &Path) -> Result<File, CodexAuthError> {

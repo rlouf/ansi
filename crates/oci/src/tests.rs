@@ -85,7 +85,10 @@ async fn spawn_mock_registry() -> (std::net::SocketAddr, String, tokio::task::Jo
                 "PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
                 "CARGO_HOME=/usr/local/cargo",
                 "HOME=/root",
-                "CARGO_TARGET_DIR=/bad"
+                "CARGO_TARGET_DIR=/bad",
+                "LD_PRELOAD=/tmp/evil.so",
+                "BASH_ENV=/tmp/hook.sh",
+                "PROMPT_COMMAND=id"
             ]
         }
     }))
@@ -218,6 +221,9 @@ async fn pulls_multi_arch_oci_image_verifies_sha256_and_caches_layers() {
     assert!(env_text.contains("PATH=/usr/local/cargo/bin"), "{env_text}");
     assert!(!env_text.contains("HOME=/root"), "{env_text}");
     assert!(!env_text.contains("CARGO_TARGET_DIR"), "{env_text}");
+    assert!(!env_text.contains("LD_PRELOAD"), "{env_text}");
+    assert!(!env_text.contains("BASH_ENV"), "{env_text}");
+    assert!(!env_text.contains("PROMPT_COMMAND"), "{env_text}");
 
     // Second pull hits the verified blob & staged cache with 0 downloaded layers.
     let second = cache.pull(&image, "arm64").await.unwrap();

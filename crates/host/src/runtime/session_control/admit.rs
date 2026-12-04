@@ -186,12 +186,21 @@ pub(super) fn admit_child(
         cwd: cwd.to_path_buf(),
     };
     let now = current_time_ms()?;
+    let parent_run = lease.map(|lease| lease.run.clone()).or_else(|| {
+        matches!(origin, AdmissionOrigin::Namespace).then(|| {
+            state
+                .active_agents
+                .values()
+                .find(|active| active.session == parent)
+                .map(|active| active.run.clone())
+        })?
+    });
     let child = Delegation {
         session_id: id.clone(),
         key: key.to_owned(),
         parent_session: parent.to_owned(),
         root_session: root.to_owned(),
-        parent_run: lease.map(|lease| lease.run.clone()),
+        parent_run,
         parent_cursor,
         depth,
         limits,

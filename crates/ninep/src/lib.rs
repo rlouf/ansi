@@ -16,8 +16,8 @@
 pub mod action;
 pub use action::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionIdError,
-    ActionOutcome, ActionReply, ActionRequest, ActionSpec, InvocationState, action_entry,
-    validate_input,
+    ActionOutcome, ActionReply, ActionRequest, ActionSpec, CompiledSchema, InvocationState,
+    action_entry, validate_input,
 };
 mod client;
 pub use client::{Client, Fid, Interrupter};

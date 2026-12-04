@@ -363,10 +363,10 @@ impl ShellBackend {
             ));
         }
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        if timeout_ms == 0 || timeout_ms > 900_000 {
+        if timeout_ms == 0 || timeout_ms > 86_400_000 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "shell timeout must be between 1 and 900000 milliseconds",
+                "shell timeout must be between 1 and 86400000 milliseconds",
             ));
         }
         session.reconcile(&controller)?;

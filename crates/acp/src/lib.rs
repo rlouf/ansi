@@ -135,6 +135,7 @@ pub fn serve_stdio(config: AcpConfig, connector: &dyn RuntimeConnector) -> Resul
         default_workspace: config.default_workspace,
         database,
         ephemeral: config.ephemeral,
+        ephemeral_socket: None,
         _ephemeral_guard: ephemeral_guard,
         agent: config.agent,
         model: config.model,
@@ -142,7 +143,6 @@ pub fn serve_stdio(config: AcpConfig, connector: &dyn RuntimeConnector) -> Resul
         connector,
         sessions: BTreeMap::new(),
         cancellations,
-        initialized: false,
     };
 
     let stdout = io::stdout();
@@ -217,6 +217,7 @@ struct AcpServer<'a> {
     default_workspace: PathBuf,
     database: PathBuf,
     ephemeral: bool,
+    ephemeral_socket: Option<PathBuf>,
     _ephemeral_guard: Option<tempfile::TempDir>,
     agent: InteractiveAgent,
     model: Option<ansi_manifest::ModelSpec>,
@@ -224,7 +225,6 @@ struct AcpServer<'a> {
     connector: &'a dyn RuntimeConnector,
     sessions: BTreeMap<String, InteractiveHost>,
     cancellations: CancellationMap,
-    initialized: bool,
 }
 
 impl AcpServer<'_> {
@@ -265,10 +265,7 @@ impl AcpServer<'_> {
             }
         };
         match initialize_result(&params) {
-            Ok(result) => {
-                self.initialized = true;
-                ok_response(id, result)
-            }
+            Ok(result) => ok_response(id, result),
             Err(message) => error_response(Some(id), ERR_INVALID_PARAMS, message),
         }
     }
@@ -435,38 +432,64 @@ impl AcpServer<'_> {
         workspace: &Path,
         resume: Option<String>,
     ) -> Result<String, AcpError> {
-        let config = InteractiveConfig {
-            workspace: workspace.to_path_buf(),
-            database: self.database.clone(),
-            agent: self.agent.clone(),
-            model: self.model.clone(),
-            session: resume,
-            name: None,
-            step_budget: self.step_budget,
-        };
-        let mut host = if self.ephemeral {
-            if let Some(socket) = self
-                .connector
-                .served_socket(&self.database)
-                .map_err(AcpError::Session)?
-            {
-                InteractiveHost::attach(config, &socket).map_err(session_err)?
+        let mut host = if let Some(selector) = resume {
+            let socket = if self.ephemeral {
+                self.ephemeral_socket
+                    .clone()
+                    .or_else(|| self.connector.served_socket(&self.database).ok().flatten())
+                    .ok_or_else(|| {
+                        AcpError::Session(format!("session `{selector}` is not available"))
+                    })?
             } else {
-                InteractiveHost::open(config).map_err(session_err)?
-            }
-        } else {
-            let socket = match self
-                .connector
-                .served_socket(&self.database)
-                .map_err(AcpError::Session)?
-            {
-                Some(socket) => socket,
-                None => self
+                match self
                     .connector
-                    .ensure_runtime(workspace, &self.database)
-                    .map_err(AcpError::Session)?,
+                    .served_socket(&self.database)
+                    .map_err(AcpError::Session)?
+                {
+                    Some(socket) => socket,
+                    None => self
+                        .connector
+                        .ensure_runtime(workspace, &self.database)
+                        .map_err(AcpError::Session)?,
+                }
             };
-            InteractiveHost::attach(config, &socket).map_err(session_err)?
+            InteractiveHost::connect_session(&socket, &selector).map_err(session_err)?
+        } else {
+            let config = InteractiveConfig {
+                workspace: workspace.to_path_buf(),
+                database: self.database.clone(),
+                agent: self.agent.clone(),
+                model: self.model.clone(),
+                session: None,
+                name: None,
+                step_budget: self.step_budget,
+            };
+            if self.ephemeral {
+                if let Some(socket) = self
+                    .ephemeral_socket
+                    .clone()
+                    .or_else(|| self.connector.served_socket(&self.database).ok().flatten())
+                {
+                    InteractiveHost::attach(config, &socket).map_err(session_err)?
+                } else {
+                    let host = InteractiveHost::open(config).map_err(session_err)?;
+                    self.ephemeral_socket = Some(host.socket().to_path_buf());
+                    host
+                }
+            } else {
+                let socket = match self
+                    .connector
+                    .served_socket(&self.database)
+                    .map_err(AcpError::Session)?
+                {
+                    Some(socket) => socket,
+                    None => self
+                        .connector
+                        .ensure_runtime(workspace, &self.database)
+                        .map_err(AcpError::Session)?,
+                };
+                InteractiveHost::attach(config, &socket).map_err(session_err)?
+            }
         };
         host.configure_invocation(
             InvocationContext::Standalone {
@@ -494,24 +517,22 @@ impl AcpServer<'_> {
         let turns = projection.turns(session_id).map_err(session_err)?;
         let mut translator = TurnTranslator::default();
         let mut updates = Vec::new();
-        for index in 0..turns.len() {
+        for (index, item) in turns.iter().enumerate() {
             let number = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
-            if let Some(inspection) = projection
-                .turn_inspection(session_id, number)
-                .map_err(session_err)?
-            {
-                updates.extend(translator.replay_turn(&inspection));
-            }
+            let inspection = projection
+                .turn_inspection_for_item(item, number)
+                .map_err(session_err)?;
+            updates.extend(translator.replay_turn(&inspection));
         }
         Ok(updates)
     }
 
     fn list_sessions(&self, cwd_filter: Option<&Path>) -> Result<Vec<AcpSessionInfo>, AcpError> {
-        let entries = if let Some(socket) = self
+        let socket = self.ephemeral_socket.clone().or(self
             .connector
             .served_socket(&self.database)
-            .map_err(AcpError::Session)?
-        {
+            .map_err(AcpError::Session)?);
+        let entries = if let Some(socket) = socket {
             let root = RootClient::attach(&socket).map_err(session_err)?;
             root.session_index().map_err(session_err)?
         } else {

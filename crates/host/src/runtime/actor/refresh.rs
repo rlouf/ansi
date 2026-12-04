@@ -11,15 +11,14 @@ pub(in crate::runtime) fn refresh_actor_state(
     sender: &mpsc::Sender<RuntimeCommand>,
     agent_runner: Option<&Arc<AgentRunner>>,
 ) -> Result<bool, RuntimeError> {
-    let renewed_agents = renew_due_agents(dispatch, state)?;
     let recovered = recover_abandoned_attempts(dispatch, state)?;
     let joined = record_child_results(dispatch, state)?;
     if state.stopping.is_some() {
-        return Ok(joined || renewed_agents || recovered);
+        return Ok(joined || recovered);
     }
     let advanced = advance_actor_state(dispatch, &state.project.routes)?;
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
-    Ok(joined || renewed_agents || recovered || advanced || claimed_agents)
+    Ok(joined || recovered || advanced || claimed_agents)
 }
 
 pub(in crate::runtime) fn advance_actor_state(
@@ -235,7 +234,8 @@ pub(in crate::runtime) fn build_agent_task(
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
     let timeline = timeline::session_timeline(dispatch, &session_id, event.cursor)?;
-    let context_state = crate::context_state::session_context_state(dispatch, &session_id, None)?;
+    let context_state =
+        crate::context_state::session_context_state(dispatch, &session_id, event.cursor)?;
     let invocation = InvocationContext::from_value(
         if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
             event.payload.get("context")
@@ -368,11 +368,16 @@ pub(in crate::runtime) fn recover_abandoned_attempts(
     let mut recovered = false;
     loop {
         let now_ms = current_time_ms()?;
-        let closed = dispatch.recover_next_abandoned_attempt(
+        let closed = dispatch.recover_next_abandoned_attempt_with_revision(
             now_ms,
             [runtime_identity(now_ms), runtime_identity(now_ms)],
             &format_timestamp(now_ms)?,
-            |agent| retry_policy_for_agent(agent, &state.project.revision),
+            |agent, revision_id| {
+                let pinned =
+                    revision_id.and_then(|id| state.project.archive.load(id).ok().flatten());
+                let revision = pinned.as_ref().unwrap_or(&state.project.revision);
+                retry_policy_for_agent(agent, revision)
+            },
         )?;
         if closed.is_none() {
             break;

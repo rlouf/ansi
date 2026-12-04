@@ -335,54 +335,18 @@ impl InteractiveHost {
 }
 
 fn completed_turn_usage(events: &[Event]) -> Option<ansi_interpreter::TurnUsage> {
-    let completed = events
+    let usage = events
         .iter()
         .rev()
-        .find(|event| event.event_type == ansi_dispatch::event_types::ATTEMPT_COMPLETED)?;
-    let result = completed.payload.get("result")?;
-    let usage = result.get("usage").and_then(Value::as_object)?;
-    let input_tokens = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    if input_tokens == 0 && output_tokens == 0 && total_tokens == 0 {
+        .find_map(crate::projection::parse_attempt_usage)?;
+    if usage.input_tokens == 0 && usage.output_tokens == 0 && usage.total_tokens == 0 {
         return None;
     }
-    let cached_tokens = usage
-        .get("cached_tokens")
-        .or_else(|| usage.get("cache_read_input_tokens"))
-        .or_else(|| {
-            usage
-                .get("input_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .or_else(|| {
-            usage
-                .get("prompt_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let context_window_tokens = result
-        .get("context_window_tokens")
-        .or_else(|| usage.get("context_window_tokens"))
-        .and_then(Value::as_u64)
-        .filter(|tokens| *tokens > 0);
     Some(ansi_interpreter::TurnUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-        cached_tokens,
-        context_window_tokens,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        total_tokens: usage.total_tokens,
+        cached_tokens: usage.cached_tokens,
+        context_window_tokens: usage.context_window_tokens,
     })
 }

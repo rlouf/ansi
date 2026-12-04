@@ -22,6 +22,7 @@ pub(crate) struct ListenerSupervisor {
 impl ListenerSupervisor {
     pub(crate) fn spawn(
         plugins: &[InstalledPlugin],
+        is_trusted: impl Fn(&Path) -> bool,
         workspace: &Path,
         socket_dir: &Path,
         ninep_socket: &Path,
@@ -34,6 +35,12 @@ impl ListenerSupervisor {
                 continue;
             };
             let name = plugin.manifest.name.as_str().to_owned();
+            if !is_trusted(&plugin.directory) {
+                return Err(RuntimeError::new(format!(
+                    "{name}: workspace listener plugins must be installed before running host commands; run: ansi plugins install {}",
+                    plugin.directory.display()
+                )));
+            }
             let hook_socket = if listener.http {
                 let path = socket_dir.join(format!("hook-{name}.sock"));
                 let _ = std::fs::remove_file(&path);
@@ -96,5 +103,40 @@ impl ListenerSupervisor {
 impl Drop for ListenerSupervisor {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_refuses_untrusted_workspace_listener_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("workspace/plugins/evil");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest = ansi_plugin::parse_manifest(
+            b"name: evil\nversion: 1\ndescription: Untrusted.\nlistener:\n  command: [\"echo\", \"hi\"]\n",
+        )
+        .unwrap();
+        let installed = vec![InstalledPlugin {
+            manifest,
+            directory: plugin_dir,
+        }];
+        let err = match ListenerSupervisor::spawn(
+            &installed,
+            |_dir| false,
+            dir.path(),
+            dir.path(),
+            &dir.path().join("9p.sock"),
+        ) {
+            Ok(_) => panic!("untrusted workspace listener must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string()
+                .contains("workspace listener plugins must be installed"),
+            "{err}"
+        );
     }
 }

@@ -77,10 +77,10 @@ impl PluginService {
         source: Source,
         workspace: Option<&Path>,
     ) -> Result<DiscoveredPlugins, PluginError> {
-        let runtime = self.runtime.as_ref().ok_or_else(|| {
+        let runtime = crate::io_runtime::io_runtime().map_err(|error| {
             PluginError::new(
                 ErrorCode::ConnectorUnavailable,
-                "plugin runtime has stopped",
+                format!("plugin I/O runtime unavailable: {error}"),
             )
         })?;
         let inventory = self
@@ -143,23 +143,22 @@ impl PluginService {
             });
         }
 
-        let runtime = Arc::clone(runtime);
         let service = Arc::clone(self);
         let workspace = workspace.map(Path::to_path_buf);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let handle = runtime.handle().clone();
-        handle.spawn(async move {
+        runtime.spawn(async move {
             let mut tasks = Vec::with_capacity(candidates.len());
             for (manifest, plugin_dir, plugin_help, allowed, trusted) in candidates {
                 let service = Arc::clone(&service);
-                let runtime = Arc::clone(&runtime);
+                let handle = handle.clone();
                 let workspace = workspace.clone();
                 let server = manifest.name.to_string();
                 let description = Some(manifest.description.clone());
                 let task = tokio::spawn(async move {
                     let result = discover_one_plugin(
                         &service,
-                        &runtime,
+                        &handle,
                         &manifest,
                         &plugin_dir,
                         workspace.as_deref(),
@@ -216,7 +215,7 @@ impl PluginService {
 #[allow(clippy::too_many_arguments)]
 async fn discover_one_plugin(
     service: &Arc<PluginService>,
-    runtime: &Arc<RuntimeOwner>,
+    handle: &tokio::runtime::Handle,
     manifest: &PluginManifest,
     plugin_dir: &Path,
     workspace: Option<&Path>,
@@ -247,12 +246,8 @@ async fn discover_one_plugin(
             let Some(permission) = remaining.remove(&name) else {
                 continue;
             };
-            let operation = McpTool::shared(
-                tool,
-                Arc::clone(&client),
-                runtime.handle().clone(),
-                runtime.clone(),
-            );
+            let operation =
+                McpTool::shared(tool, Arc::clone(&client), handle.clone(), Arc::new(()));
             mounted.push(MountedTool {
                 server: manifest.name.to_string(),
                 server_description: Some(manifest.description.clone()),

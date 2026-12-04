@@ -15,6 +15,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use ansi_plugin::{ErrorCode, OAuthProvider, PluginError, PluginManifest};
 use rmcp::transport::auth::{AuthorizationManager, OAuthClientConfig, StoredCredentials};
@@ -231,15 +234,7 @@ impl CredentialStore {
         credential: &StoredCredential,
     ) -> Result<(), CredentialError> {
         let path = self.path(provider, &credential.account);
-        let Some(directory) = path.parent() else {
-            return Err(CredentialError::new(&path, "has no parent directory"));
-        };
-        fs::create_dir_all(directory)
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        self.ensure_private_parent(&path)?;
         write_record(&path, credential)
     }
 
@@ -305,28 +300,7 @@ impl CredentialStore {
                 format!("{account} is not connected for {provider}"),
             ));
         }
-        let Some(directory) = path.parent() else {
-            return Err(CredentialError::new(&path, "has no parent directory"));
-        };
-        fs::create_dir_all(directory)
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        file.write_all(account.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        Ok(())
+        self.write_private_line(&path, account)
     }
 
     /// Clears the configured default account for `provider`, returning whether
@@ -399,28 +373,7 @@ impl CredentialStore {
     /// Returns [`CredentialError`] when the directory or file cannot be written.
     pub fn write_webhook_secret(&self, plugin: &str, secret: &str) -> Result<(), CredentialError> {
         let path = self.webhook_secret_path(plugin);
-        let Some(directory) = path.parent() else {
-            return Err(CredentialError::new(&path, "has no parent directory"));
-        };
-        fs::create_dir_all(directory)
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        file.write_all(secret.trim().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        Ok(())
+        self.write_private_line(&path, secret.trim())
     }
 
     /// Removes the stored webhook signing secret for `plugin`, returning whether it existed.
@@ -462,8 +415,12 @@ impl CredentialStore {
     /// Returns [`CredentialError`] when the directory or file cannot be written.
     pub fn write_token(&self, plugin: &str, token: &str) -> Result<(), CredentialError> {
         let path = self.token_path(plugin);
+        self.write_private_line(&path, token.trim())
+    }
+
+    fn ensure_private_parent(&self, path: &Path) -> Result<(), CredentialError> {
         let Some(directory) = path.parent() else {
-            return Err(CredentialError::new(&path, "has no parent directory"));
+            return Err(CredentialError::new(path, "has no parent directory"));
         };
         fs::create_dir_all(directory)
             .map_err(|error| CredentialError::new(directory, error.to_string()))?;
@@ -471,19 +428,15 @@ impl CredentialStore {
             .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .map_err(|error| CredentialError::new(directory, error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        file.write_all(token.trim().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
         Ok(())
+    }
+
+    fn write_private_line(&self, path: &Path, line: &str) -> Result<(), CredentialError> {
+        self.ensure_private_parent(path)?;
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        write_private_file(path, &bytes)
     }
 
     /// Removes the stored static token for `plugin`, returning whether it existed.
@@ -643,28 +596,44 @@ fn read_record(path: &Path) -> Result<Option<StoredCredential>, CredentialError>
 }
 
 fn write_record(path: &Path, credential: &StoredCredential) -> Result<(), CredentialError> {
+    let text = serde_json::to_string_pretty(credential)
+        .map_err(|error| CredentialError::new(path, error.to_string()))?;
+    write_private_file(path, text.as_bytes())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CredentialError> {
     let Some(directory) = path.parent() else {
         return Err(CredentialError::new(path, "has no parent directory"));
     };
-    let text = serde_json::to_string_pretty(credential)
-        .map_err(|error| CredentialError::new(path, error.to_string()))?;
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!(
-        ".{}.tmp",
+        ".{}.{}.{seq}.tmp",
         path.file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("credential")
+            .unwrap_or("credential"),
+        std::process::id(),
     ));
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&temporary)
         .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
-    file.write_all(text.as_bytes())
+    if let Err(error) = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| CredentialError::new(&temporary, error.to_string()))?;
-    fs::rename(&temporary, path).map_err(|error| CredentialError::new(path, error.to_string()))
+        .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)))
+    {
+        drop(file);
+        let _removed = fs::remove_file(&temporary);
+        return Err(CredentialError::new(&temporary, error.to_string()));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _removed = fs::remove_file(&temporary);
+        return Err(CredentialError::new(path, error.to_string()));
+    }
+    Ok(())
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -677,38 +646,51 @@ fn lock_path(path: &Path) -> PathBuf {
 
 fn encode_account(account: &str) -> String {
     let mut output = String::with_capacity(account.len());
-    for character in account.chars() {
-        let plain = character.is_ascii_alphanumeric() || "@.-_+".contains(character);
+    for byte in account.bytes() {
+        let plain =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'-' | b'_' | b'+');
         if plain {
-            output.push(character);
+            output.push(char::from(byte));
         } else {
-            output.push_str(&format!("%{:02X}", character as u32));
+            output.push_str(&format!("%{byte:02X}"));
         }
     }
     output
 }
 
 fn decode_account(encoded: &str) -> String {
-    let mut output = String::with_capacity(encoded.len());
-    let mut characters = encoded.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character != '%' {
-            output.push(character);
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(value);
+            index += 3;
             continue;
         }
-        let mut hex = String::new();
-        for _ in 0..2 {
-            if let Some(digit) = characters.next() {
-                hex.push(digit);
-            }
-        }
-        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-            Some(decoded) => output.push(decoded),
-            None => {
-                output.push('%');
-                output.push_str(&hex);
-            }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_account, encode_account};
+
+    #[test]
+    fn account_encoding_round_trips_non_latin1_unicode() {
+        for account in [
+            "alice@example.com",
+            "user@日本語.example",
+            "héllo/世界 name",
+        ] {
+            let encoded = encode_account(account);
+            assert_eq!(decode_account(&encoded), account);
         }
     }
-    output
 }

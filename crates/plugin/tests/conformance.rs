@@ -288,6 +288,15 @@ webhook: {event: bad.hook}
 listener: {command: ["echo"], http: true}
 "#;
     assert!(parse_manifest(conflict).is_err());
+
+    // Reject invalid listener.env variable names.
+    let bad_env = br#"
+name: bad-env
+version: 1
+description: Bad listener env.
+listener: {command: ["echo"], env: ["BAD=NAME"]}
+"#;
+    assert!(parse_manifest(bad_env).is_err());
 }
 
 #[test]

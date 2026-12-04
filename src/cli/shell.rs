@@ -23,8 +23,6 @@ use super::{CliError, session_backend_error, usage_error};
 use crate::host::{Backend, Projection, ShellCommandRecord};
 use crate::ui::terminal::{MAX_STDIN_BYTES, zsh};
 
-const JOB_EXECUTOR_SCRIPT: &str = include_str!("shell/executor.bash");
-
 /// How long a shell waits for a busy runtime to record its binding at the prompt.
 const BINDING_TIMEOUT: Duration = Duration::from_millis(250);
 /// How long the detached retry keeps trying to land a binding.
@@ -55,9 +53,6 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         ("__shell-host", [workspace, database]) => {
             super::serve::run_child_host(Path::new(workspace), Path::new(database))
         }
-        ("__shell-executor", [terminal, completion, source]) => {
-            exec_child_command(terminal, completion, source)
-        }
         ("__shell-new", arguments) => rotate_session(arguments),
         ("__shell-bind", [database, workspace, selected]) => {
             bind_shell(Path::new(database), Path::new(workspace), selected)
@@ -83,42 +78,6 @@ pub(super) fn run_shell_control(command: &str, arguments: &[OsString]) -> Result
         }
         (_command, _arguments) => Err(usage_error("invalid internal shell operation")),
     }
-}
-
-/// Replaces this process with a bash that runs `source` as the child's shell
-/// command on `terminal`, writing the exit status to `completion`.
-fn exec_child_command(terminal: &str, completion: &str, source: &str) -> Result<u8, CliError> {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::process::CommandExt as _;
-
-    nix::unistd::setsid().map_err(io::Error::from)?;
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(terminal)?;
-    rustix::process::ioctl_tiocsctty(&terminal).map_err(io::Error::from)?;
-    let stderr = rustix::io::dup(io::stderr()).map_err(io::Error::from)?;
-    nix::fcntl::fcntl(
-        &stderr,
-        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
-    )
-    .map_err(io::Error::from)?;
-    let error = std::process::Command::new("/bin/bash")
-        .args([
-            "--noprofile",
-            "--norc",
-            "-i",
-            "-c",
-            JOB_EXECUTOR_SCRIPT,
-            "ansi-executor",
-            source,
-        ])
-        .env("ANSI_EXECUTOR_STATUS", completion)
-        .env("ANSI_EXECUTOR_STDERR_FD", stderr.as_raw_fd().to_string())
-        .stdin(terminal.try_clone()?)
-        .stderr(terminal)
-        .exec();
-    Err(error.into())
 }
 
 /// Starts a fresh session for the shell that ran `ansi --new`, and tells the

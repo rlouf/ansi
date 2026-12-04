@@ -35,7 +35,6 @@ jsonschema.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 oauth2.workspace = true
 reqwest = { workspace = true, features = ["json"] }
-rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
@@ -48,6 +47,7 @@ yaml_serde.workspace = true
 
 [dev-dependencies]
 rs9p.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

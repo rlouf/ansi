@@ -17,7 +17,7 @@ use ansi_dispatch::{AttemptControl, QueueItemId, publish_event_handle, wait_hand
 use ansi_journal::Event;
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
-    Control, Entry, Listing, View, validate_input,
+    CompiledSchema, Entry, Listing, View,
 };
 use serde_json::{Map, Value, json};
 
@@ -56,6 +56,7 @@ pub(crate) struct EventRunConfig {
 #[derive(Default)]
 struct RunState {
     config: Option<EventRunConfig>,
+    payload_validators: BTreeMap<String, Result<jsonschema::Validator, String>>,
     trigger_bytes: Option<Vec<u8>>,
     staged: Vec<AttemptControl>,
     next_position: u64,
@@ -83,9 +84,20 @@ impl EventsView {
             "turn_id": config.trigger.turn_id,
             "timestamp_ms": config.trigger.timestamp_ms,
         });
+        let payload_validators = config
+            .publishable
+            .iter()
+            .filter_map(|(event_type, schema)| {
+                let schema = schema.as_ref()?;
+                let compiled = jsonschema::validator_for(&Value::Object(schema.clone()))
+                    .map_err(|error| error.to_string());
+                Some((event_type.clone(), compiled))
+            })
+            .collect();
         let mut state = self.state.lock().map_err(super::poison)?;
         state.trigger_bytes = Some(crate::documents::line(&trigger_doc));
         state.config = Some(config);
+        state.payload_validators = payload_validators;
         state.staged.clear();
         state.next_position = 0;
         Ok(())
@@ -96,6 +108,7 @@ impl EventsView {
         let mut state = self.state.lock().map_err(super::poison)?;
         let staged = std::mem::take(&mut state.staged);
         state.config = None;
+        state.payload_validators.clear();
         Ok(staged)
     }
 
@@ -104,6 +117,7 @@ impl EventsView {
         let mut state = self.state.lock().map_err(super::poison)?;
         state.staged.clear();
         state.config = None;
+        state.payload_validators.clear();
         Ok(())
     }
 
@@ -111,7 +125,7 @@ impl EventsView {
     pub(crate) fn actions(&self) -> Vec<(ActionId, Arc<dyn Action>)> {
         [
             EventsAction::new(
-                "publish",
+                EventsOp::Publish,
                 "Stage a downstream event for atomic publication on turn completion.",
                 json!({
                     "type": "object",
@@ -123,12 +137,10 @@ impl EventsView {
                         "at": { "type": "string", "description": "Optional RFC 3339 scheduled delivery timestamp" }
                     }
                 }),
-                Arc::new(PublishControl {
-                    state: Arc::clone(&self.state),
-                }),
+                Arc::clone(&self.state),
             ),
             EventsAction::new(
-                "wait",
+                EventsOp::Wait,
                 "Stage a wait subscription for a matching downstream event.",
                 json!({
                     "type": "object",
@@ -140,12 +152,10 @@ impl EventsView {
                         "deadline": { "type": "string", "description": "Optional RFC 3339 wait deadline" }
                     }
                 }),
-                Arc::new(WaitControl {
-                    state: Arc::clone(&self.state),
-                }),
+                Arc::clone(&self.state),
             ),
             EventsAction::new(
-                "cancel",
+                EventsOp::Cancel,
                 "Stage cancellation of a pending wait or delayed publication handle.",
                 json!({
                     "type": "object",
@@ -156,9 +166,7 @@ impl EventsView {
                         "reason": { "type": "string", "description": "Optional cancellation reason" }
                     }
                 }),
-                Arc::new(CancelControl {
-                    state: Arc::clone(&self.state),
-                }),
+                Arc::clone(&self.state),
             ),
         ]
         .into_iter()
@@ -167,20 +175,42 @@ impl EventsView {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EventsOp {
+    Publish,
+    Wait,
+    Cancel,
+}
+
+impl EventsOp {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Publish => "publish",
+            Self::Wait => "wait",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
 struct EventsAction {
+    op: EventsOp,
     spec: ActionSpec,
-    control: Arc<dyn Control>,
+    validator: CompiledSchema,
+    state: Arc<Mutex<RunState>>,
 }
 
 impl EventsAction {
     fn new(
-        name: &'static str,
+        op: EventsOp,
         description: &'static str,
         input_schema: Value,
-        control: Arc<dyn Control>,
+        state: Arc<Mutex<RunState>>,
     ) -> Self {
+        let name = op.name();
         let id = ActionId::new("events", name).expect("valid static events action id");
+        let validator = CompiledSchema::new(&input_schema);
         Self {
+            op,
             spec: ActionSpec {
                 schema_version: ACTION_SPEC_VERSION,
                 id,
@@ -190,7 +220,8 @@ impl EventsAction {
                 permission: None,
                 synchronous: true,
             },
-            control,
+            validator,
+            state,
         }
     }
 }
@@ -201,22 +232,24 @@ impl Action for EventsAction {
     }
 
     fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
-        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+        if let Err(error) = self.validator.validate(&input) {
             return Ok(ActionOutcome::Refused(error));
         }
-        let mut line = serde_json::to_vec(&input).map_err(io::Error::other)?;
-        line.push(b'\n');
-        match self.control.write(&line) {
-            Ok(reply_bytes) => {
-                let value: Value =
-                    serde_json::from_slice(&reply_bytes).map_err(io::Error::other)?;
-                Ok(ActionOutcome::Sync(value))
-            }
-            Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
-                ActionErrorCode::Refused,
-                error.to_string(),
-            ))),
-        }
+        let Value::Object(object) = input else {
+            return Ok(ActionOutcome::Refused(ActionError::validation(
+                "expected a JSON object input",
+                None,
+            )));
+        };
+        let result = match self.op {
+            EventsOp::Publish => stage_publish(&self.state, &object),
+            EventsOp::Wait => stage_wait(&self.state, &object),
+            EventsOp::Cancel => stage_cancel(&self.state, &object),
+        }?;
+        Ok(match result {
+            Ok(value) => ActionOutcome::Sync(value),
+            Err(error) => ActionOutcome::Refused(error),
+        })
     }
 }
 
@@ -232,7 +265,7 @@ impl Listing for EventsView {
 
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         Ok(vec![
-            ("help".to_owned(), Entry::View(Arc::new(HelpView))),
+            ("help".to_owned(), Entry::File(Arc::from(HELP.as_bytes()))),
             (
                 "trigger.json".to_owned(),
                 Entry::View(Arc::new(TriggerView {
@@ -267,14 +300,6 @@ impl Listing for EventsView {
     }
 }
 
-struct HelpView;
-
-impl View for HelpView {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(HELP.as_bytes().to_vec())
-    }
-}
-
 struct TriggerView {
     state: Arc<Mutex<RunState>>,
 }
@@ -306,7 +331,7 @@ impl Listing for SchemasDir {
             return Ok(None);
         };
         let bytes = schema_document(schema.as_ref());
-        Ok(Some(Entry::View(Arc::new(StaticView(bytes)))))
+        Ok(Some(Entry::File(Arc::from(bytes))))
     }
 
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
@@ -320,7 +345,7 @@ impl Listing for SchemasDir {
             .map(|(event_type, schema)| {
                 (
                     format!("{event_type}.json"),
-                    Entry::View(Arc::new(StaticView(schema_document(schema.as_ref())))),
+                    Entry::File(Arc::from(schema_document(schema.as_ref()))),
                 )
             })
             .collect())
@@ -331,14 +356,6 @@ fn schema_document(schema: Option<&Map<String, Value>>) -> Vec<u8> {
     match schema {
         Some(object) => crate::documents::line(&Value::Object(object.clone())),
         None => crate::documents::line(&json!({})),
-    }
-}
-
-struct StaticView(Vec<u8>);
-
-impl View for StaticView {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(self.0.clone())
     }
 }
 
@@ -398,231 +415,226 @@ impl View for PendingView {
     }
 }
 
-struct PublishControl {
-    state: Arc<Mutex<RunState>>,
-}
-
-impl Control for PublishControl {
-    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
-        let object = parse_object_line(line)?;
-        let event_type = required_string(&object, "type")?;
-        let payload = match object.get("payload") {
-            Some(Value::Object(payload)) => payload.clone(),
-            Some(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "publish payload must be a JSON object",
-                ));
-            }
-            None => Map::new(),
-        };
-        let at = optional_rfc3339(&object, "at")?;
-        let mut state = self.state.lock().map_err(super::poison)?;
-        let Some(config) = state.config.as_ref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "no active agent run is staging events in this session",
-            ));
-        };
-        if !config.allow_publish {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "delegated child sessions cannot publish events directly; return results to the parent session",
-            ));
+fn stage_publish(
+    state: &Arc<Mutex<RunState>>,
+    object: &Map<String, Value>,
+) -> io::Result<Result<Value, ActionError>> {
+    let event_type = match required_string(object, "type") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let payload = match object.get("payload") {
+        Some(Value::Object(payload)) => payload.clone(),
+        Some(_) => {
+            return Ok(Err(ActionError::validation(
+                "publish payload must be a JSON object",
+                Some("payload".to_owned()),
+            )));
         }
-        let Some(schema) = config.publishable.get(&event_type) else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "agent {:?} is not declared to publish event {:?}",
-                    config.agent_slug, event_type
-                ),
-            ));
-        };
-        if let Some(schema) = schema {
-            validate_payload_schema(&event_type, schema, &payload)?;
+        None => Map::new(),
+    };
+    let at = match optional_rfc3339(object, "at") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut state = state.lock().map_err(super::poison)?;
+    let Some(config) = state.config.as_ref() else {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "no active agent run is staging events in this session",
+        )));
+    };
+    if !config.allow_publish {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "delegated child sessions cannot publish events directly; return results to the parent session",
+        )));
+    }
+    if !config.publishable.contains_key(&event_type) {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            format!(
+                "agent {:?} is not declared to publish event {:?}",
+                config.agent_slug, event_type
+            ),
+        )));
+    }
+    if let Some(compiled) = state.payload_validators.get(&event_type)
+        && let Err(error) = validate_payload_schema(&event_type, compiled, &payload)
+    {
+        return Ok(Err(error));
+    }
+    let queue_item_id = config.queue_item_id.clone();
+    let position = state.next_position;
+    state.next_position = state
+        .next_position
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("staged event position overflow"))?;
+    let handle = publish_event_handle(&queue_item_id, position)
+        .as_str()
+        .to_owned();
+    state.staged.push(AttemptControl::publish(
+        handle.clone(),
+        event_type.clone(),
+        payload,
+        at,
+        position,
+    ));
+    Ok(Ok(json!({
+        "staged": true,
+        "kind": "publish",
+        "handle": handle,
+        "type": event_type,
+        "position": position,
+    })))
+}
+
+fn stage_wait(
+    state: &Arc<Mutex<RunState>>,
+    object: &Map<String, Value>,
+) -> io::Result<Result<Value, ActionError>> {
+    let event_type = match required_string(object, "type") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let fields = match object.get("fields") {
+        Some(Value::Object(fields)) => fields.clone(),
+        Some(_) => {
+            return Ok(Err(ActionError::validation(
+                "wait fields must be a JSON object",
+                Some("fields".to_owned()),
+            )));
         }
-        let queue_item_id = config.queue_item_id.clone();
-        let position = state.next_position;
-        state.next_position = state
-            .next_position
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("staged event position overflow"))?;
-        let handle = publish_event_handle(&queue_item_id, position)
-            .as_str()
-            .to_owned();
-        state.staged.push(AttemptControl::publish(
-            handle.clone(),
-            event_type.clone(),
-            payload,
-            at,
-            position,
-        ));
-        Ok(crate::documents::line(&json!({
-            "staged": true,
-            "kind": "publish",
-            "handle": handle,
-            "type": event_type,
-            "position": position,
-        })))
+        None => Map::new(),
+    };
+    let deadline = match optional_rfc3339(object, "deadline") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut state = state.lock().map_err(super::poison)?;
+    let Some(config) = state.config.as_ref() else {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "no active agent run is staging events in this session",
+        )));
+    };
+    if !config.allow_publish {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "delegated child sessions cannot schedule event waits directly",
+        )));
     }
+    let queue_item_id = config.queue_item_id.clone();
+    let position = state.next_position;
+    state.next_position = state
+        .next_position
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("staged event position overflow"))?;
+    let handle = wait_handle(&queue_item_id, position).as_str().to_owned();
+    state.staged.push(AttemptControl::wait(
+        handle.clone(),
+        event_type.clone(),
+        fields,
+        deadline,
+        position,
+    ));
+    Ok(Ok(json!({
+        "staged": true,
+        "kind": "wait",
+        "handle": handle,
+        "type": event_type,
+        "position": position,
+    })))
 }
 
-struct WaitControl {
-    state: Arc<Mutex<RunState>>,
-}
-
-impl Control for WaitControl {
-    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
-        let object = parse_object_line(line)?;
-        let event_type = required_string(&object, "type")?;
-        let fields = match object.get("fields") {
-            Some(Value::Object(fields)) => fields.clone(),
-            Some(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "wait fields must be a JSON object",
-                ));
-            }
-            None => Map::new(),
-        };
-        let deadline = optional_rfc3339(&object, "deadline")?;
-        let mut state = self.state.lock().map_err(super::poison)?;
-        let Some(config) = state.config.as_ref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "no active agent run is staging events in this session",
-            ));
-        };
-        if !config.allow_publish {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "delegated child sessions cannot schedule event waits directly",
-            ));
+fn stage_cancel(
+    state: &Arc<Mutex<RunState>>,
+    object: &Map<String, Value>,
+) -> io::Result<Result<Value, ActionError>> {
+    let handle = match required_string(object, "handle") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let reason = match object.get("reason") {
+        Some(Value::String(reason)) if !reason.trim().is_empty() => Some(reason.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Ok(Err(ActionError::validation(
+                "cancel reason must be a non-empty string",
+                Some("reason".to_owned()),
+            )));
         }
-        let queue_item_id = config.queue_item_id.clone();
-        let position = state.next_position;
-        state.next_position = state
-            .next_position
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("staged event position overflow"))?;
-        let handle = wait_handle(&queue_item_id, position).as_str().to_owned();
-        state.staged.push(AttemptControl::wait(
-            handle.clone(),
-            event_type.clone(),
-            fields,
-            deadline,
-            position,
-        ));
-        Ok(crate::documents::line(&json!({
-            "staged": true,
-            "kind": "wait",
-            "handle": handle,
-            "type": event_type,
-            "position": position,
-        })))
-    }
+    };
+    let mut state = state.lock().map_err(super::poison)?;
+    let Some(config) = state.config.as_ref() else {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "no active agent run is staging events in this session",
+        )));
+    };
+    let agent_slug = config.agent_slug.clone();
+    let session_id = config.session_id.clone();
+    let position = state.next_position;
+    state.next_position = state
+        .next_position
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("staged event position overflow"))?;
+    state.staged.push(AttemptControl::cancel(
+        handle.clone(),
+        reason,
+        agent_slug,
+        session_id,
+        position,
+    ));
+    Ok(Ok(json!({
+        "staged": true,
+        "kind": "cancel",
+        "handle": handle,
+        "position": position,
+    })))
 }
 
-struct CancelControl {
-    state: Arc<Mutex<RunState>>,
-}
-
-impl Control for CancelControl {
-    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
-        let object = parse_object_line(line)?;
-        let handle = required_string(&object, "handle")?;
-        let reason = match object.get("reason") {
-            Some(Value::String(reason)) if !reason.trim().is_empty() => Some(reason.clone()),
-            Some(Value::Null) | None => None,
-            Some(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cancel reason must be a non-empty string",
-                ));
-            }
-        };
-        let mut state = self.state.lock().map_err(super::poison)?;
-        let Some(config) = state.config.as_ref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "no active agent run is staging events in this session",
-            ));
-        };
-        let agent_slug = config.agent_slug.clone();
-        let session_id = config.session_id.clone();
-        let position = state.next_position;
-        state.next_position = state
-            .next_position
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("staged event position overflow"))?;
-        state.staged.push(AttemptControl::cancel(
-            handle.clone(),
-            reason,
-            agent_slug,
-            session_id,
-            position,
-        ));
-        Ok(crate::documents::line(&json!({
-            "staged": true,
-            "kind": "cancel",
-            "handle": handle,
-            "position": position,
-        })))
-    }
-}
-
-fn parse_object_line(line: &[u8]) -> io::Result<Map<String, Value>> {
-    let value: Value = serde_json::from_slice(line)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    match value {
-        Value::Object(object) => Ok(object),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected one JSON object per line",
-        )),
-    }
-}
-
-fn required_string(object: &Map<String, Value>, field: &str) -> io::Result<String> {
+fn required_string(object: &Map<String, Value>, field: &str) -> Result<String, ActionError> {
     match object.get(field) {
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        _ => Err(ActionError::validation(
             format!("{field} must be a non-empty string"),
+            Some(field.to_owned()),
         )),
     }
 }
 
-fn optional_rfc3339(object: &Map<String, Value>, field: &str) -> io::Result<Option<String>> {
+fn optional_rfc3339(
+    object: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, ActionError> {
     match object.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => {
             text.parse::<jiff::Timestamp>().map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                ActionError::validation(
                     format!("{field} must be an RFC 3339 timestamp: {error}"),
+                    Some(field.to_owned()),
                 )
             })?;
             Ok(Some(text.clone()))
         }
-        Some(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        Some(_) => Err(ActionError::validation(
             format!("{field} must be an RFC 3339 timestamp string"),
+            Some(field.to_owned()),
         )),
     }
 }
 
 fn validate_payload_schema(
     event_type: &str,
-    schema: &Map<String, Value>,
+    validator: &Result<jsonschema::Validator, String>,
     payload: &Map<String, Value>,
-) -> io::Result<()> {
-    let schema_value = Value::Object(schema.clone());
-    let validator = jsonschema::validator_for(&schema_value).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
+) -> Result<(), ActionError> {
+    let validator = validator.as_ref().map_err(|error| {
+        ActionError::validation(
             format!("event {event_type:?} has an invalid schema: {error}"),
+            Some("payload".to_owned()),
         )
     })?;
     let instance = Value::Object(payload.clone());
@@ -631,12 +643,12 @@ fn validate_payload_schema(
         .map(|error| error.to_string())
         .collect();
     if !errors.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(ActionError::validation(
             format!(
                 "payload for event {event_type:?} failed schema validation: {}",
                 errors.join("; ")
             ),
+            Some("payload".to_owned()),
         ));
     }
     Ok(())

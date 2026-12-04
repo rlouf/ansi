@@ -30,11 +30,48 @@ pub(in crate::sqlite) fn load_attempts(
          ORDER BY queue.input_cursor ASC, attempt.attempt_number ASC,
                   attempt.attempt_id ASC"
     );
+    read_attempts(connection, &sql, [])
+}
+
+pub(in crate::sqlite) fn load_attempts_for_queue_item(
+    connection: &Connection,
+    queue_item_id: &str,
+) -> Result<Vec<Attempt>, DispatchError> {
+    let sql = format!(
+        "SELECT {ATTEMPT_COLUMNS}
+         FROM attempts AS attempt
+         WHERE attempt.queue_item_id = ?1
+         ORDER BY attempt.attempt_number ASC, attempt.attempt_id ASC"
+    );
+    read_attempts(connection, &sql, params![queue_item_id])
+}
+
+pub(in crate::sqlite) fn load_attempts_for_session(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Vec<Attempt>, DispatchError> {
+    let sql = format!(
+        "SELECT {ATTEMPT_COLUMNS}
+         FROM attempts AS attempt
+         JOIN queue_items AS queue
+           ON queue.queue_item_id = attempt.queue_item_id
+         WHERE attempt.session_id = ?1
+         ORDER BY queue.input_cursor ASC, attempt.attempt_number ASC,
+                  attempt.attempt_id ASC"
+    );
+    read_attempts(connection, &sql, params![session_id])
+}
+
+fn read_attempts(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<Attempt>, DispatchError> {
     let mut statement = connection
-        .prepare(&sql)
+        .prepare(sql)
         .map_err(|error| database_error("prepare attempt read", error))?;
     let rows = statement
-        .query_map([], StoredAttempt::from_row)
+        .query_map(parameters, StoredAttempt::from_row)
         .map_err(|error| database_error("read attempts", error))?;
     let mut attempts = Vec::new();
     for row in rows {

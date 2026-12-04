@@ -206,6 +206,11 @@ backend_error_from!(
 );
 
 impl Backend {
+    /// Returns the runtime socket path this backend is connected to.
+    pub fn socket(&self) -> &Path {
+        &self.namespace
+    }
+
     /// Attaches to the runtime serving its namespace at `socket`; every read
     /// and write goes through it.
     ///
@@ -288,7 +293,6 @@ impl Backend {
             session,
             "sessions/self/events",
             latest,
-            true,
             parse_line,
         )?;
         *self.followed.borrow_mut() = Some(Followed {
@@ -596,7 +600,6 @@ impl Backend {
                 session.as_str(),
                 "sessions/self/events",
                 item.input_cursor(),
-                true,
                 parse_line,
             ) {
                 Ok(events) => {

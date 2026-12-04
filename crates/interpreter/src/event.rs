@@ -59,19 +59,6 @@ pub struct SkillInspection {
     pub diagnostics: Vec<String>,
 }
 
-/// Describes the prefix the next model request will carry.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ContextPreview {
-    /// Stores the system prompt as the model receives it.
-    pub system_prompt: String,
-    /// Stores the conversation messages in provider order.
-    pub messages: Vec<Value>,
-    /// Stores the tool definitions the request will carry.
-    pub tools: Vec<Value>,
-    /// Stores a rough input token estimate.
-    pub estimated_input_tokens: usize,
-}
-
 /// Preserves one model request as it was dispatched.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RequestInspection {

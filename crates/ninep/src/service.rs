@@ -102,6 +102,17 @@ pub trait Control: Send + Sync {
     /// Returns an error when the line is malformed or the action is refused;
     /// the write fails and the client reads nothing.
     fn write(&self, line: &[u8]) -> io::Result<Vec<u8>>;
+
+    /// Acts on one complete line with caller trust context (`trusted = true`
+    /// for clients on the named runtime socket, `false` for untrusted guests
+    /// or leased shells on the private socket).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the line is malformed or the action is refused.
+    fn write_with_trust(&self, line: &[u8], _trusted: bool) -> io::Result<Vec<u8>> {
+        self.write(line)
+    }
 }
 
 /// A readable and writable regular file whose writes are validated and
@@ -188,7 +199,9 @@ pub enum Entry {
 /// Holds a host-owned invocation's observable state without scheduling execution.
 pub struct Invocation {
     id: String,
+    input_id: Option<String>,
     input: Vec<u8>,
+    state: Mutex<crate::action::InvocationState>,
     status: Mutex<Vec<u8>>,
     result: Mutex<Option<Arc<Vec<u8>>>>,
     wake: Wake,
@@ -207,7 +220,9 @@ impl Invocation {
     pub fn new(id: impl Into<String>, input: Value) -> Self {
         Self {
             id: id.into(),
+            input_id: None,
             input: document(&input),
+            state: Mutex::new(crate::action::InvocationState::Running),
             status: Mutex::new(document(&json!({"state":"running"}))),
             result: Mutex::new(None),
             wake: Wake::new(),
@@ -215,9 +230,31 @@ impl Invocation {
         }
     }
 
+    /// Attaches the content-addressed digest of the canonical input document.
+    #[must_use]
+    pub fn with_input_id(mut self, input_id: impl Into<String>) -> Self {
+        self.input_id = Some(input_id.into());
+        self
+    }
+
     /// Returns the stable action-local identifier.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Returns the content-addressed digest of the canonical input when known.
+    pub fn input_id(&self) -> Option<&str> {
+        self.input_id.as_deref()
+    }
+
+    /// Returns the current lifecycle state of this invocation.
+    pub fn state(&self) -> crate::action::InvocationState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reports whether this invocation has reached a terminal state.
+    pub fn is_terminal(&self) -> bool {
+        self.state() != crate::action::InvocationState::Running
     }
 
     /// Returns the cancellation flag polled by the host's executor.
@@ -227,6 +264,8 @@ impl Invocation {
 
     /// Publishes a terminal result after the host has retained it durably.
     pub fn finish(&self, result: Value, state: &str) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            crate::action::InvocationState::from_label(state);
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) =
             document(&json!({"state":state}));
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) =

@@ -20,7 +20,7 @@ use ansi_agent::{
 };
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
-    Control as _, Entry, Listing, View, validate_input,
+    CompiledSchema, Entry, Listing, View,
 };
 use ansi_substrate::Object;
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ use crate::namespace::actions::stub_entry;
 use crate::runtime::AgentEventSink;
 
 mod ctl;
-use ctl::ContextControl;
+use ctl::{ContextControl, CtlCommand};
 
 const HELP: &str = "ANSI context namespace (/context)\n\n\
 Inspect and manage this session's working memory without mutating the underlying journal.\n\n\
@@ -338,6 +338,7 @@ impl ContextView {
 struct ContextAction {
     op: &'static str,
     spec: ActionSpec,
+    validator: CompiledSchema,
     control: Arc<ContextControl>,
 }
 
@@ -349,6 +350,7 @@ impl ContextAction {
         control: Arc<ContextControl>,
     ) -> Self {
         let id = ActionId::new("context", op).expect("valid static context action id");
+        let validator = CompiledSchema::new(&input_schema);
         Self {
             op,
             spec: ActionSpec {
@@ -360,6 +362,7 @@ impl ContextAction {
                 permission: None,
                 synchronous: true,
             },
+            validator,
             control,
         }
     }
@@ -371,7 +374,7 @@ impl Action for ContextAction {
     }
 
     fn invoke(&self, _key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
-        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+        if let Err(error) = self.validator.validate(&input) {
             return Ok(ActionOutcome::Refused(error));
         }
         let Value::Object(mut payload) = input else {
@@ -381,14 +384,17 @@ impl Action for ContextAction {
             )));
         };
         payload.insert("op".to_owned(), json!(self.op));
-        let mut line = serde_json::to_vec(&Value::Object(payload)).map_err(io::Error::other)?;
-        line.push(b'\n');
-        match self.control.write(&line) {
-            Ok(reply_bytes) => {
-                let value: Value =
-                    serde_json::from_slice(&reply_bytes).map_err(io::Error::other)?;
-                Ok(ActionOutcome::Sync(value))
+        let command: CtlCommand = match serde_json::from_value(Value::Object(payload)) {
+            Ok(command) => command,
+            Err(error) => {
+                return Ok(ActionOutcome::Refused(ActionError::validation(
+                    error.to_string(),
+                    None,
+                )));
             }
+        };
+        match self.control.execute(command) {
+            Ok(value) => Ok(ActionOutcome::Sync(value)),
             Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
                 ActionErrorCode::Refused,
                 error.to_string(),
@@ -409,7 +415,7 @@ impl Listing for ContextView {
 
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         Ok(vec![
-            ("help".to_owned(), Entry::View(Arc::new(HelpView))),
+            ("help".to_owned(), Entry::File(Arc::from(HELP.as_bytes()))),
             (
                 "status".to_owned(),
                 Entry::View(Arc::new(Document {
@@ -468,14 +474,6 @@ impl Listing for ContextView {
                 stub_entry(&ActionId::new("context", "unpin").expect("valid id")),
             ),
         ])
-    }
-}
-
-struct HelpView;
-
-impl View for HelpView {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(HELP.as_bytes().to_vec())
     }
 }
 
@@ -538,7 +536,7 @@ impl Listing for ObjectsDir {
         };
         if let Some(object) = memory_hit {
             let bytes = serialize_object(&object)?;
-            return Ok(Some(Entry::View(Arc::new(StaticView(bytes)))));
+            return Ok(Some(Entry::File(Arc::from(bytes))));
         }
         let Some(backend) = backend else {
             return Ok(None);
@@ -579,15 +577,7 @@ impl Listing for ObjectsDir {
             return Ok(None);
         };
         let bytes = serialize_object(&object)?;
-        Ok(Some(Entry::View(Arc::new(StaticView(bytes)))))
-    }
-}
-
-struct StaticView(Vec<u8>);
-
-impl View for StaticView {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(self.0.clone())
+        Ok(Some(Entry::File(Arc::from(bytes))))
     }
 }
 

@@ -148,7 +148,6 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
         }
         && turn.prompt.is_none();
     let prompt = turn.prompt;
-    let persistent = launch.ephemeral.is_none();
     let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
     if caller == Caller::IntegratedShell {
@@ -160,21 +159,12 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
     }
-    let hint = if interactive {
-        DetailHint::ReplShow
-    } else if persistent {
-        DetailHint::SessionsShow {
-            session: backend.session_name().to_owned(),
-        }
-    } else {
-        DetailHint::Omitted
-    };
     let next_turn = backend.next_turn();
     let mut output = match caller {
         Caller::IntegratedShell => CliOutput::shell(next_turn, format),
         Caller::Terminal => {
             if interactive {
-                CliOutput::new(next_turn, format, hint)
+                CliOutput::new(next_turn, format, DetailHint::ReplShow)
             } else {
                 CliOutput::one_shot(next_turn, format)
             }

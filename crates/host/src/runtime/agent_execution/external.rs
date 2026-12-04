@@ -10,11 +10,10 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
 use std::time::Duration;
 
 use ansi_agent::{AbortSignal as _, Observation};
-use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition, Dispatch};
+use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition};
 use ansi_journal::{DraftEvent, EventFilter};
 use ansi_manifest::RunnerKind;
 use serde_json::{Map, Value, json};
@@ -22,6 +21,7 @@ use uuid::Uuid;
 
 use self::stream::{ProjectedStep, parse_claude_stream, parse_codex_stream};
 
+use super::hooks::shell_quote;
 use super::invocation::execution_failed;
 use super::runner::{RunnerCapabilities, RunnerOutcome, RunnerTurn, SessionRunner};
 use super::{AgentExecutionError, AgentProgress, AgentTask, format_timestamp_now};
@@ -97,12 +97,12 @@ fn run_external_turn(
 ) -> Result<RunnerOutcome, AgentExecutionError> {
     let task = turn.task;
     let previous_external_id =
-        lookup_external_session(turn.database, &task.session_id, kind.as_str());
+        lookup_external_session(turn.readers, &task.session_id, kind.as_str());
     let mounted_tools = turn
         .environment
         .mounted_tool_groups(&task.session_id)
         .unwrap_or_default();
-    let (objective, instructions) = build_turn_prompt(task, &mounted_tools);
+    let (objective, instructions) = build_turn_prompt(task, &mounted_tools, turn.skill_catalog);
     let command = match kind {
         ExternalKind::Claude => build_claude_command(
             task,
@@ -211,6 +211,10 @@ fn run_external_turn(
 
     let mut metadata = Map::new();
     metadata.insert(
+        "stop_reason".to_owned(),
+        Value::String("finished".to_owned()),
+    );
+    metadata.insert(
         "final_answer".to_owned(),
         Value::String(final_answer.clone()),
     );
@@ -234,13 +238,20 @@ fn run_external_turn(
     })
 }
 
-fn lookup_external_session(database: &Path, session_id: &str, runner: &str) -> Option<String> {
-    let dispatch = Dispatch::open_read_only(database).ok()?;
-    let events = dispatch
-        .list_events(&EventFilter {
-            session_id: Some(session_id.to_owned()),
-            event_type: Some(EXTERNAL_SESSION_BOUND.to_owned()),
-            ..EventFilter::default()
+fn lookup_external_session(
+    readers: &crate::journal_read::SharedReaders,
+    session_id: &str,
+    runner: &str,
+) -> Option<String> {
+    let events = readers
+        .read(|dispatch| {
+            dispatch
+                .list_events(&EventFilter {
+                    session_id: Some(session_id.to_owned()),
+                    event_type: Some(EXTERNAL_SESSION_BOUND.to_owned()),
+                    ..EventFilter::default()
+                })
+                .map_err(std::io::Error::other)
         })
         .ok()?;
     events.into_iter().rev().find_map(|event| {
@@ -416,6 +427,7 @@ fn emit_projected_steps(
 fn build_turn_prompt(
     task: &AgentTask,
     mounted_tools: &[(String, Option<String>)],
+    skill_catalog: &crate::skills::SkillCatalog,
 ) -> (String, String) {
     let objective = match timeline::user_message(&task.event) {
         Some(message) => message.to_owned(),
@@ -433,11 +445,8 @@ fn build_turn_prompt(
             )
         }
     };
-    let mut instructions = crate::skills::instructions_with_skills_and_roots(
-        &task.agent,
-        &task.project_root,
-        &task.agent_assets.skill_roots,
-    );
+    let mut instructions =
+        crate::skills::instructions_with_skill_catalog(&task.agent, skill_catalog);
     instructions.push_str(&super::invocation::mounted_tools_section(mounted_tools));
     instructions.push_str("\n\n");
     instructions.push_str(PLAN9_RUNNER_GUIDE);
@@ -616,20 +625,6 @@ fn append_runner_env_exports(
     } else {
         script.push_str("unset ANSI_RUNNER_RESUME_ID; ");
     }
-}
-
-fn shell_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
 }
 
 fn join_shell_argv(argv: &[String]) -> String {

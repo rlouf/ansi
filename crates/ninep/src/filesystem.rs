@@ -156,13 +156,14 @@ impl ActorFilesystem {
     }
 
     pub(crate) async fn rlopen(&self, fid: &Handle, flags: u32) -> rs9p::Result<FCall> {
-        let content = self
-            .tree
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .nodes[fid.node()]
-        .content
-        .clone();
+        let (content, qid) = {
+            let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+            let node = fid.node();
+            (tree.nodes[node].content.clone(), tree.qid(node))
+        };
+        if flags & 0o200000 != 0 && qid.typ != QIdType::DIR {
+            return Err(Error::No(rs9p::errno::ENOTDIR));
+        }
         let is_mutable_file = matches!(content, Content::MutableFile(_));
         let writable = matches!(content, Content::Writable(_) | Content::MutableFile(_));
         if flags & 3 == 3 || (!is_mutable_file && flags & 0o2000 != 0) {
@@ -188,15 +189,7 @@ impl ActorFilesystem {
         }
         state.opened = Some(flags & 3);
         drop(state);
-        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        let node = fid.node();
-        if flags & 0o200000 != 0 && tree.qid(node).typ != QIdType::DIR {
-            return Err(Error::No(rs9p::errno::ENOTDIR));
-        }
-        Ok(FCall::RlOpen {
-            qid: tree.qid(node),
-            iounit: 0,
-        })
+        Ok(FCall::RlOpen { qid, iounit: 0 })
     }
 
     pub(crate) async fn rread(&self, fid: &Handle, offset: u64, count: u32) -> rs9p::Result<FCall> {
@@ -463,7 +456,7 @@ impl ActorFilesystem {
             return Err(Error::No(rs9p::errno::EROFS));
         };
         let line = std::mem::take(&mut state.input);
-        match control.write(&line) {
+        match control.write_with_trust(&line, self.resolver.is_some()) {
             Ok(reply) => state.reply = Some(reply),
             Err(error) => {
                 // The wire carries only an errno; the reason is left

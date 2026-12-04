@@ -415,7 +415,11 @@ impl TurnTranslator {
             TurnOutcome::Cancelled => Ok("cancelled"),
             TurnOutcome::Failed | TurnOutcome::Blocked => {
                 if let Some(error) = &self.last_error {
-                    if error.contains("step budget") || error.contains("max_model_calls") {
+                    if error == ansi_host::projection::MODEL_CALL_LIMIT
+                        || error.contains("model-call limit")
+                        || error.contains("step budget")
+                        || error.contains("max_model_calls")
+                    {
                         return Ok("max_turn_requests");
                     }
                     return Err(error.clone());

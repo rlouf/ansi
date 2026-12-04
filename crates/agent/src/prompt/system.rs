@@ -28,80 +28,32 @@ pub(super) fn render_system_prompt(
 }
 
 fn calendar_date_line(value: &str) -> Result<String, AgentError> {
-    let mut parts = value.split('-');
-    let Some(year) = parts.next() else {
-        return Err(AgentError::prompt("calendar date must use YYYY-MM-DD"));
-    };
-    let Some(month) = parts.next() else {
-        return Err(AgentError::prompt("calendar date must use YYYY-MM-DD"));
-    };
-    let Some(day) = parts.next() else {
-        return Err(AgentError::prompt("calendar date must use YYYY-MM-DD"));
-    };
-    if parts.next().is_some() || year.len() != 4 || month.len() != 2 || day.len() != 2 {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return Err(AgentError::prompt("calendar date must use YYYY-MM-DD"));
     }
-    let year = year
-        .parse::<i32>()
-        .map_err(|_error| AgentError::prompt("calendar date year is invalid"))?;
-    let month = month
-        .parse::<u32>()
-        .map_err(|_error| AgentError::prompt("calendar date month is invalid"))?;
-    let day = day
-        .parse::<u32>()
-        .map_err(|_error| AgentError::prompt("calendar date day is invalid"))?;
-    validate_date(year, month, day)?;
-    let weekday = weekday(year, month, day);
+    let date: jiff::civil::Date = value
+        .parse()
+        .map_err(|_error| AgentError::prompt("calendar date is invalid"))?;
+    if date.year() == 0 {
+        return Err(AgentError::prompt("calendar date is invalid"));
+    }
+    let weekday = match date.weekday() {
+        jiff::civil::Weekday::Sunday => "Sunday",
+        jiff::civil::Weekday::Monday => "Monday",
+        jiff::civil::Weekday::Tuesday => "Tuesday",
+        jiff::civil::Weekday::Wednesday => "Wednesday",
+        jiff::civil::Weekday::Thursday => "Thursday",
+        jiff::civil::Weekday::Friday => "Friday",
+        jiff::civil::Weekday::Saturday => "Saturday",
+    };
     Ok(format!("Today is {value} ({weekday})."))
-}
-
-fn validate_date(year: i32, month: u32, day: u32) -> Result<(), AgentError> {
-    if year == 0 || !(1..=12).contains(&month) {
-        return Err(AgentError::prompt("calendar date is invalid"));
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 => 31,
-        2 if leap => 29,
-        2 => 28,
-        3 => 31,
-        4 => 30,
-        5 => 31,
-        6 => 30,
-        7 => 31,
-        8 => 31,
-        9 => 30,
-        10 => 31,
-        11 => 30,
-        12 => 31,
-        0 | 13..=u32::MAX => return Err(AgentError::prompt("calendar date is invalid")),
-    };
-    if day == 0 || day > days {
-        return Err(AgentError::prompt("calendar date is invalid"));
-    }
-    Ok(())
-}
-
-fn weekday(year: i32, month: u32, day: u32) -> &'static str {
-    let year = year - i32::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month = month as i32;
-    let day = day as i32;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let unix_days = era * 146_097 + day_of_era - 719_468;
-    let weekday = (unix_days + 4).rem_euclid(7) as usize;
-    [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ][weekday]
 }
 
 fn tool_available(name: &str, tools: &[Value]) -> bool {

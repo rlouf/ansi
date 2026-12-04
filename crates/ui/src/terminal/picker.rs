@@ -32,22 +32,6 @@ pub struct SessionTableRow {
     pub parent: Option<String>,
 }
 
-/// Formats one row: the name and id, the agent, the turn count, and the
-/// first line of the opening prompt.
-pub fn session_line(session: &SessionRow) -> String {
-    let turns = if session.turns == 1 { "turn" } else { "turns" };
-    let label = match &session.name {
-        Some(name) => format!("{name}  {}", session.id),
-        None => session.id.clone(),
-    };
-    format!(
-        "{label}  {}  {} {turns}  {}",
-        session.agent,
-        session.turns,
-        session.preview.lines().next().unwrap_or_default()
-    )
-}
-
 /// Formats sessions as an aligned column table, optionally applying restrained
 /// ANSI color styling for interactive terminals.
 #[must_use]

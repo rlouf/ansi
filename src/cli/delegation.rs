@@ -356,25 +356,14 @@ fn follow_session_client(
     let mut output = CliOutput::child(1, format);
     let mut completion = TurnOutcome::Failed;
     let mut rendering = Ok(());
-    let result = host.follow_turn(
-        &child.follow,
-        &mut || {
-            let _status = client
-                .call(&SessionRequest::Show {
-                    id: child.id.clone(),
-                })
-                .map_err(|error| SessionError::invalid(error.to_string()))?;
-            Ok(())
-        },
-        &mut |event| {
-            if let crate::interpreter::InterpreterEvent::TurnFinished { outcome, .. } = &event {
-                completion = *outcome;
-            }
-            if rendering.is_ok() {
-                rendering = output.render(&event);
-            }
-        },
-    );
+    let result = host.follow_turn(&child.follow, &mut || Ok(()), &mut |event| {
+        if let crate::interpreter::InterpreterEvent::TurnFinished { outcome, .. } = &event {
+            completion = *outcome;
+        }
+        if rendering.is_ok() {
+            rendering = output.render(&event);
+        }
+    });
     output.finish_turn(completion)?;
     output.finish()?;
     rendering?;

@@ -1847,6 +1847,30 @@ fn a_session_creates_and_steers_children_through_agents_files() {
                 .is_err(),
             "an unknown op is refused"
         );
+        // Untrusted guest connections on the private socket must be refused
+        // frontend-only session facts, self-send, and agent/cwd escalation.
+        for forbidden in [
+            b"{\"op\":\"name\",\"name\":\"pwned\"}\n".as_slice(),
+            b"{\"op\":\"fork\",\"turn\":1}\n".as_slice(),
+            b"{\"op\":\"bind\",\"workspace\":\"/tmp\"}\n".as_slice(),
+            b"{\"op\":\"send\",\"text\":\"self-inject\"}\n".as_slice(),
+        ] {
+            let err = client
+                .call("sessions/self/ctl", forbidden)
+                .expect_err("guest private socket must reject frontend-only session ops");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        }
+        let escalated_spawn = client
+            .call(
+                "sessions/new",
+                b"{\"objective\":\"Escalate\",\"agent\":\"other-agent\"}\n",
+            )
+            .expect_err("guest private socket must reject agent escalation on spawn");
+        assert_eq!(
+            escalated_spawn.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{escalated_spawn}"
+        );
     });
 
     let events = text(&mut host, "warm the shell");
