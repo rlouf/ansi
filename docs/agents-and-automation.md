@@ -1,0 +1,170 @@
+# Custom Agents, Skills & Automation
+
+Once you've used `ansi` interactively, you can turn repeatable tasks into plain Markdown files checked into your repository — and run those exact same agents on demand, on a cron schedule, or in response to events.
+
+## Custom agents (`agents/`)
+
+An agent is a Markdown file with a small YAML header under `agents/<slug>.md` (or a directory at `agents/<slug>/AGENT.md` when it also ships helper scripts, hooks, or private skills).
+
+### Create an agent with `ansi new`
+
+```sh
+# Basic project agent
+ansi new agent reviewer
+
+# Pre-populated with model, plugins, schedules, or event routing
+ansi new agent nightly --schedule "0 9 * * 1" --plugin linear:read
+ansi new agent triage --on github.issues --emits triage.done
+ansi new agent worker --dir           # Directory-backed (adds bin/, hooks/, skills/)
+ansi new agent default --global       # Customize your personal default interactive agent
+```
+
+In an interactive terminal, `ansi new` opens the file in `$VISUAL` or `$EDITOR` and validates the frontmatter as soon as you save and close (`--no-edit` skips opening the editor).
+
+### Example agent (`agents/map.md`)
+
+```markdown
+---
+name: Repo Map
+description: Keeps MAP.md accurate as the repository evolves.
+model: claude
+schedules:
+  - cron: "30 21 * * 0"
+---
+Inspect every top-level directory in /workspace and update MAP.md so each
+directory has an accurate one-line description. Keep changes minimal.
+```
+
+Run any declared agent interactively or one-shot:
+
+```sh
+ansi --agent map 'Refresh MAP.md now'
+ansi --agent reviewer
+```
+
+List declared agents in your workspace:
+
+```sh
+ansi agents
+```
+
+### Customizing your default interactive agent
+
+If you want plain `ansi` (without `--agent`) to follow your personal style across every repository, create a global default agent:
+
+```sh
+ansi new agent default --global
+```
+
+This creates `~/.ansi/agents/default.md`. Whenever you want to bypass it and run the clean built-in agent, pass `ansi --raw`.
+
+For one-off instruction overrides without creating a file in `agents/`, pass `--instructions path/to/prompt.md`.
+
+### Useful agent frontmatter options
+
+| Field | What it controls |
+|---|---|
+| `name`, `description` | Human-readable label and summary (`name` defaults to the filename slug) |
+| `model` | Named model profile (e.g. `claude`), or an object with `profile`, `temperature`, `thinking`, `max_tokens` |
+| `runner` | Execution harness: `native` *(default)*, `claude`, or `codex` |
+| `extends` | Inherit settings, instructions, and directory assets from another agent slug (project or `~/.ansi/agents/`) |
+| `plugins` | Per-plugin permission grants, e.g. `linear: [read]`, `gmail: [read, write]` |
+| `skills` | Restrict to specific skill names (when omitted, the agent sees all discovered skills) |
+| `schedules` | Cron expressions (`- cron: "0 9 * * 1"`, optional `timezone` and `catchup`) |
+| `subscribes` | Event types, shell globs (`github.*`), or `{event, where}` payload filters |
+| `publishes` | Event types this agent is allowed to publish via `/events/publish` |
+| `output` | Enforce a JSON Schema on the final answer (and optionally auto-publish it as an `event`) |
+| `session` | `per-event` *(default for event-triggered runs)*, `shared`, or a template |
+| `limits` / `max_model_calls` | Cap steps, timeouts, or hook retries |
+| `jobs` | Cap nested subagent depth and concurrency (`max_depth`, `max_outstanding`, `max_executing`) |
+| `locks` | Named locks so overlapping runs don't race on the same resource |
+| `mounts` | Mount another agent's `sessions`, `AGENT.md`, `bin`, `hooks`, or `skills` read-only/read-write under `/agents/<slug>/` |
+| `enabled` | Set `false` to pause an agent without deleting it |
+
+Unknown keys are rejected when the workspace loads, so typos are caught early by `ansi doctor`.
+
+## Reusable skills (`skills/`)
+
+Skills are focused, reusable playbooks and checklists stored at `skills/<name>/SKILL.md` (in your repo) or `~/.ansi/skills/<name>/SKILL.md` (globally for you).
+
+```sh
+ansi new skill code-review
+ansi new skill release --bin        # Also creates an executable starter in bin/
+ansi new skill notes --global       # Personal skill across all projects
+```
+
+Inside the VM, agents see their granted skills under `/skills/` and read `/skills/<name>/SKILL.md` on demand when a task matches — keeping system prompts lean until a skill is actually needed. Any executables in a skill's `bin/` folder are mounted automatically on `PATH` inside the VM.
+
+Check discovered skills in the REPL with `/skills` or from your terminal with `ansi doctor`.
+
+## Directory-backed agents: helper scripts & hooks
+
+When an agent needs deterministic guardrails or helper scripts, use a directory-backed agent (`ansi new agent worker --dir`):
+
+```text
+agents/worker/
+├── AGENT.md
+├── bin/               # Read-only helper scripts automatically added to PATH in the VM
+├── hooks/
+│   ├── pre-command    # Runs before each Bash command
+│   ├── post-command   # Runs after each Bash command
+│   └── pre-finish     # Runs before the agent delivers its final answer (e.g. verify tests pass)
+└── skills/            # Private skills visible only to this agent
+```
+
+Hooks are ordinary executable scripts (with a `#!` shebang) that run inside the session's VM shell — like Git hooks for your agent.
+
+## Scheduled & event-driven automation (`ansi runtime serve`)
+
+Everything above works interactively, and scales straight into unattended background automation using the same runtime.
+
+### Start the workspace runtime
+
+```sh
+ansi runtime serve
+```
+
+`ansi runtime serve` runs in the foreground for your workspace, firing cron `schedules:` and routing events to `subscribes:` agents. Stop it cleanly with `Ctrl-C` or `ansi runtime stop` from another terminal.
+
+- **Interactive turns always get priority.** Even while `ansi runtime serve` is running scheduled or event-driven agents, running `ansi` in another terminal attaches to the same runtime on a dedicated interactive lane so you never wait behind background jobs.
+- **Check runtime status anytime:** `ansi runtime status`, `ansi runtime queue`, `ansi runtime restart`, `ansi runtime stop`.
+
+### Event-driven agent choreography
+
+Agents can coordinate cleanly through events instead of brittle glue scripts:
+
+1. An agent subscribes to an event (or wildcard) in frontmatter:
+   ```yaml
+   subscribes:
+     - event: pr.opened
+       where:
+         draft: false
+   publishes:
+     - pr.reviewed
+   ```
+2. Inside the VM, the agent inspects the triggering event at `/events/trigger.json` and stages downstream events with `/events/publish` (committed atomically when the turn completes).
+3. Inspect and test your event graph from the CLI:
+
+```sh
+ansi agents graph                       # View agent ↔ event wiring (--dot for Graphviz)
+ansi events emit pr.opened --payload '{"number": 42, "draft": false}'
+ansi events tail -f                     # Stream live events as they commit
+ansi events trace <EVENT_ID>            # Show the full causal tree of an event
+ansi events requeue <QUEUE_ITEM_ID>     # Retry a failed or dead-lettered item
+```
+
+### Optional HTTP & webhook ingress (`[http]`)
+
+To accept webhooks or external HTTP events (or stream events over SSE) while `ansi runtime serve` is running, enable the optional `[http]` listener in `ansi.toml`:
+
+```toml
+[http]
+bind = "127.0.0.1:8787"
+token_env = "ANSI_HTTP_TOKEN"
+```
+
+This exposes `POST /events/<type>`, `GET /events/stream`, and verified plugin webhooks at `POST /hooks/<plugin>` — routed directly into the runtime journal without opening the VM to the internet.
+
+---
+
+**Next:** Keep every command handy with the [CLI Quick Reference](cli-reference.md).
