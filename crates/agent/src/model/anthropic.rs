@@ -192,6 +192,14 @@ impl AnthropicStreamDecoder {
         Ok(self.observations[count..].to_vec())
     }
 
+    pub(super) fn has_partial_output(&self) -> bool {
+        !self.observations.is_empty()
+            || !self.content.is_empty()
+            || !self.reasoning.is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.thinking_blocks.is_empty()
+    }
+
     pub(super) fn finish(self) -> Result<DecodedModelStream, AgentError> {
         if !self.stopped {
             return Err(AgentError::model(

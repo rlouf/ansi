@@ -356,3 +356,207 @@ fn parses_retry_after_seconds_millis_http_date_and_clamps_backoff() {
     let exp = compute_backoff(policy, 1, None);
     assert!(exp >= Duration::from_millis(200) && exp <= Duration::from_millis(250));
 }
+
+fn sse_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn ok_responses_sse() -> String {
+    sse_response(concat!(
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        "data: [DONE]\n\n"
+    ))
+}
+
+fn ok_anthropic_sse() -> String {
+    sse_response(concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"model\":\"claude\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    ))
+}
+
+fn request_with_api(api: &str) -> ModelRequest {
+    ModelRequest {
+        api: Some(api.to_owned()),
+        model: Some("unit-model".to_owned()),
+        url: None,
+        thinking: None,
+        session_id: Some("session-retry".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn retries_pre_output_responses_overload_sse_error_and_recovers() {
+    let overloaded = sse_response(concat!(
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"error\",\"sequence_number\":3,\"error\":{\"message\":\"Our servers are currently overloaded. Please try again later.\",\"type\":\"service_unavailable_error\",\"param\":null,\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"364\",\"retry-after-ms\":\"364000\"}}}\n\n"
+    ));
+    let (url, hits) = scripted_server(vec![overloaded, ok_responses_sse()]).await;
+    let config = HttpModelGatewayConfig::new(None, Some(ModelHttpEndpoint::new(url)))
+        .with_timeouts(ModelTransportTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        ))
+        .with_retry_policy(ModelRetryPolicy::new(
+            3,
+            Duration::from_millis(5),
+            Duration::from_millis(25),
+        ));
+    let mut gateway = HttpModelGateway::new(config).expect("gateway");
+    let mut observer = RecordingObserver::default();
+
+    let output = gateway
+        .generate(
+            &input(),
+            &request_with_api("codex-responses"),
+            &mut observer,
+            &AtomicAbort::default(),
+        )
+        .await
+        .expect("should recover on retry after pre-output overload SSE error");
+
+    assert_eq!(output.message["content"], "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(observer.observations.iter().any(|observation| matches!(
+        observation,
+        Observation::Status { status, text }
+            if status == "retrying" && text.contains("server_is_overloaded") && text.contains("25ms")
+    )));
+}
+
+#[tokio::test]
+async fn retries_pre_output_responses_failed_server_error_and_recovers() {
+    let failed = sse_response(concat!(
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"temporary failure\"}}}\n\n"
+    ));
+    let (url, hits) = scripted_server(vec![failed, ok_responses_sse()]).await;
+    let config =
+        HttpModelGatewayConfig::new(None, Some(ModelHttpEndpoint::new(url))).with_retry_policy(
+            ModelRetryPolicy::new(2, Duration::from_millis(1), Duration::from_millis(10)),
+        );
+    let mut gateway = HttpModelGateway::new(config).expect("gateway");
+    let mut observer = RecordingObserver::default();
+
+    let output = gateway
+        .generate(
+            &input(),
+            &request_with_api("codex-responses"),
+            &mut observer,
+            &AtomicAbort::default(),
+        )
+        .await
+        .expect("should recover from pre-output response.failed server_error");
+
+    assert_eq!(output.message["content"], "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retries_pre_output_anthropic_overloaded_sse_error_and_recovers() {
+    let overloaded = sse_response(concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10}}}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+    ));
+    let (url, hits) = scripted_server(vec![overloaded, ok_anthropic_sse()]).await;
+    let config = HttpModelGatewayConfig::new(None, None)
+        .with_anthropic(ModelHttpEndpoint::new(url))
+        .with_retry_policy(ModelRetryPolicy::new(
+            2,
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+        ));
+    let mut gateway = HttpModelGateway::new(config).expect("gateway");
+    let mut observer = RecordingObserver::default();
+
+    let output = gateway
+        .generate(
+            &input(),
+            &request_with_api("anthropic-messages"),
+            &mut observer,
+            &AtomicAbort::default(),
+        )
+        .await
+        .expect("should recover from pre-output Anthropic overloaded_error");
+
+    assert_eq!(output.message["content"], "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(observer.observations.iter().any(|observation| matches!(
+        observation,
+        Observation::Status { status, text }
+            if status == "retrying" && text.contains("overloaded_error")
+    )));
+}
+
+#[tokio::test]
+async fn does_not_retry_sse_overload_after_partial_output() {
+    let partial_then_overloaded = sse_response(concat!(
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n",
+        "data: {\"type\":\"error\",\"sequence_number\":3,\"error\":{\"message\":\"Overloaded\",\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\"}}\n\n"
+    ));
+    let (url, hits) = scripted_server(vec![partial_then_overloaded, ok_responses_sse()]).await;
+    let config =
+        HttpModelGatewayConfig::new(None, Some(ModelHttpEndpoint::new(url))).with_retry_policy(
+            ModelRetryPolicy::new(3, Duration::from_millis(1), Duration::from_millis(10)),
+        );
+    let mut gateway = HttpModelGateway::new(config).expect("gateway");
+    let mut observer = RecordingObserver::default();
+
+    let err = gateway
+        .generate(
+            &input(),
+            &request_with_api("codex-responses"),
+            &mut observer,
+            &AtomicAbort::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(err.to_string().contains("server_is_overloaded"));
+    assert_eq!(
+        observer.observations,
+        vec![Observation::TextDelta {
+            text: "half".to_owned()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn does_not_retry_non_retryable_pre_output_sse_error() {
+    let invalid = sse_response(concat!(
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"error\",\"sequence_number\":1,\"error\":{\"message\":\"context window exceeded\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n"
+    ));
+    let (url, hits) = scripted_server(vec![invalid, ok_responses_sse()]).await;
+    let config =
+        HttpModelGatewayConfig::new(None, Some(ModelHttpEndpoint::new(url))).with_retry_policy(
+            ModelRetryPolicy::new(3, Duration::from_millis(1), Duration::from_millis(10)),
+        );
+    let mut gateway = HttpModelGateway::new(config).expect("gateway");
+
+    let err = gateway
+        .generate(
+            &input(),
+            &request_with_api("codex-responses"),
+            &mut RecordingObserver::default(),
+            &AtomicAbort::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(err.to_string().contains("context_length_exceeded"));
+}

@@ -1,6 +1,8 @@
 //! Journal drafts, trace rows, and effect records a run writes.
 //! Every durable fact the runner produces is shaped here.
 
+use std::collections::HashMap;
+
 use ansi_journal::DraftEvent;
 use ansi_substrate::{Derivation, Domain, Object, canonical_json, derive};
 use serde_json::{Map, Value, json};
@@ -363,6 +365,7 @@ pub(super) fn effect_identity(
     capability: &Capability,
     parsed: &ParsedToolCall,
     params: &Map<String, Value>,
+    effect_occurrences: &mut HashMap<String, usize>,
 ) -> Result<Option<EffectIdentity>, AgentError> {
     let Some(semantics) = capability.delivery_semantics else {
         return Ok(None);
@@ -372,14 +375,35 @@ pub(super) fn effect_identity(
         .as_deref()
         .or(invocation.source_queue_item_id.as_deref())
         .unwrap_or(parsed.call_id.as_str());
-    let value = json!({
+    let base_value = json!({
         "scope": scope,
         "operation": capability.id.as_str(),
         "params": params,
     });
-    let bytes = canonical_json(&value).map_err(|error| AgentError::identity(error.to_string()))?;
+    let base_bytes =
+        canonical_json(&base_value).map_err(|error| AgentError::identity(error.to_string()))?;
+    let base_key = format!("effect:{}", derive(Domain::Chain, &base_bytes));
+    let occurrence = {
+        let count = effect_occurrences.entry(base_key.clone()).or_insert(0);
+        let current = *count;
+        *count = count.saturating_add(1);
+        current
+    };
+    let key = if occurrence == 0 {
+        base_key
+    } else {
+        let value = json!({
+            "scope": scope,
+            "operation": capability.id.as_str(),
+            "params": params,
+            "occurrence": occurrence,
+        });
+        let bytes =
+            canonical_json(&value).map_err(|error| AgentError::identity(error.to_string()))?;
+        format!("effect:{}", derive(Domain::Chain, &bytes))
+    };
     Ok(Some(EffectIdentity {
-        key: format!("effect:{}", derive(Domain::Chain, &bytes)),
+        key,
         scope: scope.to_owned(),
         semantics,
     }))

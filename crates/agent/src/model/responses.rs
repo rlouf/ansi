@@ -196,6 +196,14 @@ impl ResponsesStreamDecoder {
         Ok(self.accumulator.observations[observation_count..].to_vec())
     }
 
+    pub(super) fn has_partial_output(&self) -> bool {
+        !self.accumulator.observations.is_empty()
+            || !self.accumulator.items.is_empty()
+            || !self.accumulator.tool_calls.is_empty()
+            || !self.accumulator.content.is_empty()
+            || !self.accumulator.reasoning.is_empty()
+    }
+
     pub(super) fn finish(self) -> Result<DecodedModelStream, AgentError> {
         self.accumulator.response()
     }
