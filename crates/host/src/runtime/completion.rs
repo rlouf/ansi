@@ -134,6 +134,14 @@ pub fn attempt_completion(
         };
         metadata.insert("usage".to_owned(), Value::Object(usage.clone()));
     }
+    if let Some(window) = result
+        .telemetry
+        .get("model_context_tokens")
+        .and_then(Value::as_u64)
+        .filter(|tokens| *tokens > 0)
+    {
+        metadata.insert("context_window_tokens".to_owned(), Value::from(window));
+    }
 
     let mut controls = Vec::new();
     for proposal in &result.proposals {

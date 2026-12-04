@@ -15,7 +15,7 @@ Global flags accepted before subcommands:
 | `... \| ansi 'PROMPT'` | Pass piped stdin as separate evidence alongside the prompt |
 | `... \| ansi -` | Read the prompt instruction itself from stdin |
 | `ansi --continue ['PROMPT']` | Resume the most recently active session in this workspace |
-| `ansi --resume SESSION ['PROMPT']` | Resume a session by name, full ID, or unique ID prefix |
+| `ansi --resume [SESSION] ['PROMPT']` | Resume a session by name/ID, or omit to pick interactively |
 | `ansi --name NAME` | Give a new session a memorable name |
 | `ansi --agent SLUG` | Run as a declared agent from `agents/` |
 | `ansi --model PROFILE` | Override the model with a named profile |
@@ -25,8 +25,8 @@ Global flags accepted before subcommands:
 | `ansi --jsonl 'PROMPT'` | Stream structured JSONL runtime events |
 | `ansi --ephemeral` | Use a temporary session database discarded on exit |
 | `ansi run <claude\|codex\|bash> [-- ARGS]` | Launch Claude Code, Codex, or Bash interactively inside the VM |
-| `ansi attach SESSION` | Attach to a session's conversation and live progress |
-| `ansi attach --shell SESSION` | Take interactive control of a session's VM Bash shell (`Ctrl-]` returns control) |
+| `ansi attach [SESSION]` | Attach to a session's conversation and live progress (omit to pick interactively) |
+| `ansi attach --shell [SESSION]` | Take interactive control of a session's VM Bash shell (`Ctrl-]` returns control) |
 | `ansi ls [--all] [--children SESSION]` | List sessions (most recent first) |
 | `ansi show [SESSION] [--turn N \| --last]` | Replay a session or a specific turn |
 | `ansi show output [SESSION] [--turn N \| --last]` | Show captured shell output for a turn |
@@ -84,7 +84,8 @@ Global flags accepted before subcommands:
 
 | Input | Purpose |
 |---|---|
-| `/diff` | Show workspace `git diff` |
+| `/show [N \| output [N] \| request [N]]` | Inspect a recorded turn, its command output, or its model request |
+| `/diff` | Show workspace `git diff` (with unified diff colors on TTY) |
 | `/cost` | Show token usage |
 | `/model [PROFILE]` | Show or switch the active model profile |
 | `/compact [FOCUS]` | Compact earlier history into a summary |
@@ -92,7 +93,9 @@ Global flags accepted before subcommands:
 | `/skills` | List available skills |
 | `/help` | Show REPL help |
 | `/quit` | Exit the REPL |
-| `Tab` | Complete input at the prompt, or expand the currently running command |
+| `Tab` | Complete `/commands`, `$skills`, and `@file` paths at the prompt; expand running commands or toggle reasoning peek |
+| `Ctrl-T` | Toggle live peek for streaming reasoning and recent command excerpts |
+| `Ctrl-O` | Edit the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl-C` | Cancel the running turn, or clear the current draft |
 | `Ctrl-D` | Exit the REPL |
 | `Ctrl-]` | Return control to the agent from `ansi attach --shell` (or detach `ansi run`) |

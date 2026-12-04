@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use super::renderer::format_duration;
 use super::{OutputStyle, ReplRenderer};
-use ansi_interpreter::{ActivityKind, CommandOutcome, InterpreterEvent, TurnOutcome};
+use ansi_interpreter::{ActivityKind, CommandOutcome, InterpreterEvent, TurnOutcome, TurnUsage};
 
 /// Selects how much of a submission's activity stays on screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +79,7 @@ pub struct HumanTurnPresenter<W> {
     durable_plain_activity: bool,
     plain_activity: Option<ActivityKind>,
     command_expanded: bool,
+    peek_open: bool,
 }
 
 impl<W: Write> HumanTurnPresenter<W> {
@@ -93,6 +94,7 @@ impl<W: Write> HumanTurnPresenter<W> {
             durable_plain_activity: false,
             plain_activity: None,
             command_expanded: false,
+            peek_open: false,
         }
     }
 
@@ -169,7 +171,11 @@ impl<W: Write> HumanTurnPresenter<W> {
         self.plain_activity = None;
         self.command_expanded = false;
         self.digest = match mode {
-            PresentationMode::CompactAgentTurn => Some(TurnDigest::new(turn)),
+            PresentationMode::CompactAgentTurn => {
+                let mut digest = TurnDigest::new(turn);
+                digest.activities.peek_open = self.peek_open;
+                Some(digest)
+            }
             PresentationMode::Detailed => None,
         };
         Ok(())
@@ -187,24 +193,44 @@ impl<W: Write> HumanTurnPresenter<W> {
         }
     }
 
-    /// Reveals the full active shell command once in the transcript.
+    /// Reveals the full active shell command once in the transcript, or toggles
+    /// live reasoning peek when no shell command is active.
     pub fn expand_command(&mut self) -> io::Result<()> {
-        if self.command_expanded {
-            return Ok(());
-        }
         let Some(digest) = &self.digest else {
             return Ok(());
         };
-        let Some(ActiveActivity::Command {
+        if let Some(ActiveActivity::Command {
             command,
             elapsed_millis: _elapsed_millis,
         }) = &digest.activities.active
-        else {
+        {
+            if self.command_expanded {
+                return Ok(());
+            }
+            let command = command.clone();
+            self.renderer.render_expanded_command(&command)?;
+            self.command_expanded = true;
+            return Ok(());
+        }
+        if digest.activities.has_peekable_content() {
+            return self.toggle_peek();
+        }
+        Ok(())
+    }
+
+    /// Toggles the transient live peek pane for streaming reasoning and recent
+    /// command excerpts.
+    pub fn toggle_peek(&mut self) -> io::Result<()> {
+        self.peek_open = !self.peek_open;
+        let Some(digest) = &mut self.digest else {
             return Ok(());
         };
-        self.renderer.render_expanded_command(command)?;
-        self.command_expanded = true;
-        Ok(())
+        digest.activities.peek_open = self.peek_open;
+        if !self.renderer.can_render_activity() {
+            return Ok(());
+        }
+        let lines = digest.activities.rendered();
+        self.renderer.render_transient_stack(&lines)
     }
 
     /// Closes the submission, printing the compact summary when one was collected.
@@ -259,6 +285,10 @@ impl<W: Write> HumanTurnPresenter<W> {
         match output {
             InterpreterEvent::TurnStarted { turn: _, input: _ }
             | InterpreterEvent::ActionFinished(_) => Ok(()),
+            InterpreterEvent::TurnUsage(usage) => {
+                digest.usage = Some(*usage);
+                Ok(())
+            }
             InterpreterEvent::TurnFinished {
                 turn: _,
                 outcome: _,
@@ -279,7 +309,14 @@ impl<W: Write> HumanTurnPresenter<W> {
                 digest.activities.clear();
                 self.renderer.render(output)
             }
-            InterpreterEvent::ReasoningDelta(_) => Ok(()),
+            InterpreterEvent::ReasoningDelta(delta) => {
+                if delta.is_empty() || !transient_activity {
+                    return Ok(());
+                }
+                digest.activities.observe_reasoning(delta);
+                let lines = digest.activities.rendered();
+                self.renderer.render_transient_stack(&lines)
+            }
             InterpreterEvent::ShellCommand(command) => {
                 self.command_expanded = false;
                 digest.activities.start_command(command.clone());
@@ -301,17 +338,21 @@ impl<W: Write> HumanTurnPresenter<W> {
                     if durable_plain_activity {
                         self.renderer.render(output)?;
                     }
-                    digest
-                        .activities
-                        .finish_command(result.duration_millis, result.outcome);
+                    digest.activities.finish_command(
+                        result.duration_millis,
+                        result.outcome,
+                        &result.excerpt,
+                    );
                     let lines = digest.activities.rendered();
                     return self.renderer.render_transient_stack(&lines);
                 }
                 digest.commands_failed = digest.commands_failed.saturating_add(1);
                 if transient_activity {
-                    digest
-                        .activities
-                        .finish_command(result.duration_millis, result.outcome);
+                    digest.activities.finish_command(
+                        result.duration_millis,
+                        result.outcome,
+                        &result.excerpt,
+                    );
                     let lines = digest.activities.rendered();
                     return self.renderer.render_transient_stack(&lines);
                 }
@@ -415,6 +456,7 @@ struct TurnDigest {
     commands_run: usize,
     commands_failed: usize,
     edited_files: BTreeSet<PathBuf>,
+    usage: Option<TurnUsage>,
     activities: ActivityStack,
 }
 
@@ -427,6 +469,7 @@ impl TurnDigest {
             commands_run: 0,
             commands_failed: 0,
             edited_files: BTreeSet::new(),
+            usage: None,
             activities: ActivityStack::new(),
         }
     }
@@ -457,6 +500,11 @@ impl TurnDigest {
             }
         }
         segments.push(format_duration(elapsed_millis));
+        if let Some(usage) = self.usage
+            && let Some(meter) = format_usage_meter(usage)
+        {
+            segments.push(meter);
+        }
         let marker = match completion {
             TurnOutcome::Succeeded => "✓ ",
             TurnOutcome::Failed => "✗ ",
@@ -467,6 +515,59 @@ impl TurnDigest {
             segments.push(hint);
         }
         format!("{marker}{}", segments.join(" · "))
+    }
+}
+
+fn format_usage_meter(usage: TurnUsage) -> Option<String> {
+    if let Some(window) = usage.context_window_tokens
+        && window > 0
+        && usage.input_tokens > 0
+    {
+        return Some(format!(
+            "{}/{} ctx",
+            format_compact_tokens(usage.input_tokens),
+            format_compact_tokens(window),
+        ));
+    }
+    if usage.input_tokens > 0 && usage.output_tokens > 0 {
+        return Some(format!(
+            "{} in / {} out",
+            format_compact_tokens(usage.input_tokens),
+            format_compact_tokens(usage.output_tokens),
+        ));
+    }
+    let total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input_tokens.saturating_add(usage.output_tokens)
+    };
+    (total > 0).then(|| format!("{} tok", format_compact_tokens(total)))
+}
+
+fn format_compact_tokens(count: u64) -> String {
+    if count < 1_000 {
+        return count.to_string();
+    }
+    if count < 10_000 {
+        let tenths = (count + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            return format!("{whole}k");
+        }
+        return format!("{whole}.{frac}k");
+    }
+    if count < 1_000_000 {
+        let thousands = (count + 500) / 1_000;
+        return format!("{thousands}k");
+    }
+    let tenths = (count + 50_000) / 100_000;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole}M")
+    } else {
+        format!("{whole}.{frac}M")
     }
 }
 

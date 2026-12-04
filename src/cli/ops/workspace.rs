@@ -145,18 +145,36 @@ pub(in crate::cli) fn run_doctor(shared: SharedArgs, format: OutputFormat) -> Re
         });
         println!("{}", serde_json::to_string(&doc).map_err(io_error)?);
     } else {
+        let styled = crate::ui::OutputStyle::detect(&io::stdout()) == crate::ui::OutputStyle::Ansi;
         let mut stdout = io::stdout().lock();
         for check in &checks {
+            let status = check["status"].as_str().unwrap_or("?");
+            let badge = format_doctor_status(status, styled);
             writeln!(
                 stdout,
-                "[{}] {}: {}",
-                check["status"].as_str().unwrap_or("?"),
+                "{badge} {}: {}",
                 check["name"].as_str().unwrap_or("?"),
                 check["detail"].as_str().unwrap_or_default()
             )?;
         }
     }
     Ok(u8::from(has_error))
+}
+
+fn format_doctor_status(status: &str, styled: bool) -> String {
+    if !styled {
+        return format!("[{status}]");
+    }
+    let code = match status {
+        "ok" => Some("\x1b[32m"),
+        "warn" => Some("\x1b[33m"),
+        "error" => Some("\x1b[31m"),
+        _ => None,
+    };
+    match code {
+        Some(escape) => format!("{escape}[{status}]\x1b[0m"),
+        None => format!("[{status}]"),
+    }
 }
 
 fn doctor_config(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {

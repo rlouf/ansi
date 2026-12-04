@@ -2146,6 +2146,51 @@ fn slash_model_diff_and_cost_commands_work_end_to_end() {
         .expect("dirty diff notice");
     assert!(dirty_notice.contains("tracked.txt"), "{dirty_notice}");
 
+    // `/show`, `/show output`, and `/show request` inspect recorded turns in-REPL.
+    let shown_turn = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Show(
+            ansi_interpreter::ShowTarget::Turn(Some(1)),
+        )),
+    );
+    assert!(
+        shown_turn.iter().any(|event| matches!(
+            event,
+            InterpreterEvent::Inspection(ansi_interpreter::InterpreterInspection::Turn(turn))
+                if turn.turn == 1
+        )),
+        "{shown_turn:?}"
+    );
+    let shown_output = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Show(
+            ansi_interpreter::ShowTarget::Output(None),
+        )),
+    );
+    assert!(
+        shown_output.iter().any(|event| matches!(
+            event,
+            InterpreterEvent::Inspection(ansi_interpreter::InterpreterInspection::CommandOutput(
+                out
+            )) if out.turn == 2
+        )),
+        "{shown_output:?}"
+    );
+    let shown_request = submit(
+        &mut host,
+        InterpreterRequest::Command(InterpreterCommand::Show(
+            ansi_interpreter::ShowTarget::Request(Some(1)),
+        )),
+    );
+    assert!(
+        shown_request.iter().any(|event| matches!(
+            event,
+            InterpreterEvent::Inspection(ansi_interpreter::InterpreterInspection::Request(req))
+                if req.turn == 1
+        )),
+        "{shown_request:?}"
+    );
+
     host.shutdown().expect("clean shutdown");
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);

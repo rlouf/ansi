@@ -65,7 +65,8 @@ Try a few built-in slash commands while you're in the REPL:
 
 | Command | What it does |
 |---|---|
-| `/diff` | Show the current `git diff` in your workspace |
+| `/show [N \| output \| request]` | Replay a turn, its shell output, or its model request right inside the REPL |
+| `/diff` | Show the current `git diff` in your workspace (color-highlighted on a TTY) |
 | `/cost` | Show token usage for the session |
 | `/model [PROFILE]` | Show or switch the active model profile mid-session |
 | `/compact [FOCUS]` | Summarize earlier turns to free up context (optionally focusing on what to keep) |
@@ -73,6 +74,8 @@ Try a few built-in slash commands while you're in the REPL:
 | `/skills` | List skills available to the agent |
 | `/help` | Show all REPL commands and shortcuts |
 | `/quit` | Exit the REPL (`Ctrl-D` works too) |
+
+You can also type `@` followed by `Tab` to autocomplete workspace file paths, press `Tab` while a command runs to reveal its full text, or press `Ctrl-T` to toggle a live peek of streaming reasoning and recent command excerpts.
 
 > **Why `/fork` is handy:** About to try a risky refactor? If turn 4 went down a dead end, run `/fork 3` to branch cleanly from turn 3 without losing either attempt.
 

@@ -4,6 +4,7 @@
 //! renders structured interpreter events. It depends on [`ansi_interpreter`]
 //! alone, so another interface can be built against the same surface.
 
+mod completer;
 mod input;
 mod terminal;
 
@@ -12,7 +13,7 @@ pub use input::{
     LineAction, ParseReplInputError, ReplInput, magic_command_completions, parse_input,
 };
 pub use terminal::TerminalRepl;
-pub use terminal::{BackgroundObserver, ExecutionInput};
+pub use terminal::{BackgroundObserver, ExecutionInput, ExecutionKeys};
 
 /// Holds the host-controlled header, context branch, and next turn number.
 #[derive(Clone, Debug, Eq, PartialEq)]

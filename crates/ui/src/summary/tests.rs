@@ -640,4 +640,74 @@ fn turn_digest_formats_outcomes_and_detail_hints() {
         one_shot.summary(TurnOutcome::Succeeded, 19, &DetailHint::Omitted),
         "✓ 3 steps · 1 command passed · 19ms"
     );
+
+    one_shot.usage = Some(TurnUsage {
+        input_tokens: 18_400,
+        output_tokens: 1_250,
+        total_tokens: 19_650,
+        cached_tokens: 0,
+        context_window_tokens: Some(200_000),
+    });
+    assert_eq!(
+        one_shot.summary(TurnOutcome::Succeeded, 19, &DetailHint::ReplShow),
+        "✓ 3 steps · 1 command passed · 19ms · 18k/200k ctx · /show 1 for details"
+    );
+
+    one_shot.usage = Some(TurnUsage {
+        input_tokens: 1_500,
+        output_tokens: 340,
+        total_tokens: 1_840,
+        cached_tokens: 0,
+        context_window_tokens: None,
+    });
+    assert_eq!(
+        one_shot.summary(TurnOutcome::Succeeded, 19, &DetailHint::Omitted),
+        "✓ 3 steps · 1 command passed · 19ms · 1.5k in / 340 out"
+    );
+}
+
+#[test]
+fn reasoning_peek_shows_hint_when_closed_and_streams_lines_when_toggled_open() {
+    let mut presenter = HumanTurnPresenter::new(Vec::new(), 1, OutputStyle::Ansi);
+    presenter
+        .begin_submission(1, PresentationMode::CompactAgentTurn)
+        .unwrap();
+    presenter
+        .render(&InterpreterEvent::Activity(InterpreterActivity {
+            kind: ActivityKind::Thinking { attempt: 1 },
+            elapsed_millis: 2_000,
+        }))
+        .unwrap();
+    presenter
+        .render(&InterpreterEvent::ReasoningDelta(
+            "Checking parser edge cases\nComparing delimiter escapes".into(),
+        ))
+        .unwrap();
+    // Toggle open via Tab while thinking (no active command), then stream more reasoning.
+    presenter.expand_command().unwrap();
+    presenter
+        .render(&InterpreterEvent::ReasoningDelta("\nFound the bug".into()))
+        .unwrap();
+    presenter
+        .render(&InterpreterEvent::TurnUsage(TurnUsage {
+            input_tokens: 2_400,
+            output_tokens: 120,
+            total_tokens: 2_520,
+            cached_tokens: 0,
+            context_window_tokens: None,
+        }))
+        .unwrap();
+    presenter
+        .render(&InterpreterEvent::AssistantText("Fixed.".into()))
+        .unwrap();
+    presenter.finish_turn(TurnOutcome::Succeeded).unwrap();
+
+    let output = String::from_utf8(presenter.into_inner().unwrap()).unwrap();
+    assert!(output.contains("Ctrl-T to peek"), "{output:?}");
+    assert!(
+        output.contains("  │ Checking parser edge cases"),
+        "{output:?}"
+    );
+    assert!(output.contains("  │ Found the bug"), "{output:?}");
+    assert!(output.contains("2.4k in / 120 out"), "{output:?}");
 }

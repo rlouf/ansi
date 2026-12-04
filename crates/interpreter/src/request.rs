@@ -9,6 +9,17 @@ pub enum InterpreterRequest {
     Command(InterpreterCommand),
 }
 
+/// Selects what `/show` inspects inside an interactive session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShowTarget {
+    /// Replays a submitted turn (or the most recent turn when omitted).
+    Turn(Option<u64>),
+    /// Shows captured shell-command output for a turn (or the most recent turn).
+    Output(Option<u64>),
+    /// Shows the last dispatched model request for a turn (or the most recent turn).
+    Request(Option<u64>),
+}
+
 /// Represents a UI-independent session or inspection command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InterpreterCommand {
@@ -24,6 +35,8 @@ pub enum InterpreterCommand {
     Compact(Option<String>),
     /// Reports cumulative token usage and model calls recorded for the current session.
     Cost,
+    /// Inspects a recorded turn, its captured command output, or its dispatched model request.
+    Show(ShowTarget),
 }
 
 impl InterpreterRequest {

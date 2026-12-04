@@ -6,12 +6,17 @@ use ansi_interpreter::{ActionSummary, ActivityKind, CommandOutcome, InterpreterA
 use std::collections::VecDeque;
 
 const MAX_TRANSIENT_ACTIVITY_ROWS: usize = 5;
+const MAX_REASONING_BUFFER_BYTES: usize = 2_048;
+const MAX_PEEK_LINES: usize = 3;
 
 pub(super) struct ActivityStack {
     pub(super) completed: VecDeque<CompletedActivity>,
     pub(super) hidden: usize,
     pub(super) active: Option<ActiveActivity>,
     pub(super) subagents: Option<String>,
+    pub(super) reasoning: String,
+    pub(super) last_excerpt: Vec<String>,
+    pub(super) peek_open: bool,
 }
 
 impl ActivityStack {
@@ -21,6 +26,9 @@ impl ActivityStack {
             hidden: 0,
             active: None,
             subagents: None,
+            reasoning: String::new(),
+            last_excerpt: Vec::new(),
+            peek_open: false,
         }
     }
 
@@ -28,6 +36,26 @@ impl ActivityStack {
         self.completed.clear();
         self.hidden = 0;
         self.active = None;
+        self.reasoning.clear();
+        self.last_excerpt.clear();
+    }
+
+    pub(super) fn observe_reasoning(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.reasoning.push_str(delta);
+        if self.reasoning.len() > MAX_REASONING_BUFFER_BYTES {
+            let mut cut = self.reasoning.len() - MAX_REASONING_BUFFER_BYTES;
+            while cut < self.reasoning.len() && !self.reasoning.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.reasoning.drain(..cut);
+        }
+    }
+
+    pub(super) fn has_peekable_content(&self) -> bool {
+        !self.reasoning.trim().is_empty() || !self.last_excerpt.is_empty()
     }
 
     fn push_completed(&mut self, activity: CompletedActivity) {
@@ -55,6 +83,8 @@ impl ActivityStack {
     }
 
     pub(super) fn start_command(&mut self, command: String) {
+        self.reasoning.clear();
+        self.last_excerpt.clear();
         self.active = Some(ActiveActivity::Command {
             command,
             elapsed_millis: 0,
@@ -64,6 +94,9 @@ impl ActivityStack {
     pub(super) fn observe(&mut self, activity: InterpreterActivity) {
         match activity.kind {
             ActivityKind::Thinking { attempt } => {
+                if !matches!(self.active, Some(ActiveActivity::Thinking { .. })) {
+                    self.reasoning.clear();
+                }
                 self.active = Some(ActiveActivity::Thinking {
                     attempt,
                     elapsed_millis: activity.elapsed_millis,
@@ -154,7 +187,12 @@ impl ActivityStack {
         }
     }
 
-    pub(super) fn finish_command(&mut self, elapsed_millis: u64, outcome: CommandOutcome) {
+    pub(super) fn finish_command(
+        &mut self,
+        elapsed_millis: u64,
+        outcome: CommandOutcome,
+        excerpt: &[String],
+    ) {
         let Some(ActiveActivity::Command {
             command,
             elapsed_millis: _active_elapsed_millis,
@@ -169,6 +207,14 @@ impl ActivityStack {
             }
         };
         self.active = None;
+        self.last_excerpt = excerpt
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .rev()
+            .take(MAX_PEEK_LINES)
+            .cloned()
+            .collect();
+        self.last_excerpt.reverse();
         self.push_completed(CompletedActivity {
             label,
             elapsed_millis,
@@ -239,9 +285,39 @@ impl ActivityStack {
             lines.push(subagents.clone());
         }
         if let Some(active) = &self.active {
-            lines.push(active.rendered());
+            let mut active_line = active.rendered();
+            if matches!(active, ActiveActivity::Thinking { .. })
+                && !self.reasoning.trim().is_empty()
+                && !self.peek_open
+            {
+                active_line.push_str(" · Ctrl-T to peek");
+            }
+            lines.push(active_line);
+        }
+        if self.peek_open {
+            for peek in self.peek_lines() {
+                lines.push(format!("  │ {peek}"));
+            }
         }
         lines
+    }
+
+    fn peek_lines(&self) -> Vec<String> {
+        let reasoning_lines: Vec<String> = self
+            .reasoning
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !reasoning_lines.is_empty() {
+            let start = reasoning_lines.len().saturating_sub(MAX_PEEK_LINES);
+            return reasoning_lines[start..].to_vec();
+        }
+        if !matches!(self.active, Some(ActiveActivity::Command { .. })) {
+            return self.last_excerpt.clone();
+        }
+        Vec::new()
     }
 
     pub(super) fn take_completed_rows(&mut self, visible_rows: usize) -> Vec<String> {

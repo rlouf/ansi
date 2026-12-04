@@ -347,7 +347,7 @@ fn help_surface_and_scoping() {
         "  send",
         "  wait",
         "  cancel",
-        "--resume <SESSION>",
+        "--resume [<SESSION>]",
         "--continue",
         "--ephemeral",
         "--max-steps",
@@ -865,6 +865,22 @@ fn sessions_can_be_named_resumed_and_renamed_by_name() {
         .unwrap();
     assert!(second.status.success(), "stderr: {}", stderr_of(&second));
     assert_eq!(stdout_of(&second), "Resumed.\n");
+
+    // Non-TTY `--resume` and `attach` with no session guide the caller clearly.
+    let missing_resume = workspace.command().args(["--resume"]).output().unwrap();
+    assert_eq!(missing_resume.status.code(), Some(2));
+    assert!(
+        stderr_of(&missing_resume).contains("pick interactively"),
+        "{}",
+        stderr_of(&missing_resume)
+    );
+    let missing_attach = workspace.command().args(["attach"]).output().unwrap();
+    assert_eq!(missing_attach.status.code(), Some(2));
+    assert!(
+        stderr_of(&missing_attach).contains("pick interactively"),
+        "{}",
+        stderr_of(&missing_attach)
+    );
 
     let renamed = workspace
         .command()

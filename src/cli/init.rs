@@ -7,7 +7,7 @@
 //! integrations dynamically through [`ModelProvider`].
 
 mod project;
-mod prompt;
+pub(super) mod prompt;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;

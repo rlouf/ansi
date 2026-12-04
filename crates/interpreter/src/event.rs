@@ -159,6 +159,27 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
+/// Token usage and context occupancy recorded for one completed turn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// Input/prompt tokens reported for the turn.
+    pub input_tokens: u64,
+    /// Output/completion tokens reported for the turn.
+    pub output_tokens: u64,
+    /// Total tokens reported for the turn.
+    pub total_tokens: u64,
+    /// Cached input tokens reported for the turn, when available.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_tokens: u64,
+    /// Model context window capacity in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
+}
+
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Counts subagents throughout the current turn’s descendant tree.
 ///
 /// # Examples
@@ -222,6 +243,8 @@ pub enum InterpreterEvent {
     Subagents(SubagentActivity),
     /// Clears one transient activity and exposes its final timing to monitors.
     ActivityFinished(InterpreterActivity),
+    /// Reports provider token usage and context window metrics for the turn.
+    TurnUsage(TurnUsage),
     /// Closes one numbered submission with its outcome and cost.
     TurnFinished {
         /// Stores the one-based turn number.

@@ -1,6 +1,6 @@
 //! Maps edited lines to the commands exposed by the current session host.
 
-use ansi_interpreter::{InterpreterCommand, InterpreterRequest};
+use ansi_interpreter::{InterpreterCommand, InterpreterRequest, ShowTarget};
 
 /// Describes a parsed line's effect on the conversation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,11 +75,17 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
         LineAction::Quit
     } else if text == "/help" {
         LineAction::ShowHelp(
-            "/model [PROFILE] shows or switches model · /diff shows workspace git diff · /compact [FOCUS] compacts history · /cost shows token usage\n\
+            "/show [TURN | output [TURN] | request [TURN]] inspects turns · /diff shows workspace git diff\n\
+             /model [PROFILE] shows or switches model · /compact [FOCUS] compacts history · /cost shows token usage\n\
              /skills lists skills · /fork TURN forks the conversation · /quit exits\n\
-             Ctrl-C cancels active output or clears the draft · Ctrl-D exits · Tab completes input, or reveals the full running command"
+             Tab completes /commands, $skills, @files, or expands running commands · Ctrl-T toggles live peek\n\
+             Ctrl-O opens $VISUAL/$EDITOR · Ctrl-C cancels active output or clears the draft · Ctrl-D exits"
                 .into(),
         )
+    } else if text == "/show" || text.starts_with("/show ") {
+        LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Show(
+            parse_show_target(text.strip_prefix("/show").unwrap_or("").trim())?,
+        )))
     } else if text == "/skills" {
         LineAction::Submit(InterpreterRequest::Command(InterpreterCommand::Skills))
     } else if text == "/diff" {
@@ -127,6 +133,7 @@ pub fn parse_input(input: &str) -> Result<Option<ReplInput>, ParseReplInputError
 pub fn magic_command_completions() -> Vec<String> {
     vec![
         "/help".into(),
+        "/show".into(),
         "/model".into(),
         "/diff".into(),
         "/compact".into(),
@@ -135,6 +142,33 @@ pub fn magic_command_completions() -> Vec<String> {
         "/fork".into(),
         "/quit".into(),
     ]
+}
+
+fn parse_show_target(args: &str) -> Result<ShowTarget, ParseReplInputError> {
+    let usage = || {
+        ParseReplInputError("use /show [TURN], /show output [TURN], or /show request [TURN]".into())
+    };
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => Ok(ShowTarget::Turn(None)),
+        ["output"] => Ok(ShowTarget::Output(None)),
+        ["request"] => Ok(ShowTarget::Request(None)),
+        ["output", turn] => Ok(ShowTarget::Output(Some(parse_turn_number(turn, usage)?))),
+        ["request", turn] => Ok(ShowTarget::Request(Some(parse_turn_number(turn, usage)?))),
+        [turn] => Ok(ShowTarget::Turn(Some(parse_turn_number(turn, usage)?))),
+        _ => Err(usage()),
+    }
+}
+
+fn parse_turn_number(
+    raw: &str,
+    usage: impl Fn() -> ParseReplInputError,
+) -> Result<u64, ParseReplInputError> {
+    let turn = raw.parse::<u64>().map_err(|_| usage())?;
+    if turn == 0 {
+        return Err(usage());
+    }
+    Ok(turn)
 }
 
 #[cfg(test)]
@@ -181,8 +215,44 @@ mod tests {
         );
 
         let completions = magic_command_completions();
-        for cmd in ["/model", "/diff", "/compact", "/cost", "/skills", "/fork"] {
+        for cmd in [
+            "/show", "/model", "/diff", "/compact", "/cost", "/skills", "/fork",
+        ] {
             assert!(completions.iter().any(|item| item == cmd), "missing {cmd}");
         }
+
+        assert_eq!(
+            parse_input("/show").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Show(ShowTarget::Turn(None))),
+            )))
+        );
+        assert_eq!(
+            parse_input("/show 3").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Show(ShowTarget::Turn(Some(3)))),
+            )))
+        );
+        assert_eq!(
+            parse_input("/show output").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Show(ShowTarget::Output(None))),
+            )))
+        );
+        assert_eq!(
+            parse_input("/show output 2").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Show(ShowTarget::Output(Some(2)))),
+            )))
+        );
+        assert_eq!(
+            parse_input("/show request 4").unwrap(),
+            Some(ReplInput::Action(LineAction::Submit(
+                InterpreterRequest::Command(InterpreterCommand::Show(ShowTarget::Request(Some(4)))),
+            )))
+        );
+        assert!(parse_input("/show 0").is_err());
+        assert!(parse_input("/show bogus").is_err());
+        assert!(parse_input("/show output 1 extra").is_err());
     }
 }

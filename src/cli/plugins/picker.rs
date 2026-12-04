@@ -60,7 +60,9 @@ impl Drop for AltScreenGuard {
 
 /// Returns whether stdin and stderr are attached to an interactive terminal.
 pub(super) fn is_interactive_tty() -> bool {
-    io::stdin().is_terminal() && io::stderr().is_terminal()
+    io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var("TERM").ok().as_deref() != Some("dumb")
 }
 
 /// Prompts for a secret (token or API key) on a TTY with masked `*` echo.
