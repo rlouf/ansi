@@ -5,7 +5,7 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ansi_agent::{
     AbortSignal, AgentObserver, HttpModelGateway, HttpModelGatewayConfig, ModelGateway,
@@ -13,6 +13,7 @@ use ansi_agent::{
     Observation,
 };
 use ansi_manifest::ModelSpec;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 pub mod codex_auth;
@@ -129,8 +130,27 @@ enum ProfileSource {
     AutoDetected,
 }
 
+impl ProfileSource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Project => "ansi.toml",
+            Self::Local => "~/.ansi/models.toml",
+            Self::AutoDetected => "auto-detected",
+        }
+    }
+}
+
+/// Offline credential readiness summary for one model profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ModelAuthStatus {
+    /// Whether credentials required by the profile are present locally.
+    pub ready: bool,
+    /// Human-readable description of the credential source or requirement.
+    pub detail: String,
+}
+
 /// Summary of one configured or auto-detected model profile for inspection and REPL display.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ModelProfileSummary {
     /// Profile name used with `--model` or `/model`.
     pub name: String,
@@ -138,47 +158,93 @@ pub struct ModelProfileSummary {
     pub model: String,
     /// Wire protocol name.
     pub api: String,
-    /// Whether this profile is the default selection.
+    /// Endpoint URL for model requests.
+    pub url: String,
+    /// Optional reasoning/thinking effort override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Whether this profile is the effective default selection.
     pub default: bool,
     /// Where the profile was loaded from (`ansi.toml`, `~/.ansi/models.toml`, or `auto-detected`).
     pub source: &'static str,
+    /// Offline credential readiness for this profile.
+    pub auth: ModelAuthStatus,
 }
 
-/// Lists all configured model profiles (project `ansi.toml` before `~/.ansi/models.toml`),
-/// appending an auto-detected default profile if neither file defines a default.
-pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, String> {
+/// Result of diagnosing and live-probing one configured or auto-detected model profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ModelDoctorResult {
+    /// Profile name used with `--model` or `/model`.
+    pub name: String,
+    /// Underlying model identifier.
+    pub model: String,
+    /// Wire protocol name.
+    pub api: String,
+    /// Endpoint URL probed.
+    pub url: String,
+    /// Optional reasoning/thinking effort override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Whether this profile is the effective default selection.
+    pub default: bool,
+    /// Where the profile was loaded from (`ansi.toml`, `~/.ansi/models.toml`, or `auto-detected`).
+    pub source: &'static str,
+    /// Whether credential resolution and the live endpoint probe succeeded.
+    pub ok: bool,
+    /// Round-trip duration in milliseconds when the live probe ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Status detail (`ready` on success, or the credential/transport failure message).
+    pub detail: String,
+}
+
+struct ListedProfile {
+    name: String,
+    profile: ModelProfile,
+    selection: ModelSelection,
+    default: bool,
+    source: ProfileSource,
+}
+
+fn collect_profiles(project_root: &Path) -> Result<Vec<ListedProfile>, String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut has_default = false;
     let project_path = project_config_path(project_root);
     for profile in configured_profiles(&project_path)? {
-        if let Ok(sel) = selection_from_profile(&profile)
-            && let Some(name) = profile.name
-            && seen.insert(name.clone())
-        {
-            has_default |= profile.default;
-            out.push(ModelProfileSummary {
+        let sel = selection_from_profile(&profile)
+            .map_err(|error| format!("{}: {error}", project_path.display()))?;
+        let name = required_profile_field(profile.name.as_deref(), "name")
+            .map_err(|error| format!("{}: {error}", project_path.display()))?
+            .to_owned();
+        if seen.insert(name.clone()) {
+            let is_default = profile.default && !has_default;
+            has_default |= is_default;
+            out.push(ListedProfile {
                 name,
-                model: sel.name,
-                api: sel.api,
-                default: profile.default,
-                source: "ansi.toml",
+                profile,
+                selection: sel,
+                default: is_default,
+                source: ProfileSource::Project,
             });
         }
     }
     if let Ok(local_path) = model_config_path() {
         for profile in configured_profiles(&local_path)? {
-            if let Ok(sel) = selection_from_profile(&profile)
-                && let Some(name) = profile.name
-                && seen.insert(name.clone())
-            {
-                has_default |= profile.default;
-                out.push(ModelProfileSummary {
+            let sel = selection_from_profile(&profile)
+                .map_err(|error| format!("{}: {error}", local_path.display()))?;
+            let name = required_profile_field(profile.name.as_deref(), "name")
+                .map_err(|error| format!("{}: {error}", local_path.display()))?
+                .to_owned();
+            if seen.insert(name.clone()) {
+                let is_default = profile.default && !has_default;
+                has_default |= is_default;
+                out.push(ListedProfile {
                     name,
-                    model: sel.name,
-                    api: sel.api,
-                    default: profile.default,
-                    source: "~/.ansi/models.toml",
+                    profile,
+                    selection: sel,
+                    default: is_default,
+                    source: ProfileSource::Local,
                 });
             }
         }
@@ -186,17 +252,229 @@ pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, St
     if !has_default
         && let Some(auto) = auto_detected_profile()
         && let Ok(sel) = selection_from_profile(&auto)
-        && let Some(name) = auto.name
+        && let Some(name) = auto.name.clone()
     {
-        out.push(ModelProfileSummary {
+        out.push(ListedProfile {
             name,
-            model: sel.name,
-            api: sel.api,
+            profile: auto,
+            selection: sel,
             default: true,
-            source: "auto-detected",
+            source: ProfileSource::AutoDetected,
         });
     }
     Ok(out)
+}
+
+fn inspect_auth_status(
+    profile: &ModelProfile,
+    api: &str,
+    env_present: impl Fn(&str) -> bool,
+    codex_present: impl Fn() -> bool,
+) -> ModelAuthStatus {
+    match api {
+        CODEX_API => {
+            if codex_present() {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "~/.codex/auth.json".to_owned(),
+                }
+            } else {
+                ModelAuthStatus {
+                    ready: false,
+                    detail: "~/.codex/auth.json (run `codex login`)".to_owned(),
+                }
+            }
+        }
+        ANTHROPIC_API => {
+            if let Some(var) = profile.api_key_env.as_deref() {
+                ModelAuthStatus {
+                    ready: env_present(var),
+                    detail: format!("env {var}"),
+                }
+            } else if profile.api_key.is_some() {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "inline api_key".to_owned(),
+                }
+            } else if has_header_ignore_ascii_case(&profile.headers, "x-api-key") {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "header x-api-key".to_owned(),
+                }
+            } else {
+                ModelAuthStatus {
+                    ready: env_present(ANTHROPIC_API_KEY_ENV),
+                    detail: format!("env {ANTHROPIC_API_KEY_ENV}"),
+                }
+            }
+        }
+        _ => {
+            if let Some(var) = profile.api_key_env.as_deref() {
+                ModelAuthStatus {
+                    ready: env_present(var),
+                    detail: format!("env {var}"),
+                }
+            } else if profile.api_key.is_some() {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "inline api_key".to_owned(),
+                }
+            } else if has_header_ignore_ascii_case(&profile.headers, "authorization")
+                || has_header_ignore_ascii_case(&profile.headers, "api-key")
+                || has_header_ignore_ascii_case(&profile.headers, "x-api-key")
+            {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "custom header".to_owned(),
+                }
+            } else {
+                ModelAuthStatus {
+                    ready: true,
+                    detail: "none".to_owned(),
+                }
+            }
+        }
+    }
+}
+
+/// Lists all configured model profiles (project `ansi.toml` before `~/.ansi/models.toml`),
+/// appending an auto-detected default profile if neither file defines a default.
+pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, String> {
+    let listed = collect_profiles(project_root)?;
+    Ok(listed
+        .into_iter()
+        .map(|entry| {
+            let auth = inspect_auth_status(
+                &entry.profile,
+                &entry.selection.api,
+                env_var_present,
+                codex_auth_file_present,
+            );
+            ModelProfileSummary {
+                name: entry.name,
+                model: entry.selection.name,
+                api: entry.selection.api,
+                url: entry.selection.url,
+                thinking: entry.selection.thinking,
+                default: entry.default,
+                source: entry.source.label(),
+                auth,
+            }
+        })
+        .collect())
+}
+
+/// Returns actionable guidance for configuring a model profile when none are present.
+#[must_use]
+pub fn missing_model_hint(project_root: &Path) -> String {
+    let project_path = project_config_path(project_root);
+    let local_path = model_config_path().unwrap_or_else(|_| PathBuf::from("~/.ansi/models.toml"));
+    missing_model_message(&project_path, &local_path)
+}
+
+/// Diagnoses configured model profiles by checking credentials and issuing a
+/// lightweight live verification probe against each targeted endpoint concurrently.
+///
+/// When `requested_profile` is `Some`, only that profile is checked (returning an
+/// error if no profile with that name exists). When `None`, every resolved profile
+/// returned by [`list_profiles`] is checked.
+pub async fn doctor_models(
+    project_root: &Path,
+    requested_profile: Option<&str>,
+) -> Result<Vec<ModelDoctorResult>, String> {
+    let listed = collect_profiles(project_root)?;
+    let targets: Vec<ListedProfile> = match requested_profile {
+        Some(name) => {
+            if let Some(found) = listed.into_iter().find(|entry| entry.name == name) {
+                vec![found]
+            } else {
+                let project_path = project_config_path(project_root);
+                let local_path =
+                    model_config_path().unwrap_or_else(|_| PathBuf::from("~/.ansi/models.toml"));
+                return Err(format!(
+                    "model profile {name:?} is not configured in {} or {}",
+                    project_path.display(),
+                    local_path.display(),
+                ));
+            }
+        }
+        None => listed,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let mut handles = Vec::with_capacity(targets.len());
+            for entry in targets {
+                handles.push(tokio::task::spawn_local(probe_listed_profile(entry)));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let result = handle
+                    .await
+                    .map_err(|error| format!("model verification task failed: {error}"))?;
+                results.push(result);
+            }
+            Ok(results)
+        })
+        .await
+}
+
+async fn probe_listed_profile(entry: ListedProfile) -> ModelDoctorResult {
+    let base_name = entry.name;
+    let base_model = entry.selection.name;
+    let base_api = entry.selection.api;
+    let base_url = entry.selection.url;
+    let base_thinking = entry.selection.thinking;
+    let base_default = entry.default;
+    let base_source = entry.source.label();
+
+    let selection =
+        match resolve_profile_selection(&entry.profile, "ansi-models-doctor", |k| env::var(k)) {
+            Ok(selection) => selection,
+            Err(error) => {
+                return ModelDoctorResult {
+                    name: base_name,
+                    model: base_model,
+                    api: base_api,
+                    url: base_url,
+                    thinking: base_thinking,
+                    default: base_default,
+                    source: base_source,
+                    ok: false,
+                    latency_ms: None,
+                    detail: error,
+                };
+            }
+        };
+
+    let started = Instant::now();
+    match verify(&selection).await {
+        Ok(()) => ModelDoctorResult {
+            name: base_name,
+            model: base_model,
+            api: base_api,
+            url: base_url,
+            thinking: base_thinking,
+            default: base_default,
+            source: base_source,
+            ok: true,
+            latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            detail: "ready".to_owned(),
+        },
+        Err(error) => ModelDoctorResult {
+            name: base_name,
+            model: base_model,
+            api: base_api,
+            url: base_url,
+            thinking: base_thinking,
+            default: base_default,
+            source: base_source,
+            ok: false,
+            latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            detail: error,
+        },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,11 +495,7 @@ impl ResolvedModel {
     /// Returns a human-readable label for where this model profile came from.
     #[must_use]
     pub const fn source_label(&self) -> &'static str {
-        match self.source {
-            ProfileSource::Project => "ansi.toml",
-            ProfileSource::Local => "~/.ansi/models.toml",
-            ProfileSource::AutoDetected => "auto-detected",
-        }
+        self.source.label()
     }
 }
 

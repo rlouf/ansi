@@ -46,6 +46,11 @@ impl InteractiveHost {
                     out.push_str("available profiles:\n");
                     for entry in profiles {
                         let default_tag = if entry.default { ", default" } else { "" };
+                        let auth_tag = if entry.auth.ready {
+                            ""
+                        } else {
+                            ", missing auth"
+                        };
                         let active_tag = if active_profile == Some(entry.name.as_str()) {
                             " *"
                         } else {
@@ -53,7 +58,7 @@ impl InteractiveHost {
                         };
                         let _ = writeln!(
                             out,
-                            "  {}{active_tag}: {} ({}) [{}{default_tag}]",
+                            "  {}{active_tag}: {} ({}) [{}{default_tag}{auth_tag}]",
                             entry.name, entry.model, entry.api, entry.source
                         );
                     }

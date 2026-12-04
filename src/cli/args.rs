@@ -10,7 +10,7 @@ use super::CliError;
 use super::acp::AcpArgs;
 use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
 use super::ninep::NinePArgs;
-use super::ops::{AgentsArgs, EventsArgs};
+use super::ops::{AgentsArgs, EventsArgs, ModelsArgs};
 use super::serve::ServeArgs;
 
 const COMMAND_GROUPS: &[(&str, &[&str])] = &[
@@ -24,7 +24,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Workspace & Plugins",
-        &["agents", "plugins", "events", "doctor"],
+        &["models", "agents", "plugins", "events", "doctor"],
     ),
     (
         "Runtime & Tooling",
@@ -212,6 +212,11 @@ pub(super) enum Command {
         after_long_help = "Examples:\n  ansi rename SESSION NAME"
     )]
     Rename(RenameArgs),
+    #[command(
+        about = "List configured model profiles or verify them with doctor",
+        after_long_help = "Examples:\n  ansi models\n  ansi models --json\n  ansi models doctor\n  ansi models doctor claude"
+    )]
+    Models(ModelsArgs),
     #[command(about = "List declared agents or render their event choreography graph")]
     Agents(AgentsArgs),
     #[command(about = "List, emit, tail, trace, or requeue journal events")]
