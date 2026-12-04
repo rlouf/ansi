@@ -347,3 +347,66 @@ fn list_profiles_returns_project_profiles_in_order() {
     assert_eq!(project_profiles[1].model, "gpt-4.1-mini");
     assert!(!project_profiles[1].default);
 }
+
+#[test]
+fn inspect_auth_status_reports_readiness_for_all_apis() {
+    let mut anthropic = super::ModelProfile {
+        name: Some("claude".to_owned()),
+        model: Some("claude-sonnet-4-6".to_owned()),
+        api: Some("anthropic-messages".to_owned()),
+        ..super::ModelProfile::default()
+    };
+    let missing = super::inspect_auth_status(&anthropic, "anthropic-messages", |_| false, || false);
+    assert!(!missing.ready);
+    assert_eq!(missing.detail, "env ANTHROPIC_API_KEY");
+
+    let ready = super::inspect_auth_status(
+        &anthropic,
+        "anthropic-messages",
+        |var| var == "ANTHROPIC_API_KEY",
+        || false,
+    );
+    assert!(ready.ready);
+    assert_eq!(ready.detail, "env ANTHROPIC_API_KEY");
+
+    anthropic.api_key_env = Some("CUSTOM_ANTHROPIC_KEY".to_owned());
+    let custom = super::inspect_auth_status(
+        &anthropic,
+        "anthropic-messages",
+        |var| var == "CUSTOM_ANTHROPIC_KEY",
+        || false,
+    );
+    assert!(custom.ready);
+    assert_eq!(custom.detail, "env CUSTOM_ANTHROPIC_KEY");
+
+    let codex = super::ModelProfile {
+        name: Some("codex".to_owned()),
+        model: Some("gpt-5.3-codex".to_owned()),
+        api: Some("codex-responses".to_owned()),
+        ..super::ModelProfile::default()
+    };
+    let codex_missing = super::inspect_auth_status(&codex, "codex-responses", |_| false, || false);
+    assert!(!codex_missing.ready);
+    assert!(codex_missing.detail.contains("codex login"));
+    let codex_ready = super::inspect_auth_status(&codex, "codex-responses", |_| false, || true);
+    assert!(codex_ready.ready);
+    assert_eq!(codex_ready.detail, "~/.codex/auth.json");
+
+    let local_chat = super::ModelProfile {
+        name: Some("local".to_owned()),
+        model: Some("qwen".to_owned()),
+        api: Some("chat-completions".to_owned()),
+        ..super::ModelProfile::default()
+    };
+    let local_ready =
+        super::inspect_auth_status(&local_chat, "chat-completions", |_| false, || false);
+    assert!(local_ready.ready);
+    assert_eq!(local_ready.detail, "none");
+
+    let mut authed_chat = local_chat;
+    authed_chat.api_key_env = Some("OPENAI_API_KEY".to_owned());
+    let chat_missing =
+        super::inspect_auth_status(&authed_chat, "chat-completions", |_| false, || false);
+    assert!(!chat_missing.ready);
+    assert_eq!(chat_missing.detail, "env OPENAI_API_KEY");
+}

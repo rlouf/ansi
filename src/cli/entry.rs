@@ -13,7 +13,7 @@ use super::args::{Cli, CliSessionArgs, Command, SharedArgs, root_command};
 use super::delegation::{delegates, run_cancel, run_delegation};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::ninep::run_ninep;
-use super::ops::{run_agents, run_doctor, run_events};
+use super::ops::{run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
@@ -79,6 +79,7 @@ pub fn run_coding_cli() -> ExitCode {
             | Command::Ls(_)
             | Command::Show(_)
             | Command::Rename(_)
+            | Command::Models(_)
             | Command::Agents(_)
             | Command::Events(_)
             | Command::Doctor(_)
@@ -334,6 +335,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             reject_shared_options(&shared, "plugins")?;
             run_plugins(args)
         }
+        Command::Models(args) => run_models(args, shared),
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),
         Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),

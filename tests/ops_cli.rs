@@ -2,6 +2,8 @@
 //! `journal/stream` 9P streaming: `ansi events emit/tail/trace/root/descendants/requeue`,
 //! `ansi agents graph`, and `ansi doctor`.
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -657,4 +659,229 @@ fn cli_9p_ls_read_write_ctl_and_follow_work_over_root_env_and_session_sockets() 
         String::from_utf8(leased_read.stdout).unwrap(),
         "leased-ok\n"
     );
+}
+
+#[test]
+fn cli_models_lists_profiles_auth_readiness_and_doctor_failures_offline() {
+    let env = TestEnv::new();
+
+    // Empty workspace & home: `ansi models` prints setup guidance; `models doctor` exits 1.
+    let empty_text = env.cmd().arg("models").output().unwrap();
+    assert!(empty_text.status.success());
+    let empty_stdout = String::from_utf8(empty_text.stdout).unwrap();
+    assert!(empty_stdout.contains("[[models]]"), "{empty_stdout}");
+
+    let empty_json = env.cmd().args(["models", "--json"]).output().unwrap();
+    assert!(empty_json.status.success());
+    let empty_list: Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(empty_list, serde_json::json!([]));
+
+    let empty_doctor = env
+        .cmd()
+        .args(["models", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!empty_doctor.status.success());
+    let empty_doc: Value = serde_json::from_slice(&empty_doctor.stdout).unwrap();
+    assert_eq!(empty_doc["ok"], false);
+    assert_eq!(empty_doc["profiles"], serde_json::json!([]));
+
+    // With ANTHROPIC_API_KEY set, `ansi models` surfaces the auto-detected default.
+    let auto_out = env
+        .cmd()
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .args(["models", "--json"])
+        .output()
+        .unwrap();
+    assert!(auto_out.status.success());
+    let auto_list: Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    let auto_arr = auto_list.as_array().unwrap();
+    assert_eq!(auto_arr.len(), 1);
+    assert_eq!(auto_arr[0]["name"], "anthropic");
+    assert_eq!(auto_arr[0]["default"], true);
+    assert_eq!(auto_arr[0]["source"], "auto-detected");
+    assert_eq!(auto_arr[0]["auth"]["ready"], true);
+
+    // Project `ansi.toml` default supersedes `~/.ansi/models.toml` default (only one effective default).
+    fs::write(
+        env.root.path().join("ansi.toml"),
+        concat!(
+            "[[models]]\n",
+            "name = \"claude\"\n",
+            "model = \"claude-sonnet-4-6\"\n",
+            "api = \"anthropic-messages\"\n",
+            "thinking = \"high\"\n",
+            "default = true\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        env.home.path().join(".ansi/models.toml"),
+        concat!(
+            "[[models]]\n",
+            "name = \"codex\"\n",
+            "model = \"gpt-5.3-codex\"\n",
+            "api = \"codex-responses\"\n",
+            "default = true\n",
+        ),
+    )
+    .unwrap();
+
+    let list_json = env
+        .cmd()
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .args(["models", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_json.status.success());
+    let profiles: Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let rows = profiles.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "claude");
+    assert_eq!(rows[0]["default"], true);
+    assert_eq!(rows[0]["thinking"], "high");
+    assert_eq!(rows[0]["source"], "ansi.toml");
+    assert_eq!(rows[0]["auth"]["ready"], true);
+    assert_eq!(rows[1]["name"], "codex");
+    assert_eq!(rows[1]["default"], false);
+    assert_eq!(rows[1]["source"], "~/.ansi/models.toml");
+    assert_eq!(rows[1]["auth"]["ready"], false);
+
+    let list_text = env
+        .cmd()
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .arg("models")
+        .output()
+        .unwrap();
+    assert!(list_text.status.success());
+    let rendered = String::from_utf8(list_text.stdout).unwrap();
+    assert!(rendered.contains("* claude"), "{rendered}");
+    assert!(rendered.contains("thinking=high"), "{rendered}");
+    assert!(
+        rendered.contains("ready (env ANTHROPIC_API_KEY)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("missing (~/.codex/auth.json"),
+        "{rendered}"
+    );
+
+    // Missing credentials fail fast in `ansi models doctor` without hitting the network.
+    let doc_missing = env
+        .cmd()
+        .args(["models", "doctor", "claude", "--json"])
+        .output()
+        .unwrap();
+    assert!(!doc_missing.status.success());
+    let parsed: Value = serde_json::from_slice(&doc_missing.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["profiles"][0]["name"], "claude");
+    assert_eq!(parsed["profiles"][0]["ok"], false);
+    assert!(parsed["profiles"][0]["latency_ms"].is_null());
+    assert!(
+        parsed["profiles"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("ANTHROPIC_API_KEY"),
+        "{parsed}"
+    );
+
+    // Unknown profile returns a clear error.
+    let unknown = env
+        .cmd()
+        .args(["models", "doctor", "no-such-profile"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("is not configured"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+}
+
+#[test]
+fn cli_models_doctor_probes_live_endpoint_and_reports_latency() {
+    let server = support::FakeServer::new(vec![
+        support::answer_stream(&["ready."]),
+        support::answer_stream(&["ready."]),
+        support::answer_stream(&["ready."]),
+    ]);
+    let env = TestEnv::new();
+    fs::write(
+        env.root.path().join("ansi.toml"),
+        format!(
+            concat!(
+                "[[models]]\n",
+                "name = \"live\"\n",
+                "model = \"test-chat\"\n",
+                "url = \"{}\"\n",
+                "default = true\n",
+                "\n",
+                "[[models]]\n",
+                "name = \"unauthed\"\n",
+                "model = \"claude-sonnet-4-6\"\n",
+                "api = \"anthropic-messages\"\n",
+                "api_key_env = \"MISSING_DOCTOR_TEST_KEY\"\n",
+            ),
+            server.endpoint
+        ),
+    )
+    .unwrap();
+
+    // Single live profile passes in both text and JSON modes.
+    let live_text = env
+        .cmd()
+        .args(["models", "doctor", "live"])
+        .output()
+        .unwrap();
+    assert!(
+        live_text.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&live_text.stdout),
+        String::from_utf8_lossy(&live_text.stderr)
+    );
+    let text = String::from_utf8(live_text.stdout).unwrap();
+    assert!(
+        text.contains("[ok] * live (test-chat, chat-completions, ansi.toml): ready ("),
+        "{text}"
+    );
+
+    let live_json = env
+        .cmd()
+        .args(["models", "doctor", "live", "--json"])
+        .output()
+        .unwrap();
+    assert!(live_json.status.success());
+    let doc: Value = serde_json::from_slice(&live_json.stdout).unwrap();
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["profiles"][0]["ok"], true);
+    assert_eq!(doc["profiles"][0]["detail"], "ready");
+    assert!(doc["profiles"][0]["latency_ms"].is_u64());
+
+    // Checking all profiles reports both the passing live probe and the missing-auth failure.
+    let all_json = env
+        .cmd()
+        .args(["models", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!all_json.status.success());
+    let all_doc: Value = serde_json::from_slice(&all_json.stdout).unwrap();
+    assert_eq!(all_doc["ok"], false);
+    let profiles = all_doc["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["name"], "live");
+    assert_eq!(profiles[0]["ok"], true);
+    assert_eq!(profiles[1]["name"], "unauthed");
+    assert_eq!(profiles[1]["ok"], false);
+    assert!(
+        profiles[1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("MISSING_DOCTOR_TEST_KEY"),
+        "{all_doc}"
+    );
+
+    server.finish(3);
 }
