@@ -2791,7 +2791,7 @@ for line in sys.stdin:
     assert!(
         requests[0]
             .to_string()
-            .contains("The shell starts in /workspace")
+            .contains("Your project is mounted read/write at /workspace")
     );
     assert!(
         !requests[0]
@@ -2984,7 +2984,7 @@ fn configured_vm_prompt_blocks_until_the_answer_is_ready() {
     assert!(
         requests[0]
             .to_string()
-            .contains("The shell starts in /workspace")
+            .contains("Your project is mounted read/write at /workspace")
     );
     assert!(!requests[0].to_string().contains("~result"));
 }
