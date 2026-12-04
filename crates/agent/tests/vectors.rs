@@ -1448,3 +1448,172 @@ fn successful_model_response_survives_a_newly_crossed_deadline() {
     );
     assert_eq!(clock.calls.get(), 2);
 }
+
+#[derive(Default)]
+struct JournalBackedDrafts {
+    journal: ansi_journal::MemoryJournal,
+    next_timestamp_ms: i64,
+}
+
+impl DraftRecorder for JournalBackedDrafts {
+    fn record(
+        &mut self,
+        event_id: &str,
+        draft: &ansi_journal::DraftEvent,
+    ) -> Result<String, ansi_agent::AgentError> {
+        self.next_timestamp_ms += 1;
+        let event = ansi_journal::Event {
+            id: event_id.to_owned(),
+            event_type: draft.event_type.clone(),
+            source: draft.source.clone(),
+            payload: draft.payload.clone(),
+            idempotency_key: draft.idempotency_key.clone(),
+            caused_by: draft.caused_by.clone(),
+            session_id: draft.session_id.clone(),
+            run_id: draft.run_id.clone(),
+            turn_id: draft.turn_id.clone(),
+            timestamp_ms: self.next_timestamp_ms,
+            cursor: None,
+        };
+        let outcome = self
+            .journal
+            .append(event)
+            .map_err(|error| ansi_agent::AgentError::durability(error.to_string()))?;
+        Ok(outcome.event.id)
+    }
+}
+
+#[test]
+fn repeated_identical_tool_calls_in_one_turn_get_distinct_effect_keys() {
+    let mut invocation = invocation();
+    invocation.max_model_calls = 4;
+    invocation.effect_scope = Some("qi_repeat_1".to_owned());
+    invocation
+        .allowed_capabilities
+        .push("test.lookup".parse().unwrap());
+    let capabilities = [capability(
+        json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": false
+        }),
+        Some(DeliverySemantics::UnsafeToRetry),
+    )];
+    let mut gateway = ScriptedGateway {
+        script: VecDeque::from([
+            model_turn(json!({
+                "tool_calls": [tool_call("call-1", "lookup", "{\"command\":\"cargo test\"}")],
+            })),
+            model_turn(json!({
+                "tool_calls": [tool_call("call-2", "lookup", "{\"command\":\"cargo test\"}")],
+            })),
+            model_turn(json!({
+                "tool_calls": [tool_call("call-3", "lookup", "{\"command\":\"cargo test\"}")],
+            })),
+            model_turn(json!({"content": "all green"})),
+        ]),
+        inputs: Vec::new(),
+        cancellation: None,
+    };
+    let mut results = HashMap::new();
+    results.insert(
+        "test.lookup".to_owned(),
+        VecDeque::from([
+            json!({"ok": false, "content": [{"type": "text", "text": "1 failed"}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"ok": true, "content": [{"type": "text", "text": "passed (1.2s)"}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"ok": true, "content": [{"type": "text", "text": "passed (0.9s)"}]})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ]),
+    );
+    let mut executor = ScriptedExecutor {
+        results,
+        ..ScriptedExecutor::default()
+    };
+    let mut observer = RecordingObserver::default();
+    let mut drafts = JournalBackedDrafts::default();
+    let mut ids = ScriptedIds {
+        values: VecDeque::from([
+            "model-1".to_owned(),
+            "result-1".to_owned(),
+            "model-2".to_owned(),
+            "result-2".to_owned(),
+            "model-3".to_owned(),
+            "result-3".to_owned(),
+            "model-4".to_owned(),
+        ]),
+    };
+    let abort = FixedAbort { reason: None };
+    let clock = FixedClock;
+    let runner = AgentRunner::new(
+        &capabilities,
+        &mut gateway,
+        &mut executor,
+        &mut observer,
+        &mut drafts,
+        &mut ids,
+        &abort,
+        &clock,
+    );
+
+    let result = block_on(runner.run(&invocation)).unwrap();
+
+    assert_eq!(result.stop_reason, Some(RunStopReason::Finished));
+    assert_eq!(result.final_answer, "all green");
+    assert_eq!(executor.calls.len(), 3);
+    let keys: Vec<&str> = executor
+        .calls
+        .iter()
+        .map(|call| call.effect_key.as_deref().unwrap())
+        .collect();
+    assert!(keys.iter().all(|key| key.starts_with("effect:b3:")));
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    assert_ne!(keys[0], keys[2]);
+
+    let effect_events: Vec<&ansi_journal::Event> = drafts
+        .journal
+        .entries()
+        .iter()
+        .map(|entry| &entry.event)
+        .filter(|event| event.event_type.starts_with("runtime.effect."))
+        .collect();
+    assert_eq!(effect_events.len(), 9);
+    let statuses: Vec<&str> = effect_events
+        .iter()
+        .map(|event| event.event_type.strip_prefix("runtime.effect.").unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "planned",
+            "started",
+            "ambiguous",
+            "planned",
+            "started",
+            "completed",
+            "planned",
+            "started",
+            "completed",
+        ]
+    );
+    let (chunks, remainder) = effect_events.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let expected_cause = format!("call-{}", idx + 1);
+        for event in chunk {
+            assert_eq!(event.payload["effect_key"], keys[idx]);
+            assert_eq!(event.payload["scope"], "qi_repeat_1");
+            assert_eq!(event.payload["queue_item_id"], "qi_repeat_1");
+            assert_eq!(event.caused_by.as_deref(), Some(expected_cause.as_str()));
+        }
+    }
+}

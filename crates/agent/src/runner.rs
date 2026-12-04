@@ -224,6 +224,7 @@ impl<'a> AgentRunner<'a> {
                     meter_line,
                     result,
                     &mut state.projection,
+                    &mut state.effect_occurrences,
                 )
                 .await?;
             result.steps.push(StepName::RecordCapabilityResult);
@@ -582,6 +583,7 @@ struct RunState {
     started_ms: i64,
     meter: UsageMeter,
     projection: TraceProjection,
+    effect_occurrences: HashMap<String, usize>,
 }
 
 #[derive(Default)]

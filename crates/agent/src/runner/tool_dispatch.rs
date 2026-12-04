@@ -1,6 +1,8 @@
 //! Executes one model tool call: parse, route, run, and record its effect.
 //! Kept apart from the run loop so each stays readable on its own.
 
+use std::collections::HashMap;
+
 use ansi_journal::DraftEvent;
 use serde_json::{Map, Value, json};
 
@@ -42,6 +44,7 @@ impl<'a> AgentRunner<'a> {
         meter_line: Option<String>,
         result: &mut AgentRunResult,
         projection: &mut TraceProjection,
+        effect_occurrences: &mut HashMap<String, usize>,
     ) -> Result<ToolOutcome, AgentRunError> {
         let parsed = ParsedToolCall::from_value(tool_call, index);
         let mut call_payload = object(json!({
@@ -102,6 +105,7 @@ impl<'a> AgentRunner<'a> {
                     position,
                     &call_event_id,
                     result,
+                    effect_occurrences,
                 )
                 .await?
             }
@@ -204,11 +208,18 @@ impl<'a> AgentRunner<'a> {
         position: usize,
         call_event_id: &str,
         result: &mut AgentRunResult,
+        effect_occurrences: &mut HashMap<String, usize>,
     ) -> Result<ToolExecution, AgentRunError> {
         match &route.kind {
             RouteKind::External(capability) => {
                 let capability = capability.as_ref();
-                let effect = effect_identity(invocation, capability, parsed, canonical_params)?;
+                let effect = effect_identity(
+                    invocation,
+                    capability,
+                    parsed,
+                    canonical_params,
+                    effect_occurrences,
+                )?;
                 if let Some(effect) = &effect {
                     self.record_effect(
                         invocation,
