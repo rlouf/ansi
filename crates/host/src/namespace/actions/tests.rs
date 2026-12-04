@@ -74,10 +74,7 @@ fn external_tool_exposes_executable_stub_and_broker_backed_invocation() {
         unreachable!()
     };
     let tools_help_text = String::from_utf8(tools_help.read().unwrap()).unwrap();
-    assert!(
-        tools_help_text.contains("--ansi-input"),
-        "{tools_help_text}"
-    );
+    assert!(tools_help_text.contains("--input"), "{tools_help_text}");
     assert!(
         tools_help_text.contains("/tools/gmail/help  Search and read Gmail."),
         "{tools_help_text}"

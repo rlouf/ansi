@@ -49,7 +49,7 @@ pub(crate) type SessionControl =
     Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
 const HELP: &str = "/sessions holds this session at self and its children beside it, one \
 directory per child, named by the child's name or session id.\n\n\
-Executable commands (run any with --help or --ansi-describe):\n\
+Executable commands (run any with --help or --describe):\n\
   /sessions/spawn --objective \"...\" [--name NAME] [--agent SLUG] [--cwd PATH] [--key KEY]\n\
       Create a child session (returns {\"id\":\"...\",\"path\":\"/sessions/<name-or-id>\"}).\n\
   /sessions/send --session <name-or-id> --text \"...\" [--key KEY]\n\

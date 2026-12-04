@@ -50,7 +50,7 @@ Executable stubs invoke `/run/ansi-invoke` directly as a shebang interpreter:
 
 ```sh
 /tools/web/search --query "9P filesystem services"
-/tools/web/search --ansi-output /workspace/search.json --ansi-key search-1 --ansi-input - <request.json
+/tools/web/search -o /workspace/search.json --key search-1 --input - <request.json
 /context/compact --components b3:... --summary "Tests pass"
 /sessions/spawn --objective "Check tests"
 /events/publish --type build.done --payload '{"ok":true}'

@@ -68,7 +68,7 @@ impl InterruptState {
             }
             let _ = writeln!(
                 stderr,
-                "ansi-invoke: recover with the same command, --ansi-key, and input; local interruption does not cancel remote work"
+                "ansi-invoke: recover with the same command, --key, and input; local interruption does not cancel remote work"
             );
         }
     }
@@ -159,7 +159,7 @@ fn run_invoke_inner(
             stderr,
             "usage: ansi-invoke <COMMAND_PATH|ACTION_ID> [ARGS...]\n       \
              ansi-invoke list\n       \
-             ansi-invoke status|wait|cancel <RECEIPT_PATH> [--ansi-output FILE] [--ansi-force]"
+             ansi-invoke status|wait|cancel <RECEIPT_PATH> [-o|--output FILE] [--force]"
         );
         return exit_code::USAGE;
     };
@@ -395,16 +395,24 @@ fn run_wait(
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--ansi-output" | "-o" => {
+            "--output" | "--ansi-output" | "-o" => {
                 let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(stderr, "ansi-invoke: --ansi-output requires a file path");
+                    let _ = writeln!(stderr, "ansi-invoke: --output requires a file path");
                     return exit_code::USAGE;
                 };
                 output = Some(PathBuf::from(val));
                 i += 2;
                 continue;
             }
-            "--ansi-force" | "--force" => force = true,
+            other if other.starts_with("--output=") || other.starts_with("--ansi-output=") => {
+                let val = other.split_once('=').map_or("", |(_, v)| v);
+                if val.is_empty() {
+                    let _ = writeln!(stderr, "ansi-invoke: --output requires a file path");
+                    return exit_code::USAGE;
+                }
+                output = Some(PathBuf::from(val));
+            }
+            "--force" | "--ansi-force" => force = true,
             other if other.starts_with('-') => {
                 let _ = writeln!(stderr, "ansi-invoke: unknown wait option {other}");
                 return exit_code::USAGE;
@@ -424,7 +432,7 @@ fn run_wait(
         return exit_code::USAGE;
     };
     if force && output.is_none() {
-        let _ = writeln!(stderr, "ansi-invoke: --ansi-force requires --ansi-output");
+        let _ = writeln!(stderr, "ansi-invoke: --force requires --output");
         return exit_code::USAGE;
     }
     if let Some(dest) = output.as_deref()
@@ -574,7 +582,7 @@ fn precheck_output(destination: &Path, force: bool) -> io::Result<()> {
     if !force && fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "already exists; use --ansi-force to replace it",
+            "already exists; use --force to replace it",
         ));
     }
     if fs::metadata(destination).is_ok_and(|meta| meta.is_dir()) {
@@ -690,7 +698,7 @@ fn publish_atomic(destination: &Path, bytes: &[u8], force: bool) -> io::Result<(
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        "already exists; use --ansi-force to replace it",
+                        "already exists; use --force to replace it",
                     )
                 } else {
                     error

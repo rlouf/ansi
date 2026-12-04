@@ -262,11 +262,11 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
     assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
     assert_eq!(out, "/context/compact\n/tools/demo/search\n");
 
-    // Sync command with custom command_path omits async-only ANSI options
+    // Sync command with custom command_path omits async-only options
     let (code, out, _) = invoke(&["/context/compact", "--help"], b"");
     assert_eq!(code, exit_code::SUCCESS);
     assert!(out.contains("Usage: /context/compact --components ITEM --summary STRING"));
-    assert!(!out.contains("--ansi-no-wait"), "{out}");
+    assert!(!out.contains("--no-wait"), "{out}");
 
     // Missing required flags report usage and --help hint without hitting 9P
     let (code, out, err) = invoke(&["/context/compact"], b"");
@@ -300,17 +300,18 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
     assert_eq!(body["ok"], true);
     assert_eq!(body["input"]["components"], json!(["2..5", "b3:abc"]));
 
-    // --help on external tool includes numeric range and async ANSI options
+    // --help on external tool includes numeric range and clean bare options
     let (code, out, _) = invoke(&["/tools/demo/search", "--help"], b"");
     assert_eq!(code, exit_code::SUCCESS);
     assert!(out.contains("Usage: /tools/demo/search --query STRING"));
     assert!(out.contains("[range: 1..=10]"), "{out}");
-    assert!(out.contains("--ansi-no-wait"), "{out}");
+    assert!(out.contains("--no-wait"), "{out}");
+    assert!(out.contains("-o, --output FILE"), "{out}");
     assert!(out.contains("Action: demo.search"));
     assert!(out.contains("Permission: read"));
 
-    // --ansi-describe
-    let (code, out, _) = invoke(&["/tools/demo/search", "--ansi-describe"], b"");
+    // --describe
+    let (code, out, _) = invoke(&["/tools/demo/search", "--describe"], b"");
     assert_eq!(code, exit_code::SUCCESS);
     let described: ActionSpec = serde_json::from_str(&out).unwrap();
     assert_eq!(described.id.as_str(), "demo.search");
@@ -334,16 +335,16 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
     assert!(out.is_empty());
     assert!(err.contains("limit"), "stderr: {err}");
 
-    // --ansi-input - reads raw JSON from stdin
+    // --input - reads raw JSON from stdin
     let (code, out, err) = invoke(
-        &["/tools/demo/search", "--ansi-input", "-"],
+        &["/tools/demo/search", "--input", "-"],
         br#"{"query":"stdin-json","limit":1}"#,
     );
     assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
     let body: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(body["echo"]["query"], "stdin-json");
 
-    // Async --ansi-no-wait + wait + atomic --ansi-output
+    // Async --no-wait + wait + atomic --output
     let (code, receipt, err) = invoke(
         &[
             "/tools/demo/search",
@@ -351,8 +352,8 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
             "async",
             "--delay-ms",
             "20",
-            "--ansi-no-wait",
-            "--ansi-key",
+            "--no-wait",
+            "--key",
             "inv-42",
         ],
         b"",
@@ -363,7 +364,7 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
 
     let out_file = dir.path().join("result.json");
     let (code, out, err) = invoke(
-        &["wait", receipt, "--ansi-output", out_file.to_str().unwrap()],
+        &["wait", receipt, "--output", out_file.to_str().unwrap()],
         b"",
     );
     assert_eq!(code, exit_code::SUCCESS, "stderr: {err}");
@@ -371,9 +372,9 @@ fn ansi_invoke_runs_sync_and_async_commands_help_describe_flags_and_atomic_outpu
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
     assert_eq!(saved["value"], 42);
 
-    // Without --ansi-force, refuses overwriting existing file
+    // Without --force, refuses overwriting existing file
     let (code, _, _) = invoke(
-        &["wait", receipt, "--ansi-output", out_file.to_str().unwrap()],
+        &["wait", receipt, "--output", out_file.to_str().unwrap()],
         b"",
     );
     assert_eq!(code, exit_code::REFUSED);

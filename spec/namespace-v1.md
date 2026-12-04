@@ -33,8 +33,11 @@ the VM and not symlinked at `/`):
 ## 3. Executable commands
 
 All executable stubs have mode `0o555` (`#!/run/ansi-invoke`) and accept
-schema-derived CLI flags, `--help`, `--ansi-describe`, `--ansi-key`,
-`--ansi-no-wait`, `--ansi-output`, `--ansi-force`, and `--ansi-input FILE|-`.
+schema-derived CLI flags plus `-h`/`--help`, `--describe`, `--input FILE|-`,
+`-o`/`--output FILE`, `--force`, and (on async external tools) `--key KEY` and
+`--no-wait`. If a tool's own schema defines a colliding parameter name, that
+parameter keeps the bare flag and the runtime option automatically falls back to
+`--ansi-<name>`.
 
 | Path | Backing action | Purpose |
 |---|---|---|

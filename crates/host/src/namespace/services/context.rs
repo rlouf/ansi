@@ -43,7 +43,7 @@ Files:\n\
   /context/pins.json         Active harness pins (created_by: \"harness\", inviolable) and agent pins (created_by: \"agent\").\n\
   /context/objects/<b3:...>  Non-listable directory serving immutable trace objects belonging to this session.\n\
   /context/ctl               Raw JSONL control file (one JSON command per line, max 64 KiB/line).\n\n\
-Executable commands (run any with --help or --ansi-describe):\n\
+Executable commands (run any with --help or --describe):\n\
   /context/compact --components 2..5 --summary \"...\"\n\
       Replace completed non-pinned components (0-based index, inclusive range `start..end`, unique `b3:` prefix, or full `b3:...` object_id; repeatable `--components`) with a derived summary (max 16 KiB).\n\
   /context/restore --object-id b3:...\n\
