@@ -88,6 +88,21 @@ impl McpPluginClient {
         })
     }
 
+    /// Connects without an `Authorization` header (for unauthenticated servers
+    /// or custom header auth).
+    ///
+    /// # Errors
+    ///
+    /// Returns the plugin classification of connection or initialization errors.
+    pub async fn connect_unauthenticated(
+        url: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<Self, McpError> {
+        Ok(Self {
+            client: Arc::new(client::McpClient::connect_unauthenticated(url, extra_headers).await?),
+        })
+    }
+
     /// Connects through a client that supplies its own credentials.
     ///
     /// # Errors
@@ -103,6 +118,21 @@ impl McpPluginClient {
     {
         Ok(Self {
             client: Arc::new(client::McpClient::connect_with(http, url, extra_headers).await?),
+        })
+    }
+
+    /// Connects to a host-side stdio MCP child process.
+    ///
+    /// # Errors
+    ///
+    /// Returns the plugin classification of spawn or initialization errors.
+    pub async fn connect_stdio(
+        command: &[String],
+        env: &[(String, String)],
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, McpError> {
+        Ok(Self {
+            client: Arc::new(client::McpClient::connect_stdio(command, env, cwd).await?),
         })
     }
 

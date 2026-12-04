@@ -1,18 +1,19 @@
 //! The `ansi plugins` commands: install, connect, inspect, and remove.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use ansi_plugin::{AuthKind, OAuthProvider, Permission, PluginName};
+use ansi_plugin::{AuthKind, McpSpec, OAuthClientSpec, OAuthProvider, Permission, PluginName};
 use clap::{Args, Subcommand};
 
 use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use crate::host::McpPluginClient;
 use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
-    CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, discover_plugins,
-    google_identity, google_registration, open_in_browser, plugins_dir, read_plugin,
+    CredentialStore, InstalledPlugin, ProviderKey, Registration, StoredCredential, authorize,
+    discover_plugins, google_identity, google_registration, open_in_browser, plugins_dir,
+    read_plugin,
     store::{HELP_FILE, MANIFEST_FILE},
     workspace_plugins_dir,
 };
@@ -46,8 +47,8 @@ pub(super) enum PluginsCommand {
     #[command(about = "Remove an installed plugin")]
     Remove(PluginNameArgs),
     #[command(
-        about = "Connect an account or configure a plugin's webhook secret",
-        after_long_help = "Examples:\n  ansi plugins connect gmail\n  ansi plugins connect gmail --account another@example.com\n  ansi plugins connect github --webhook-secret \"$GITHUB_SECRET\""
+        about = "Connect an account, store a static API token, or configure a webhook secret",
+        after_long_help = "Examples:\n  ansi plugins connect gmail\n  ansi plugins connect gmail --account another@example.com\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  printf '%s' \"$API_TOKEN\" | ansi plugins connect my-api --token-stdin\n  ansi plugins connect github --webhook-secret \"$GITHUB_SECRET\""
     )]
     Connect(ConnectArgs),
     #[command(
@@ -93,6 +94,19 @@ pub(super) struct ConnectArgs {
         help = "The account, when the plugin holds several"
     )]
     pub(super) account: Option<String>,
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        conflicts_with = "token_stdin",
+        help = "Static bearer token or API key for bearer/header auth plugins"
+    )]
+    pub(super) token: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "token",
+        help = "Read the static bearer token or API key from stdin"
+    )]
+    pub(super) token_stdin: bool,
     #[arg(
         long,
         value_name = "SECRET",
@@ -148,6 +162,8 @@ pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
         PluginsCommand::Connect(args) => connect(
             &args.name,
             args.account.as_deref(),
+            args.token.as_deref(),
+            args.token_stdin,
             args.webhook_secret.as_deref(),
         ),
         PluginsCommand::Disconnect(args) => disconnect(&args.name, args.account.as_deref()),
@@ -270,10 +286,19 @@ fn resolve_provider_key(
 }
 
 fn key_of(manifest: &ansi_plugin::PluginManifest) -> Option<ProviderKey> {
-    let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
+    let (Some(mcp_url), Some(auth)) = (manifest.mcp_url(), &manifest.auth) else {
         return None;
     };
+    if auth.kind != AuthKind::Oauth2 {
+        return None;
+    }
     Some(ProviderKey::of(auth.provider, mcp_url))
+}
+
+fn static_token_env_set(auth: &ansi_plugin::AuthSpec) -> Option<&str> {
+    let env_name = auth.env.as_deref()?;
+    let value = std::env::var(env_name).ok()?;
+    (!value.trim().is_empty()).then_some(env_name)
 }
 
 fn list(format: OutputFormat) -> Result<u8, CliError> {
@@ -293,6 +318,28 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
                 .filter(|account| accounts.iter().any(|known| known == account)),
             None => None,
         };
+        let auth_kind = plugin.manifest.auth.as_ref().map(|a| a.kind);
+        let token_configured = matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header))
+            && (plugin
+                .manifest
+                .auth
+                .as_ref()
+                .and_then(static_token_env_set)
+                .is_some()
+                || store
+                    .read_token(plugin.manifest.name.as_str())
+                    .map_err(session_backend_error)?
+                    .is_some());
+        let token_env = plugin
+            .manifest
+            .auth
+            .as_ref()
+            .and_then(static_token_env_set)
+            .map(str::to_owned);
+        let transport = plugin.manifest.mcp.as_ref().map(|m| match m {
+            McpSpec::Http(_) => "http",
+            McpSpec::Stdio(_) => "stdio",
+        });
         let scope = plugin_scope(plugin);
         let webhook_configured = plugin.manifest.webhook.is_some()
             && store
@@ -304,9 +351,13 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
             "version": plugin.manifest.version,
             "description": plugin.manifest.description,
             "scope": scope,
+            "transport": transport,
+            "auth": auth_kind,
             "provider": key.as_ref().map(ProviderKey::as_str),
             "accounts": accounts,
             "default_account": default,
+            "token_configured": matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header)).then_some(token_configured),
+            "token_env": token_env,
             "webhook": plugin.manifest.webhook.as_ref().map(|w| serde_json::json!({
                 "path": format!("/hooks/{}", plugin.manifest.name),
                 "event": w.event,
@@ -340,6 +391,18 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
                     None => format!("  {count} accounts (no default)"),
                 },
             }
+        } else if let Some(configured) = row["token_configured"].as_bool() {
+            if let Some(env_name) = row["token_env"].as_str() {
+                format!("  env ${env_name}")
+            } else if configured {
+                "  token configured".to_owned()
+            } else {
+                "  token not set".to_owned()
+            }
+        } else if row["transport"].as_str() == Some("stdio") {
+            "  stdio".to_owned()
+        } else if row["transport"].as_str() == Some("http") {
+            "  no auth".to_owned()
         } else if let Some(path) = row["webhook"]["path"].as_str() {
             format!("  webhook {path}")
         } else if row["listener"].is_object() {
@@ -378,6 +441,17 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
             .filter(|account| accounts.iter().any(|known| known == account)),
         None => None,
     };
+    let auth_kind = manifest.auth.as_ref().map(|a| a.kind);
+    let token_stored = matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header))
+        && store
+            .read_token(manifest.name.as_str())
+            .map_err(session_backend_error)?
+            .is_some();
+    let token_env = manifest
+        .auth
+        .as_ref()
+        .and_then(static_token_env_set)
+        .map(str::to_owned);
     let scope = plugin_scope(&plugin);
     let webhook_configured = manifest.webhook.is_some()
         && store
@@ -388,6 +462,14 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     for (tool, permission) in &manifest.tools {
         tools.push(serde_json::json!({"tool": tool, "permission": permission}));
     }
+    let mcp_json = manifest.mcp.as_ref().map(|m| match m {
+        McpSpec::Http(url) => serde_json::Value::String(url.clone()),
+        McpSpec::Stdio(stdio) => serde_json::json!({
+            "command": stdio.command,
+            "env": stdio.env,
+            "cwd": stdio.cwd,
+        }),
+    });
     if format == OutputFormat::Json {
         println!(
             "{}",
@@ -396,13 +478,16 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "version": manifest.version,
                 "description": manifest.description,
                 "scope": scope,
-                "mcp": manifest.mcp.as_deref(),
+                "mcp": mcp_json,
+                "auth": auth_kind,
+                "headers": manifest.headers.keys().collect::<Vec<_>>(),
                 "provider": key.as_ref().map(ProviderKey::as_str),
                 "scopes": manifest.auth.as_ref().map(|a| a.scopes.as_slice()).unwrap_or(&[]),
                 "help": plugin.help_path(),
                 "tools": tools,
                 "accounts": accounts,
                 "default_account": default,
+                "token_configured": matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header)).then_some(token_stored || token_env.is_some()),
                 "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
                     "path": format!("/hooks/{}", manifest.name),
                     "event": w.event,
@@ -422,11 +507,45 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     writeln!(stdout, "{}  {}", manifest.name, manifest.description)?;
     writeln!(stdout, "version   {}", manifest.version)?;
     writeln!(stdout, "scope     {scope}")?;
-    if let Some(mcp_url) = &manifest.mcp {
-        writeln!(stdout, "mcp       {mcp_url}")?;
+    match &manifest.mcp {
+        Some(McpSpec::Http(mcp_url)) => writeln!(stdout, "mcp       {mcp_url}")?,
+        Some(McpSpec::Stdio(stdio)) => {
+            writeln!(stdout, "mcp       stdio: {}", stdio.command.join(" "))?;
+            if !stdio.env.is_empty() {
+                writeln!(stdout, "env       {}", stdio.env.join(", "))?;
+            }
+        }
+        None => {}
+    }
+    if !manifest.headers.is_empty() {
+        let names: Vec<&str> = manifest.headers.keys().map(String::as_str).collect();
+        writeln!(stdout, "headers   {}", names.join(", "))?;
     }
     if let Some(key) = &key {
         writeln!(stdout, "provider  {key}")?;
+    }
+    if let Some(auth) = &manifest.auth {
+        match auth.kind {
+            AuthKind::Oauth2 => {}
+            AuthKind::None => writeln!(stdout, "auth      none")?,
+            AuthKind::Bearer | AuthKind::Header => {
+                let kind_desc = match (auth.kind, auth.header.as_deref()) {
+                    (AuthKind::Header, Some(header)) => format!("header ({header})"),
+                    _ => "bearer".to_owned(),
+                };
+                let state = if let Some(env_name) = &token_env {
+                    format!("env ${env_name}")
+                } else if token_stored {
+                    "stored".to_owned()
+                } else {
+                    format!(
+                        "not set; run: ansi plugins connect {} --token <TOKEN>",
+                        manifest.name
+                    )
+                };
+                writeln!(stdout, "auth      {kind_desc} ({state})")?;
+            }
+        }
     }
     writeln!(stdout, "directory {}", plugin.directory.display())?;
     if key.is_some() {
@@ -507,11 +626,46 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
         AfterInstall::Stop => return Ok(0),
         AfterInstall::Connect => {}
     }
-    if plugin.manifest.auth.is_none() {
-        if plugin.manifest.webhook.is_some() {
-            return connect(&name, None, None);
+    match plugin.manifest.auth.as_ref().map(|a| a.kind) {
+        None | Some(AuthKind::None) => {
+            if let Some(stdio) = plugin.manifest.stdio_mcp() {
+                let missing: Vec<&str> = stdio
+                    .env
+                    .iter()
+                    .filter(|var| std::env::var_os(var).is_none_or(|v| v.is_empty()))
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    println!(
+                        "note: {name} forwards host env var(s) not currently set: {}",
+                        missing.join(", ")
+                    );
+                }
+            }
+            if plugin.manifest.webhook.is_some() {
+                return connect(&name, None, None, false, None);
+            }
+            return Ok(0);
         }
-        return Ok(0);
+        Some(AuthKind::Bearer | AuthKind::Header) => {
+            let store = credentials()?;
+            let auth = plugin.manifest.auth.as_ref().expect("checked");
+            if let Some(env_name) = static_token_env_set(auth) {
+                println!("already configured via ${env_name}");
+            } else if store
+                .read_token(&name)
+                .map_err(session_backend_error)?
+                .is_some()
+            {
+                println!("already has a stored token");
+            } else if let Some(env_name) = &auth.env {
+                println!("set {env_name} or run: ansi plugins connect {name} --token <TOKEN>");
+            } else {
+                println!("run: ansi plugins connect {name} --token <TOKEN>");
+            }
+            return Ok(0);
+        }
+        Some(AuthKind::Oauth2) => {}
     }
     match existing_coverage(&plugin.manifest)? {
         Coverage::Covered(account) => {
@@ -520,9 +674,9 @@ fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
         }
         Coverage::Partial(account) => {
             println!("{account} is connected but has not granted what {name} needs");
-            connect(&name, None, None)
+            connect(&name, None, None, false, None)
         }
-        Coverage::NoAccount => connect(&name, None, None),
+        Coverage::NoAccount => connect(&name, None, None, false, None),
     }
 }
 
@@ -653,6 +807,7 @@ fn remove(name: &str) -> Result<u8, CliError> {
     fs::remove_dir_all(&plugin.directory)?;
     let store = credentials()?;
     let _ = store.remove_webhook_secret(plugin.manifest.name.as_str());
+    let _ = store.remove_token(plugin.manifest.name.as_str());
     if let Some(key) = key_of(&plugin.manifest) {
         let connected = store.accounts(&key).map_err(session_backend_error)?;
         if !connected.is_empty() {
@@ -683,10 +838,12 @@ fn remove(name: &str) -> Result<u8, CliError> {
     Ok(0)
 }
 
-/// Connects an account, stores a webhook signing secret, or both.
+/// Connects an account, stores a static API token, configures a webhook secret, or any combination.
 fn connect(
     name: &str,
     account: Option<&str>,
+    token: Option<&str>,
+    token_stdin: bool,
     webhook_secret: Option<&str>,
 ) -> Result<u8, CliError> {
     let plugin = installed(name)?;
@@ -710,13 +867,79 @@ fn connect(
             "✓ Saved webhook secret for {} (POST /hooks/{})",
             manifest.name, manifest.name
         );
-        if manifest.auth.is_none() {
+        if manifest.auth.is_none()
+            || manifest
+                .auth
+                .as_ref()
+                .is_some_and(|a| a.kind == AuthKind::None)
+        {
             return Ok(0);
         }
     }
 
-    let (Some(mcp_url), Some(auth), Some(key)) = (&manifest.mcp, &manifest.auth, key_of(manifest))
+    let provided_token = if token_stdin {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        Some(buf)
+    } else {
+        token.map(str::to_owned)
+    };
+
+    if let Some(auth) = &manifest.auth
+        && matches!(auth.kind, AuthKind::Bearer | AuthKind::Header)
+    {
+        if let Some(secret) = provided_token {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() {
+                return Err(usage_error("token must not be empty"));
+            }
+            store
+                .write_token(manifest.name.as_str(), trimmed)
+                .map_err(session_backend_error)?;
+            println!("✓ Saved token for {}", manifest.name);
+            if let Some((tool, _)) = manifest.tools.iter().next() {
+                println!("  Try in ansi: /tools/{}/{} --help", manifest.name, tool);
+            }
+            return Ok(0);
+        }
+        if let Some(env_name) = static_token_env_set(auth) {
+            println!("✓ {} is configured via ${env_name}", manifest.name);
+            return Ok(0);
+        }
+        return Err(usage_error(format!(
+            "{} requires a token; pass --token <TOKEN> or --token-stdin",
+            manifest.name
+        )));
+    }
+
+    if provided_token.is_some() {
+        return Err(usage_error(format!(
+            "{} does not use bearer or header token auth",
+            manifest.name
+        )));
+    }
+
+    let (Some(mcp_url), Some(auth), Some(key)) =
+        (manifest.mcp_url(), &manifest.auth, key_of(manifest))
     else {
+        if let Some(stdio) = manifest.stdio_mcp() {
+            println!(
+                "✓ {} runs locally over stdio (no login required)",
+                manifest.name
+            );
+            if !stdio.env.is_empty() {
+                let status: Vec<String> = stdio
+                    .env
+                    .iter()
+                    .map(|var| {
+                        let present = std::env::var_os(var).is_some_and(|v| !v.is_empty());
+                        format!("{var} ({})", if present { "set" } else { "unset" })
+                    })
+                    .collect();
+                println!("  Env: {}", status.join(", "));
+            }
+            return Ok(0);
+        }
         if let Some(webhook) = &manifest.webhook {
             let needs_secret = !matches!(webhook.verify, ansi_plugin::WebhookVerify::None);
             if needs_secret {
@@ -749,12 +972,11 @@ fn connect(
                 );
             }
         } else {
-            println!("{} has no OAuth account to connect", manifest.name);
+            println!("{} requires no authentication", manifest.name);
         }
         return Ok(0);
     };
 
-    let AuthKind::Oauth2 = auth.kind;
     let provider = auth.provider;
     let target = target_account(&key, &store, account)?;
     let existing = match &target {
@@ -764,7 +986,10 @@ fn connect(
     let scopes = scopes_to_request(auth, existing.as_ref());
     let registration = match provider {
         OAuthProvider::Google => Some(google_registration().map_err(session_backend_error)?),
-        OAuthProvider::Mcp => existing.as_ref().map(|record| record.registration.clone()),
+        OAuthProvider::Mcp => match &auth.client {
+            Some(client_spec) => Some(resolve_static_oauth_client(client_spec)?),
+            None => existing.as_ref().map(|record| record.registration.clone()),
+        },
     };
     let mut stderr = io::stderr().lock();
     let _written = match provider {
@@ -799,13 +1024,48 @@ fn connect(
     let record = StoredCredential {
         account: identity.clone(),
         provider,
-        server: mcp_url.clone(),
+        server: mcp_url.to_owned(),
         registration: authorized.registration,
         credentials: serde_json::to_value(&authorized.credentials)
             .map_err(session_backend_error)?,
     };
     store.write(&key, &record).map_err(session_backend_error)?;
     report_connection(manifest, &key, &identity)
+}
+
+fn resolve_static_oauth_client(spec: &OAuthClientSpec) -> Result<Registration, CliError> {
+    let client_id = if let Some(id) = &spec.client_id {
+        id.clone()
+    } else if let Some(env_name) = &spec.client_id_env {
+        std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                usage_error(format!(
+                    "OAuth client ID environment variable {env_name} is not set"
+                ))
+            })?
+    } else {
+        return Err(usage_error("manifest auth client has no client_id"));
+    };
+    let client_secret = match &spec.client_secret_env {
+        Some(env_name) => {
+            let value = std::env::var(env_name)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    usage_error(format!(
+                        "OAuth client secret environment variable {env_name} is not set"
+                    ))
+                })?;
+            Some(value)
+        }
+        None => None,
+    };
+    Ok(Registration {
+        client_id,
+        client_secret,
+    })
 }
 
 /// Which account the flow must end up with: the named one, the only one,
@@ -875,7 +1135,12 @@ async fn learn_identity(
     match (auth.provider, &auth.identity) {
         (OAuthProvider::Google, _) => google_identity(bearer).await.map_err(session_backend_error),
         (OAuthProvider::Mcp, Some(identity)) => {
-            let client = McpPluginClient::connect(mcp_url, bearer, &[])
+            let headers: Vec<(String, String)> = manifest
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let client = McpPluginClient::connect(mcp_url, bearer, &headers)
                 .await
                 .map_err(session_backend_error)?;
             let result = client
@@ -940,6 +1205,22 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
     if let Ok(plugin) = installed(name)
         && key_of(&plugin.manifest).is_none()
     {
+        if plugin
+            .manifest
+            .auth
+            .as_ref()
+            .is_some_and(|a| matches!(a.kind, AuthKind::Bearer | AuthKind::Header))
+        {
+            if store
+                .remove_token(plugin.manifest.name.as_str())
+                .map_err(session_backend_error)?
+            {
+                println!("removed stored token for {}", plugin.manifest.name);
+            } else {
+                println!("{} has no stored token", plugin.manifest.name);
+            }
+            return Ok(0);
+        }
         if store
             .remove_webhook_secret(plugin.manifest.name.as_str())
             .map_err(session_backend_error)?

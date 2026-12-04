@@ -147,7 +147,7 @@ fn bearer(store: &CredentialStore, manifest: &PluginManifest) -> Result<String, 
         .unwrap();
     runtime.block_on(async {
         let auth = manifest.auth.as_ref().unwrap();
-        let mcp_url = manifest.mcp.as_deref().unwrap();
+        let mcp_url = manifest.mcp_url().unwrap();
         let key = ProviderKey::of(auth.provider, mcp_url);
         let account = store.resolve_account(manifest, &key, None)?;
         let manager = store

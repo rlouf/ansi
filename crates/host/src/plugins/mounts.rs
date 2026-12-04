@@ -113,7 +113,14 @@ impl PluginService {
                 .and_then(|path| std::fs::read_to_string(path).ok())
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty());
-            candidates.push((plugin.manifest, plugin_help, allowed));
+            let trusted = self.inner.is_trusted_plugin(&plugin.directory);
+            candidates.push((
+                plugin.manifest,
+                plugin.directory,
+                plugin_help,
+                allowed,
+                trusted,
+            ));
         }
         if candidates.is_empty() {
             return Ok(DiscoveredPlugins::default());
@@ -121,19 +128,29 @@ impl PluginService {
 
         let runtime = Arc::clone(runtime);
         let service = Arc::clone(self);
+        let workspace = workspace.map(Path::to_path_buf);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let handle = runtime.handle().clone();
         handle.spawn(async move {
             let mut tasks = Vec::with_capacity(candidates.len());
-            for (manifest, plugin_help, allowed) in candidates {
+            for (manifest, plugin_dir, plugin_help, allowed, trusted) in candidates {
                 let service = Arc::clone(&service);
                 let runtime = Arc::clone(&runtime);
+                let workspace = workspace.clone();
                 let server = manifest.name.to_string();
                 let description = Some(manifest.description.clone());
                 let task = tokio::spawn(async move {
-                    let result =
-                        discover_one_plugin(&service, &runtime, &manifest, plugin_help, allowed)
-                            .await;
+                    let result = discover_one_plugin(
+                        &service,
+                        &runtime,
+                        &manifest,
+                        &plugin_dir,
+                        workspace.as_deref(),
+                        trusted,
+                        plugin_help,
+                        allowed,
+                    )
+                    .await;
                     (server, description, result)
                 });
                 tasks.push(task);
@@ -173,27 +190,20 @@ impl PluginService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn discover_one_plugin(
     service: &Arc<PluginService>,
     runtime: &Arc<RuntimeOwner>,
     manifest: &PluginManifest,
+    plugin_dir: &Path,
+    workspace: Option<&Path>,
+    trusted: bool,
     plugin_help: Option<String>,
     allowed: BTreeMap<String, Permission>,
 ) -> Result<Vec<MountedTool>, PluginError> {
-    let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
-        return Ok(Vec::new());
-    };
-    let credentials = service.inner.config.credentials.as_ref().ok_or_else(|| {
-        PluginError::new(
-            ErrorCode::AuthenticationRequired,
-            "no credential store; HOME is not set",
-        )
-    })?;
-    let key = ProviderKey::of(auth.provider, mcp_url);
-    let account = credentials.resolve_account(manifest, &key, None)?;
-    let connection = service
+    let (connection, connection_key) = service
         .inner
-        .connection(credentials, manifest, &key, &account)
+        .connection_for_plugin(manifest, plugin_dir, workspace, trusted)
         .await?;
     let client = connection.client.protocol_client();
 
@@ -201,7 +211,7 @@ async fn discover_one_plugin(
         Ok(result) => result,
         Err(error) => {
             let error = PluginError::from(error);
-            service.inner.forget(manifest, &account, &error).await;
+            service.inner.forget_key(&connection_key, &error).await;
             return Err(error);
         }
     };
@@ -239,7 +249,7 @@ async fn discover_one_plugin(
                 Ok((fresh, _)) => fresh,
                 Err(error) => {
                     let error = PluginError::from(error);
-                    service.inner.forget(manifest, &account, &error).await;
+                    service.inner.forget_key(&connection_key, &error).await;
                     return Err(error);
                 }
             };

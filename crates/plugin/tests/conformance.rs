@@ -1,6 +1,6 @@
 use ansi_plugin::{
-    Decision, ErrorCode, Grants, MANIFEST_VERSION, OAuthProvider, Permission, Source,
-    ToolCatalogue, ToolSpec, decide, parse_manifest,
+    AuthKind, Decision, ErrorCode, Grants, MANIFEST_VERSION, OAuthClientSpec, OAuthProvider,
+    Permission, Source, StdioCwd, ToolCatalogue, ToolSpec, decide, parse_manifest,
 };
 use serde_json::json;
 
@@ -16,7 +16,7 @@ tools:
   create_item: write
 "#;
     let manifest = parse_manifest(source).unwrap();
-    assert_eq!(manifest.mcp.as_deref(), Some("https://example.test/mcp"));
+    assert_eq!(manifest.mcp_url(), Some("https://example.test/mcp"));
     let auth = manifest.auth.as_ref().unwrap();
     assert_eq!(auth.provider, OAuthProvider::Mcp);
     assert!(auth.scopes.is_empty());
@@ -288,4 +288,163 @@ webhook: {event: bad.hook}
 listener: {command: ["echo"], http: true}
 "#;
     assert!(parse_manifest(conflict).is_err());
+}
+
+#[test]
+fn manifests_support_http_auth_modes_headers_and_stdio_mcp() {
+    let no_auth = parse_manifest(
+        br#"
+name: local
+version: 1
+description: Local unauthenticated MCP.
+mcp: http://127.0.0.1:8080/mcp
+auth: none
+headers:
+  X-Tenant: acme
+tools:
+  ping: read
+"#,
+    )
+    .unwrap();
+    assert_eq!(no_auth.auth.as_ref().unwrap().kind, AuthKind::None);
+    assert_eq!(
+        no_auth.headers.get("x-tenant").map(String::as_str),
+        Some("acme")
+    );
+
+    let bearer = parse_manifest(
+        br#"
+name: internal
+version: 1
+description: Static bearer MCP.
+mcp: https://api.example.test/mcp
+auth:
+  kind: bearer
+  env: INTERNAL_TOKEN
+tools:
+  search: read
+"#,
+    )
+    .unwrap();
+    let auth = bearer.auth.as_ref().unwrap();
+    assert_eq!(auth.kind, AuthKind::Bearer);
+    assert_eq!(auth.env.as_deref(), Some("INTERNAL_TOKEN"));
+
+    let bearer_short = parse_manifest(
+        br#"
+name: short-bearer
+version: 1
+description: Bearer shorthand.
+mcp: https://api.example.test/mcp
+auth: bearer
+tools:
+  search: read
+"#,
+    )
+    .unwrap();
+    assert_eq!(bearer_short.auth.as_ref().unwrap().kind, AuthKind::Bearer);
+
+    let header_auth = parse_manifest(
+        br#"
+name: keyed
+version: 1
+description: API key header MCP.
+mcp: https://api.example.test/mcp
+auth:
+  kind: header
+  header: X-API-Key
+  prefix: "Key "
+  env: KEYED_API_KEY
+tools:
+  lookup: read
+"#,
+    )
+    .unwrap();
+    let auth = header_auth.auth.as_ref().unwrap();
+    assert_eq!(auth.kind, AuthKind::Header);
+    assert_eq!(auth.header.as_deref(), Some("x-api-key"));
+    assert_eq!(auth.prefix.as_deref(), Some("Key "));
+    assert_eq!(auth.env.as_deref(), Some("KEYED_API_KEY"));
+
+    let static_oauth = parse_manifest(
+        br#"
+name: corporate
+version: 1
+description: Pre-registered OAuth client.
+mcp: https://corp.example.test/mcp
+auth:
+  provider: mcp
+  client_id: corp-app-123
+  client_secret_env: CORP_CLIENT_SECRET
+  scopes: [read]
+tools:
+  query: read
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        static_oauth.auth.as_ref().unwrap().client,
+        Some(OAuthClientSpec {
+            client_id: Some("corp-app-123".to_owned()),
+            client_id_env: None,
+            client_secret_env: Some("CORP_CLIENT_SECRET".to_owned()),
+        })
+    );
+
+    let stdio = parse_manifest(
+        br#"
+name: postgres
+version: 1
+description: Local Postgres MCP over stdio.
+mcp:
+  command: ["npx", "-y", "@modelcontextprotocol/server-postgres"]
+  env: [DATABASE_URL]
+  cwd: plugin
+tools:
+  query: read
+"#,
+    )
+    .unwrap();
+    let spec = stdio.stdio_mcp().unwrap();
+    assert_eq!(
+        spec.command,
+        vec!["npx", "-y", "@modelcontextprotocol/server-postgres"]
+    );
+    assert_eq!(spec.env, vec!["DATABASE_URL"]);
+    assert_eq!(spec.cwd, StdioCwd::Plugin);
+    assert_eq!(stdio.auth.as_ref().unwrap().kind, AuthKind::None);
+
+    // Invalid combinations are rejected.
+    for (bad, expected) in [
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: {command: [echo]}\nauth: bearer\ntools: {ping: read}\n",
+            "stdio mcp does not support HTTP auth",
+        ),
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: {command: [echo]}\nheaders: {X-A: b}\ntools: {ping: read}\n",
+            "headers require an HTTP mcp endpoint",
+        ),
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: https://x.test/mcp\nauth: {kind: header}\ntools: {ping: read}\n",
+            "header auth requires a header name",
+        ),
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: https://x.test/mcp\nauth: bearer\nheaders: {Authorization: Bearer secret}\ntools: {ping: read}\n",
+            "conflicts with oauth2/bearer auth",
+        ),
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: https://x.test/mcp\nauth: {kind: header, header: X-Key}\nheaders: {x-key: secret}\ntools: {ping: read}\n",
+            "conflicts with auth.header",
+        ),
+        (
+            "name: a\nversion: 1\ndescription: x\nmcp: https://x.test/mcp\nauth: {client_id: a, client_id_env: B}\ntools: {ping: read}\n",
+            "set only one of client_id or client_id_env",
+        ),
+    ] {
+        let error = parse_manifest(bad.as_bytes()).expect_err(expected);
+        assert!(
+            error.to_string().contains(expected),
+            "{error} should mention {expected}"
+        );
+    }
 }

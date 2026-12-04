@@ -15,6 +15,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::ServiceExt;
@@ -31,8 +34,10 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpError,
 };
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_STDERR_BYTES: usize = 4096;
 
 /// Classifies connection and protocol failures independently of callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,17 +102,43 @@ impl fmt::Display for McpError {
 
 impl std::error::Error for McpError {}
 
-/// One initialized connection to an MCP server.
+struct ChildGuard(Mutex<Option<tokio::process::Child>>);
+
+impl ChildGuard {
+    fn none() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn new(child: tokio::process::Child) -> Self {
+        Self(Mutex::new(Some(child)))
+    }
+
+    fn take(&self) -> Option<tokio::process::Child> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// One initialized connection to an MCP server (Streamable HTTP or stdio).
 pub struct McpClient {
     service: RunningService<RoleClient, ClientConfig>,
-    url: String,
+    target: String,
+    child: ChildGuard,
+    stderr: Option<Arc<Mutex<String>>>,
 }
 
 impl fmt::Debug for McpClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("McpClient")
-            .field("url", &self.url)
+            .field("target", &self.target)
             .finish_non_exhaustive()
     }
 }
@@ -136,6 +167,23 @@ impl McpClient {
         Self::connect_over(http, url, Some(bearer_token), extra_headers).await
     }
 
+    /// Connects without an `Authorization` header (for unauthenticated servers
+    /// or servers authenticated through a custom header in `extra_headers`).
+    ///
+    /// # Errors
+    ///
+    /// As [`McpClient::connect`].
+    pub async fn connect_unauthenticated(
+        url: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<McpClient, McpError> {
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|error| McpError::new(ErrorKind::Unavailable, error.to_string()))?;
+        Self::connect_over(http, url, None, extra_headers).await
+    }
+
     /// Connects through a client that attaches its own credentials, such as
     /// rmcp's authorized client, and completes the handshake.
     ///
@@ -151,6 +199,109 @@ impl McpClient {
         C: StreamableHttpClient + Send + Sync + 'static,
     {
         Self::connect_over(http, url, None, extra_headers).await
+    }
+
+    /// Spawns a local host-side MCP server speaking newline-delimited JSON-RPC
+    /// over stdin/stdout and completes the `initialize` handshake.
+    ///
+    /// The child runs with a cleared environment containing only base runtime
+    /// variables (`PATH`, `HOME`, `TMPDIR`, `USER`, `LANG`, `LC_ALL`) plus
+    /// `env`, and is terminated automatically when the client is closed or
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpError`] with `unavailable` when spawning or initialization
+    /// fails, including any captured stderr output from the child process.
+    pub async fn connect_stdio(
+        command: &[String],
+        env: &[(String, String)],
+        cwd: Option<&Path>,
+    ) -> Result<McpClient, McpError> {
+        let Some(program) = command.first() else {
+            return Err(McpError::new(
+                ErrorKind::Unavailable,
+                "stdio MCP command must not be empty",
+            ));
+        };
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear();
+        for base_var in ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"] {
+            if let Some(value) = std::env::var_os(base_var) {
+                cmd.env(base_var, value);
+            }
+        }
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
+        if let Some(directory) = cwd {
+            cmd.current_dir(directory);
+        }
+        let mut child = cmd.spawn().map_err(|error| {
+            McpError::new(
+                ErrorKind::Unavailable,
+                format!("cannot spawn stdio MCP command {program:?}: {error}"),
+            )
+        })?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.start_kill();
+            return Err(McpError::new(
+                ErrorKind::Unavailable,
+                "stdio MCP child has no stdin pipe",
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.start_kill();
+            return Err(McpError::new(
+                ErrorKind::Unavailable,
+                "stdio MCP child has no stdout pipe",
+            ));
+        };
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr_pipe) = child.stderr.take() {
+            let sink = Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stderr_pipe.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..read]);
+                    let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.push_str(&text);
+                    if guard.len() > MAX_STDERR_BYTES {
+                        let excess = guard.len() - MAX_STDERR_BYTES;
+                        let cut = guard.ceil_char_boundary(excess);
+                        guard.drain(..cut);
+                    }
+                }
+            });
+        }
+
+        let mut info = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("ansi", env!("CARGO_PKG_VERSION")),
+        );
+        info.protocol_version = ProtocolVersion::V_2025_06_18;
+        let service = match info.serve((stdout, stdin)).await {
+            Ok(service) => service,
+            Err(error) => {
+                let _ = child.start_kill();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                return Err(with_stderr(classify(&error), Some(&stderr_buf)));
+            }
+        };
+        Ok(McpClient {
+            service,
+            target: format!("stdio:{program}"),
+            child: ChildGuard::new(child),
+            stderr: Some(stderr_buf),
+        })
     }
 
     async fn connect_over<C>(
@@ -197,7 +348,9 @@ impl McpClient {
             .map_err(|error| classify(&error))?;
         Ok(McpClient {
             service,
-            url: url.to_owned(),
+            target: url.to_owned(),
+            child: ChildGuard::none(),
+            stderr: None,
         })
     }
 
@@ -211,7 +364,7 @@ impl McpClient {
             .peer()
             .list_all_tools()
             .await
-            .map_err(|error| classify(&error))
+            .map_err(|error| with_stderr(classify(&error), self.stderr.as_ref()))
     }
 
     /// Calls a tool and preserves its complete MCP result.
@@ -239,13 +392,33 @@ impl McpClient {
             .peer()
             .call_tool(params)
             .await
-            .map_err(|error| classify(&error))
+            .map_err(|error| with_stderr(classify(&error), self.stderr.as_ref()))
     }
 
-    /// Closes the connection, telling the server the session is over.
+    /// Closes the connection, telling the server the session is over and
+    /// terminating any local stdio child process.
     pub async fn close(self) {
         let _closed = tokio::time::timeout(Duration::from_secs(2), self.service.cancel()).await;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        }
     }
+}
+
+fn with_stderr(mut error: McpError, stderr: Option<&Arc<Mutex<String>>>) -> McpError {
+    if error.code != ErrorKind::Unavailable {
+        return error;
+    }
+    if let Some(sink) = stderr
+        && let Ok(guard) = sink.lock()
+    {
+        let tail = guard.trim();
+        if !tail.is_empty() {
+            error.message = format!("{}; stderr: {tail}", error.message);
+        }
+    }
+    error
 }
 
 /// Maps an rmcp failure onto a protocol error kind by walking its causes.

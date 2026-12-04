@@ -59,6 +59,7 @@ impl ProviderKey {
             || normalized == "."
             || normalized == ".."
             || normalized == "webhooks"
+            || normalized == "tokens"
             || normalized.starts_with('.')
             || normalized.contains('/')
             || normalized.contains('\\')
@@ -430,6 +431,69 @@ impl CredentialStore {
     /// Returns [`CredentialError`] when the file exists but cannot be removed.
     pub fn remove_webhook_secret(&self, plugin: &str) -> Result<bool, CredentialError> {
         let path = self.webhook_secret_path(plugin);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(CredentialError::new(&path, error.to_string())),
+        }
+    }
+
+    fn token_path(&self, plugin: &str) -> PathBuf {
+        self.root.join("tokens").join(format!("{plugin}.secret"))
+    }
+
+    /// Reads the stored static bearer/API-key token for `plugin`, if configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the file exists but cannot be read.
+    pub fn read_token(&self, plugin: &str) -> Result<Option<String>, CredentialError> {
+        let path = self.token_path(plugin);
+        match fs::read_to_string(&path) {
+            Ok(token) => Ok(Some(token.trim().to_owned()).filter(|s| !s.is_empty())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(CredentialError::new(&path, error.to_string())),
+        }
+    }
+
+    /// Stores a static bearer/API-key token for `plugin` with owner-only (`0o600`) permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the directory or file cannot be written.
+    pub fn write_token(&self, plugin: &str, token: &str) -> Result<(), CredentialError> {
+        let path = self.token_path(plugin);
+        let Some(directory) = path.parent() else {
+            return Err(CredentialError::new(&path, "has no parent directory"));
+        };
+        fs::create_dir_all(directory)
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(&self.root, error.to_string()))?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|error| CredentialError::new(directory, error.to_string()))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        file.write_all(token.trim().as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| CredentialError::new(&path, error.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes the stored static token for `plugin`, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CredentialError`] when the file exists but cannot be removed.
+    pub fn remove_token(&self, plugin: &str) -> Result<bool, CredentialError> {
+        let path = self.token_path(plugin);
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),

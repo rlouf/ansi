@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::Permission;
 
-use super::{AuthKind, IdentitySpec, OAuthProvider};
+use super::{AuthKind, IdentitySpec, OAuthProvider, StdioCwd};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,12 +15,38 @@ pub(super) struct ManifestDocument {
     pub(super) name: String,
     pub(super) version: u32,
     pub(super) description: String,
-    pub(super) mcp: Option<String>,
-    pub(super) auth: Option<AuthDocument>,
+    pub(super) mcp: Option<McpDocument>,
+    pub(super) auth: Option<AuthEntryDocument>,
+    #[serde(default)]
+    pub(super) headers: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) tools: BTreeMap<String, Permission>,
     pub(super) webhook: Option<WebhookDocument>,
     pub(super) listener: Option<ListenerDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum McpDocument {
+    Http(String),
+    Stdio(StdioMcpDocument),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StdioMcpDocument {
+    pub(super) command: Vec<String>,
+    #[serde(default)]
+    pub(super) env: Vec<String>,
+    #[serde(default)]
+    pub(super) cwd: StdioCwd,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum AuthEntryDocument {
+    Word(String),
+    Map(AuthDocument),
 }
 
 #[derive(Deserialize)]
@@ -60,9 +86,14 @@ pub(super) struct ListenerDocument {
 pub(super) struct AuthDocument {
     #[serde(default)]
     pub(super) kind: AuthKind,
-    #[serde(default)]
-    pub(super) provider: OAuthProvider,
+    pub(super) provider: Option<OAuthProvider>,
     #[serde(default)]
     pub(super) scopes: Vec<String>,
     pub(super) identity: Option<IdentitySpec>,
+    pub(super) client_id: Option<String>,
+    pub(super) client_id_env: Option<String>,
+    pub(super) client_secret_env: Option<String>,
+    pub(super) env: Option<String>,
+    pub(super) header: Option<String>,
+    pub(super) prefix: Option<String>,
 }
