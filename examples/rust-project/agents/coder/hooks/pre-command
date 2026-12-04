@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+# pre-command hook: receives the candidate Bash command on stdin (and $ANSI_COMMAND).
+# Exit 0 to allow; exit non-zero to block and return stdout/stderr to the model.
+cmd=$(cat)
+
+case "$cmd" in
+    *"git reset --hard"* | *"git clean -f"* | *"git push --force"* | *"git push -f"*)
+        printf 'Blocked destructive git command: use non-destructive edits instead.\n' >&2
+        exit 1
+        ;;
+esac

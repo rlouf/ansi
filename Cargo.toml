@@ -27,11 +27,17 @@ rs9p = { path = "vendor/rs9p" }
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = { version = "1.8.6", features = ["mmap"] }
+bytes = "1"
 clap = { version = "4", features = ["derive", "env", "string"] }
 clap_complete = "4"
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 crossterm = "0.29"
 futures-util = "0.3"
+hmac = "0.13"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 jiff = "1"
 jsonschema = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "serde"] }
@@ -51,8 +57,10 @@ serde = { version = "1.0.219", features = ["derive"] }
 # every crate, tested alone or linked into the binary, parses and serializes
 # JSON the same way.
 serde_json = { version = "1.0.140", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.11"
 shell-words = "1"
 signal-hook = "0.3"
+subtle = "2"
 tempfile = "3"
 tokio = "1"
 unicode-width = "0.2"
@@ -102,8 +110,6 @@ tui = [
 [dev-dependencies]
 ansi-agent = { path = "crates/agent" }
 jiff.workspace = true
-oauth2.workspace = true
-rmcp.workspace = true
 rs9p.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

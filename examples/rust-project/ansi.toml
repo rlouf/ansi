@@ -1,0 +1,17 @@
+# Commit-safe project configuration for a Rust workspace.
+# Personal API keys belong in ~/.ansi/models.toml or environment variables,
+# never in this file.
+
+[vm]
+image = "rust:1-slim"
+packages = ["ripgrep", "jq", "pkg-config", "libssl-dev"]
+runners = ["claude", "codex"]
+cpus = 4
+memory_mib = 4096
+
+[[models]]
+name = "claude"
+model = "claude-sonnet-4-6"
+api = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+default = true

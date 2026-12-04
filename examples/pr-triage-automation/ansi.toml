@@ -1,0 +1,13 @@
+# Enable the host-side HTTP/1.1 + SSE bridge for external events and webhooks.
+# Events enter the 9P journal without granting the VM any internet access.
+
+[http]
+bind = "127.0.0.1:8787"
+token_env = "ANSI_HTTP_TOKEN"
+
+[[models]]
+name = "claude"
+model = "claude-sonnet-4-6"
+api = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+default = true

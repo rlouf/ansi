@@ -1,0 +1,20 @@
+[package]
+name = "ansi-oci"
+description = "Pure-Rust OCI Registry v2 image puller and content-addressed layer cache for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+reqwest = { workspace = true, features = ["json"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+
+[lints]
+workspace = true

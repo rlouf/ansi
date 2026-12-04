@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::services::{Operation, mcp::McpTool};
-use ansi_plugin::{Decision, Permission, decide};
+use ansi_plugin::{Decision, ErrorCode, Permission, PluginError, PluginManifest, decide};
 
 /// Names one authorized operation in a session's tool namespace.
 pub struct MountedTool {

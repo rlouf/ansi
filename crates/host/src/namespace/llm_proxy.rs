@@ -9,23 +9,37 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, HeaderName};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt as _;
+use hyper::body::{Frame, Incoming};
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+
+use crate::http_util::{
+    ChannelBody, ResponseBody, connection_nominated_headers, json_response, read_limited_body,
+    should_strip_hop_by_hop,
+};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 96;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_LIMIT_MESSAGE: &str = "request body exceeds maximum size";
 
 /// Host-side credential strategy injected when forwarding to an allowlisted
 /// LLM upstream.
@@ -178,6 +192,7 @@ impl LlmProxy {
 
         let client = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(io::Error::other)?;
         let shared = Arc::new(ProxyState {
@@ -198,9 +213,7 @@ impl LlmProxy {
                         break;
                     };
                     let state = Arc::clone(&shared);
-                    tokio::spawn(async move {
-                        let _result = handle_connection(stream, state).await;
-                    });
+                    tokio::spawn(serve_connection(stream, state));
                 }
             })
             .abort_handle();
@@ -230,64 +243,81 @@ struct ProxyState {
     client: reqwest::Client,
 }
 
-struct ParsedRequest {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+async fn serve_connection(stream: UnixStream, state: Arc<ProxyState>) {
+    let service = service_fn(move |request: Request<Incoming>| {
+        let state = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(handle_request(request, state).await) }
+    });
+    let _ = server_http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_READ_TIMEOUT)
+        .max_headers(MAX_HEADERS)
+        .max_buf_size(MAX_HEADER_BYTES)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
-async fn handle_connection(mut stream: UnixStream, state: Arc<ProxyState>) -> io::Result<()> {
-    let request =
-        match tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http_request(&mut stream)).await {
-            Ok(Ok(req)) => req,
-            Ok(Err((status, msg))) => {
-                write_error_json(&mut stream, status, &msg).await?;
-                return Ok(());
-            }
-            Err(_) => {
-                write_error_json(&mut stream, 408, "request timed out").await?;
-                return Ok(());
-            }
-        };
+async fn handle_request(
+    request: Request<Incoming>,
+    state: Arc<ProxyState>,
+) -> Response<ResponseBody> {
+    let (parts, body) = request.into_parts();
 
-    if request.method.eq_ignore_ascii_case("CONNECT") || !request.target.starts_with('/') {
-        write_error_json(&mut stream, 403, "proxy only accepts origin-form paths").await?;
-        return Ok(());
-    }
-    let path_only = request
-        .target
-        .split_once('?')
-        .map_or(request.target.as_str(), |(path, _)| path);
-    if has_dot_segments(path_only) {
-        write_error_json(&mut stream, 403, "path traversal is forbidden").await?;
-        return Ok(());
+    if parts.method == Method::CONNECT
+        || parts.uri.scheme().is_some()
+        || parts.uri.authority().is_some()
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "proxy only accepts origin-form paths",
+        );
     }
 
-    let Some((route, upstream_url)) = resolve_route(&state.routes, &request.target) else {
-        write_error_json(
-            &mut stream,
-            403,
+    let Some(path_and_query) = parts.uri.path_and_query() else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "proxy only accepts origin-form paths",
+        );
+    };
+    let target = path_and_query.as_str();
+    if !target.starts_with('/') {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "proxy only accepts origin-form paths",
+        );
+    }
+    if has_dot_segments(path_and_query.path()) {
+        return error_response(StatusCode::FORBIDDEN, "path traversal is forbidden");
+    }
+
+    let Some((route, upstream_url)) = resolve_route(&state.routes, target) else {
+        return error_response(
+            StatusCode::FORBIDDEN,
             "destination is not allowlisted by the host LLM proxy",
-        )
-        .await?;
-        return Ok(());
+        );
     };
 
-    let method = match reqwest::Method::from_bytes(request.method.as_bytes()) {
-        Ok(method) => method,
-        Err(_) => {
-            write_error_json(&mut stream, 400, "invalid HTTP method").await?;
-            return Ok(());
-        }
+    let body_bytes = match read_limited_body(
+        body,
+        MAX_BODY_BYTES,
+        REQUEST_READ_TIMEOUT,
+        BODY_LIMIT_MESSAGE,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err((status, msg)) => return error_response(status, &msg),
     };
 
-    let mut builder = state.client.request(method, &upstream_url);
-    for (name, value) in &request.headers {
-        if is_stripped_request_header(name) {
+    let req_nominated = connection_nominated_headers(&parts.headers);
+    let mut builder = state.client.request(parts.method, &upstream_url);
+    for (name, value) in &parts.headers {
+        if should_strip_hop_by_hop(name, &req_nominated)
+            || is_stripped_request_header(name, &route.auth)
+        {
             continue;
         }
-        builder = builder.header(name.as_str(), value.as_str());
+        builder = builder.header(name, value);
     }
 
     match &route.auth {
@@ -310,81 +340,71 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<ProxyState>) -> io
                     }
                 }
                 Ok(Err(error)) => {
-                    write_error_json(&mut stream, 401, &error.to_string()).await?;
-                    return Ok(());
+                    return error_response(StatusCode::UNAUTHORIZED, &error.to_string());
                 }
                 Err(error) => {
-                    write_error_json(&mut stream, 500, &error.to_string()).await?;
-                    return Ok(());
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
                 }
             }
         }
         ProviderAuth::None => {}
     }
 
-    if !request.body.is_empty() {
-        builder = builder.body(request.body);
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
     }
 
     let mut upstream = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
-            write_error_json(
-                &mut stream,
-                502,
+            return error_response(
+                StatusCode::BAD_GATEWAY,
                 &format!("upstream request failed: {error}"),
-            )
-            .await?;
-            return Ok(());
+            );
         }
     };
 
     let status = upstream.status();
-    let reason = status.canonical_reason().unwrap_or("OK");
-    let mut head = format!("HTTP/1.1 {} {reason}\r\n", status.as_u16());
-    for (name, value) in upstream.headers() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "content-length"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailers"
-                | "upgrade"
-        ) {
-            continue;
-        }
-        if let Ok(text) = value.to_str() {
-            head.push_str(&format!("{}: {text}\r\n", name.as_str()));
-        }
-    }
-    head.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
+    let upstream_headers = upstream.headers().clone();
 
-    while let Some(chunk) = upstream.chunk().await.map_err(io::Error::other)? {
-        if chunk.is_empty() {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(16);
+    tokio::spawn(async move {
+        loop {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = tx.send(Err(io::Error::other(error))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let resp_nominated = connection_nominated_headers(&upstream_headers);
+    let mut response = Response::new(ChannelBody(rx).boxed());
+    *response.status_mut() = status;
+    for (name, value) in &upstream_headers {
+        if should_strip_hop_by_hop(name, &resp_nominated) || name == CONTENT_LENGTH {
             continue;
         }
-        let header = format!("{:x}\r\n", chunk.len());
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&chunk).await?;
-        stream.write_all(b"\r\n").await?;
-        stream.flush().await?;
+        response.headers_mut().append(name.clone(), value.clone());
     }
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    response
 }
 
 fn resolve_route<'a>(
     routes: &'a [UpstreamRoute],
     target: &str,
 ) -> Option<(&'a UpstreamRoute, String)> {
-    let mut best: Option<(&UpstreamRoute, &str)> = None;
+    let mut best: Option<(&UpstreamRoute, usize, &str)> = None;
     for route in routes {
         let prefix = route.prefix.trim_end_matches('/');
         if prefix.is_empty() {
@@ -392,12 +412,12 @@ fn resolve_route<'a>(
         }
         if let Some(rest) = target.strip_prefix(prefix)
             && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
-            && best.is_none_or(|(prev, _)| prefix.len() > prev.prefix.len())
+            && best.is_none_or(|(_, prev_len, _)| prefix.len() > prev_len)
         {
-            best = Some((route, rest));
+            best = Some((route, prefix.len(), rest));
         }
     }
-    let (route, rest) = best?;
+    let (route, _, rest) = best?;
     let base = route.base_url.trim_end_matches('/');
     Some((route, format!("{base}{rest}")))
 }
@@ -405,208 +425,27 @@ fn resolve_route<'a>(
 fn has_dot_segments(path: &str) -> bool {
     path.split('/').any(|segment| {
         segment == ".."
+            || segment.contains('\\')
             || segment.eq_ignore_ascii_case("%2e%2e")
             || segment.eq_ignore_ascii_case(".%2e")
             || segment.eq_ignore_ascii_case("%2e.")
     })
 }
 
-fn is_stripped_request_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn is_stripped_request_header(name: &HeaderName, auth: &ProviderAuth) -> bool {
+    if let ProviderAuth::Header {
+        name: auth_header, ..
+    } = auth
+        && name.as_str().eq_ignore_ascii_case(auth_header)
+    {
+        return true;
+    }
     matches!(
-        lower.as_str(),
-        "host"
-            | "connection"
-            | "keep-alive"
-            | "content-length"
-            | "transfer-encoding"
-            | "te"
-            | "trailers"
-            | "upgrade"
-            | "authorization"
-            | "x-api-key"
-            | "chatgpt-account-id"
-            | "proxy-authorization"
-            | "proxy-connection"
+        name.as_str(),
+        "host" | "content-length" | "authorization" | "x-api-key" | "chatgpt-account-id"
     )
 }
 
-async fn write_error_json(stream: &mut UnixStream, status: u16, message: &str) -> io::Result<()> {
-    let body = serde_json::to_vec(&json!({ "error": message })).unwrap_or_default();
-    let reason = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        408 => "Request Timeout",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        502 => "Bad Gateway",
-        _ => "Internal Server Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await
-}
-
-async fn read_http_request(stream: &mut UnixStream) -> Result<ParsedRequest, (u16, String)> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut temp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err((431, "request headers too large".to_owned()));
-        }
-        let count = stream
-            .read(&mut temp)
-            .await
-            .map_err(|error| (400, error.to_string()))?;
-        if count == 0 {
-            return Err((400, "unexpected EOF".to_owned()));
-        }
-        buf.extend_from_slice(&temp[..count]);
-    };
-
-    let header_text = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| (400, "request headers are not UTF-8".to_owned()))?;
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| (400, "missing request line".to_owned()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP method".to_owned()))?
-        .to_owned();
-    let target = parts
-        .next()
-        .ok_or_else(|| (400, "missing request target".to_owned()))?
-        .to_owned();
-    let _version = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP version".to_owned()))?;
-
-    let mut headers = Vec::new();
-    let mut lookup = BTreeMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if headers.len() >= MAX_HEADERS {
-            return Err((431, "too many headers".to_owned()));
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err((400, "malformed header line".to_owned()));
-        };
-        let key = name.trim().to_owned();
-        let val = value.trim().to_owned();
-        lookup.insert(key.to_ascii_lowercase(), val.clone());
-        headers.push((key, val));
-    }
-
-    let is_chunked = lookup.get("transfer-encoding").is_some_and(|value| {
-        value
-            .split(',')
-            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-    });
-    let body_start = header_end + 4;
-    let body = if is_chunked {
-        read_chunked_body(stream, buf[body_start..].to_vec()).await?
-    } else {
-        let content_length = lookup
-            .get("content-length")
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|_| (400, "invalid Content-Length".to_owned()))
-            })
-            .transpose()?
-            .unwrap_or(0);
-        if content_length > MAX_BODY_BYTES {
-            return Err((413, "request body exceeds maximum size".to_owned()));
-        }
-        let mut body = Vec::with_capacity(content_length);
-        if buf.len() > body_start {
-            let take = (buf.len() - body_start).min(content_length);
-            body.extend_from_slice(&buf[body_start..body_start + take]);
-        }
-        while body.len() < content_length {
-            let remaining = content_length - body.len();
-            let read_len = remaining.min(temp.len());
-            let count = stream
-                .read(&mut temp[..read_len])
-                .await
-                .map_err(|error| (400, error.to_string()))?;
-            if count == 0 {
-                return Err((400, "truncated request body".to_owned()));
-            }
-            body.extend_from_slice(&temp[..count]);
-        }
-        body
-    };
-
-    Ok(ParsedRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-async fn read_chunked_body(
-    stream: &mut UnixStream,
-    mut buf: Vec<u8>,
-) -> Result<Vec<u8>, (u16, String)> {
-    let mut body = Vec::new();
-    let mut temp = [0u8; 4096];
-    loop {
-        let line_end = loop {
-            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-                break pos;
-            }
-            let count = stream
-                .read(&mut temp)
-                .await
-                .map_err(|error| (400, error.to_string()))?;
-            if count == 0 {
-                return Err((400, "truncated chunked request".to_owned()));
-            }
-            buf.extend_from_slice(&temp[..count]);
-        };
-        let size_text = std::str::from_utf8(&buf[..line_end])
-            .map_err(|_| (400, "invalid chunk size".to_owned()))?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| (400, "invalid chunk hex size".to_owned()))?;
-        buf.drain(..line_end + 2);
-        if size == 0 {
-            return Ok(body);
-        }
-        if body.len().saturating_add(size) > MAX_BODY_BYTES {
-            return Err((413, "chunked request body exceeds maximum size".to_owned()));
-        }
-        while buf.len() < size + 2 {
-            let count = stream
-                .read(&mut temp)
-                .await
-                .map_err(|error| (400, error.to_string()))?;
-            if count == 0 {
-                return Err((400, "truncated chunk payload".to_owned()));
-            }
-            buf.extend_from_slice(&temp[..count]);
-        }
-        body.extend_from_slice(&buf[..size]);
-        if &buf[size..size + 2] != b"\r\n" {
-            return Err((400, "missing chunk CRLF terminator".to_owned()));
-        }
-        buf.drain(..size + 2);
-    }
+fn error_response(status: StatusCode, message: &str) -> Response<ResponseBody> {
+    json_response(status, &json!({ "error": message }))
 }

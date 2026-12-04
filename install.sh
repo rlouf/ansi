@@ -166,7 +166,8 @@ else
     case $(uname -s):$(uname -m) in
         Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
         Linux:x86_64) target=x86_64-unknown-linux-gnu ;;
-        *) fail 'Release binaries support Apple Silicon macOS (arm64) and Linux (x86_64 with glibc). Use --source on other supported platforms.' ;;
+        Linux:aarch64|Linux:arm64) target=aarch64-unknown-linux-gnu ;;
+        *) fail 'Release binaries support Apple Silicon macOS (arm64) and Linux (x86_64 and aarch64 with glibc). Use --source on other supported platforms.' ;;
     esac
     release_base=https://github.com/rlouf/ansi/releases
     tag=${ANSI_VERSION:-}

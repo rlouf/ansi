@@ -62,7 +62,7 @@ impl ErrorKind {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(ansi_host::mcp::client::ErrorKind::RateLimited.name(), "rate_limited");
+    /// assert_eq!(ansi_plugin_client::mcp::client::ErrorKind::RateLimited.name(), "rate_limited");
     /// ```
     pub const fn name(self) -> &'static str {
         match self {
@@ -530,7 +530,7 @@ fn status_of_response(text: &str) -> Option<u16> {
 /// # Examples
 ///
 /// ```
-/// assert_eq!(ansi_host::mcp::client::status_error(401).code, ansi_host::mcp::client::ErrorKind::AuthenticationRequired);
+/// assert_eq!(ansi_plugin_client::mcp::client::status_error(401).code, ansi_plugin_client::mcp::client::ErrorKind::AuthenticationRequired);
 /// ```
 pub fn status_error(status: u16) -> McpError {
     match status {

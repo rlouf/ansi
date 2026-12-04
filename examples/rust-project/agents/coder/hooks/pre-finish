@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# pre-finish hook: runs in /workspace with the proposed final answer on stdin.
+# Exit 0 to accept; exit non-zero to reject and feed output back to the model.
+cat >/dev/null
+
+if [ -f Cargo.toml ]; then
+    cargo test --quiet
+fi

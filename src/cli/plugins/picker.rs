@@ -1,6 +1,7 @@
 //! Lightweight `crossterm` interactive prompts and tool/permission picker
 //! for `ansi plugins add`, `configure`, and `connect`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal as _, Write as _};
 
 use ansi_plugin::Permission;
@@ -11,7 +12,8 @@ use crossterm::style::{Color, ResetColor, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
 
 use super::super::{CliError, usage_error};
-use super::cache::truncate_text;
+use super::cache::{first_line, suggest_permission, truncate_text};
+use crate::host::McpToolDescriptor;
 
 /// One selectable MCP tool in the interactive picker.
 #[derive(Clone, Debug)]
@@ -22,6 +24,52 @@ pub(super) struct PickerItem {
     pub(super) permission: Permission,
     pub(super) suggested: Permission,
     pub(super) stale: bool,
+}
+
+pub(super) fn build_picker_items(
+    descriptors: &[McpToolDescriptor],
+    existing: &BTreeMap<String, Permission>,
+    default_enable_read: bool,
+) -> Vec<PickerItem> {
+    let mut items = Vec::new();
+    let mut seen_remote = BTreeSet::new();
+    for tool in descriptors {
+        let name = tool.name.clone();
+        if name == "help" {
+            continue;
+        }
+        seen_remote.insert(name.clone());
+        let suggested = suggest_permission(&name, tool.read_only_hint, tool.destructive_hint);
+        let (enabled, permission) = match existing.get(&name) {
+            Some(&perm) => (true, perm),
+            None => (
+                default_enable_read && suggested == Permission::Read,
+                suggested,
+            ),
+        };
+        items.push(PickerItem {
+            name,
+            description: first_line(tool.description.as_deref().unwrap_or_default()).to_owned(),
+            enabled,
+            permission,
+            suggested,
+            stale: false,
+        });
+    }
+    for (name, &perm) in existing {
+        if !seen_remote.contains(name) {
+            items.push(PickerItem {
+                name: name.clone(),
+                description: "(not present on remote MCP server)".to_owned(),
+                enabled: true,
+                permission: perm,
+                suggested: perm,
+                stale: true,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.stale.cmp(&b.stale).then_with(|| a.name.cmp(&b.name)));
+    items
 }
 
 struct RawModeGuard;

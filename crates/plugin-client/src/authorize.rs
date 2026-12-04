@@ -525,7 +525,12 @@ pub fn wait_for_callback(
 
 /// Like [`wait_for_callback`], matching a caller-specified redirect path such
 /// as `"/auth/callback"`.
-pub(crate) fn wait_for_callback_at(
+///
+/// # Errors
+///
+/// Returns [`OAuthError`] when the wait times out, the provider reports an
+/// error, the state mismatches, or the redirect carries no code.
+pub fn wait_for_callback_at(
     listener: &TcpListener,
     expected_path: &str,
     state: &str,

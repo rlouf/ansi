@@ -8,15 +8,16 @@
 
 mod broker;
 mod client;
+mod http_util;
 mod journal;
 mod namespace;
-pub mod oci;
 pub mod plugins;
 mod project;
 pub mod runtime;
 pub mod server;
 
 // Internal and public module aliases preserving the flat host API surface.
+pub use ansi_oci as oci;
 pub use client::{backend, interactive, observation};
 use journal::{context_state, session_facts, timeline};
 pub use journal::{event_types, journal_read, projection, session_index, session_request};

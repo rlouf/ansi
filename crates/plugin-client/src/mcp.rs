@@ -103,7 +103,7 @@ pub struct McpPluginClient {
 impl McpPluginClient {
     /// The protocol client underneath, for a mount that serves complete
     /// results rather than the plugin projection.
-    pub(crate) fn protocol_client(&self) -> Arc<client::McpClient> {
+    pub fn protocol_client(&self) -> Arc<client::McpClient> {
         Arc::clone(&self.client)
     }
 
@@ -353,7 +353,12 @@ impl McpPluginClient {
 
 /// Resolves the bearer token or custom header secret for a static-auth plugin
 /// from its configured host env var (if set) or the host credential store.
-pub(crate) fn resolve_static_secret(
+///
+/// # Errors
+///
+/// Returns `authentication_required` when no token is configured or
+/// `connector_unavailable` when the credential store cannot be read.
+pub fn resolve_static_secret(
     manifest: &PluginManifest,
     auth: &AuthSpec,
     credentials: Option<&CredentialStore>,
