@@ -11,9 +11,10 @@ use super::{CliError, OutputFormat, block_on, session_backend_error, usage_error
 use crate::host::McpPluginClient;
 use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
 use crate::host::plugins::{
-    CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, google_identity,
-    google_registration, installed_plugins, open_in_browser, plugins_dir, read_plugin,
+    CredentialStore, InstalledPlugin, ProviderKey, StoredCredential, authorize, discover_plugins,
+    google_identity, google_registration, open_in_browser, plugins_dir, read_plugin,
     store::{HELP_FILE, MANIFEST_FILE},
+    workspace_plugins_dir,
 };
 
 /// The plugins that ship with ansi.
@@ -42,17 +43,25 @@ pub(super) enum PluginsCommand {
         after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins install ./plugins/gmail --no-connect"
     )]
     Install(InstallArgs),
-    #[command(about = "Remove an installed plugin and its connected accounts")]
+    #[command(about = "Remove an installed plugin")]
     Remove(PluginNameArgs),
     #[command(
         about = "Connect an account or configure a plugin's webhook secret",
         after_long_help = "Examples:\n  ansi plugins connect gmail\n  ansi plugins connect gmail --account another@example.com\n  ansi plugins connect github --webhook-secret \"$GITHUB_SECRET\""
     )]
     Connect(ConnectArgs),
-    #[command(about = "Forget a connected account")]
+    #[command(
+        about = "Forget a connected account (accepts a plugin name or provider key)",
+        after_long_help = "Examples:\n  ansi plugins disconnect linear\n  ansi plugins disconnect google --account another@example.com"
+    )]
     Disconnect(AccountArgs),
     #[command(about = "List a plugin's connected accounts")]
     Accounts(PluginNameArgs),
+    #[command(
+        about = "Show, set, or clear the default account when a provider has several",
+        after_long_help = "Examples:\n  ansi plugins default gmail\n  ansi plugins default gmail you@example.com\n  ansi plugins default gmail --clear"
+    )]
+    Default(DefaultAccountArgs),
 }
 
 #[derive(Debug, Args)]
@@ -94,14 +103,33 @@ pub(super) struct ConnectArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct AccountArgs {
-    #[arg(value_name = "PLUGIN", help = "The plugin name")]
+    #[arg(
+        value_name = "PLUGIN",
+        help = "The plugin name or credential provider key (e.g. google, mcp.linear.app)"
+    )]
     pub(super) name: String,
     #[arg(
         long,
         value_name = "EMAIL",
-        help = "The account, when the plugin holds several"
+        help = "The account, when the provider holds several"
     )]
     pub(super) account: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct DefaultAccountArgs {
+    #[arg(
+        value_name = "PLUGIN",
+        help = "The plugin name or credential provider key"
+    )]
+    pub(super) name: String,
+    #[arg(
+        value_name = "ACCOUNT",
+        help = "Connected account to use by default (omit to show current default)"
+    )]
+    pub(super) account: Option<String>,
+    #[arg(long, conflicts_with = "account", help = "Clear the default account")]
+    pub(super) clear: bool,
 }
 
 pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
@@ -126,11 +154,43 @@ pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
         PluginsCommand::Accounts(args) => {
             accounts(&args.name, OutputFormat::from_json_flag(args.json))
         }
+        PluginsCommand::Default(args) => {
+            default_account(&args.name, args.account.as_deref(), args.clear)
+        }
     }
 }
 
 fn directory() -> Result<PathBuf, CliError> {
     plugins_dir().ok_or_else(|| usage_error("HOME is not set; plugins live under ~/.ansi/plugins"))
+}
+
+fn workspace_dir() -> Option<PathBuf> {
+    std::env::current_dir()
+        .ok()
+        .map(|cwd| workspace_plugins_dir(&cwd))
+}
+
+fn available_plugins() -> Result<Vec<InstalledPlugin>, CliError> {
+    let user_dir = directory()?;
+    let project_dir = workspace_dir();
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(dir) = project_dir.as_deref() {
+        dirs.push(dir);
+    }
+    dirs.push(&user_dir);
+    discover_plugins(&dirs).map_err(session_backend_error)
+}
+
+fn plugin_scope(plugin: &InstalledPlugin) -> &'static str {
+    if let Some(project_dir) = workspace_dir() {
+        let project_root = fs::canonicalize(&project_dir).unwrap_or(project_dir);
+        let plugin_dir =
+            fs::canonicalize(&plugin.directory).unwrap_or_else(|_| plugin.directory.clone());
+        if plugin_dir.starts_with(&project_root) {
+            return "project";
+        }
+    }
+    "global"
 }
 
 fn credentials() -> Result<CredentialStore, CliError> {
@@ -140,6 +200,12 @@ fn credentials() -> Result<CredentialStore, CliError> {
 
 fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
     let name = PluginName::new(name).map_err(|error| usage_error(error.to_string()))?;
+    if let Some(project_dir) = workspace_dir() {
+        let project_path = project_dir.join(name.as_str());
+        if project_path.join(MANIFEST_FILE).is_file() {
+            return read_plugin(&project_path).map_err(session_backend_error);
+        }
+    }
     let path = directory()?.join(name.as_str());
     if !path.join(MANIFEST_FILE).is_file() {
         return Err(usage_error(format!(
@@ -147,6 +213,60 @@ fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
         )));
     }
     read_plugin(&path).map_err(session_backend_error)
+}
+
+fn installed_global(name: &str) -> Result<InstalledPlugin, CliError> {
+    let name = PluginName::new(name).map_err(|error| usage_error(error.to_string()))?;
+    let path = directory()?.join(name.as_str());
+    if !path.join(MANIFEST_FILE).is_file() {
+        if let Some(project_dir) = workspace_dir() {
+            let project_path = project_dir.join(name.as_str());
+            if project_path.join(MANIFEST_FILE).is_file() {
+                return Err(usage_error(format!(
+                    "{name} is a workspace plugin at {}; remove that directory directly",
+                    project_path.display()
+                )));
+            }
+        }
+        return Err(usage_error(format!(
+            "{name} is not installed; run: ansi plugins install {name}"
+        )));
+    }
+    read_plugin(&path).map_err(session_backend_error)
+}
+
+/// Resolves a plugin name or raw credential provider key to its [`ProviderKey`].
+fn resolve_provider_key(
+    name: &str,
+    store: &CredentialStore,
+) -> Result<(ProviderKey, String), CliError> {
+    if let Ok(plugin) = installed(name) {
+        return match key_of(&plugin.manifest) {
+            Some(key) => Ok((key, plugin.manifest.name.to_string())),
+            None => Err(usage_error(format!(
+                "{} does not use OAuth accounts",
+                plugin.manifest.name
+            ))),
+        };
+    }
+    for (bundled_name, manifest_source) in BUNDLED {
+        if *bundled_name == name
+            && let Ok(manifest) = ansi_plugin::parse_manifest(manifest_source.as_bytes())
+            && let Some(key) = key_of(&manifest)
+        {
+            return Ok((key, (*bundled_name).to_owned()));
+        }
+    }
+    if let Some(candidate) = ProviderKey::parse(name) {
+        let providers = store.providers().map_err(session_backend_error)?;
+        if providers.contains(&candidate) {
+            let label = candidate.to_string();
+            return Ok((candidate, label));
+        }
+    }
+    Err(usage_error(format!(
+        "{name} is neither an installed plugin nor a connected provider"
+    )))
 }
 
 fn key_of(manifest: &ansi_plugin::PluginManifest) -> Option<ProviderKey> {
@@ -157,7 +277,7 @@ fn key_of(manifest: &ansi_plugin::PluginManifest) -> Option<ProviderKey> {
 }
 
 fn list(format: OutputFormat) -> Result<u8, CliError> {
-    let plugins = installed_plugins(&directory()?).map_err(session_backend_error)?;
+    let plugins = available_plugins()?;
     let store = credentials()?;
     let mut rows = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
@@ -166,6 +286,14 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
             Some(key) => store.accounts(key).map_err(session_backend_error)?,
             None => Vec::new(),
         };
+        let default = match &key {
+            Some(key) => store
+                .default_account(key)
+                .map_err(session_backend_error)?
+                .filter(|account| accounts.iter().any(|known| known == account)),
+            None => None,
+        };
+        let scope = plugin_scope(plugin);
         let webhook_configured = plugin.manifest.webhook.is_some()
             && store
                 .read_webhook_secret(plugin.manifest.name.as_str())
@@ -175,8 +303,10 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
             "name": plugin.manifest.name.as_str(),
             "version": plugin.manifest.version,
             "description": plugin.manifest.description,
+            "scope": scope,
             "provider": key.as_ref().map(ProviderKey::as_str),
             "accounts": accounts,
+            "default_account": default,
             "webhook": plugin.manifest.webhook.as_ref().map(|w| serde_json::json!({
                 "path": format!("/hooks/{}", plugin.manifest.name),
                 "event": w.event,
@@ -205,7 +335,10 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
             match row["accounts"].as_array().map(Vec::len).unwrap_or(0) {
                 0 => "  not connected".to_owned(),
                 1 => format!("  {}", row["accounts"][0].as_str().unwrap_or("")),
-                count => format!("  {count} accounts"),
+                count => match row["default_account"].as_str() {
+                    Some(default) => format!("  {count} accounts (default: {default})"),
+                    None => format!("  {count} accounts (no default)"),
+                },
             }
         } else if let Some(path) = row["webhook"]["path"].as_str() {
             format!("  webhook {path}")
@@ -214,9 +347,14 @@ fn list(format: OutputFormat) -> Result<u8, CliError> {
         } else {
             String::new()
         };
+        let scope_tag = if row["scope"].as_str() == Some("project") {
+            " [project]"
+        } else {
+            ""
+        };
         writeln!(
             stdout,
-            "{}  {}{status}",
+            "{}{scope_tag}  {}{status}",
             row["name"].as_str().unwrap_or(""),
             row["description"].as_str().unwrap_or("")
         )?;
@@ -233,6 +371,14 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
         Some(key) => store.accounts(key).map_err(session_backend_error)?,
         None => Vec::new(),
     };
+    let default = match &key {
+        Some(key) => store
+            .default_account(key)
+            .map_err(session_backend_error)?
+            .filter(|account| accounts.iter().any(|known| known == account)),
+        None => None,
+    };
+    let scope = plugin_scope(&plugin);
     let webhook_configured = manifest.webhook.is_some()
         && store
             .read_webhook_secret(manifest.name.as_str())
@@ -249,12 +395,14 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "name": manifest.name.as_str(),
                 "version": manifest.version,
                 "description": manifest.description,
+                "scope": scope,
                 "mcp": manifest.mcp.as_deref(),
                 "provider": key.as_ref().map(ProviderKey::as_str),
                 "scopes": manifest.auth.as_ref().map(|a| a.scopes.as_slice()).unwrap_or(&[]),
                 "help": plugin.help_path(),
                 "tools": tools,
                 "accounts": accounts,
+                "default_account": default,
                 "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
                     "path": format!("/hooks/{}", manifest.name),
                     "event": w.event,
@@ -273,6 +421,7 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}  {}", manifest.name, manifest.description)?;
     writeln!(stdout, "version   {}", manifest.version)?;
+    writeln!(stdout, "scope     {scope}")?;
     if let Some(mcp_url) = &manifest.mcp {
         writeln!(stdout, "mcp       {mcp_url}")?;
     }
@@ -287,7 +436,19 @@ fn show(name: &str, format: OutputFormat) -> Result<u8, CliError> {
                 "accounts  none; run: ansi plugins connect {}",
                 manifest.name
             )?,
-            several => writeln!(stdout, "accounts  {}", several.join(", "))?,
+            several => {
+                let rendered: Vec<String> = several
+                    .iter()
+                    .map(|account| {
+                        if default.as_deref() == Some(account.as_str()) {
+                            format!("{account} (default)")
+                        } else {
+                            account.clone()
+                        }
+                    })
+                    .collect();
+                writeln!(stdout, "accounts  {}", rendered.join(", "))?;
+            }
         }
     }
     if let Some(webhook) = &manifest.webhook {
@@ -463,11 +624,15 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
     };
     let store = credentials()?;
     let accounts = store.accounts(&key).map_err(session_backend_error)?;
-    let Some(account) = accounts.first() else {
+    let default = store.default_account(&key).map_err(session_backend_error)?;
+    let preferred = default
+        .filter(|account| accounts.iter().any(|known| known == account))
+        .or_else(|| accounts.first().cloned());
+    let Some(account) = preferred else {
         return Ok(Coverage::NoAccount);
     };
-    let Some(record) = store.read(&key, account).map_err(session_backend_error)? else {
-        return Ok(Coverage::Partial(account.clone()));
+    let Some(record) = store.read(&key, &account).map_err(session_backend_error)? else {
+        return Ok(Coverage::Partial(account));
     };
     let granted = record.granted_scopes();
     let mut covered = true;
@@ -478,24 +643,43 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
         }
     }
     if covered {
-        return Ok(Coverage::Covered(account.clone()));
+        return Ok(Coverage::Covered(account));
     }
-    Ok(Coverage::Partial(account.clone()))
+    Ok(Coverage::Partial(account))
 }
 
 fn remove(name: &str) -> Result<u8, CliError> {
-    let plugin = installed(name)?;
+    let plugin = installed_global(name)?;
     fs::remove_dir_all(&plugin.directory)?;
     let store = credentials()?;
     let _ = store.remove_webhook_secret(plugin.manifest.name.as_str());
     if let Some(key) = key_of(&plugin.manifest) {
-        println!(
-            "removed {}; its {key} account stays connected for other plugins, or run: ansi plugins disconnect {}",
-            plugin.manifest.name, plugin.manifest.name
-        );
-    } else {
-        println!("removed {}", plugin.manifest.name);
+        let connected = store.accounts(&key).map_err(session_backend_error)?;
+        if !connected.is_empty() {
+            let siblings: Vec<String> = available_plugins()?
+                .into_iter()
+                .filter(|other| {
+                    other.manifest.name != plugin.manifest.name
+                        && key_of(&other.manifest).as_ref() == Some(&key)
+                })
+                .map(|other| other.manifest.name.to_string())
+                .collect();
+            if siblings.is_empty() {
+                println!(
+                    "removed {}; its {key} account stays connected — run: ansi plugins disconnect {key} to forget it",
+                    plugin.manifest.name
+                );
+            } else {
+                println!(
+                    "removed {}; its {key} account stays connected for {} — run: ansi plugins disconnect {key} to forget it",
+                    plugin.manifest.name,
+                    siblings.join(", ")
+                );
+            }
+            return Ok(0);
+        }
     }
+    println!("removed {}", plugin.manifest.name);
     Ok(0)
 }
 
@@ -625,7 +809,7 @@ fn connect(
 }
 
 /// Which account the flow must end up with: the named one, the only one,
-/// or none yet.
+/// the default one, or none yet.
 fn target_account(
     key: &ProviderKey,
     store: &CredentialStore,
@@ -636,10 +820,17 @@ fn target_account(
         (Some(named), _) => Ok(Some(named.to_owned())),
         (None, []) => Ok(None),
         (None, [only]) => Ok(Some(only.clone())),
-        (None, several) => Err(usage_error(format!(
-            "{key} has several accounts; pass --account with one of: {}",
-            several.join(", ")
-        ))),
+        (None, several) => {
+            if let Some(default) = store.default_account(key).map_err(session_backend_error)?
+                && several.iter().any(|known| known == &default)
+            {
+                return Ok(Some(default));
+            }
+            Err(usage_error(format!(
+                "{key} has several accounts; pass --account with one of: {}",
+                several.join(", ")
+            )))
+        }
     }
 }
 
@@ -713,13 +904,23 @@ fn report_connection(
     writeln!(stdout, "✓ Connected {identity}")?;
     writeln!(stdout, "  Access: {}", access_summary(manifest))?;
     let mut siblings = Vec::new();
-    for other in installed_plugins(&directory()?).map_err(session_backend_error)? {
+    for other in available_plugins()? {
         if other.manifest.name != manifest.name && key_of(&other.manifest).as_ref() == Some(key) {
             siblings.push(other.manifest.name.as_str().to_owned());
         }
     }
     if !siblings.is_empty() {
         writeln!(stdout, "  Shared with: {}", siblings.join(", "))?;
+    }
+    let store = credentials()?;
+    let connected = store.accounts(key).map_err(session_backend_error)?;
+    let default = store.default_account(key).map_err(session_backend_error)?;
+    if connected.len() > 1 && default.is_none() {
+        writeln!(
+            stdout,
+            "  Multiple accounts connected; pick a default: ansi plugins default {} {identity}",
+            manifest.name
+        )?;
     }
     if let Some((tool, _policies)) = manifest.tools.iter().next() {
         writeln!(
@@ -735,9 +936,10 @@ fn report_connection(
 }
 
 fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
-    let plugin = installed(name)?;
     let store = credentials()?;
-    let Some(key) = key_of(&plugin.manifest) else {
+    if let Ok(plugin) = installed(name)
+        && key_of(&plugin.manifest).is_none()
+    {
         if store
             .remove_webhook_secret(plugin.manifest.name.as_str())
             .map_err(session_backend_error)?
@@ -747,7 +949,8 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
             println!("{} has no connected account", plugin.manifest.name);
         }
         return Ok(0);
-    };
+    }
+    let (key, _label) = resolve_provider_key(name, &store)?;
     let accounts = store.accounts(&key).map_err(session_backend_error)?;
     let account = match (account, accounts.as_slice()) {
         (Some(named), _) => named.to_owned(),
@@ -775,31 +978,87 @@ fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliError> {
 }
 
 fn accounts(name: &str, format: OutputFormat) -> Result<u8, CliError> {
-    let plugin = installed(name)?;
-    let Some(key) = key_of(&plugin.manifest) else {
+    let store = credentials()?;
+    if let Ok(plugin) = installed(name)
+        && key_of(&plugin.manifest).is_none()
+    {
         if format == OutputFormat::Json {
             println!("[]");
         } else {
             println!("{} has no OAuth accounts", plugin.manifest.name);
         }
         return Ok(0);
-    };
-    let accounts = credentials()?
-        .accounts(&key)
-        .map_err(session_backend_error)?;
+    }
+    let (key, label) = resolve_provider_key(name, &store)?;
+    let accounts = store.accounts(&key).map_err(session_backend_error)?;
+    let default = store
+        .default_account(&key)
+        .map_err(session_backend_error)?
+        .filter(|account| accounts.iter().any(|known| known == account));
     if format == OutputFormat::Json {
         println!("{}", serde_json::json!(accounts));
         return Ok(0);
     }
     if accounts.is_empty() {
-        println!(
-            "{} has no connected account; run: ansi plugins connect {}",
-            plugin.manifest.name, plugin.manifest.name
-        );
+        println!("{label} has no connected account; run: ansi plugins connect {label}");
         return Ok(0);
     }
     for account in accounts {
-        println!("{account}");
+        if default.as_deref() == Some(account.as_str()) {
+            println!("{account} (default)");
+        } else {
+            println!("{account}");
+        }
+    }
+    Ok(0)
+}
+
+fn default_account(name: &str, account: Option<&str>, clear: bool) -> Result<u8, CliError> {
+    let store = credentials()?;
+    let (key, label) = resolve_provider_key(name, &store)?;
+    if clear {
+        if store
+            .clear_default_account(&key)
+            .map_err(session_backend_error)?
+        {
+            println!("cleared default account for {label} ({key})");
+        } else {
+            println!("no default account was set for {label} ({key})");
+        }
+        return Ok(0);
+    }
+    let accounts = store.accounts(&key).map_err(session_backend_error)?;
+    if let Some(target) = account {
+        if !accounts.iter().any(|known| known == target) {
+            return Err(usage_error(format!(
+                "{target} is not connected for {label} ({key}); connected: {}",
+                if accounts.is_empty() {
+                    "none".to_owned()
+                } else {
+                    accounts.join(", ")
+                }
+            )));
+        }
+        store
+            .set_default_account(&key, target)
+            .map_err(session_backend_error)?;
+        println!("✓ Default account for {label} ({key}): {target}");
+        return Ok(0);
+    }
+    let current = store
+        .default_account(&key)
+        .map_err(session_backend_error)?
+        .filter(|known| accounts.iter().any(|a| a == known));
+    match current {
+        Some(default) => println!("{default}"),
+        None => match accounts.as_slice() {
+            [] => println!("{label} ({key}) has no connected account"),
+            [only] => println!("{only} (only connected account)"),
+            several => println!(
+                "no default account set for {label} ({key}); connected: {}",
+                several.join(", ")
+            ),
+        },
     }
     Ok(0)
 }

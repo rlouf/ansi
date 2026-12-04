@@ -406,13 +406,13 @@ impl Runtime {
                     sink: Some(sink.clone()),
                 };
                 environment.configure_tool("web", "search", context.clone(), None)?;
-                let mut mounted_tools = Vec::new();
-                if let Ok(installed) = plugins.installed()
+                let mut discovered = crate::plugins::DiscoveredPlugins::default();
+                if let Ok(installed) = plugins.installed_for_workspace(Some(workspace))
                     && !installed.is_empty()
                     && let Ok(service) = plugins.service()
                 {
+                    let mut grants = BTreeMap::new();
                     for plugin in installed {
-                        let mut grants = BTreeMap::new();
                         grants.insert(
                             plugin.manifest.name.as_str().to_owned(),
                             ansi_plugin::Grants::new([
@@ -420,14 +420,20 @@ impl Runtime {
                                 ansi_plugin::Permission::Write,
                             ]),
                         );
-                        if let Ok(tools) =
-                            service.filesystem_tools(&grants, ansi_plugin::Source::Human)
-                        {
-                            mounted_tools.extend(tools);
-                        }
+                    }
+                    if let Ok(found) = service.discover_filesystem_tools(
+                        &grants,
+                        ansi_plugin::Source::Human,
+                        Some(workspace),
+                    ) {
+                        discovered = found;
                     }
                 }
-                environment.configure_mcp(context, mounted_tools)?;
+                environment.configure_mcp_with_unavailable(
+                    context,
+                    discovered.tools,
+                    discovered.unavailable,
+                )?;
                 Ok(())
             }))
             .map_err(|error| {

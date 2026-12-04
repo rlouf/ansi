@@ -573,12 +573,27 @@ impl Namespace {
         context: Context,
         tools: Vec<crate::plugins::service::MountedTool>,
     ) -> io::Result<()> {
+        self.configure_mcp_with_unavailable(context, tools, Vec::new())
+    }
+
+    pub(crate) fn configure_mcp_with_unavailable(
+        &self,
+        context: Context,
+        tools: Vec<crate::plugins::service::MountedTool>,
+        unavailable: Vec<crate::plugins::service::UnavailablePlugin>,
+    ) -> io::Result<()> {
         {
             let mut actors = self.actors.lock().map_err(super::poison)?;
             let actor = self.actor(&mut actors, &context.session)?;
             for (server, tool) in std::mem::take(&mut actor.mcp_services) {
                 actor.catalog.unregister(&server, &tool);
             }
+            actor.catalog.set_unavailable_groups(
+                unavailable
+                    .into_iter()
+                    .map(|item| (item.server, item.description, item.error.message))
+                    .collect(),
+            );
         }
         for tool in tools {
             if tool.server == "web" && tool.tool == "search" {

@@ -1,5 +1,6 @@
 //! Where installed plugins live and how they are read back.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,39 @@ pub fn plugins_dir() -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(home).join(".ansi").join("plugins"))
+}
+
+/// Returns the per-workspace plugin directory, `<workspace>/plugins`.
+#[must_use]
+pub fn workspace_plugins_dir(workspace: &Path) -> PathBuf {
+    workspace.join("plugins")
+}
+
+/// Discovers plugins across multiple directories in precedence order.
+///
+/// Earlier directories win when two directories declare a plugin with the same
+/// name. Missing directories are treated as empty; unreadable directories or
+/// invalid manifests return [`PluginStoreError`].
+///
+/// # Errors
+///
+/// Returns [`PluginStoreError`] when a directory cannot be listed or a manifest
+/// cannot be read or parsed.
+pub fn discover_plugins(directories: &[&Path]) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+    let mut visited = BTreeSet::new();
+    let mut merged: BTreeMap<String, InstalledPlugin> = BTreeMap::new();
+    for &directory in directories {
+        let key = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        if !visited.insert(key) {
+            continue;
+        }
+        for plugin in installed_plugins(directory)? {
+            merged
+                .entry(plugin.manifest.name.as_str().to_owned())
+                .or_insert(plugin);
+        }
+    }
+    Ok(merged.into_values().collect())
 }
 
 /// Reads every plugin installed under a directory.

@@ -799,3 +799,121 @@ fn native_invoke_streams_large_unicode_results_without_line_limits() {
         "é".repeat(4_300_000)
     );
 }
+
+#[test]
+fn missing_manifest_tools_are_named_in_error_message() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let plugins_dir = fixture.config.plugins_dir.as_ref().unwrap();
+    fs::write(
+        plugins_dir.join("gmail").join("plugin.yaml"),
+        format!(
+            r#"
+name: gmail
+version: 1
+description: Mail.
+mcp: {}/mcp
+auth: {{provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}}
+tools:
+  search_threads: read
+  missing_alpha: read
+  missing_beta: read
+"#,
+            fixture.server.base
+        ),
+    )
+    .unwrap();
+    let service = fixture.service();
+    let request = fixture.request(Source::Model, &read_only());
+    let error = service
+        .filesystem_tools(&request.grants, request.source)
+        .err()
+        .expect("missing manifest tools must fail");
+    assert_eq!(error.code, ansi_plugin::ErrorCode::ToolUnavailable);
+    assert!(
+        error.message.contains("missing_alpha, missing_beta"),
+        "{error}"
+    );
+}
+
+#[test]
+fn tool_catalogue_is_cached_across_discovery_calls() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let service = fixture.service();
+    let request = fixture.request(Source::Model, &read_only());
+    let first = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    let second = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    let list_calls = fixture
+        .server
+        .received()
+        .iter()
+        .filter(|received| received.message["method"] == "tools/list")
+        .count();
+    assert_eq!(list_calls, 1, "tools/list should be cached per connection");
+}
+
+#[test]
+fn discover_filesystem_tools_isolates_failures_and_prefers_workspace_plugins() {
+    let fixture = Fixture::new();
+    fixture.connect("remi@example.test");
+    let plugins_dir = fixture.config.plugins_dir.as_ref().unwrap();
+
+    // A second global plugin that is NOT connected.
+    fs::create_dir_all(plugins_dir.join("disconnected")).unwrap();
+    fs::write(
+        plugins_dir.join("disconnected").join("plugin.yaml"),
+        r#"
+name: disconnected
+version: 1
+description: Offline service.
+mcp: https://offline.example.test/mcp
+tools:
+  ping: read
+"#,
+    )
+    .unwrap();
+
+    // A workspace plugin in <workspace>/plugins/local-mail (overrides any global copy).
+    let workspace_plugin_dir = fixture.workspace.join("plugins").join("local-mail");
+    fs::create_dir_all(&workspace_plugin_dir).unwrap();
+    fs::write(
+        workspace_plugin_dir.join("plugin.yaml"),
+        format!(
+            r#"
+name: local-mail
+version: 1
+description: Workspace mail plugin.
+mcp: {}/mcp
+auth: {{provider: google, scopes: [https://www.googleapis.com/auth/gmail.readonly]}}
+tools:
+  search_threads: read
+"#,
+            fixture.server.base
+        ),
+    )
+    .unwrap();
+
+    let service = fixture.service();
+    let mut grants = BTreeMap::new();
+    for name in ["gmail", "disconnected", "local-mail"] {
+        grants.insert(name.to_owned(), Grants::new([Permission::Read]));
+    }
+    let discovered = service
+        .discover_filesystem_tools(&grants, Source::Model, Some(&fixture.workspace))
+        .unwrap();
+    let mounted_servers: Vec<&str> = discovered.tools.iter().map(|t| t.server.as_str()).collect();
+    assert_eq!(mounted_servers, vec!["gmail", "local-mail"]);
+    assert_eq!(discovered.unavailable.len(), 1);
+    assert_eq!(discovered.unavailable[0].server, "disconnected");
+    assert_eq!(
+        discovered.unavailable[0].error.code,
+        ansi_plugin::ErrorCode::AuthenticationRequired
+    );
+}

@@ -51,6 +51,7 @@ pub(crate) struct HttpBridge {
 impl HttpBridge {
     pub(crate) async fn start(
         ninep_socket: PathBuf,
+        workspace: PathBuf,
         plugins: Arc<LazyPluginService>,
         config: HttpConfig,
         hook_sockets: BTreeMap<String, PathBuf>,
@@ -85,6 +86,7 @@ impl HttpBridge {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared = Arc::new(BridgeContext {
             ninep_socket,
+            workspace,
             plugins,
             token,
             max_body_bytes: config.max_body_bytes,
@@ -131,6 +133,7 @@ impl HttpBridge {
 
 struct BridgeContext {
     ninep_socket: PathBuf,
+    workspace: PathBuf,
     plugins: Arc<LazyPluginService>,
     token: Option<String>,
     max_body_bytes: usize,
@@ -368,7 +371,7 @@ async fn handle_declarative_webhook(
     plugin_name: &str,
     request: &HttpRequest,
 ) -> std::io::Result<()> {
-    let installed = match ctx.plugins.installed() {
+    let installed = match ctx.plugins.installed_for_workspace(Some(&ctx.workspace)) {
         Ok(plugins) => plugins,
         Err(error) => {
             return write_json(stream, 500, &json!({"error": error.to_string()})).await;

@@ -232,6 +232,15 @@ impl Environment {
     ) -> io::Result<()> {
         self.namespace.configure_mcp(context, tools)
     }
+    pub(crate) fn configure_mcp_with_unavailable(
+        &self,
+        context: Context,
+        tools: Vec<crate::plugins::service::MountedTool>,
+        unavailable: Vec<crate::plugins::service::UnavailablePlugin>,
+    ) -> io::Result<()> {
+        self.namespace
+            .configure_mcp_with_unavailable(context, tools, unavailable)
+    }
     pub(crate) fn mounted_tool_groups(
         &self,
         id: &str,

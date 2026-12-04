@@ -7,7 +7,7 @@
 
 #[path = "mounts.rs"]
 mod mounts;
-pub use mounts::MountedTool;
+pub use mounts::{DiscoveredPlugins, MountedTool, UnavailablePlugin};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,7 +17,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ansi_journal::DraftEvent;
 use ansi_plugin::{ErrorCode, Grants, PluginError, PluginManifest, Source};
@@ -27,7 +27,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::credentials::{CredentialStore, ProviderKey};
-use super::store::{InstalledPlugin, PluginStoreError, installed_plugins};
+use super::store::{InstalledPlugin, PluginStoreError, discover_plugins, workspace_plugins_dir};
 use crate::mcp::McpPluginClient;
 
 /// The environment variable naming the namespace socket a shell's lease is
@@ -48,6 +48,7 @@ pub const CALL_FAILED_EVENT: &str = "ansi.plugin.call.failed";
 const ROOT_PREFIX: &str = "ansi-plugins-";
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const TOOL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Records the service's facts in a journal.
 pub trait PluginJournal: Send + Sync {
@@ -169,8 +170,42 @@ impl From<io::Error> for ServiceError {
     }
 }
 
+struct CachedTools {
+    fetched_at: Instant,
+    tools: Vec<crate::mcp::client::Tool>,
+}
+
 struct Connection {
     client: McpPluginClient,
+    tools: tokio::sync::Mutex<Option<CachedTools>>,
+}
+
+impl Connection {
+    fn new(client: McpPluginClient) -> Self {
+        Self {
+            client,
+            tools: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(Vec<crate::mcp::client::Tool>, bool), crate::mcp::McpError> {
+        let mut cache = self.tools.lock().await;
+        if !force_refresh
+            && let Some(cached) = cache.as_ref()
+            && cached.fetched_at.elapsed() < TOOL_CACHE_TTL
+        {
+            return Ok((cached.tools.clone(), true));
+        }
+        let tools = self.client.protocol_client().list_tools().await?;
+        *cache = Some(CachedTools {
+            fetched_at: Instant::now(),
+            tools: tools.clone(),
+        });
+        Ok((tools, false))
+    }
 }
 
 struct Inner {
@@ -256,16 +291,30 @@ impl PluginService {
     ///
     /// Returns [`PluginStoreError`] when a manifest cannot be read.
     pub fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        installed_under(&self.inner.config)
+        self.installed_for_workspace(None)
     }
 
-    /// Issues a session-scoped lease and puts call on the shell's PATH.
+    /// Reads plugins discovered in `<workspace>/plugins` (when supplied) ahead
+    /// of the configured per-user plugin directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginStoreError`] when a directory cannot be listed or a
+    /// manifest cannot be read or parsed.
+    pub fn installed_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+        installed_under(&self.inner.config, workspace)
+    }
+
+    /// Issues a session-scoped lease and puts `ansi-invoke` on the shell's PATH.
     ///
     /// # Errors
     /// Returns an error if authentication, tool discovery, namespace setup, or
     /// creation of the helper directory fails.
     pub fn lease(self: &Arc<Self>, request: LeaseRequest) -> io::Result<ShellLease> {
-        let (lease, _bin_dir, _socket) = self.issue(request, None)?;
+        let (lease, _bin_dir, _socket) = self.issue(request, None, None)?;
         Ok(lease)
     }
 
@@ -282,6 +331,21 @@ impl PluginService {
         request: LeaseRequest,
         pid: u32,
     ) -> io::Result<OwnedLease> {
+        self.lease_owned_for_workspace(request, pid, None)
+    }
+
+    /// Issues an owned lease discovering plugins in `<workspace>/plugins` ahead
+    /// of the per-user plugin directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`PluginService::lease_owned`].
+    pub fn lease_owned_for_workspace(
+        self: &Arc<Self>,
+        request: LeaseRequest,
+        pid: u32,
+        workspace: Option<&Path>,
+    ) -> io::Result<OwnedLease> {
         let id = Uuid::new_v4().simple().to_string();
         let path = self.inner.root.join(format!("lease-{id}.json"));
         let owner = Owner {
@@ -289,7 +353,7 @@ impl PluginService {
             pid,
             path: path.clone(),
         };
-        let (lease, bin_dir, socket) = self.issue(request, Some(owner))?;
+        let (lease, bin_dir, socket) = self.issue(request, Some(owner), workspace)?;
         let contents = json!({
             "socket": socket,
             "token": lease.token,
@@ -315,6 +379,7 @@ impl PluginService {
         self: &Arc<Self>,
         request: LeaseRequest,
         owner: Option<Owner>,
+        workspace: Option<&Path>,
     ) -> io::Result<(ShellLease, PathBuf, PathBuf)> {
         let namespace =
             crate::services::namespace::Namespace::shared(&request.tool_context.database)?;
@@ -330,10 +395,14 @@ impl PluginService {
             return Err(io::Error::other("tool context and lease session differ"));
         }
         if request.source == Source::Model || !namespace.has_services(&request.session_id)? {
-            let tools = self
-                .filesystem_tools(&request.grants, Source::Model)
+            let discovered = self
+                .discover_filesystem_tools(&request.grants, Source::Model, workspace)
                 .map_err(io::Error::other)?;
-            namespace.configure_mcp(request.tool_context.clone(), tools)?;
+            namespace.configure_mcp_with_unavailable(
+                request.tool_context.clone(),
+                discovered.tools,
+                discovered.unavailable,
+            )?;
             if let Some(config) = &request.web_search {
                 namespace.configure_tool(
                     "web",
@@ -427,7 +496,20 @@ impl LazyPluginService {
     ///
     /// Returns [`PluginStoreError`] when a manifest cannot be read.
     pub fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        installed_under(&self.config)
+        self.installed_for_workspace(None)
+    }
+
+    /// Reads plugins discovered in `<workspace>/plugins` (when supplied) ahead
+    /// of the per-user plugin directory, without starting the service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginStoreError`] when a manifest cannot be read.
+    pub fn installed_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+        installed_under(&self.config, workspace)
     }
 
     /// Returns the running service, starting it the first time.
@@ -467,11 +549,19 @@ impl fmt::Debug for LazyPluginService {
     }
 }
 
-fn installed_under(config: &ServiceConfig) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-    match &config.plugins_dir {
-        Some(directory) => installed_plugins(directory),
-        None => Ok(Vec::new()),
+fn installed_under(
+    config: &ServiceConfig,
+    workspace: Option<&Path>,
+) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+    let workspace_dir = workspace.map(workspace_plugins_dir);
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(dir) = workspace_dir.as_deref() {
+        dirs.push(dir);
     }
+    if let Some(dir) = config.plugins_dir.as_deref() {
+        dirs.push(dir);
+    }
+    discover_plugins(&dirs)
 }
 
 /// Removes the roots left by services whose process died without
@@ -543,8 +633,11 @@ fn end_lease(token: &str, leased: Option<Leased>) {
 }
 
 impl Inner {
-    fn installed(&self) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
-        installed_under(&self.config)
+    fn installed_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<Vec<InstalledPlugin>, PluginStoreError> {
+        installed_under(&self.config, workspace)
     }
 
     /// Ends the leases of owners that are no longer running, which a shell
@@ -596,9 +689,11 @@ impl Inner {
         account: &str,
     ) -> Result<Arc<Connection>, PluginError> {
         let connection_key = connection_key(manifest, account);
-        let mut connections = self.connections.lock().await;
-        if let Some(connection) = connections.get(&connection_key) {
-            return Ok(Arc::clone(connection));
+        {
+            let connections = self.connections.lock().await;
+            if let Some(connection) = connections.get(&connection_key) {
+                return Ok(Arc::clone(connection));
+            }
         }
         let (Some(mcp_url), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
             return Err(PluginError::new(
@@ -617,9 +712,18 @@ impl Inner {
             })?;
         let authorized = AuthClient::new(http, manager);
         let client = McpPluginClient::connect_with(authorized, mcp_url, &[]).await?;
-        let connection = Arc::new(Connection { client });
-        connections.insert(connection_key, Arc::clone(&connection));
-        Ok(connection)
+        let created = Arc::new(Connection::new(client));
+        let mut connections = self.connections.lock().await;
+        if let Some(existing) = connections.get(&connection_key) {
+            let existing = Arc::clone(existing);
+            drop(connections);
+            if let Ok(conn) = Arc::try_unwrap(created) {
+                conn.client.close().await;
+            }
+            return Ok(existing);
+        }
+        connections.insert(connection_key, Arc::clone(&created));
+        Ok(created)
     }
 
     /// Drops a connection whose server refused it, so the next call rebuilds
@@ -647,5 +751,9 @@ impl Inner {
 }
 
 fn connection_key(manifest: &PluginManifest, account: &str) -> String {
-    format!("{}:{account}", manifest.name)
+    format!(
+        "{}:{}:{account}",
+        manifest.name,
+        manifest.mcp.as_deref().unwrap_or("")
+    )
 }

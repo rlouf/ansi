@@ -417,3 +417,59 @@ fn a_fresh_token_is_handed_out_without_a_refresh() {
         .count();
     assert_eq!(refreshes, 0);
 }
+
+#[test]
+fn default_account_resolves_ambiguity_and_clears_when_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(root.path());
+    let manifest = parse_manifest(LINEAR.as_bytes()).unwrap();
+    let key = key();
+    store
+        .write(
+            &key,
+            &record("a@example.test", "https://s", "https://s", now()),
+        )
+        .unwrap();
+    store
+        .write(
+            &key,
+            &record("b@example.test", "https://s", "https://s", now()),
+        )
+        .unwrap();
+    store.write_webhook_secret("github", "secret").unwrap();
+    assert_eq!(store.providers().unwrap(), vec![key.clone()]);
+
+    let error = store.resolve_account(&manifest, &key, None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccountAmbiguous);
+    assert!(
+        error.message.contains("ansi plugins default linear"),
+        "{error}"
+    );
+
+    assert!(
+        store
+            .set_default_account(&key, "nobody@example.test")
+            .is_err()
+    );
+    store.set_default_account(&key, "b@example.test").unwrap();
+    assert_eq!(
+        store.default_account(&key).unwrap().as_deref(),
+        Some("b@example.test")
+    );
+    assert_eq!(
+        store.accounts(&key).unwrap(),
+        vec!["a@example.test", "b@example.test"],
+        ".default marker must not appear as an account"
+    );
+    assert_eq!(
+        store.resolve_account(&manifest, &key, None).unwrap(),
+        "b@example.test"
+    );
+
+    assert!(store.remove(&key, "b@example.test").unwrap());
+    assert_eq!(store.default_account(&key).unwrap(), None);
+    assert_eq!(
+        store.resolve_account(&manifest, &key, None).unwrap(),
+        "a@example.test"
+    );
+}

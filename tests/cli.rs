@@ -3280,3 +3280,103 @@ fn plugins_help_drops_stale_bang_syntax_and_missing_model_fails_before_vm() {
     assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     assert!(err.contains("[[models]]"), "{err}");
 }
+
+#[test]
+fn plugins_cli_supports_default_account_remove_disconnect_and_workspace_plugins() {
+    let home = tempfile::TempDir::new().unwrap();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let run_cli = |args: &[&str]| {
+        command()
+            .current_dir(workspace.path())
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Install bundled linear without connecting, then pre-populate two accounts in the credential store.
+    let install = run_cli(&["plugins", "install", "linear", "--no-connect"]);
+    assert!(install.status.success(), "{}", stderr_of(&install));
+    let store = ansi::host::plugins::CredentialStore::new(home.path().join(".ansi/credentials"));
+    let key = ansi::host::plugins::ProviderKey::of(
+        ansi_plugin::OAuthProvider::Mcp,
+        "https://mcp.linear.app/mcp",
+    );
+    for account in ["alice@example.test", "bob@example.test"] {
+        store
+            .write(
+                &key,
+                &ansi::host::plugins::StoredCredential {
+                    account: account.to_owned(),
+                    provider: ansi_plugin::OAuthProvider::Mcp,
+                    server: "https://mcp.linear.app/mcp".to_owned(),
+                    registration: ansi::host::plugins::Registration {
+                        client_id: "dyn".to_owned(),
+                        client_secret: None,
+                    },
+                    credentials: serde_json::json!({
+                        "client_id": "dyn",
+                        "granted_scopes": ["read"],
+                    }),
+                },
+            )
+            .unwrap();
+    }
+
+    // Set and show default account.
+    let set_default = run_cli(&["plugins", "default", "linear", "bob@example.test"]);
+    assert!(set_default.status.success(), "{}", stderr_of(&set_default));
+    let accounts = run_cli(&["plugins", "accounts", "linear"]);
+    assert!(accounts.status.success(), "{}", stderr_of(&accounts));
+    let accounts_text = stdout_of(&accounts);
+    assert!(
+        accounts_text.contains("bob@example.test (default)"),
+        "{accounts_text}"
+    );
+
+    // Removing the plugin keeps credentials and prints a working disconnect hint.
+    let remove = run_cli(&["plugins", "remove", "linear"]);
+    assert!(remove.status.success(), "{}", stderr_of(&remove));
+    let remove_out = stdout_of(&remove);
+    assert!(
+        remove_out.contains("ansi plugins disconnect mcp.linear.app"),
+        "{remove_out}"
+    );
+
+    // Disconnect works both by raw provider key and by removed bundled plugin name.
+    let disc_key = run_cli(&[
+        "plugins",
+        "disconnect",
+        "mcp.linear.app",
+        "--account",
+        "bob@example.test",
+    ]);
+    assert!(disc_key.status.success(), "{}", stderr_of(&disc_key));
+    let disc_bundled = run_cli(&["plugins", "disconnect", "linear"]);
+    assert!(
+        disc_bundled.status.success(),
+        "{}",
+        stderr_of(&disc_bundled)
+    );
+    assert!(store.accounts(&key).unwrap().is_empty());
+
+    // Workspace plugins under <workspace>/plugins/<name> are discovered and protected from `remove`.
+    let ws_plugin = workspace.path().join("plugins/custom");
+    std::fs::create_dir_all(&ws_plugin).unwrap();
+    std::fs::write(
+        ws_plugin.join("plugin.yaml"),
+        "name: custom\nversion: 1\ndescription: Project plugin.\nmcp: https://custom.example.test/mcp\ntools:\n  ping: read\n",
+    )
+    .unwrap();
+    let list = run_cli(&["plugins", "list"]);
+    assert!(list.status.success(), "{}", stderr_of(&list));
+    let list_text = stdout_of(&list);
+    assert!(list_text.contains("custom [project]"), "{list_text}");
+    let remove_ws = run_cli(&["plugins", "remove", "custom"]);
+    assert!(!remove_ws.status.success());
+    assert!(
+        stderr_of(&remove_ws).contains("workspace plugin"),
+        "{}",
+        stderr_of(&remove_ws)
+    );
+}

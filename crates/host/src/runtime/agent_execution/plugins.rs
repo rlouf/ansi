@@ -97,7 +97,7 @@ pub(in crate::runtime) fn plugin_lease_request(
         return Ok(None);
     };
     let installed = plugins
-        .installed()
+        .installed_for_workspace(Some(&task.project_root))
         .map_err(|error| format!("the installed plugins cannot be read: {error}"))?;
     let grants = plugin_grants(&task.agent, &installed);
     let service = plugins

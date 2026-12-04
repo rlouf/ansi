@@ -169,7 +169,7 @@ pub(super) enum Command {
     #[command(
         about = "Install, connect, and inspect external-service plugins",
         long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Install a bundled plugin or local YAML manifest and connect credentials once; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
-        after_long_help = "Examples:\n  ansi plugins install linear\n  ansi plugins install ./github.yaml\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins connect linear\n  ansi plugins connect github --webhook-secret SECRET\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
+        after_long_help = "Examples:\n  ansi plugins install linear\n  ansi plugins install ./github.yaml\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins connect linear\n  ansi plugins connect github --webhook-secret SECRET\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
     )]
     Plugins(super::plugins::PluginsArgs),
 }

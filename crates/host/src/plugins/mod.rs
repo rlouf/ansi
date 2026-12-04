@@ -18,8 +18,11 @@ pub use credentials::{
     StoredCredential,
 };
 pub use service::{
-    CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, LazyPluginService, LeaseRequest,
-    OwnedLease, PluginJournal, PluginService, SOCKET_VARIABLE, ServiceConfig, ServiceError,
-    ShellLease, TOKEN_VARIABLE,
+    CALL_COMPLETED_EVENT, CALL_FAILED_EVENT, CALL_STARTED_EVENT, DiscoveredPlugins,
+    LazyPluginService, LeaseRequest, MountedTool, OwnedLease, PluginJournal, PluginService,
+    SOCKET_VARIABLE, ServiceConfig, ServiceError, ShellLease, TOKEN_VARIABLE, UnavailablePlugin,
 };
-pub use store::{InstalledPlugin, PluginStoreError, installed_plugins, plugins_dir, read_plugin};
+pub use store::{
+    InstalledPlugin, PluginStoreError, discover_plugins, installed_plugins, plugins_dir,
+    read_plugin, workspace_plugins_dir,
+};
