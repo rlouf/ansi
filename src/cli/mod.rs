@@ -9,6 +9,7 @@ mod delegation;
 mod entry;
 mod init;
 mod inspect;
+mod new;
 mod ninep;
 mod observer;
 mod ops;

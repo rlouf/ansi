@@ -321,6 +321,8 @@ Any other key is an error when the workspace loads. There is no `tools` key:
 every agent has the same Bash tool, and service access follows the agent's
 grants.
 
+`ansi new agent <slug>` scaffolds a validated `agents/<slug>.md` (or directory-backed `agents/<slug>/AGENT.md` with `--dir`, or `~/.ansi/agents/<slug>.md` with `--global`), and `ansi new skill <name>` scaffolds `skills/<name>/SKILL.md` (with optional `--bin` helper); both open `$VISUAL`/`$EDITOR` in interactive terminals (`--no-edit` skips, `--edit` forces) and re-validate on close.
+
 `ansi --agent map` opens a session as that agent, with its instructions.
 `--instructions FILE` replaces the built-in agent's instructions for one
 run. Skills are `skills/<name>/SKILL.md` files in the
