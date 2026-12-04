@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -84,7 +84,8 @@ pub(crate) fn build_agent_mounts(
     }
     let mut entries = BTreeMap::new();
     for (slug, specs) in grouped {
-        let agents_dir = resolve_agents_dir(project_root, &slug);
+        let allow_global = specs.iter().all(|mount| mount.mode == MountMode::Ro);
+        let agents_dir = resolve_agents_dir(project_root, &slug, allow_global);
         entries.insert(
             slug.clone(),
             Entry::Directory(Arc::new(MountedAgentDir {
@@ -98,12 +99,13 @@ pub(crate) fn build_agent_mounts(
     entries
 }
 
-fn resolve_agents_dir(project_root: &Path, slug: &str) -> PathBuf {
+fn resolve_agents_dir(project_root: &Path, slug: &str, allow_global: bool) -> PathBuf {
     let local = project_root.join("agents");
     if agent_exists_in(&local, slug) {
         return local;
     }
-    if let Some(global) = global_agents_dir()
+    if allow_global
+        && let Some(global) = global_agents_dir()
         && agent_exists_in(&global, slug)
     {
         return global;
@@ -757,6 +759,21 @@ fn check_no_escalation(existing: &AgentSpec, updated: &AgentSpec) -> io::Result<
     if existing.extends != updated.extends {
         return denied("extends");
     }
+    if existing.skills != updated.skills || existing.skills_inherit != updated.skills_inherit {
+        return denied("skills");
+    }
+    if existing.model != updated.model {
+        return denied("model");
+    }
+    if existing.jobs != updated.jobs {
+        return denied("jobs");
+    }
+    if existing.locks != updated.locks {
+        return denied("locks");
+    }
+    if existing.output != updated.output {
+        return denied("output");
+    }
     if !existing.enabled && updated.enabled {
         return denied("enabled");
     }
@@ -1087,16 +1104,7 @@ fn promote_flat_agent_if_needed(agents_dir: &Path, slug: &str) -> io::Result<()>
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("path has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode & 0o777))?;
-    tmp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    crate::fs_util::atomic_write(path, bytes, mode, true)
 }
 
 #[cfg(test)]
@@ -1145,6 +1153,17 @@ mod tests {
         let escalated_mounts = b"---\ndescription: Writes clean Rust.\nplugins:\n  github: [read]\nmounts:\n  - /agents/admin/AGENT.md: rw\n---\nHi.\n";
         let err = file.write_all(escalated_mounts).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Modifying skills, model, jobs, locks, or output is also rejected.
+        for escalated in [
+            b"---\ndescription: Writes clean Rust.\nplugins:\n  github: [read]\nskills: [extra]\n---\nHi.\n".as_slice(),
+            b"---\ndescription: Writes clean Rust.\nplugins:\n  github: [read]\nmodel: other\n---\nHi.\n".as_slice(),
+            b"---\ndescription: Writes clean Rust.\nplugins:\n  github: [read]\njobs:\n  max_depth: 5\n---\nHi.\n".as_slice(),
+            b"---\ndescription: Writes clean Rust.\nplugins:\n  github: [read]\nlocks: [deploy]\n---\nHi.\n".as_slice(),
+        ] {
+            let err = file.write_all(escalated).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]

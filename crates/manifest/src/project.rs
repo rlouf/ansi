@@ -505,7 +505,14 @@ fn validate_agent_declaration(spec: &AgentSpec) -> Result<(), ManifestError> {
     Ok(())
 }
 
-fn validate_mount_graph(agents: &BTreeMap<String, AgentSpec>) -> Result<(), ManifestError> {
+/// Validates that every `mounts:` declaration targets a declared agent and that
+/// read-write mounts across agents form an acyclic graph.
+///
+/// # Errors
+///
+/// Returns [`ManifestError`] when a mount references an unknown agent or when
+/// read-write mounts form a cycle.
+pub fn validate_mount_graph(agents: &BTreeMap<String, AgentSpec>) -> Result<(), ManifestError> {
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (slug, spec) in agents {
         for mount in &spec.mounts {

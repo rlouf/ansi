@@ -117,8 +117,9 @@ impl Dispatch {
 
     /// Returns cursor-ordered events matching every populated filter field.
     ///
-    /// Literal prefix matching runs in Rust so SQLite wildcard and collation
-    /// rules cannot alter journal-v0 behavior.
+    /// Literal prefix matching uses an exact UTF-8 byte range in SQL (matching
+    /// SQLite's binary collation) and is double-checked in Rust so wildcard or
+    /// case-folding rules never alter journal-v0 behavior.
     ///
     /// # Errors
     ///
@@ -488,10 +489,10 @@ pub(super) fn load_entries(
     Ok(entries)
 }
 
-/// Reads the entries a filter can select, applying every exact-match field
-/// and the cursor bound in SQL so a filtered read never parses the whole
-/// journal. The literal prefix match and the final limit stay in Rust, where
-/// [`event_matches`] applies them to the narrowed rows.
+/// Reads the entries a filter can select, applying exact-match fields, UTF-8
+/// literal prefix bounds, cursor bounds, and `LIMIT` in SQL so a filtered read
+/// never parses the whole journal. [`event_matches`] still double-checks every
+/// returned row in Rust.
 fn load_entries_matching(
     connection: &Connection,
     filter: &EventFilter,
@@ -512,6 +513,16 @@ fn load_entries_matching(
         values.push(Box::new(value.clone()));
         clauses.push(format!("{column} = ?{}", values.len()));
     }
+    if let Some(prefix) = &filter.event_type_prefix
+        && !prefix.is_empty()
+    {
+        values.push(Box::new(prefix.clone()));
+        clauses.push(format!("event_type >= ?{}", values.len()));
+        if let Some(upper) = utf8_prefix_upper_bound(prefix) {
+            values.push(Box::new(upper));
+            clauses.push(format!("event_type < ?{}", values.len()));
+        }
+    }
     if let Some(after_cursor) = filter.after_cursor {
         values.push(Box::new(i64::try_from(after_cursor).unwrap_or(i64::MAX)));
         clauses.push(format!("cursor > ?{}", values.len()));
@@ -528,9 +539,9 @@ fn load_entries_matching(
         format!(" WHERE {}", clauses.join(" AND "))
     };
     let order = if filter.newest_first { "DESC" } else { "ASC" };
-    let limit = match (filter.limit, &filter.event_type_prefix) {
-        (Some(limit), None) => format!(" LIMIT {limit}"),
-        (Some(_) | None, _) => String::new(),
+    let limit = match filter.limit {
+        Some(limit) => format!(" LIMIT {limit}"),
+        None => String::new(),
     };
     let sql = format!(
         "SELECT {ENTRY_COLUMNS} FROM journal_entries{selection} ORDER BY cursor {order}{limit}"
@@ -550,6 +561,24 @@ fn load_entries_matching(
         entries.push(stored.into_entry()?);
     }
     Ok(entries)
+}
+
+/// Returns the smallest valid UTF-8 string strictly greater than every string
+/// starting with `prefix`, or `None` when no such string exists.
+fn utf8_prefix_upper_bound(prefix: &str) -> Option<String> {
+    for (index, ch) in prefix.char_indices().rev() {
+        let mut next = u32::from(ch).checked_add(1)?;
+        while next <= u32::from(char::MAX) {
+            if let Some(next_char) = char::from_u32(next) {
+                let mut upper = String::with_capacity(index + next_char.len_utf8());
+                upper.push_str(&prefix[..index]);
+                upper.push(next_char);
+                return Some(upper);
+            }
+            next += 1;
+        }
+    }
+    None
 }
 
 fn event_matches(event: &Event, filter: &EventFilter) -> bool {
@@ -696,4 +725,25 @@ fn decode_hash(
         return Err(DispatchError::CorruptJournal { cursor, field });
     };
     Ok(Hash::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf8_prefix_upper_bound;
+
+    #[test]
+    fn prefix_upper_bound_matches_utf8_byte_order() {
+        assert_eq!(
+            utf8_prefix_upper_bound("ansi.job.").as_deref(),
+            Some("ansi.job/")
+        );
+        assert_eq!(utf8_prefix_upper_bound("a%_").as_deref(), Some("a%`"));
+        assert_eq!(utf8_prefix_upper_bound("\u{7f}").as_deref(), Some("\u{80}"));
+        assert_eq!(
+            utf8_prefix_upper_bound("\u{d7ff}").as_deref(),
+            Some("\u{e000}")
+        );
+        assert_eq!(utf8_prefix_upper_bound("a\u{10ffff}").as_deref(), Some("b"));
+        assert_eq!(utf8_prefix_upper_bound("\u{10ffff}"), None);
+    }
 }

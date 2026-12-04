@@ -163,6 +163,7 @@ fn non_native_runner_unmounts_context_and_commits_staged_events() {
 
     let executor = AgentExecutor {
         _terminal: None,
+        readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
         database,
         environment,
         runners,
@@ -207,6 +208,7 @@ fn cancelled_non_native_runner_drops_staged_events() {
 
     let executor = AgentExecutor {
         _terminal: None,
+        readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
         database,
         environment,
         runners,
@@ -238,6 +240,7 @@ fn unregistered_external_runner_fails_explicitly() {
 
     let executor = AgentExecutor {
         _terminal: None,
+        readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
         database,
         environment,
         runners: RunnerRegistry::with_native(),

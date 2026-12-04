@@ -69,6 +69,20 @@ pub(in crate::sqlite) fn load_session_queue_items(
     read_queue_items(connection, &sql, params![session_id])
 }
 
+pub(in crate::sqlite) fn count_routed_queue_items_for_event(
+    connection: &Connection,
+    event_id: &str,
+) -> Result<usize, DispatchError> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM queue_items WHERE event_id = ?1 AND target_agent != ''",
+            params![event_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| database_error("count routed queue items", error))?;
+    usize::try_from(count).map_err(|_error| corrupt_projection("queue_items", "event_id"))
+}
+
 fn read_queue_items(
     connection: &Connection,
     sql: &str,

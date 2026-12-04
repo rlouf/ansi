@@ -75,16 +75,6 @@ pub enum SessionRequest {
         #[serde(default)]
         owner: Option<String>,
     },
-    /// Retired: host command staging.
-    ExecutionRequests,
-    /// Retired: host command staging.
-    ExecutionAccepted,
-    /// Retired: host command staging.
-    ExecutionStarted,
-    /// Retired: host command staging.
-    ExecutionResult,
-    /// Retired: host command staging.
-    ExecutionCancel,
     /// Closes the executor the envelope's lease names.
     #[serde(rename = "_executor_close")]
     ExecutorClose,
@@ -289,11 +279,6 @@ impl SessionRequest {
             | Self::Command { id, .. } => Some(id),
             Self::QuestionShow { id, .. } => id.as_deref(),
             Self::Ask { .. }
-            | Self::ExecutionRequests
-            | Self::ExecutionAccepted
-            | Self::ExecutionStarted
-            | Self::ExecutionResult
-            | Self::ExecutionCancel
             | Self::ExecutorClose
             | Self::ExecutorStarted { .. }
             | Self::SourceDone

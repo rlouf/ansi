@@ -51,7 +51,6 @@ pub(in crate::runtime) fn recover_interrupted_children(
     }
     let children = crate::runtime_services::delegations(dispatch)?;
     recover_session_cancellations(dispatch, &children, &events)?;
-    let cancelled = BTreeSet::<String>::new();
     let attempts = dispatch.list_attempts()?;
     let mut interrupted = Vec::new();
     for attempt in attempts {
@@ -99,7 +98,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
     // A child whose parent died with the runtime must not start on its own:
     // its parent will never join it, and its brief describes a run that
     // was cut short.
-    let mut dead: BTreeSet<String> = cancelled;
+    let mut dead = BTreeSet::new();
     for (_item, session, _run) in &interrupted {
         dead.insert(session.clone());
     }

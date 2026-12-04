@@ -289,11 +289,11 @@ impl<'a> AgentRunner<'a> {
             objects,
             derivations,
         } = prompt;
-        result.trace.merge(TraceBatch {
+        let delta = result.trace.merge_delta(TraceBatch {
             objects,
             derivations,
-        })?;
-        self.record_trace(result)?;
+        });
+        self.record_trace_delta(&delta)?;
         result.steps.push(StepName::CallModel);
         let active_abort = RunAbort {
             external: self.abort,
@@ -345,9 +345,11 @@ impl<'a> AgentRunner<'a> {
         }
         let event_id = next_event_id(self.id_source)?;
         let model_payload = model_payload(&output.message, &prompt_object_id);
+        let mut model_trace = TraceBatch::default();
         let assistant_object_id =
-            record_model_trace(&mut result.trace, &prompt_object_id, &model_payload)?;
-        self.record_trace(result)?;
+            record_model_trace(&mut model_trace, &prompt_object_id, &model_payload)?;
+        let delta = result.trace.merge_delta(model_trace);
+        self.record_trace_delta(&delta)?;
         let draft = model_draft(
             invocation,
             model_payload.clone(),

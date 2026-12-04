@@ -348,6 +348,10 @@ struct Ctl {
 
 impl Control for Ctl {
     fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        self.write_with_trust(line, true)
+    }
+
+    fn write_with_trust(&self, line: &[u8], trusted: bool) -> io::Result<Vec<u8>> {
         let record: Map<String, Value> = match serde_json::from_slice(line) {
             Ok(Value::Object(record)) => record,
             Ok(_other) => {
@@ -369,20 +373,39 @@ impl Control for Ctl {
                 )
             })?
             .to_owned();
+        let own = self.session == self.agents.session;
+        if !trusted {
+            if matches!(
+                op.as_str(),
+                "name" | "fork" | "bind" | "command" | "history_notice"
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a fact about a session is stated by its frontend, not by an agent",
+                ));
+            }
+            if op == "send" && own {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an agent can send follow-ups only to its direct children",
+                ));
+            }
+        }
         let mut params = Map::new();
         params.insert("action".to_owned(), json!(op));
         params.insert("id".to_owned(), json!(self.session));
-        // Only a session's own ctl names what it runs as: a first turn its
-        // agent, revision, and context, a later one a revision or context of
-        // its own. A child inherits from its latest turn.
-        let own = self.session == self.agents.session;
+        // Only a trusted frontend on a session's own ctl names what it runs as:
+        // a first turn its agent, revision, and context, a later one a revision
+        // or context of its own. A child or untrusted guest inherits from its
+        // latest turn.
         for (field, value) in record {
             match field.as_str() {
                 "op" | "id" | "action" | "origin" => {}
+                "lease" if !trusted => {}
                 "key" if op == "send" => {
                     params.insert("key".to_owned(), value);
                 }
-                "agent" | "revision_id" | "context" if !own || op != "send" => {}
+                "agent" | "revision_id" | "context" if !trusted || !own || op != "send" => {}
                 _passed => {
                     params.insert(field, value);
                 }
@@ -400,6 +423,6 @@ impl Control for Ctl {
                 ));
             }
         }
-        document(&self.agents.act(params)?)
+        document(&self.agents.act_with_trust(params, trusted)?)
     }
 }

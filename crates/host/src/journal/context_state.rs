@@ -19,7 +19,7 @@ use crate::RuntimeError;
 use crate::event_types::{
     CONTEXT_COMPACTED, CONTEXT_PINNED, CONTEXT_RESTORED, CONTEXT_UNPINNED, MODEL_CALL_COMPLETED,
 };
-use crate::timeline::FORK_EVENT;
+use crate::timeline::{FORK_EVENT, walk_session_history};
 
 /// Reconstructs a session's active compactions and agent-authored pins from the
 /// journal, including inherited state before a fork boundary.
@@ -35,61 +35,22 @@ pub(crate) fn session_context_state(
     session_id: &str,
     before: Option<u64>,
 ) -> Result<ContextState, RuntimeError> {
-    let mut visited = BTreeSet::new();
-    session_context_state_inner(dispatch, session_id, before, &mut visited)
-}
-
-fn session_context_state_inner(
-    dispatch: &Dispatch,
-    session_id: &str,
-    before: Option<u64>,
-    visited: &mut BTreeSet<String>,
-) -> Result<ContextState, RuntimeError> {
-    if !visited.insert(session_id.to_owned()) {
-        return Ok(ContextState::default());
-    }
-    let events = dispatch.list_events(&EventFilter {
-        session_id: Some(session_id.to_owned()),
-        ..EventFilter::default()
-    })?;
     let mut state = ContextState::default();
-    for event in events {
-        if let Some(limit) = before
-            && !event.cursor.is_some_and(|cursor| cursor < limit)
-        {
-            continue;
-        }
-        match event.event_type.as_str() {
-            FORK_EVENT => {
-                let parent = event
-                    .payload
-                    .get("parent_session")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let parent_cursor = event
-                    .payload
-                    .get("parent_cursor")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if !parent.is_empty() && parent != session_id {
-                    state = session_context_state_inner(
-                        dispatch,
-                        parent,
-                        Some(parent_cursor.saturating_add(1)),
-                        visited,
-                    )?;
-                }
-            }
+    walk_session_history(
+        dispatch,
+        session_id,
+        before,
+        &mut |event| match event.event_type.as_str() {
             CONTEXT_COMPACTED => {
                 let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
-                    continue;
+                    return;
                 };
                 let Some(summary) = event.payload.get("summary").and_then(Value::as_str) else {
-                    continue;
+                    return;
                 };
                 let replaced_object_ids = string_array(event.payload.get("replaced_object_ids"));
                 if replaced_object_ids.is_empty() {
-                    continue;
+                    return;
                 }
                 let match_keys = string_array(event.payload.get("match_keys"));
                 let tool_call_id = event
@@ -117,7 +78,7 @@ fn session_context_state_inner(
             }
             CONTEXT_PINNED => {
                 let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
-                    continue;
+                    return;
                 };
                 let match_key = event
                     .payload
@@ -149,8 +110,8 @@ fn session_context_state_inner(
                 }
             }
             _ => {}
-        }
-    }
+        },
+    )?;
     Ok(state)
 }
 

@@ -1,6 +1,6 @@
 //! Durable storage for immutable substrate trace values.
 
-use ansi_substrate::{Derivation, Object};
+use ansi_substrate::{Derivation, Domain, Object, derive};
 use rusqlite::{OptionalExtension, params};
 
 use super::{Dispatch, DispatchError, database_error};
@@ -24,25 +24,19 @@ impl Dispatch {
             .transaction()
             .map_err(|error| database_error("begin trace persistence", error))?;
         for (identifier, object) in objects {
-            let address =
-                object
-                    .content_address()
-                    .map_err(|_error| DispatchError::InvalidTrace {
-                        identifier: (*identifier).to_owned(),
-                        field: "object",
-                    })?;
-            if address.to_string() != *identifier {
-                return Err(DispatchError::InvalidTrace {
-                    identifier: (*identifier).to_owned(),
-                    field: "object_id",
-                });
-            }
             let bytes = object
                 .canonical_bytes()
                 .map_err(|_error| DispatchError::InvalidTrace {
                     identifier: (*identifier).to_owned(),
                     field: "object",
                 })?;
+            let address = derive(Domain::Object, &bytes);
+            if address.to_string() != *identifier {
+                return Err(DispatchError::InvalidTrace {
+                    identifier: (*identifier).to_owned(),
+                    field: "object_id",
+                });
+            }
             transaction
                 .execute(
                     "INSERT INTO substrate_objects (object_id, object_json)
@@ -53,19 +47,6 @@ impl Dispatch {
                 .map_err(|error| database_error("store trace object", error))?;
         }
         for (identifier, derivation) in derivations {
-            let address =
-                derivation
-                    .content_address()
-                    .map_err(|_error| DispatchError::InvalidTrace {
-                        identifier: (*identifier).to_owned(),
-                        field: "derivation",
-                    })?;
-            if address.to_string() != *identifier {
-                return Err(DispatchError::InvalidTrace {
-                    identifier: (*identifier).to_owned(),
-                    field: "derivation_id",
-                });
-            }
             let bytes =
                 derivation
                     .canonical_bytes()
@@ -73,6 +54,13 @@ impl Dispatch {
                         identifier: (*identifier).to_owned(),
                         field: "derivation",
                     })?;
+            let address = derive(Domain::Derivation, &bytes);
+            if address.to_string() != *identifier {
+                return Err(DispatchError::InvalidTrace {
+                    identifier: (*identifier).to_owned(),
+                    field: "derivation_id",
+                });
+            }
             transaction
                 .execute(
                     "INSERT INTO substrate_derivations

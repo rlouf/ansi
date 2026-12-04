@@ -11,14 +11,18 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
 
-use super::attempts::load_attempts;
+use super::attempts::{load_attempts, load_attempts_for_session};
 use super::journal::{
     append_lifecycle_candidate, append_runtime_event, entry_by_field, same_lifecycle_intention,
     validate_distinct_runtime_identities, validate_event_identity,
 };
 use super::projection::index_event;
-use super::resources::{active_wait_for_session, cancel_resource_in_transaction, load_waits};
-use super::routing::{QueueLifecycleFields, load_queue_items, queue_lifecycle_event};
+use super::resources::{
+    active_wait_for_session, cancel_resource_in_transaction, load_waits, load_waits_for_session,
+};
+use super::routing::{
+    QueueLifecycleFields, load_queue_items, load_session_queue_items, queue_lifecycle_event,
+};
 use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
     Attempt, QueueItem, ResourceKind, RuntimeEventIdentity, Session, SessionActiveWait,
@@ -55,8 +59,10 @@ impl Dispatch {
     /// [`DispatchError::SessionOwnerConflict`] for inconsistent ownership, or
     /// another [`DispatchError`] when source projections cannot be read.
     pub fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError> {
-        let session = self
-            .list_sessions()?
+        let queue_items = load_session_queue_items(&self.connection, session_id.as_str())?;
+        let attempts = load_attempts_for_session(&self.connection, session_id.as_str())?;
+        let waits = load_waits_for_session(&self.connection, session_id.as_str())?;
+        let session = project_sessions(queue_items, attempts, waits)?
             .into_iter()
             .find(|session| &session.session_id == session_id)
             .ok_or_else(|| DispatchError::SessionNotFound {

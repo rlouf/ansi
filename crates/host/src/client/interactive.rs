@@ -158,35 +158,39 @@ impl InteractiveHost {
     /// revision is no longer retained.
     pub fn connect_session(socket: &Path, selector: &str) -> Result<Self, InterpreterError> {
         let backend = Backend::attach(socket)?;
-        let selector = selector.to_owned();
-        let (session, item, event) = backend.query(move |dispatch| {
-            let projection = Projection::new(dispatch);
-            let sessions = projection.first_turns()?;
-            let names = projection.session_names()?;
-            let mut found = None;
-            for (id, item) in sessions {
-                if id == selector {
-                    found = Some((id, item));
-                    break;
-                }
-                if id.starts_with(&selector) || names.get(&id) == Some(&selector) {
-                    if found.is_some() {
-                        return Err(DispatchError::InvalidCoordinationInput {
-                            field: "ambiguous session",
-                        });
-                    }
-                    found = Some((id, item));
-                }
+        let entries = backend.session_index()?;
+        let session = match crate::select_session(
+            entries
+                .iter()
+                .filter(|entry| entry.turns > 0)
+                .map(|entry| (entry.id.as_str(), entry.name.as_deref())),
+            selector,
+        ) {
+            crate::Selection::Unique(id) => id,
+            crate::Selection::Ambiguous => {
+                return Err(session_error(format!(
+                    "ambiguous session {selector:?}; use a longer prefix"
+                )));
             }
-            let (id, item) = found.ok_or(DispatchError::InvalidCoordinationInput {
-                field: "session not found",
-            })?;
+            crate::Selection::None => {
+                return Err(session_error(format!("session not found: {selector:?}")));
+            }
+        };
+        let session_for_query = session.clone();
+        let (item, event) = backend.query(move |dispatch| {
+            let item = dispatch
+                .session_queue_items(&session_for_query)?
+                .into_iter()
+                .next()
+                .ok_or(DispatchError::InvalidCoordinationInput {
+                    field: "session not found",
+                })?;
             let event = dispatch.get_event(item.event_id())?.ok_or({
                 DispatchError::InvalidCoordinationInput {
                     field: "session input missing",
                 }
             })?;
-            Ok((id, item, event))
+            Ok((item, event))
         })?;
         let (revision, skills, diagnostics) = backend.fetch_revision(
             item.project_revision()
@@ -570,6 +574,11 @@ impl InteractiveHost {
             self.rename(Some(&name))?;
         }
         Ok(submitted)
+    }
+
+    /// Returns the runtime 9P socket path this host is connected to.
+    pub fn socket(&self) -> &Path {
+        self.backend.socket()
     }
 
     /// Follows a child's turn to its outcome, emitting its progress.

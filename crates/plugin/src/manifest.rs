@@ -861,12 +861,7 @@ fn validate_listener(doc: ListenerDocument) -> Result<ListenerSpec, ManifestErro
         ));
     }
     for env_name in &doc.env {
-        if env_name.trim().is_empty() {
-            return Err(ManifestError::new(
-                Some("listener.env"),
-                "environment variable names must not be empty",
-            ));
-        }
+        validate_env_name("listener.env", env_name)?;
     }
     Ok(ListenerSpec {
         command: doc.command,

@@ -5,15 +5,15 @@
 pub mod client;
 
 use ansi_plugin::{
-    AuthKind, AuthSpec, ErrorCode, McpSpec, PluginError, PluginManifest, StdioCwd, ToolCatalogue,
-    ToolSpec,
+    AuthKind, AuthSpec, ErrorCode, McpSpec, OAuthProvider, PluginError, PluginManifest, StdioCwd,
+    ToolCatalogue, ToolSpec,
 };
 use client::model::{CallToolResult, ContentBlock};
 use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use serde_json::Value;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,6 +89,240 @@ impl From<client::McpError> for McpError {
             client::ErrorKind::Unavailable => ErrorCode::ConnectorUnavailable,
         };
         Self { code, message }
+    }
+}
+
+/// Resolved transport and authentication parameters for connecting to one MCP
+/// plugin, shared by one-shot CLI calls and pooled host runtime connections.
+pub struct ConnectionPlan {
+    plugin_name: String,
+    content_address: String,
+    kind: ConnectionKind,
+}
+
+enum ConnectionKind {
+    Stdio {
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: PathBuf,
+    },
+    HttpNone {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    HttpBearer {
+        url: String,
+        token: String,
+        headers: Vec<(String, String)>,
+    },
+    HttpHeader {
+        url: String,
+        header_name: String,
+        header_value: String,
+        headers: Vec<(String, String)>,
+    },
+    HttpOauth2 {
+        url: String,
+        provider: OAuthProvider,
+        key: ProviderKey,
+        account: String,
+        store: CredentialStore,
+        headers: Vec<(String, String)>,
+    },
+}
+
+impl ConnectionPlan {
+    /// Resolves transport, trust policy, environment, and credentials for
+    /// connecting to `manifest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin has no MCP endpoint, is an
+    /// untrusted workspace stdio plugin, or lacks required credentials.
+    pub fn resolve(
+        manifest: &PluginManifest,
+        plugin_dir: &Path,
+        workspace: Option<&Path>,
+        store: Option<&CredentialStore>,
+        trusted: bool,
+    ) -> Result<Self, PluginError> {
+        let (Some(mcp), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
+            return Err(PluginError::new(
+                ErrorCode::ConnectorUnavailable,
+                format!("{} has no MCP endpoint", manifest.name),
+            ));
+        };
+        let static_headers: Vec<(String, String)> = manifest
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let kind = match mcp {
+            McpSpec::Stdio(stdio) => {
+                if !trusted {
+                    return Err(PluginError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "{}: workspace stdio MCP plugins must be installed before running host commands; run: ansi plugins install {}",
+                            manifest.name,
+                            plugin_dir.display()
+                        ),
+                    ));
+                }
+                let cwd = match stdio.cwd {
+                    StdioCwd::Workspace => workspace.unwrap_or(plugin_dir).to_path_buf(),
+                    StdioCwd::Plugin => plugin_dir.to_path_buf(),
+                };
+                let mut env = Vec::new();
+                for var in &stdio.env {
+                    if let Ok(value) = std::env::var(var) {
+                        env.push((var.clone(), value));
+                    }
+                }
+                ConnectionKind::Stdio {
+                    command: stdio.command.clone(),
+                    env,
+                    cwd,
+                }
+            }
+            McpSpec::Http(url) => match auth.kind {
+                AuthKind::None => ConnectionKind::HttpNone {
+                    url: url.clone(),
+                    headers: static_headers,
+                },
+                AuthKind::Bearer => {
+                    let token = resolve_static_secret(manifest, auth, store)?;
+                    ConnectionKind::HttpBearer {
+                        url: url.clone(),
+                        token,
+                        headers: static_headers,
+                    }
+                }
+                AuthKind::Header => {
+                    let secret = resolve_static_secret(manifest, auth, store)?;
+                    let header_name = auth.header.as_deref().ok_or_else(|| {
+                        PluginError::new(
+                            ErrorCode::ConnectorUnavailable,
+                            format!("{}: missing auth.header", manifest.name),
+                        )
+                    })?;
+                    let prefix = auth.prefix.as_deref().unwrap_or("");
+                    ConnectionKind::HttpHeader {
+                        url: url.clone(),
+                        header_name: header_name.to_owned(),
+                        header_value: format!("{prefix}{secret}"),
+                        headers: static_headers,
+                    }
+                }
+                AuthKind::Oauth2 => {
+                    let store = store.ok_or_else(|| {
+                        PluginError::new(
+                            ErrorCode::AuthenticationRequired,
+                            "no credential store; HOME is not set",
+                        )
+                    })?;
+                    let key = ProviderKey::of(auth.provider, url);
+                    let account = store.resolve_account(manifest, &key, None)?;
+                    ConnectionKind::HttpOauth2 {
+                        url: url.clone(),
+                        provider: auth.provider,
+                        key,
+                        account,
+                        store: store.clone(),
+                        headers: static_headers,
+                    }
+                }
+            },
+        };
+        Ok(Self {
+            plugin_name: manifest.name.to_string(),
+            content_address: manifest.content_address.to_string(),
+            kind,
+        })
+    }
+
+    /// Computes a pool cache key distinguishing transport, manifest digest,
+    /// working directory, and credential fingerprint (via `hash_secret`, never
+    /// embedding raw secrets in the returned key).
+    pub fn cache_key(&self, hash_secret: impl Fn(&[u8]) -> String) -> String {
+        match &self.kind {
+            ConnectionKind::Stdio { env, cwd, .. } => {
+                let env_bytes: String = env.iter().map(|(k, v)| format!("{k}={v}\0")).collect();
+                let env_fingerprint = hash_secret(env_bytes.as_bytes());
+                format!(
+                    "{}:stdio:{}:{}:{env_fingerprint}",
+                    self.plugin_name,
+                    self.content_address,
+                    cwd.display()
+                )
+            }
+            ConnectionKind::HttpNone { url, .. } => format!(
+                "{}:http:{url}:{}:none",
+                self.plugin_name, self.content_address
+            ),
+            ConnectionKind::HttpBearer { url, token, .. } => {
+                let token_hash = hash_secret(token.as_bytes());
+                format!(
+                    "{}:bearer:{url}:{}:{token_hash}",
+                    self.plugin_name, self.content_address
+                )
+            }
+            ConnectionKind::HttpHeader {
+                url, header_value, ..
+            } => {
+                let secret_hash = hash_secret(header_value.as_bytes());
+                format!(
+                    "{}:header:{url}:{}:{secret_hash}",
+                    self.plugin_name, self.content_address
+                )
+            }
+            ConnectionKind::HttpOauth2 { url, account, .. } => format!(
+                "{}:oauth2:{url}:{}:{account}",
+                self.plugin_name, self.content_address
+            ),
+        }
+    }
+
+    /// Executes the planned MCP connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when transport startup, OAuth setup, or MCP
+    /// initialization fails.
+    pub async fn connect(self) -> Result<McpPluginClient, PluginError> {
+        match self.kind {
+            ConnectionKind::Stdio { command, env, cwd } => {
+                Ok(McpPluginClient::connect_stdio(&command, &env, Some(&cwd)).await?)
+            }
+            ConnectionKind::HttpNone { url, headers } => {
+                Ok(McpPluginClient::connect_unauthenticated(&url, &headers).await?)
+            }
+            ConnectionKind::HttpBearer {
+                url,
+                token,
+                headers,
+            } => Ok(McpPluginClient::connect(&url, &token, &headers).await?),
+            ConnectionKind::HttpHeader {
+                url,
+                header_name,
+                header_value,
+                mut headers,
+            } => {
+                headers.push((header_name, header_value));
+                Ok(McpPluginClient::connect_unauthenticated(&url, &headers).await?)
+            }
+            ConnectionKind::HttpOauth2 {
+                url,
+                provider,
+                key,
+                account,
+                store,
+                headers,
+            } => {
+                let manager = store.manager(provider, &key, &account, &url).await?;
+                Ok(McpPluginClient::connect_oauth(&url, manager, &headers).await?)
+            }
+        }
     }
 }
 
@@ -188,75 +422,15 @@ impl McpPluginClient {
         store: Option<&CredentialStore>,
         trusted: bool,
     ) -> Result<Self, PluginError> {
-        let manifest = &plugin.manifest;
-        let (Some(mcp), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
-            return Err(PluginError::new(
-                ErrorCode::ConnectorUnavailable,
-                format!("{} has no MCP endpoint", manifest.name),
-            ));
-        };
-        let static_headers: Vec<(String, String)> = manifest
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        match mcp {
-            McpSpec::Stdio(stdio) => {
-                if !trusted {
-                    return Err(PluginError::new(
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "{}: workspace stdio MCP plugins must be installed before running host commands; run: ansi plugins install {}",
-                            manifest.name,
-                            plugin.directory.display()
-                        ),
-                    ));
-                }
-                let cwd = match stdio.cwd {
-                    StdioCwd::Workspace => workspace.unwrap_or(&plugin.directory),
-                    StdioCwd::Plugin => &plugin.directory,
-                };
-                let mut env = Vec::new();
-                for var in &stdio.env {
-                    if let Ok(value) = std::env::var(var) {
-                        env.push((var.clone(), value));
-                    }
-                }
-                Ok(Self::connect_stdio(&stdio.command, &env, Some(cwd)).await?)
-            }
-            McpSpec::Http(url) => match auth.kind {
-                AuthKind::None => Ok(Self::connect_unauthenticated(url, &static_headers).await?),
-                AuthKind::Bearer => {
-                    let token = resolve_static_secret(manifest, auth, store)?;
-                    Ok(Self::connect(url, &token, &static_headers).await?)
-                }
-                AuthKind::Header => {
-                    let secret = resolve_static_secret(manifest, auth, store)?;
-                    let header_name = auth.header.as_deref().ok_or_else(|| {
-                        PluginError::new(
-                            ErrorCode::ConnectorUnavailable,
-                            format!("{}: missing auth.header", manifest.name),
-                        )
-                    })?;
-                    let prefix = auth.prefix.as_deref().unwrap_or("");
-                    let mut headers = static_headers;
-                    headers.push((header_name.to_owned(), format!("{prefix}{secret}")));
-                    Ok(Self::connect_unauthenticated(url, &headers).await?)
-                }
-                AuthKind::Oauth2 => {
-                    let store = store.ok_or_else(|| {
-                        PluginError::new(
-                            ErrorCode::AuthenticationRequired,
-                            "no credential store; HOME is not set",
-                        )
-                    })?;
-                    let key = ProviderKey::of(auth.provider, url);
-                    let account = store.resolve_account(manifest, &key, None)?;
-                    let manager = store.manager(auth.provider, &key, &account, url).await?;
-                    Ok(Self::connect_oauth(url, manager, &static_headers).await?)
-                }
-            },
-        }
+        ConnectionPlan::resolve(
+            &plugin.manifest,
+            &plugin.directory,
+            workspace,
+            store,
+            trusted,
+        )?
+        .connect()
+        .await
     }
 
     /// Connects to a host-side stdio MCP child process.

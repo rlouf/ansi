@@ -227,16 +227,17 @@ fn lookup_external_session_reads_most_recent_binding_for_runner() {
     }
     drop(dispatch);
 
+    let readers = crate::journal_read::SharedReaders::new(database);
     assert_eq!(
-        lookup_external_session(&database, "session-1", "claude").as_deref(),
+        lookup_external_session(&readers, "session-1", "claude").as_deref(),
         Some("claude-2")
     );
     assert_eq!(
-        lookup_external_session(&database, "session-1", "codex").as_deref(),
+        lookup_external_session(&readers, "session-1", "codex").as_deref(),
         Some("thread-1")
     );
     assert_eq!(
-        lookup_external_session(&database, "session-2", "claude"),
+        lookup_external_session(&readers, "session-2", "claude"),
         None
     );
 }

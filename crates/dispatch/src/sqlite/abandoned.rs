@@ -56,6 +56,29 @@ impl Dispatch {
         finished_at: &str,
         retry_policy: impl Fn(&str) -> RetryPolicy,
     ) -> Result<Option<Vec<Event>>, DispatchError> {
+        self.recover_next_abandoned_attempt_with_revision(
+            now_ms,
+            identities,
+            finished_at,
+            |agent, _revision| retry_policy(agent),
+        )
+    }
+
+    /// Like [`Dispatch::recover_next_abandoned_attempt`], passing each abandoned
+    /// queue item's pinned project revision alongside its target agent slug.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] for duplicate identities, an empty
+    /// `finished_at`, corrupt projections, lifecycle failures, or storage
+    /// errors.
+    pub fn recover_next_abandoned_attempt_with_revision(
+        &mut self,
+        now_ms: i64,
+        identities: [RuntimeEventIdentity; 2],
+        finished_at: &str,
+        retry_policy: impl Fn(&str, Option<&str>) -> RetryPolicy,
+    ) -> Result<Option<Vec<Event>>, DispatchError> {
         if finished_at.is_empty() {
             return Err(DispatchError::InvalidCoordinationInput {
                 field: "finished_at",
@@ -105,7 +128,10 @@ impl Dispatch {
         let input = entry_by_field(&transaction, "event_id", &attempt.event_id)?
             .ok_or(corrupt_projection("attempts", "event_id"))?
             .event;
-        let policy = retry_policy(&queue_item.target_agent);
+        let policy = retry_policy(
+            &queue_item.target_agent,
+            queue_item.project_revision.as_deref(),
+        );
         let failure = AttemptFailureFields {
             finished_at,
             error: ABANDONED_ATTEMPT_ERROR,

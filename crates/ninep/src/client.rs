@@ -103,7 +103,7 @@ impl Client {
         self.stream.read_exact(&mut bytes)?;
         let message = rs9p::serialize::read_msg(&mut bytes.as_slice()).map_err(io::Error::other)?;
         if let FCall::RlError { ecode } = message.body {
-            return Err(io::Error::from_raw_os_error(ecode as i32));
+            return Err(decode_linux_errno(ecode));
         }
         Ok(message.body)
     }
@@ -409,5 +409,35 @@ impl Client {
             }
         }
         Ok(ids)
+    }
+}
+
+/// Translates a Linux wire errno from `RlError` back into the host OS's
+/// `io::Error` (avoiding macOS errno collisions for values > 10 such as
+/// `EAGAIN(11)`, `ENOTEMPTY(39)`, and `EOPNOTSUPP(95)`).
+fn decode_linux_errno(ecode: u32) -> io::Error {
+    let host_errno = match ecode {
+        11 => rs9p::errno::EAGAIN as i32,
+        39 => rs9p::errno::ENOTEMPTY as i32,
+        95 => rs9p::errno::EOPNOTSUPP as i32,
+        other => other as i32,
+    };
+    io::Error::from_raw_os_error(host_errno)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::decode_linux_errno;
+
+    #[test]
+    fn linux_wire_errnos_map_to_host_io_error_kinds() {
+        assert_eq!(decode_linux_errno(11).kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            decode_linux_errno(39).kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(decode_linux_errno(95).kind(), io::ErrorKind::Unsupported);
     }
 }

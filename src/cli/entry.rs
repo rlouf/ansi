@@ -121,6 +121,7 @@ pub fn run_coding_cli() -> ExitCode {
             Some(Command::Runtime(RuntimeArgs {
                 command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
             })) => true,
+            Some(Command::Acp(args)) if args.ephemeral => true,
             _ if cli.session.persistence.ephemeral => true,
             _ => !live_daemon_available(&cli.shared),
         };
@@ -168,7 +169,7 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
             args.agent.as_deref().or(cli.session.agent.as_deref()),
             true,
         ),
-        Some(Command::Acp(args)) => (None, args.agent.as_deref(), true),
+        Some(Command::Acp(args)) => (args.model.as_deref(), args.agent.as_deref(), true),
         _ => return Ok(None),
     };
     if agent_slug.is_some() && model_name.is_none() {

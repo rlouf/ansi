@@ -20,7 +20,10 @@ use self::events::{
 };
 pub(super) use self::index::index_attempt;
 use self::load::load_running_attempt_for_claim;
-pub(super) use self::load::{load_attempts, load_latest_running_attempt};
+pub(super) use self::load::{
+    load_attempts, load_attempts_for_queue_item, load_attempts_for_session,
+    load_latest_running_attempt,
+};
 use super::cancellation::live_cancelled_events;
 use super::coordination::{claim_is_current_in, release_claim_in_transaction};
 use super::journal::{
@@ -35,7 +38,7 @@ use crate::dispatch::{
     Attempt, AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     QueueClaim, RuntimeEventIdentity, StartedAttempt,
 };
-use crate::identity::{SessionId, attempt_id, run_id_for_attempt};
+use crate::identity::{QueueItemId, SessionId, attempt_id, run_id_for_attempt};
 use crate::state::AttemptStatus;
 
 impl Dispatch {
@@ -47,6 +50,19 @@ impl Dispatch {
     /// rehydrated as the public typed model.
     pub fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError> {
         load_attempts(&self.connection)
+    }
+
+    /// Returns one queue item's durable attempts in attempt-number order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection row cannot be read or
+    /// rehydrated as the public typed model.
+    pub fn list_attempts_for_queue_item(
+        &self,
+        queue_item_id: &QueueItemId,
+    ) -> Result<Vec<Attempt>, DispatchError> {
+        load_attempts_for_queue_item(&self.connection, queue_item_id.as_str())
     }
 
     /// Commits queue-claimed and attempt-started facts under one live claim.

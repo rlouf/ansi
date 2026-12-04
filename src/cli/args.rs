@@ -371,7 +371,7 @@ pub(super) enum RuntimeCommand {
     )]
     Serve(ServeArgs),
     #[command(about = "Report whether a runtime is serving and what it runs")]
-    Status(StatusArgs),
+    Status(JsonArgs),
     #[command(about = "Stop the runtime serving this database")]
     Stop,
     #[command(
@@ -385,13 +385,6 @@ pub(super) enum RuntimeCommand {
         after_long_help = "Examples:\n  ansi runtime journal export > backup.jsonl\n  ansi runtime journal export --output backup.jsonl\n  ansi --session-store new.sqlite runtime journal import backup.jsonl\n  ansi --session-store new.sqlite runtime journal import < backup.jsonl"
     )]
     Journal(JournalArgs),
-}
-
-/// `ansi runtime status` output selection.
-#[derive(Debug, Args)]
-pub(super) struct StatusArgs {
-    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
 }
 
 #[derive(Debug, Args)]

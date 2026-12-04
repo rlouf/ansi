@@ -221,9 +221,11 @@ pub(super) fn session_control(
         _unresolved => {}
     }
     let lease = authorize_executor(dispatch, state, token.as_deref(), &mut request)?;
+    let is_guest = origin.as_deref() == Some("guest");
     match request {
         SessionRequest::HistoryNotice { id: session, path } => {
             if lease.is_some()
+                || is_guest
                 || !crate::Projection::new(dispatch)
                     .shell_bindings()?
                     .contains_key(&session)
@@ -251,13 +253,6 @@ pub(super) fn session_control(
         | SessionRequest::Answer { .. }) => {
             question_request(&request, dispatch, state, lease.as_ref())
         }
-        SessionRequest::ExecutionRequests
-        | SessionRequest::ExecutionAccepted
-        | SessionRequest::ExecutionStarted
-        | SessionRequest::ExecutionResult
-        | SessionRequest::ExecutionCancel => Err(RuntimeError::new(
-            "host command staging has been removed; commands execute in the runtime",
-        )),
         SessionRequest::ExecutorClose => {
             let token = required(token.as_deref(), "lease")?;
             if let Some(lease) = state.executors.remove(token) {
@@ -322,7 +317,7 @@ pub(super) fn session_control(
             // never accepts that origin.
             let origin = match (&lease, origin.as_deref()) {
                 (Some(lease), _origin) => AdmissionOrigin::Lease(lease),
-                (None, Some("namespace")) => AdmissionOrigin::Namespace,
+                (None, Some("namespace" | "guest")) => AdmissionOrigin::Namespace,
                 (None, _other) => AdmissionOrigin::Shell,
             };
             admit_child(dispatch, state, &admission, origin, &children)
@@ -415,7 +410,7 @@ pub(super) fn session_control(
         | SessionRequest::Fork { .. }
         | SessionRequest::Bind { .. }
         | SessionRequest::Command { .. }
-            if lease.is_some() =>
+            if lease.is_some() || is_guest =>
         {
             Err(RuntimeError::new(
                 "a fact about a session is stated by its frontend, not by an agent",
@@ -439,6 +434,11 @@ pub(super) fn session_control(
             {
                 if state.stopping.is_some() {
                     return Err(RuntimeError::new("the runtime is stopping"));
+                }
+                if is_guest && delegation.is_none() {
+                    return Err(RuntimeError::new(
+                        "an agent can send follow-ups only to its direct children",
+                    ));
                 }
                 if let Some(lease) = &lease
                     && delegation

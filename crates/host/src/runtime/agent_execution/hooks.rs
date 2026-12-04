@@ -13,12 +13,13 @@ use ansi_agent::{
     AbortSignal, AgentError, CommandHooks, CommandOutput, PreCommandDecision, PreFinishCheck,
     PreFinishDecision,
 };
+use base64::Engine as _;
 
 use crate::environment::Environment;
 use crate::project_revision::assets::{
     AgentAssets, AssetRef, HOOK_POST_COMMAND, HOOK_PRE_COMMAND, HOOK_PRE_FINISH,
 };
-use crate::skills::collect_skill_bins;
+use crate::skills::{SkillCatalog, collect_skill_bins_from_catalog};
 
 const MAX_HOOK_TIMEOUT_SECONDS: f64 = 60.0;
 
@@ -38,11 +39,11 @@ impl PreparedBins {
         environment: &Environment,
         session_id: &str,
         agent: &ansi_manifest::AgentSpec,
-        project_root: &Path,
+        skill_catalog: &SkillCatalog,
         assets: &AgentAssets,
     ) -> Result<Self, String> {
         let mut merged: BTreeMap<String, AssetRef> =
-            collect_skill_bins(agent, project_root, &assets.skill_roots)?;
+            collect_skill_bins_from_catalog(agent, skill_catalog)?;
         for (name, asset) in &assets.bin {
             merged.insert(name.clone(), asset.clone());
         }
@@ -369,8 +370,8 @@ fn build_hook_wrapper(
     workspace: &Path,
     chdir_workspace: bool,
 ) -> String {
-    let script_b64 = encode_base64(script);
-    let stdin_b64 = encode_base64(stdin);
+    let script_b64 = base64::engine::general_purpose::STANDARD.encode(script);
+    let stdin_b64 = base64::engine::general_purpose::STANDARD.encode(stdin);
     let mut wrapper = String::from(
         "(\nset -e\n__ansi_tmp=$(mktemp -d \"${TMPDIR:-/tmp}/ansi-hook.XXXXXX\")\ntrap 'rm -rf \"$__ansi_tmp\"' EXIT\n__ansi_b64() { base64 -d 2>/dev/null || base64 -D; }\n",
     );
@@ -407,7 +408,7 @@ fn combined_output(output: &CommandOutput) -> String {
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(super) fn shell_quote(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('\'');
     for ch in value.chars() {
@@ -419,28 +420,4 @@ fn shell_quote(value: &str) -> String {
     }
     quoted.push('\'');
     quoted
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }

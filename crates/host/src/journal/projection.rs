@@ -257,9 +257,23 @@ impl<'a> Projection<'a> {
         let Some(item) = self.turn(session, number)? else {
             return Ok(None);
         };
-        let input = self.turn_input(&item)?;
+        Ok(Some(self.turn_inspection_for_item(&item, number)?))
+    }
+
+    /// Replays one already-loaded queue item as the durable output it produced,
+    /// avoiding a repeated `turns()` fetch when replaying a whole session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the journal cannot be read.
+    pub fn turn_inspection_for_item(
+        &self,
+        item: &QueueItem,
+        number: u64,
+    ) -> Result<TurnInspection, DispatchError> {
+        let input = self.turn_input(item)?;
         let mut output = Vec::new();
-        if let Some(run) = self.turn_run(&item)? {
+        if let Some(run) = self.turn_run(item)? {
             let events = self.run_events(&run)?;
             let requested = self.dispatch.get_event(item.event_id())?;
             let context = InvocationContext::from_value(requested.as_ref().and_then(|event| {
@@ -313,11 +327,11 @@ impl<'a> Projection<'a> {
                 }
             }
         }
-        Ok(Some(TurnInspection {
+        Ok(TurnInspection {
             turn: number,
             input,
             output,
-        }))
+        })
     }
 
     /// Returns the complete captured command output of one turn.
@@ -520,9 +534,75 @@ impl<'a> Projection<'a> {
     }
 }
 
+/// Normalized token usage parsed from one `runtime.attempt.completed` event.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AttemptUsage {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) total_tokens: u64,
+    pub(crate) cached_tokens: u64,
+    pub(crate) cache_creation_tokens: u64,
+    pub(crate) context_window_tokens: Option<u64>,
+}
+
+/// Extracts normalized token usage from a `runtime.attempt.completed` event.
+pub(crate) fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
+    if event.event_type != ansi_dispatch::event_types::ATTEMPT_COMPLETED {
+        return None;
+    }
+    let result = event.payload.get("result")?;
+    let usage = result.get("usage").and_then(Value::as_object)?;
+    let input_tokens = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let cached_tokens = usage
+        .get("cached_tokens")
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .or_else(|| {
+            usage
+                .get("input_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+        })
+        .or_else(|| {
+            usage
+                .get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+        })
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_tokens = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let context_window_tokens = result
+        .get("context_window_tokens")
+        .or_else(|| usage.get("context_window_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|tokens| *tokens > 0);
+    Some(AttemptUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_tokens,
+        cache_creation_tokens,
+        context_window_tokens,
+    })
+}
+
 /// Why a completed run stopped before a final answer, when it reached its
 /// model-call limit: the step budget a turn was given.
-pub(crate) const MODEL_CALL_LIMIT: &str = "The run reached its model-call limit before finishing.";
+pub const MODEL_CALL_LIMIT: &str = "The run reached its model-call limit before finishing.";
 
 /// Whether the run's completed attempt stopped at its model-call limit.
 pub(crate) fn reached_model_call_limit(events: &[Event]) -> bool {

@@ -94,8 +94,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
             shim_executable: std::env::current_exe().expect("this executable"),
         }))),
     };
-    let Err(error) = plugin_lease_request(&task, None, &temporary.path().join("ansi.sqlite"))
-    else {
+    let Err(error) = discover_agent_plugins(&task) else {
         panic!("the store is broken");
     };
     assert!(
@@ -248,12 +247,12 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         event_sink: None,
         plugins: None,
     };
+    let database = temporary.path().join("ansi.sqlite");
     let execution = AgentExecutor {
         _terminal: None,
-        database: temporary.path().join("ansi.sqlite"),
-        environment: crate::environment::Environment::for_test(
-            &temporary.path().join("ansi.sqlite"),
-        ),
+        readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
+        environment: crate::environment::Environment::for_test(&database),
+        database,
         runners: RunnerRegistry::with_native(),
     }
     .execute(task, CancellationToken::new());

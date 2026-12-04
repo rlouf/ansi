@@ -5,7 +5,6 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::providers::ProfileDraft;
@@ -52,34 +51,8 @@ pub fn save_profile(path: &Path, draft: &ProfileDraft) -> Result<(), String> {
         )
     })?;
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
-        format!(
-            "could not create temporary file near {}: {error}",
-            path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("could not set permissions on {}: {error}", path.display()))?;
-    }
-    temp.write_all(updated.as_bytes())
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|error| format!("could not sync {}: {error}", path.display()))?;
-    temp.persist(path)
-        .map_err(|error| format!("could not persist {}: {}", path.display(), error.error))?;
-    Ok(())
+    crate::fs_util::atomic_write(path, updated.as_bytes(), 0o600, true)
+        .map_err(|error| format!("could not persist {}: {error}", path.display()))
 }
 
 /// Renders one `[[models]]` TOML entry cleanly.

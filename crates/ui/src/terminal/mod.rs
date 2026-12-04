@@ -14,7 +14,7 @@ pub mod zsh;
 
 pub use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub use oneshot::TurnHeader;
-pub use picker::{SessionRow, SessionTableRow, format_session_table, session_line};
+pub use picker::{SessionRow, SessionTableRow, format_session_table};
 pub use question::TerminalQuestion;
 pub use shell::{AnswerPlacement, ChildOutput, PipeOutput, ShellOutput};
 

@@ -28,20 +28,6 @@ impl crate::plugins::PluginJournal for FactJournal {
     }
 }
 
-/// Journals the service's facts through the run's own event sink.
-pub(in crate::runtime) struct SinkJournal {
-    pub(in crate::runtime) sink: AgentEventSink,
-}
-
-impl crate::plugins::PluginJournal for SinkJournal {
-    fn record(&self, event_id: &str, draft: &DraftEvent) -> Result<(), String> {
-        self.sink
-            .record(event_id, draft)
-            .map(|_retained| ())
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// Decides which installed plugins a run may use, and how.
 ///
 /// The built-in interactive agent may read and write every installed
@@ -82,18 +68,21 @@ pub(in crate::runtime) fn plugin_grants(
     grants
 }
 
-/// Equips a run's shell with the plugins its agent may use.
+/// Running plugin service and effective grants resolved for one agent run.
+pub(in crate::runtime) struct AgentPlugins {
+    pub(super) service: Arc<PluginService>,
+    pub(super) grants: BTreeMap<String, ansi_plugin::Grants>,
+}
+
+/// Resolves the plugin service and effective grants for an agent run.
 ///
 /// The built-in interactive agent may use every installed plugin for
 /// reading and writing; a declared agent uses none until its manifest says
-/// otherwise. Hosted runs receive the call helper even with no granted tools.
-/// An unreadable plugin store fails the run.
-pub(in crate::runtime) fn plugin_lease_request(
+/// otherwise. An unreadable plugin store fails the run.
+pub(in crate::runtime) fn discover_agent_plugins(
     task: &AgentTask,
-    web_search: Option<ansi_agent::WebSearchConfig>,
-    database: &Path,
-) -> Result<Option<(Arc<PluginService>, LeaseRequest)>, String> {
-    let (Some(plugins), Some(sink)) = (task.plugins.clone(), task.event_sink.clone()) else {
+) -> Result<Option<AgentPlugins>, String> {
+    let (Some(plugins), Some(_sink)) = (&task.plugins, &task.event_sink) else {
         return Ok(None);
     };
     let installed = plugins
@@ -103,20 +92,5 @@ pub(in crate::runtime) fn plugin_lease_request(
     let service = plugins
         .service()
         .map_err(|error| format!("the plugin service cannot start: {error}"))?;
-    let request = LeaseRequest {
-        session_id: task.session_id.clone(),
-        tool_context: crate::services::Context {
-            session: task.session_id.clone(),
-            run: task.run_id.clone(),
-            database: database.to_path_buf(),
-            sink: task.event_sink.clone(),
-        },
-        source: ansi_plugin::Source::Model,
-        source_label: format!("agent:{}", task.agent.slug),
-        grants,
-        web_search,
-        event_id: None,
-        journal: Arc::new(SinkJournal { sink }),
-    };
-    Ok(Some((service, request)))
+    Ok(Some(AgentPlugins { service, grants }))
 }

@@ -220,17 +220,13 @@ impl Tree {
             Content::Listing { listing, children } => {
                 let listing = Arc::clone(listing);
                 let known = children.get(name).copied();
-                let entry = listing
-                    .lookup(name)
-                    .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+                let entry = listing.lookup(name).map_err(service_error)?;
                 (entry, known)
             }
             Content::MutableListing { dir, children } => {
                 let dir = Arc::clone(dir);
                 let known = children.get(name).copied();
-                let entry = dir
-                    .lookup(name)
-                    .map_err(|_error| Error::No(rs9p::errno::EIO))?;
+                let entry = dir.lookup(name).map_err(service_error)?;
                 (entry, known)
             }
             _ => return self.walk(node, name),
@@ -280,14 +276,11 @@ impl Tree {
         let entries = match &self.nodes[node].content {
             Content::Listing { listing, .. } => {
                 let listing = Arc::clone(listing);
-                listing
-                    .entries()
-                    .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                listing.entries().map_err(service_error)?
             }
             Content::MutableListing { dir, .. } => {
                 let dir = Arc::clone(dir);
-                dir.entries()
-                    .map_err(|_error| Error::No(rs9p::errno::EIO))?
+                dir.entries().map_err(service_error)?
             }
             _ => return Err(Error::No(rs9p::errno::ENOTDIR)),
         };

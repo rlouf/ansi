@@ -9,7 +9,6 @@ use ansi_journal::EventFilter;
 use super::*;
 
 const MAX_DIFF_LINES: usize = 120;
-const ATTEMPT_COMPLETED_EVENT: &str = "runtime.attempt.completed";
 
 impl InteractiveHost {
     pub(super) fn handle_model(
@@ -200,41 +199,14 @@ impl InteractiveHost {
                 for event in events {
                     if event.event_type == MODEL_CALL_EVENT {
                         model_calls = model_calls.saturating_add(1);
-                    } else if event.event_type == ATTEMPT_COMPLETED_EVENT
-                        && let Some(usage) = event
-                            .payload
-                            .get("result")
-                            .and_then(|result| result.get("usage"))
-                            .and_then(Value::as_object)
-                    {
+                    } else if let Some(usage) = crate::projection::parse_attempt_usage(&event) {
                         usage_attempts = usage_attempts.saturating_add(1);
-                        let prompt = usage
-                            .get("prompt_tokens")
-                            .or_else(|| usage.get("input_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let completion = usage
-                            .get("completion_tokens")
-                            .or_else(|| usage.get("output_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let total = usage
-                            .get("total_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_else(|| prompt.saturating_add(completion));
-                        let cache_read = usage
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let cache_create = usage
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        prompt_tokens = prompt_tokens.saturating_add(prompt);
-                        completion_tokens = completion_tokens.saturating_add(completion);
-                        total_tokens = total_tokens.saturating_add(total);
-                        cache_read_tokens = cache_read_tokens.saturating_add(cache_read);
-                        cache_creation_tokens = cache_creation_tokens.saturating_add(cache_create);
+                        prompt_tokens = prompt_tokens.saturating_add(usage.input_tokens);
+                        completion_tokens = completion_tokens.saturating_add(usage.output_tokens);
+                        total_tokens = total_tokens.saturating_add(usage.total_tokens);
+                        cache_read_tokens = cache_read_tokens.saturating_add(usage.cached_tokens);
+                        cache_creation_tokens =
+                            cache_creation_tokens.saturating_add(usage.cache_creation_tokens);
                     }
                 }
                 Ok(SessionUsageSummary {
@@ -306,6 +278,11 @@ impl InteractiveHost {
                 u64::try_from(count).unwrap_or(u64::MAX)
             }
         };
+        let (provider, model_name) =
+            match model::selection(self.agent.model.as_ref(), &self.workspace) {
+                Ok(selection) => (selection.api, selection.name),
+                Err(_) => (String::new(), String::new()),
+            };
         let inspection = self.project(move |projection| match target {
             ansi_interpreter::ShowTarget::Turn(_) => Ok(projection
                 .turn_inspection(&session, number)?
@@ -314,7 +291,7 @@ impl InteractiveHost {
                 .command_output(&session, number)?
                 .map(|output| InterpreterInspection::CommandOutput(Box::new(output)))),
             ansi_interpreter::ShowTarget::Request(_) => Ok(projection
-                .request(&session, number, "", "")?
+                .request(&session, number, &provider, &model_name)?
                 .map(|request| InterpreterInspection::Request(Box::new(request)))),
         })?;
         match inspection {

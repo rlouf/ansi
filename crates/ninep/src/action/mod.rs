@@ -254,6 +254,18 @@ impl InvocationState {
             Self::Unknown => "unknown",
         }
     }
+
+    /// Parses a persisted lowercase state label into [`InvocationState`].
+    #[must_use]
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "running" => Self::Running,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// Machine-readable classification of why an action was refused or failed.
@@ -372,6 +384,48 @@ impl ActionReply {
     }
 }
 
+/// Pre-compiled JSON Schema validator for repeated [`Action`] invocations.
+pub struct CompiledSchema {
+    validator: Result<jsonschema::Validator, String>,
+}
+
+impl CompiledSchema {
+    /// Compiles `schema` (JSON Schema draft-07 / 2020-12) once for reuse.
+    #[must_use]
+    pub fn new(schema: &Value) -> Self {
+        Self {
+            validator: jsonschema::validator_for(schema).map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Validates `input` against this pre-compiled schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionError`] with [`ActionErrorCode::ValidationFailed`] when
+    /// `input` violates the schema, or [`ActionErrorCode::Internal`] when the
+    /// schema itself failed to compile.
+    pub fn validate(&self, input: &Value) -> Result<(), ActionError> {
+        let validator = self.validator.as_ref().map_err(|error| {
+            ActionError::new(
+                ActionErrorCode::Internal,
+                format!("invalid action input schema: {error}"),
+            )
+        })?;
+        if let Err(error) = validator.validate(input) {
+            let raw_path = error.instance_path.to_string();
+            let field =
+                (!raw_path.is_empty()).then(|| raw_path.trim_start_matches('/').replace('/', "."));
+            let message = match &field {
+                Some(field) => format!("{field}: {error}"),
+                None => error.to_string(),
+            };
+            return Err(ActionError::validation(message, field));
+        }
+        Ok(())
+    }
+}
+
 /// Validates `input` against `schema` (JSON Schema draft-07 / 2020-12).
 ///
 /// # Errors
@@ -380,23 +434,7 @@ impl ActionReply {
 /// `input` violates `schema`, or [`ActionErrorCode::Internal`] when `schema`
 /// itself cannot be compiled.
 pub fn validate_input(schema: &Value, input: &Value) -> Result<(), ActionError> {
-    let validator = jsonschema::validator_for(schema).map_err(|error| {
-        ActionError::new(
-            ActionErrorCode::Internal,
-            format!("invalid action input schema: {error}"),
-        )
-    })?;
-    if let Err(error) = validator.validate(input) {
-        let raw_path = error.instance_path.to_string();
-        let field =
-            (!raw_path.is_empty()).then(|| raw_path.trim_start_matches('/').replace('/', "."));
-        let message = match &field {
-            Some(field) => format!("{field}: {error}"),
-            None => error.to_string(),
-        };
-        return Err(ActionError::validation(message, field));
-    }
-    Ok(())
+    CompiledSchema::new(schema).validate(input)
 }
 
 /// Result returned by [`Action::invoke`] to the 9P action endpoint.
@@ -426,6 +464,22 @@ pub trait Action: Send + Sync {
     /// Returns an I/O error only for fatal host failures; validation,
     /// refusal, or idempotency errors should return [`ActionOutcome::Refused`].
     fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome>;
+
+    /// Validates and runs or admits an invocation with caller trust context
+    /// (`trusted = true` on the named runtime socket, `false` on the private
+    /// VM/lease socket).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error only for fatal host failures.
+    fn invoke_with_trust(
+        &self,
+        key: Option<&str>,
+        input: Value,
+        _trusted: bool,
+    ) -> io::Result<ActionOutcome> {
+        self.invoke(key, input)
+    }
 
     /// Looks up a retained async invocation belonging to this action.
     fn invocation(&self, _id: &str) -> Option<Arc<Invocation>> {
@@ -505,6 +559,10 @@ struct ActionCallControl {
 
 impl Control for ActionCallControl {
     fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        self.write_with_trust(line, true)
+    }
+
+    fn write_with_trust(&self, line: &[u8], trusted: bool) -> io::Result<Vec<u8>> {
         let request: ActionRequest = match serde_json::from_slice(line) {
             Ok(req) => req,
             Err(error) => {
@@ -523,13 +581,17 @@ impl Control for ActionCallControl {
             )));
         }
 
-        let outcome = match self.action.invoke(request.key.as_deref(), request.input) {
-            Ok(outcome) => outcome,
-            Err(error) => ActionOutcome::Refused(ActionError::new(
-                ActionErrorCode::Internal,
-                error.to_string(),
-            )),
-        };
+        let outcome =
+            match self
+                .action
+                .invoke_with_trust(request.key.as_deref(), request.input, trusted)
+            {
+                Ok(outcome) => outcome,
+                Err(error) => ActionOutcome::Refused(ActionError::new(
+                    ActionErrorCode::Internal,
+                    error.to_string(),
+                )),
+            };
 
         let reply = match outcome {
             ActionOutcome::Sync(result) => ActionReply::sync(result),
@@ -538,10 +600,11 @@ impl Control for ActionCallControl {
                 resource_path,
             } => {
                 let id = invocation.id().to_owned();
+                let state = invocation.state();
                 let path = resource_path.unwrap_or_else(|| {
                     format!("{}/{id}", self.protocol_path.trim_end_matches('/'))
                 });
-                ActionReply::admitted(id, path, InvocationState::Running)
+                ActionReply::admitted(id, path, state)
             }
             ActionOutcome::Refused(error) => ActionReply::refused(error),
         };

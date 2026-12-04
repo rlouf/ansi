@@ -4,11 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ansi_plugin::{AuthKind, ErrorCode, McpSpec, PluginError, PluginManifest, StdioCwd};
+use ansi_plugin::{ErrorCode, PluginError, PluginManifest};
+use ansi_plugin_client::ConnectionPlan;
 
 use crate::mcp::McpPluginClient;
-use crate::plugins::credentials::ProviderKey;
-use crate::plugins::mcp::resolve_static_secret;
 
 use super::Inner;
 
@@ -60,142 +59,20 @@ impl Inner {
         workspace: Option<&Path>,
         trusted: bool,
     ) -> Result<(Arc<Connection>, String), PluginError> {
-        let (Some(mcp), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
-            return Err(PluginError::new(
-                ErrorCode::ConnectorUnavailable,
-                format!("plugin {} has no MCP server", manifest.name),
-            ));
-        };
-
-        let static_headers: Vec<(String, String)> = manifest
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        match mcp {
-            McpSpec::Stdio(stdio) => {
-                if !trusted {
-                    return Err(PluginError::new(
-                        ErrorCode::PermissionDenied,
-                        format!(
-                            "{}: workspace stdio MCP plugins must be installed before running host commands; run: ansi plugins install {}",
-                            manifest.name,
-                            plugin_dir.display()
-                        ),
-                    ));
-                }
-                let cwd = match stdio.cwd {
-                    StdioCwd::Workspace => workspace.unwrap_or(plugin_dir),
-                    StdioCwd::Plugin => plugin_dir,
-                };
-                let mut env = Vec::new();
-                for name in &stdio.env {
-                    if let Ok(value) = std::env::var(name) {
-                        env.push((name.clone(), value));
-                    }
-                }
-                let env_fingerprint = ansi_substrate::hash_bytes(
-                    env.iter()
-                        .map(|(k, v)| format!("{k}={v}\0"))
-                        .collect::<String>()
-                        .as_bytes(),
-                );
-                let connection_key = format!(
-                    "{}:stdio:{}:{}:{env_fingerprint}",
-                    manifest.name,
-                    manifest.content_address,
-                    cwd.display()
-                );
-                if let Some(existing) = self.cached_connection(&connection_key).await {
-                    return Ok((existing, connection_key));
-                }
-                let client =
-                    McpPluginClient::connect_stdio(&stdio.command, &env, Some(cwd)).await?;
-                let conn = self.insert_connection(connection_key.clone(), client).await;
-                Ok((conn, connection_key))
-            }
-            McpSpec::Http(mcp_url) => match auth.kind {
-                AuthKind::None => {
-                    let connection_key = format!(
-                        "{}:http:{mcp_url}:{}:none",
-                        manifest.name, manifest.content_address
-                    );
-                    if let Some(existing) = self.cached_connection(&connection_key).await {
-                        return Ok((existing, connection_key));
-                    }
-                    let client =
-                        McpPluginClient::connect_unauthenticated(mcp_url, &static_headers).await?;
-                    let conn = self.insert_connection(connection_key.clone(), client).await;
-                    Ok((conn, connection_key))
-                }
-                AuthKind::Bearer => {
-                    let token =
-                        resolve_static_secret(manifest, auth, self.config.credentials.as_ref())?;
-                    let token_hash = ansi_substrate::hash_bytes(token.as_bytes());
-                    let connection_key = format!(
-                        "{}:bearer:{mcp_url}:{}:{token_hash}",
-                        manifest.name, manifest.content_address
-                    );
-                    if let Some(existing) = self.cached_connection(&connection_key).await {
-                        return Ok((existing, connection_key));
-                    }
-                    let client = McpPluginClient::connect(mcp_url, &token, &static_headers).await?;
-                    let conn = self.insert_connection(connection_key.clone(), client).await;
-                    Ok((conn, connection_key))
-                }
-                AuthKind::Header => {
-                    let secret =
-                        resolve_static_secret(manifest, auth, self.config.credentials.as_ref())?;
-                    let header_name = auth.header.as_deref().ok_or_else(|| {
-                        PluginError::new(
-                            ErrorCode::ConnectorUnavailable,
-                            format!("{}: missing auth.header", manifest.name),
-                        )
-                    })?;
-                    let prefix = auth.prefix.as_deref().unwrap_or("");
-                    let header_value = format!("{prefix}{secret}");
-                    let secret_hash = ansi_substrate::hash_bytes(header_value.as_bytes());
-                    let connection_key = format!(
-                        "{}:header:{mcp_url}:{}:{secret_hash}",
-                        manifest.name, manifest.content_address
-                    );
-                    if let Some(existing) = self.cached_connection(&connection_key).await {
-                        return Ok((existing, connection_key));
-                    }
-                    let mut headers = static_headers;
-                    headers.push((header_name.to_owned(), header_value));
-                    let client =
-                        McpPluginClient::connect_unauthenticated(mcp_url, &headers).await?;
-                    let conn = self.insert_connection(connection_key.clone(), client).await;
-                    Ok((conn, connection_key))
-                }
-                AuthKind::Oauth2 => {
-                    let credentials = self.config.credentials.as_ref().ok_or_else(|| {
-                        PluginError::new(
-                            ErrorCode::AuthenticationRequired,
-                            "no credential store; HOME is not set",
-                        )
-                    })?;
-                    let key = ProviderKey::of(auth.provider, mcp_url);
-                    let account = credentials.resolve_account(manifest, &key, None)?;
-                    let connection_key = format!(
-                        "{}:oauth2:{mcp_url}:{}:{account}",
-                        manifest.name, manifest.content_address
-                    );
-                    if let Some(existing) = self.cached_connection(&connection_key).await {
-                        return Ok((existing, connection_key));
-                    }
-                    let manager = credentials
-                        .manager(auth.provider, &key, &account, mcp_url)
-                        .await?;
-                    let client =
-                        McpPluginClient::connect_oauth(mcp_url, manager, &static_headers).await?;
-                    let conn = self.insert_connection(connection_key.clone(), client).await;
-                    Ok((conn, connection_key))
-                }
-            },
+        let plan = ConnectionPlan::resolve(
+            manifest,
+            plugin_dir,
+            workspace,
+            self.config.credentials.as_ref(),
+            trusted,
+        )?;
+        let connection_key = plan.cache_key(|bytes| ansi_substrate::hash_bytes(bytes).to_string());
+        if let Some(existing) = self.cached_connection(&connection_key).await {
+            return Ok((existing, connection_key));
         }
+        let client = plan.connect().await?;
+        let conn = self.insert_connection(connection_key.clone(), client).await;
+        Ok((conn, connection_key))
     }
 
     async fn cached_connection(&self, key: &str) -> Option<Arc<Connection>> {

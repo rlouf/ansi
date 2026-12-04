@@ -125,6 +125,13 @@ pub fn instructions_with_skills_and_roots(
     private_roots: &[PathBuf],
 ) -> String {
     let catalog = discover_skills_with_private_roots(workspace, private_roots);
+    instructions_with_skill_catalog(agent, &catalog)
+}
+
+/// Renders an agent's instructions followed by its permitted skills from a
+/// previously discovered [`SkillCatalog`].
+#[must_use]
+pub(crate) fn instructions_with_skill_catalog(agent: &AgentSpec, catalog: &SkillCatalog) -> String {
     let selected: Vec<&SkillSummary> = catalog
         .skills
         .iter()
@@ -136,13 +143,11 @@ pub fn instructions_with_skills_and_roots(
 }
 
 /// Collects optional executable helpers under `<skill_dir>/bin/` for every
-/// skill permitted to `agent` (narrower skill scopes shadow wider ones).
-pub fn collect_skill_bins(
+/// skill permitted to `agent` from a previously discovered [`SkillCatalog`].
+pub(crate) fn collect_skill_bins_from_catalog(
     agent: &AgentSpec,
-    workspace: &Path,
-    private_roots: &[PathBuf],
+    catalog: &SkillCatalog,
 ) -> Result<BTreeMap<String, AssetRef>, String> {
-    let catalog = discover_skills_with_private_roots(workspace, private_roots);
     let mut bins = BTreeMap::new();
     for skill in catalog
         .skills
@@ -175,6 +180,15 @@ pub(crate) fn collect_mounted_skills(
     private_roots: &[PathBuf],
 ) -> Result<Vec<MountedSkill>, String> {
     let catalog = discover_skills_with_private_roots(workspace, private_roots);
+    collect_mounted_skills_from_catalog(agent, &catalog)
+}
+
+/// Collects the read-only `/skills/<name>/` directory trees for every skill
+/// permitted to `agent` from a previously discovered [`SkillCatalog`].
+pub(crate) fn collect_mounted_skills_from_catalog(
+    agent: &AgentSpec,
+    catalog: &SkillCatalog,
+) -> Result<Vec<MountedSkill>, String> {
     let mut mounted = Vec::new();
     for skill in catalog
         .skills

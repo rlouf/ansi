@@ -16,7 +16,9 @@ pub(super) use self::index::{
     index_pending_queue_item, index_queue_item, index_queue_item_cancel_requested,
 };
 use self::load::queue_status_and_target;
-pub(super) use self::load::{load_queue_item, load_queue_items, load_session_queue_items};
+pub(super) use self::load::{
+    count_routed_queue_items_for_event, load_queue_item, load_queue_items, load_session_queue_items,
+};
 use super::journal::{
     append_lifecycle_candidate, append_runtime_event, entry_by_field, same_lifecycle_intention,
     same_logical_event, validate_event_identity,
@@ -60,6 +62,18 @@ impl Dispatch {
         session_id: &SessionId,
     ) -> Result<Vec<QueueItem>, DispatchError> {
         load_session_queue_items(&self.connection, session_id.as_str())
+    }
+
+    /// Counts durable queue items routed to a concrete agent for `event_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the projection cannot be read.
+    pub fn count_routed_queue_items_for_event(
+        &self,
+        event_id: &str,
+    ) -> Result<usize, DispatchError> {
+        count_routed_queue_items_for_event(&self.connection, event_id)
     }
 
     /// Resolves and persists one ingress event's route plan atomically.

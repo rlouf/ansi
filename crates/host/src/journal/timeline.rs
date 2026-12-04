@@ -5,6 +5,8 @@
 //! those events again as its prior timeline, which is what makes a session a
 //! conversation rather than a series of unrelated runs.
 
+use std::collections::BTreeSet;
+
 use ansi_dispatch::Dispatch;
 use ansi_journal::{Event, EventFilter};
 use serde_json::{Map, Value};
@@ -20,39 +22,41 @@ pub(crate) const NAME_EVENT: &str = event_types::SESSION_NAMED;
 pub(crate) const SHELL_BINDING_EVENT: &str = event_types::SHELL_BOUND;
 pub(crate) const SHELL_COMMAND_EVENT: &str = event_types::SHELL_COMMAND;
 
-/// Returns the normalized timeline of every event on a session before `before`.
+/// Walks a session's committed events in cursor order, recursively expanding
+/// [`FORK_EVENT`] boundaries into ancestor sessions with cycle protection.
+///
+/// When `before` is `Some(cursor)`, only events strictly before `cursor` are
+/// visited; when `None`, all committed events on the session are visited.
 ///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] when the journal cannot be read.
-pub(crate) fn session_timeline(
+pub(crate) fn walk_session_history(
     dispatch: &Dispatch,
     session_id: &str,
     before: Option<u64>,
-) -> Result<Vec<Map<String, Value>>, RuntimeError> {
+    visit: &mut impl FnMut(Event),
+) -> Result<(), RuntimeError> {
+    let mut visited = BTreeSet::new();
+    walk_session_history_inner(dispatch, session_id, before, &mut visited, visit)
+}
+
+fn walk_session_history_inner(
+    dispatch: &Dispatch,
+    session_id: &str,
+    before: Option<u64>,
+    visited: &mut BTreeSet<String>,
+    visit: &mut impl FnMut(Event),
+) -> Result<(), RuntimeError> {
+    if !visited.insert(session_id.to_owned()) {
+        return Ok(());
+    }
     let events = dispatch.list_events(&EventFilter {
         session_id: Some(session_id.to_owned()),
+        before_cursor: before,
         ..EventFilter::default()
     })?;
-    let mut timeline = Vec::new();
-    let mut joins = Vec::new();
     for event in events {
-        let precedes = match (event.cursor, before) {
-            (Some(cursor), Some(before)) => cursor < before,
-            (None, Some(_)) | (Some(_), None) | (None, None) => false,
-        };
-        if !precedes {
-            continue;
-        }
-        if event.event_type == JOB_JOINED {
-            if let Some(entry) = timeline_entry(&event) {
-                joins.push(entry);
-            }
-            continue;
-        }
-        if event.event_type == USER_MESSAGE_EVENT {
-            timeline.append(&mut joins);
-        }
         if event.event_type == FORK_EVENT {
             let parent = event
                 .payload
@@ -65,16 +69,47 @@ pub(crate) fn session_timeline(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             if !parent.is_empty() && parent != session_id {
-                let inherited =
-                    session_timeline(dispatch, parent, Some(parent_cursor.saturating_add(1)))?;
-                timeline.extend(inherited);
+                walk_session_history_inner(
+                    dispatch,
+                    parent,
+                    Some(parent_cursor.saturating_add(1)),
+                    visited,
+                    visit,
+                )?;
             }
             continue;
+        }
+        visit(event);
+    }
+    Ok(())
+}
+
+/// Returns the normalized timeline of every event on a session before `before`.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError`] when the journal cannot be read.
+pub(crate) fn session_timeline(
+    dispatch: &Dispatch,
+    session_id: &str,
+    before: Option<u64>,
+) -> Result<Vec<Map<String, Value>>, RuntimeError> {
+    let mut timeline = Vec::new();
+    let mut joins = Vec::new();
+    walk_session_history(dispatch, session_id, before, &mut |event| {
+        if event.event_type == JOB_JOINED {
+            if let Some(entry) = timeline_entry(&event) {
+                joins.push(entry);
+            }
+            return;
+        }
+        if event.event_type == USER_MESSAGE_EVENT {
+            timeline.append(&mut joins);
         }
         if let Some(entry) = timeline_entry(&event) {
             timeline.push(entry);
         }
-    }
+    })?;
     timeline.append(&mut joins);
     Ok(timeline)
 }

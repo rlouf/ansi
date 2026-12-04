@@ -33,6 +33,9 @@ pub(in crate::runtime) fn record_child_results(
             index.joined.clone(),
         )
     };
+    if children.is_empty() {
+        return Ok(false);
+    }
     // One queue scan serves every child; the items arrive in queue order, so
     // each session's turns keep the order a projection would return.
     let mut turns_by_session: BTreeMap<String, Vec<ansi_dispatch::QueueItem>> = BTreeMap::new();

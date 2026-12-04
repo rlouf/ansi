@@ -10,7 +10,9 @@ use super::hooks::{PreparedHooks, VmCommandHooks, VmPreFinishCheck, hook_timeout
 use super::invocation::{
     agent_bash_limits, agent_invocation, execution_failed, model_gateway, web_search_config,
 };
-use super::runner::{ExtraTool, RunnerCapabilities, RunnerOutcome, RunnerTurn, SessionRunner};
+use super::runner::{
+    ExtraTool, PreparedTurn, RunnerCapabilities, RunnerOutcome, RunnerTurn, SessionRunner,
+};
 use super::shell::VmShellRunner;
 use super::sink::{
     RuntimeAgentObserver, RuntimeContextStateProvider, RuntimeDraftRecorder, RuntimeSteerInbox,
@@ -37,23 +39,29 @@ impl SessionRunner for NativeRunner {
         }
     }
 
-    fn extra_tools(&self, task: &AgentTask) -> Result<Vec<ExtraTool>, AgentExecutionError> {
+    fn prepare_turn(&self, task: &AgentTask) -> Result<PreparedTurn, AgentExecutionError> {
         let resolved_model = resolve_model(task)?;
         let web_search = web_search_config(task, &resolved_model)?;
         let operation = web_search.map(|config| {
             Arc::new(crate::services::web::WebSearch::new(config))
                 as Arc<dyn crate::services::Operation>
         });
-        Ok(vec![ExtraTool {
-            group: "web".to_owned(),
-            name: "search".to_owned(),
-            operation,
-        }])
+        Ok(PreparedTurn {
+            extra_tools: vec![ExtraTool {
+                group: "web".to_owned(),
+                name: "search".to_owned(),
+                operation,
+            }],
+            resolved_model: Some(resolved_model),
+        })
     }
 
     fn run_turn(&self, turn: &RunnerTurn<'_>) -> Result<RunnerOutcome, AgentExecutionError> {
         let task = turn.task;
-        let resolved_model = resolve_model(task)?;
+        let resolved_model = match turn.resolved_model {
+            Some(model) => model.clone(),
+            None => resolve_model(task)?,
+        };
         let Some(workspace_utf8) = turn.workspace.to_str() else {
             return Err(execution_failed(
                 "the agent base directory is not valid UTF-8",
@@ -65,7 +73,13 @@ impl SessionRunner for NativeRunner {
             .environment
             .mounted_tool_groups(&task.session_id)
             .unwrap_or_default();
-        let invocation = agent_invocation(task, resolved_model, workspace_utf8, &mounted_tools)?;
+        let invocation = agent_invocation(
+            task,
+            resolved_model,
+            workspace_utf8,
+            &mounted_tools,
+            turn.skill_catalog,
+        )?;
         let Ok(runtime) = crate::io_runtime::io_runtime() else {
             return Err(execution_failed("the native agent runtime cannot start"));
         };

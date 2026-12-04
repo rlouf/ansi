@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    ACTION_ADMITTED, ACTION_FINISHED, ActionBroker, make_object, persist_object, record_event,
+    ACTION_ADMITTED, ACTION_FINISHED, ActionBroker, MAX_RETAINED_INVOCATIONS, make_object,
+    persist_object, record_event,
 };
 use crate::namespace::services::{Context, Operation, Outcome};
 
@@ -290,4 +291,51 @@ fn interrupted_async_admission_recovers_as_unknown_without_replay() {
         .unwrap()
         .expect("unknown outcome should be recorded in journal");
     assert_eq!(finished.payload["state"], "unknown");
+
+    // Recovered invocation must hydrate the original input document, not null,
+    // and reflect its terminal state cleanly.
+    assert_eq!(inv.state(), ansi_ninep::InvocationState::Unknown);
+    let ansi_ninep::Entry::Directory(inv_dir) = inv.as_entry() else {
+        unreachable!()
+    };
+    let ansi_ninep::Entry::View(input_view) = inv_dir.lookup("input").unwrap().unwrap() else {
+        unreachable!()
+    };
+    let recovered_input: Value = serde_json::from_slice(&input_view.read().unwrap()).unwrap();
+    assert_eq!(recovered_input["to"], "a@example.test");
+}
+
+#[test]
+fn broker_evicts_completed_invocations_past_retention_limit() {
+    let dir = TempDir::new().unwrap();
+    let ctx = test_ctx(&dir, "sess-evict");
+    let broker = Arc::new(ActionBroker::new());
+    let op: Arc<dyn Operation> = Arc::new(DummyOp {
+        schema: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let id = ActionId::new("linear", "list_issues").unwrap();
+
+    for index in 0..=MAX_RETAINED_INVOCATIONS {
+        let outcome = broker
+            .submit(
+                &id,
+                Some("read"),
+                Some("p-evict"),
+                &ctx,
+                &op,
+                Some(&format!("k-{index}")),
+                json!({"query": format!("q-{index}")}),
+            )
+            .unwrap();
+        let inv = match outcome {
+            ActionOutcome::Admitted { invocation, .. } => invocation,
+            ActionOutcome::Refused(err) => panic!("call {index} should not wedge: {err:?}"),
+            ActionOutcome::Sync(_) => panic!("expected async admission"),
+        };
+        assert_eq!(wait_for_terminal_state(&inv), "succeeded");
+    }
+    assert!(
+        broker.invocations("sess-evict", "linear.list_issues").len() <= MAX_RETAINED_INVOCATIONS
+    );
 }

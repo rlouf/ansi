@@ -88,7 +88,9 @@ pub(super) fn handle_command(
         }
         RuntimeCommand::SessionControl { params, reply } => {
             let result = session_control(dispatch, state, params);
-            batch.changed();
+            if result.is_ok() {
+                batch.changed();
+            }
             batch.reply_after_refresh(reply, result);
         }
         RuntimeCommand::ServeProject { reply } => serve_project(state, sender, batch, reply),
@@ -215,6 +217,7 @@ fn agent_finished(
     let Some(active) = state.active_agents.remove(&key) else {
         return;
     };
+    state.steer_inboxes.remove(&active.session);
     let _joined = active.thread.join();
     let changed = commit_agent_execution(
         dispatch,

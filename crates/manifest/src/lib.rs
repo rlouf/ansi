@@ -24,6 +24,7 @@ pub use parse::{
     SkillResource, SkillSpec, load_agent, merge_agent_specs, parse_agent, parse_skill,
     render_prompt, validate_prompt,
 };
+pub use project::validate_mount_graph;
 pub use runner::{RunnerKind, RunnerSpec};
 pub use spec::{
     AgentMountResource, AgentProject, AgentProjectInput, AgentSpec, AgentValidationContext,

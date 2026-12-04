@@ -41,11 +41,7 @@ pub(in crate::runtime) fn ingest_and_route(
     let event = Event::from_draft(&next_event_id("evt"), current_time_ms()?, draft);
     let outcome = dispatch.ingest_event(event)?;
     let _routed = route_unrouted(dispatch, routes)?;
-    let route_count = dispatch
-        .list_queue_items()?
-        .into_iter()
-        .filter(|item| item.event_id() == outcome.event.id && !item.target_agent().is_empty())
-        .count();
+    let route_count = dispatch.count_routed_queue_items_for_event(&outcome.event.id)?;
     Ok(IngressResult {
         event_id: outcome.event.id,
         cursor: outcome.event.cursor,

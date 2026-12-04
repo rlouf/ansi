@@ -5,13 +5,12 @@
 //! namespace's root, and the [`RootClient`](crate::RootClient) implements
 //! this trait over them, so the same projections work over a forwarded
 //! socket on another machine. The runtime answers those files from
-//! [`JournalReaders`], a pool of read-only connections that never waits
+//! [`SharedReaders`], a pool of read-only connections that never waits
 //! behind the runtime actor's mailbox.
 
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
@@ -80,6 +79,10 @@ impl JournalRead for Dispatch {
         Dispatch::list_attempts(self)
     }
 
+    fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
+        Dispatch::list_attempts_for_queue_item(self, id)
+    }
+
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
         Dispatch::list_sessions(self)
     }
@@ -120,16 +123,43 @@ impl SharedReaders {
     ///
     /// Returns the store's error when no connection can be opened, or `read`'s.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Dispatch) -> io::Result<T>) -> io::Result<T> {
+        let connection = self.checkout().map_err(io::Error::other)?;
+        let result = read(&connection);
+        self.checkin(connection);
+        result
+    }
+
+    /// Runs `read` on an idle connection, or a fresh one when none is idle,
+    /// mapping open failures to [`RuntimeError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when no read-only connection can be opened.
+    pub(crate) fn read_runtime<T>(
+        &self,
+        read: impl FnOnce(&Dispatch) -> T,
+    ) -> Result<T, RuntimeError> {
+        let connection = self
+            .checkout()
+            .map_err(|error| RuntimeError::new(format!("cannot open a journal reader: {error}")))?;
+        let result = read(&connection);
+        self.checkin(connection);
+        Ok(result)
+    }
+
+    fn checkout(&self) -> Result<Dispatch, DispatchError> {
         let idle = self
             .idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        let connection = match idle {
-            Some(connection) => connection,
-            None => Dispatch::open_read_only_waiting(&self.database).map_err(io::Error::other)?,
-        };
-        let result = read(&connection);
+        match idle {
+            Some(connection) => Ok(connection),
+            None => Dispatch::open_read_only_waiting(&self.database),
+        }
+    }
+
+    fn checkin(&self, connection: Dispatch) {
         let mut idle = self
             .idle
             .lock()
@@ -137,96 +167,5 @@ impl SharedReaders {
         if idle.len() < IDLE_READERS {
             idle.push(connection);
         }
-        result
-    }
-}
-
-/// A read waiting for a free connection.
-type ReadTask = Box<dyn FnOnce(&Dispatch) + Send>;
-
-/// Read-only journal connections that answer independently of the runtime actor.
-///
-/// The actor owns the writing connection and serializes every mutation and
-/// refresh behind one mailbox, so a read queued there waits for whatever
-/// work precedes it. Reads for attached frontends run here instead, each on
-/// its own read-only connection. The store's write-ahead log lets a read
-/// proceed while the actor commits, and every read observes each event that
-/// was committed before it began.
-pub struct JournalReaders {
-    children: mpsc::Sender<ReadTask>,
-    workers: Vec<thread::JoinHandle<()>>,
-}
-
-impl JournalReaders {
-    /// Opens `workers` read-only connections to the store at `database`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] when the store cannot be opened read-only or
-    /// a reader thread cannot start.
-    pub fn open(database: &Path, workers: usize) -> Result<Self, RuntimeError> {
-        let (children, receiver) = mpsc::channel::<ReadTask>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let mut handles = Vec::new();
-        for index in 0..workers.max(1) {
-            let dispatch = Dispatch::open_read_only_waiting(database).map_err(|error| {
-                RuntimeError::new(format!("cannot open a journal reader: {error}"))
-            })?;
-            let receiver = Arc::clone(&receiver);
-            let handle = thread::Builder::new()
-                .name(format!("ansi-journal-reader-{index}"))
-                .spawn(move || {
-                    loop {
-                        let child = {
-                            let Ok(receiver) = receiver.lock() else {
-                                return;
-                            };
-                            receiver.recv()
-                        };
-                        let Ok(child) = child else {
-                            return;
-                        };
-                        child(&dispatch);
-                    }
-                })
-                .map_err(|error| {
-                    RuntimeError::new(format!("cannot start a journal reader: {error}"))
-                })?;
-            handles.push(handle);
-        }
-        Ok(Self {
-            children,
-            workers: handles,
-        })
-    }
-
-    /// Runs `read` on the next free connection and returns its result.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] when the readers have stopped.
-    pub fn read<T>(
-        &self,
-        read: impl FnOnce(&Dispatch) -> T + Send + 'static,
-    ) -> Result<T, RuntimeError>
-    where
-        T: Send + 'static,
-    {
-        let (reply, receiver) = mpsc::channel();
-        let child: ReadTask = Box::new(move |dispatch: &Dispatch| {
-            let _sent = reply.send(read(dispatch));
-        });
-        self.children
-            .send(child)
-            .map_err(|_error| RuntimeError::new("the journal readers have stopped"))?;
-        receiver
-            .recv()
-            .map_err(|_error| RuntimeError::new("a journal reader stopped during a read"))
-    }
-
-    /// Returns how many connections answer reads.
-    #[must_use]
-    pub fn connections(&self) -> usize {
-        self.workers.len()
     }
 }

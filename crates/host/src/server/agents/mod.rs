@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use ansi_dispatch::Dispatch;
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
-    Control, Entry, Listing, View, Wake, validate_input,
+    CompiledSchema, Control, Entry, Listing, Wake,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
@@ -165,10 +165,20 @@ impl Agents {
     }
 
     /// Sends a request the runtime treats as the session acting for itself:
-    /// the namespace is the session's own, so its origin is trusted the way a
-    /// registered shell is, and the socket never accepts that origin.
-    pub(super) fn act(&self, mut params: Map<String, Value>) -> io::Result<Value> {
-        params.insert("origin".to_owned(), json!("namespace"));
+    /// the namespace is the session's own, so its origin is trusted when
+    /// `trusted` is true (named runtime socket) or marked `"guest"` when
+    /// arriving from the untrusted VM/lease private socket.
+    pub(super) fn act(&self, params: Map<String, Value>) -> io::Result<Value> {
+        self.act_with_trust(params, true)
+    }
+
+    pub(super) fn act_with_trust(
+        &self,
+        mut params: Map<String, Value>,
+        trusted: bool,
+    ) -> io::Result<Value> {
+        let origin = if trusted { "namespace" } else { "guest" };
+        params.insert("origin".to_owned(), json!(origin));
         (self.control)(params).map_err(io::Error::other)
     }
 
@@ -193,9 +203,13 @@ pub(crate) struct Directories {
 }
 
 impl Directories {
-    pub(crate) fn new(database: PathBuf, control: SessionControl, streams: Streams) -> Arc<Self> {
+    pub(crate) fn new(
+        readers: Arc<SharedReaders>,
+        control: SessionControl,
+        streams: Streams,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            readers: Arc::new(SharedReaders::new(database)),
+            readers,
             control,
             streams,
             made: Mutex::default(),
@@ -322,7 +336,7 @@ impl Listing for AgentsListing {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
         let agents = &self.agents;
         let mut entries = vec![
-            ("help".to_owned(), Entry::View(Arc::new(Help))),
+            ("help".to_owned(), Entry::File(Arc::from(HELP.as_bytes()))),
             (
                 "new".to_owned(),
                 Entry::Control(Arc::new(New(Arc::clone(agents)))),
@@ -346,7 +360,7 @@ impl Listing for AgentsListing {
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         let agents = &self.agents;
         match name {
-            "help" => Ok(Some(Entry::View(Arc::new(Help)))),
+            "help" => Ok(Some(Entry::File(Arc::from(HELP.as_bytes())))),
             "new" => Ok(Some(Entry::Control(Arc::new(New(Arc::clone(agents)))))),
             op @ ("spawn" | "send" | "cancel" | "answer") if self.with_self => Ok(Some(
                 stub_entry(&ActionId::new("sessions", op).expect("valid id")),
@@ -357,19 +371,16 @@ impl Listing for AgentsListing {
     }
 }
 
-struct Help;
-
-impl View for Help {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        Ok(HELP.as_bytes().to_vec())
-    }
-}
-
 /// `/agents/new`: admits a child of this session.
 struct New(Arc<Agents>);
 
 impl New {
-    fn admit(&self, record: &Value, fallback_key: Option<&str>) -> io::Result<(String, String)> {
+    fn admit(
+        &self,
+        record: &Value,
+        fallback_key: Option<&str>,
+        trusted: bool,
+    ) -> io::Result<(String, String)> {
         let objective = record
             .get("objective")
             .and_then(Value::as_str)
@@ -391,16 +402,49 @@ impl New {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // A child inherits the revision, agent, and working directory of
-        // its parent's latest turn unless the record names them: a shell
-        // session with no turn of its own names them from the CLI.
+        // its parent's latest turn unless a trusted caller names them: a shell
+        // session with no turn of its own names them from the CLI. Untrusted
+        // guest calls always inherit their parent's pinned agent, revision,
+        // and working directory so a sandboxed model cannot escalate.
         let named = |field: &str| record.get(field).and_then(Value::as_str);
-        let (revision_id, agent, cwd) = match (named("revision_id"), named("agent"), named("cwd")) {
-            (Some(revision), Some(agent), Some(cwd)) => {
-                (revision.to_owned(), agent.to_owned(), Some(cwd.to_owned()))
+        let (revision_id, agent, cwd) = if !trusted {
+            if named("lease").is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a guest session cannot supply an executor lease",
+                ));
             }
-            _inherited => self
+            let (parent_revision, parent_agent, parent_cwd) = self
                 .0
-                .read(|dispatch| parent_context(dispatch, &self.0.session))?,
+                .read(|dispatch| parent_context(dispatch, &self.0.session))?;
+            if named("revision_id").is_some_and(|value| value != parent_revision)
+                || named("agent").is_some_and(|value| value != parent_agent)
+                || named("cwd").is_some_and(|value| Some(value) != parent_cwd.as_deref())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "delegated children inherit their parent's pinned agent, revision, and working directory",
+                ));
+            }
+            (parent_revision, parent_agent, parent_cwd)
+        } else {
+            match (named("revision_id"), named("agent"), named("cwd")) {
+                (Some(revision), Some(agent), Some(cwd)) => {
+                    (revision.to_owned(), agent.to_owned(), Some(cwd.to_owned()))
+                }
+                (explicit_revision, explicit_agent, explicit_cwd) => {
+                    let (parent_revision, parent_agent, parent_cwd) = self
+                        .0
+                        .read(|dispatch| parent_context(dispatch, &self.0.session))?;
+                    (
+                        explicit_revision
+                            .map(str::to_owned)
+                            .unwrap_or(parent_revision),
+                        explicit_agent.map(str::to_owned).unwrap_or(parent_agent),
+                        explicit_cwd.map(str::to_owned).or(parent_cwd),
+                    )
+                }
+            }
         };
         let admission = SessionRequest::Admit(Admission {
             parent: self.0.session.clone(),
@@ -410,17 +454,21 @@ impl New {
             agent,
             cwd: cwd.map(PathBuf::from),
             stdin: named("stdin").map(str::to_owned),
-            history_notice: named("history_notice").map(PathBuf::from),
+            history_notice: if trusted {
+                named("history_notice").map(PathBuf::from)
+            } else {
+                None
+            },
             strict_filter: record
                 .get("strict_filter")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         });
         let mut params = admission.to_params();
-        if let Some(lease) = named("lease") {
+        if trusted && let Some(lease) = named("lease") {
             params.insert("lease".to_owned(), json!(lease));
         }
-        let admitted = self.0.act(params)?;
+        let admitted = self.0.act_with_trust(params, trusted)?;
         let id = admitted
             .get("id")
             .and_then(Value::as_str)
@@ -442,9 +490,13 @@ impl New {
 
 impl Control for New {
     fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        self.write_with_trust(line, true)
+    }
+
+    fn write_with_trust(&self, line: &[u8], trusted: bool) -> io::Result<Vec<u8>> {
         let record: Value = serde_json::from_slice(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let (_id, path) = self.admit(&record, None)?;
+        let (_id, path) = self.admit(&record, None, trusted)?;
         Ok(format!("{path}\n").into_bytes())
     }
 }
@@ -452,6 +504,7 @@ impl Control for New {
 struct SessionAction {
     op: &'static str,
     spec: ActionSpec,
+    validator: CompiledSchema,
     agents: Arc<Agents>,
 }
 
@@ -463,6 +516,7 @@ impl SessionAction {
         agents: Arc<Agents>,
     ) -> Self {
         let id = ActionId::new("sessions", op).expect("valid static session action id");
+        let validator = CompiledSchema::new(&input_schema);
         Self {
             op,
             spec: ActionSpec {
@@ -474,6 +528,7 @@ impl SessionAction {
                 permission: None,
                 synchronous: true,
             },
+            validator,
             agents,
         }
     }
@@ -506,12 +561,21 @@ impl Action for SessionAction {
     }
 
     fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
-        if let Err(error) = validate_input(&self.spec.input_schema, &input) {
+        self.invoke_with_trust(key, input, true)
+    }
+
+    fn invoke_with_trust(
+        &self,
+        key: Option<&str>,
+        input: Value,
+        trusted: bool,
+    ) -> io::Result<ActionOutcome> {
+        if let Err(error) = self.validator.validate(&input) {
             return Ok(ActionOutcome::Refused(error));
         }
         if self.op == "spawn" {
             let new = New(Arc::clone(&self.agents));
-            return match new.admit(&input, key) {
+            return match new.admit(&input, key, trusted) {
                 Ok((id, path)) => Ok(ActionOutcome::Sync(json!({"id": id, "path": path}))),
                 Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
                     ActionErrorCode::Refused,
@@ -527,6 +591,12 @@ impl Action for SessionAction {
             Ok(id) => id,
             Err(error) => return Ok(ActionOutcome::Refused(error)),
         };
+        if !trusted && self.op == "send" && target_id == self.agents.session {
+            return Ok(ActionOutcome::Refused(ActionError::new(
+                ActionErrorCode::Refused,
+                "an agent can send follow-ups only to its direct children",
+            )));
+        }
         let mut params = Map::new();
         params.insert("action".to_owned(), json!(self.op));
         params.insert("id".to_owned(), json!(target_id));
@@ -543,7 +613,7 @@ impl Action for SessionAction {
         {
             params.insert("key".to_owned(), json!(key));
         }
-        match self.agents.act(params) {
+        match self.agents.act_with_trust(params, trusted) {
             Ok(reply) => Ok(ActionOutcome::Sync(reply)),
             Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
                 ActionErrorCode::Refused,

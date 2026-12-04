@@ -38,11 +38,34 @@ pub(in crate::sqlite) fn load_waits(connection: &Connection) -> Result<Vec<Wait>
            ON created.event_id = wait.created_event_id
          ORDER BY created.cursor ASC, wait.handle ASC"
     );
+    read_waits(connection, &sql, [])
+}
+
+pub(in crate::sqlite) fn load_waits_for_session(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Vec<Wait>, DispatchError> {
+    let sql = format!(
+        "SELECT {WAIT_COLUMNS}
+         FROM waits AS wait
+         JOIN journal_entries AS created
+           ON created.event_id = wait.created_event_id
+         WHERE wait.session_id = ?1
+         ORDER BY created.cursor ASC, wait.handle ASC"
+    );
+    read_waits(connection, &sql, params![session_id])
+}
+
+fn read_waits(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<Wait>, DispatchError> {
     let mut statement = connection
-        .prepare(&sql)
+        .prepare(sql)
         .map_err(|database| database_error("prepare wait read", database))?;
     let rows = statement
-        .query_map([], StoredWait::from_row)
+        .query_map(parameters, StoredWait::from_row)
         .map_err(|database| database_error("read waits", database))?;
     let mut waits = Vec::new();
     for row in rows {

@@ -15,7 +15,7 @@ mod session_host;
 
 pub use error::InterpreterError;
 pub use event::{
-    ActivityKind, CommandOutputInspection, ContextPreview, InterpreterActivity, InterpreterEvent,
+    ActivityKind, CommandOutputInspection, InterpreterActivity, InterpreterEvent,
     InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
     SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary, TurnUsage,
 };

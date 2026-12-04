@@ -373,3 +373,37 @@ fn loads_merges_and_hashes_directory_assets_and_rejects_non_executable_hooks() {
         .to_string();
     assert!(error.contains("not executable"), "{error}");
 }
+
+#[test]
+fn load_rejects_dangling_and_cyclic_agent_mounts() {
+    let dangling = TempDir::new().expect("temporary directory");
+    let agents = dangling.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("coach.md"),
+        "---\nname: Coach\ndescription: Mounts missing.\nmounts:\n  - /agents/ghost/AGENT.md: rw\n---\nCoach.\n",
+    )
+    .unwrap();
+    let err = ProjectRevision::load(dangling.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown agent"), "{err}");
+
+    let cyclic = TempDir::new().expect("temporary directory");
+    let agents = cyclic.path().join("agents");
+    fs::create_dir(&agents).expect("agents directory");
+    fs::write(
+        agents.join("alpha.md"),
+        "---\nname: Alpha\ndescription: A.\nmounts:\n  - /agents/beta/AGENT.md: rw\n---\nA.\n",
+    )
+    .unwrap();
+    fs::write(
+        agents.join("beta.md"),
+        "---\nname: Beta\ndescription: B.\nmounts:\n  - /agents/alpha/bin: rw\n---\nB.\n",
+    )
+    .unwrap();
+    let err = ProjectRevision::load(cyclic.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cycle"), "{err}");
+}

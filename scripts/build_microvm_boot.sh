@@ -484,7 +484,7 @@ while [ ! -S /run/agent-9p/9p.sock ]; do
     sleep 0.02
 done
 
-mount -t 9p -o version=9p2000.L,trans=unix,rw,cache=none,nodev,nosuid,noexec /run/agent-9p/9p.sock /run/agent-9p-mount
+mount -t 9p -o version=9p2000.L,trans=unix,rw,cache=none,nodev,nosuid /run/agent-9p/9p.sock /run/agent-9p-mount
 
 cd /
 setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups --no-new-privs \

@@ -571,7 +571,53 @@ where
                 columns,
                 generation,
             } => {
-                let session = SessionId(session);
+                let session = match SessionId::parse(&session) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        send_request_error(
+                            responses,
+                            Some(id),
+                            Some(session),
+                            ErrorCode::InvalidRequest,
+                            error,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                let Some(entry) = sessions.entries.get(&session) else {
+                    send_request_error(
+                        responses,
+                        Some(id),
+                        Some(session.0),
+                        ErrorCode::SessionNotOpen,
+                        "session is not open",
+                    )
+                    .await?;
+                    continue;
+                };
+                if !matches!(entry.state, SessionState::Active) {
+                    send_request_error(
+                        responses,
+                        Some(id),
+                        Some(session.0),
+                        ErrorCode::SessionClosing,
+                        "session is closing",
+                    )
+                    .await?;
+                    continue;
+                }
+                if entry.requests.capacity() <= 1 {
+                    send_request_error(
+                        responses,
+                        Some(id),
+                        Some(session.0),
+                        ErrorCode::CapacityExceeded,
+                        "session command queue is full",
+                    )
+                    .await?;
+                    continue;
+                }
                 let request = SessionRequest::Terminal {
                     id: id.clone(),
                     action,
@@ -580,21 +626,13 @@ where
                     columns,
                     generation,
                 };
-                let error = match sessions.entries.get(&session) {
-                    Some(entry) => entry
-                        .requests
-                        .try_send(request)
-                        .err()
-                        .map(|error| error.to_string()),
-                    None => Some("session is not open".into()),
-                };
-                if let Some(error) = error {
+                if let Err(error) = entry.requests.try_send(request) {
                     send_request_error(
                         responses,
                         Some(id),
                         Some(session.0),
-                        ErrorCode::InvalidRequest,
-                        error,
+                        ErrorCode::CapacityExceeded,
+                        error.to_string(),
                     )
                     .await?;
                 }

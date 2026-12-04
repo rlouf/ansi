@@ -26,7 +26,7 @@ const MAX_CTL_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum CtlCommand {
+pub(super) enum CtlCommand {
     Compact {
         components: Vec<String>,
         summary: String,
@@ -80,16 +80,8 @@ pub(super) struct ContextControl {
     pub(super) ctl_lock: Arc<Mutex<()>>,
 }
 
-impl Control for ContextControl {
-    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
-        if line.len() > MAX_CTL_LINE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("context/ctl line exceeds maximum size of {MAX_CTL_LINE_BYTES} bytes"),
-            ));
-        }
-        let command: CtlCommand = serde_json::from_slice(line)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+impl ContextControl {
+    pub(super) fn execute(&self, command: CtlCommand) -> io::Result<Value> {
         let _guard = self.ctl_lock.lock().map_err(super::super::poison)?;
         ensure_hydrated(&self.inner)?;
         match command {
@@ -106,11 +98,26 @@ impl Control for ContextControl {
     }
 }
 
+impl Control for ContextControl {
+    fn write(&self, line: &[u8]) -> io::Result<Vec<u8>> {
+        if line.len() > MAX_CTL_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("context/ctl line exceeds maximum size of {MAX_CTL_LINE_BYTES} bytes"),
+            ));
+        }
+        let command: CtlCommand = serde_json::from_slice(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let reply = self.execute(command)?;
+        Ok(crate::documents::line(&reply))
+    }
+}
+
 fn handle_compact(
     inner: &Arc<Mutex<ContextInner>>,
     target_ids: &[String],
     summary: &str,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Value> {
     let snap = CtlSnapshot::capture(
         inner,
         Some("context is not prepared yet; wait for a model prompt before compacting"),
@@ -203,15 +210,15 @@ fn handle_compact(
     }
     refresh_documents(&mut guard)?;
 
-    Ok(crate::documents::line(&json!({
+    Ok(json!({
         "ok": true,
         "op": "compact",
         "object_id": prepared.compaction.object_id,
         "replaced": prepared.compaction.replaced_object_ids,
-    })))
+    }))
 }
 
-fn handle_restore(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Vec<u8>> {
+fn handle_restore(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Value> {
     let snap = CtlSnapshot::capture(inner, None)?;
     let resolved_id = resolve_restore_selector(&snap.state, object_id)?;
     let compaction = validate_restore(&snap.state, &resolved_id).map_err(validation_io_error)?;
@@ -274,19 +281,19 @@ fn handle_restore(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Resu
     }
     refresh_documents(&mut guard)?;
 
-    Ok(crate::documents::line(&json!({
+    Ok(json!({
         "ok": true,
         "op": "restore",
         "object_id": compaction.object_id,
         "restored": compaction.replaced_object_ids,
-    })))
+    }))
 }
 
 fn handle_pin(
     inner: &Arc<Mutex<ContextInner>>,
     object_id: &str,
     reason: Option<&str>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Value> {
     let snap = CtlSnapshot::capture(
         inner,
         Some("context is not prepared yet; wait for a model prompt before pinning"),
@@ -322,14 +329,14 @@ fn handle_pin(
     guard.context_state.pins.push(pin.clone());
     refresh_documents(&mut guard)?;
 
-    Ok(crate::documents::line(&json!({
+    Ok(json!({
         "ok": true,
         "op": "pin",
         "object_id": pin.object_id,
-    })))
+    }))
 }
 
-fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Vec<u8>> {
+fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Value> {
     let snap = CtlSnapshot::capture(inner, None)?;
     let resolved_id = resolve_single_selector(&snap.components, object_id)
         .unwrap_or_else(|_| object_id.to_owned());
@@ -358,11 +365,11 @@ fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result
         .retain(|existing| existing.object_id != removed.object_id);
     refresh_documents(&mut guard)?;
 
-    Ok(crate::documents::line(&json!({
+    Ok(json!({
         "ok": true,
         "op": "unpin",
         "object_id": removed.object_id,
-    })))
+    }))
 }
 
 /// Resolves component selectors for `compact`: full `b3:...` IDs, unique `b3:`

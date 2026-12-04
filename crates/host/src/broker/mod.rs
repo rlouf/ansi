@@ -4,7 +4,7 @@
 //! Every external tool (`/tools/<group>/<name>` via `ansi-invoke` and
 //! `/.actions/<group>/<name>` over 9P) executes through [`ActionBroker`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +13,7 @@ use ansi_dispatch::Dispatch;
 use ansi_journal::{DraftEvent, Event};
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
-    Invocation, InvocationState, validate_input,
+    CompiledSchema, Invocation, InvocationState,
 };
 use ansi_substrate::Object;
 use serde_json::{Map, Value, json};
@@ -38,8 +38,14 @@ pub struct ActionBroker {
     /// Serializes durable admission and idempotency checks; never held during
     /// external execution.
     admission_lock: Mutex<()>,
-    /// Retained async invocations scoped by `(session, action_id) -> (invocation_id -> Invocation)`.
-    invocations: Mutex<BTreeMap<ScopeKey, BTreeMap<String, Arc<Invocation>>>>,
+    /// Retained async invocations scoped by `(session, action_id)`.
+    invocations: Mutex<BTreeMap<ScopeKey, ScopeEntries>>,
+}
+
+#[derive(Default)]
+struct ScopeEntries {
+    by_id: BTreeMap<String, Arc<Invocation>>,
+    order: VecDeque<String>,
 }
 
 impl Drop for ActionBroker {
@@ -49,7 +55,7 @@ impl Drop for ActionBroker {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         for scope in map.values() {
-            for invocation in scope.values() {
+            for invocation in scope.by_id.values() {
                 invocation.request_cancel();
             }
         }
@@ -75,7 +81,7 @@ impl ActionBroker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(session.to_owned(), action_id.to_owned()))
-            .and_then(|map| map.get(invocation_id))
+            .and_then(|scope| scope.by_id.get(invocation_id))
             .cloned()
     }
 
@@ -86,25 +92,47 @@ impl ActionBroker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(session.to_owned(), action_id.to_owned()))
-            .map(|map| map.values().cloned().collect())
+            .map(|scope| scope.by_id.values().cloned().collect())
             .unwrap_or_default()
     }
 
-    fn scope_len(&self, session: &str, action_id: &str) -> usize {
-        self.invocations
+    /// Evicts oldest terminal invocations to make room for a new one, returning
+    /// `true` when space is available below [`MAX_RETAINED_INVOCATIONS`].
+    fn ensure_capacity(&self, session: &str, action_id: &str) -> bool {
+        let mut guard = self
+            .invocations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(session.to_owned(), action_id.to_owned()))
-            .map_or(0, BTreeMap::len)
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(scope) = guard.get_mut(&(session.to_owned(), action_id.to_owned())) else {
+            return true;
+        };
+        while scope.by_id.len() >= MAX_RETAINED_INVOCATIONS {
+            let Some(pos) = scope
+                .order
+                .iter()
+                .position(|id| scope.by_id.get(id).is_none_or(|inv| inv.is_terminal()))
+            else {
+                return false;
+            };
+            if let Some(evicted_id) = scope.order.remove(pos) {
+                scope.by_id.remove(&evicted_id);
+            }
+        }
+        true
     }
 
     fn insert_invocation(&self, session: &str, action_id: &str, invocation: Arc<Invocation>) {
-        self.invocations
+        let mut guard = self
+            .invocations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        let scope = guard
             .entry((session.to_owned(), action_id.to_owned()))
-            .or_default()
-            .insert(invocation.id().to_owned(), invocation);
+            .or_default();
+        let id = invocation.id().to_owned();
+        if scope.by_id.insert(id.clone(), invocation).is_none() {
+            scope.order.push_back(id);
+        }
     }
 
     /// Wraps `operation` as an [`ansi_ninep::Action`] bound to `ctx`.
@@ -117,10 +145,12 @@ impl ActionBroker {
         ctx: Context,
         operation: Arc<dyn Operation>,
     ) -> Arc<dyn Action> {
+        let spec = build_spec(&id, permission.as_deref(), operation.as_ref());
+        let validator = CompiledSchema::new(&spec.input_schema);
         Arc::new(BrokeredAction {
             broker: Arc::clone(self),
-            id,
-            permission,
+            spec,
+            validator,
             actor,
             ctx,
             operation,
@@ -144,13 +174,27 @@ impl ActionBroker {
         input: Value,
     ) -> io::Result<ActionOutcome> {
         let spec = build_spec(id, permission, operation.as_ref());
+        let validator = CompiledSchema::new(&spec.input_schema);
+        self.submit_with_spec(&spec, &validator, actor, ctx, operation, key, input)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn submit_with_spec(
+        self: &Arc<Self>,
+        spec: &ActionSpec,
+        validator: &CompiledSchema,
+        actor: Option<&str>,
+        ctx: &Context,
+        operation: &Arc<dyn Operation>,
+        key: Option<&str>,
+        input: Value,
+    ) -> io::Result<ActionOutcome> {
         let admission_guard = self
             .admission_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        if let Err(err) = validate_input(&spec.input_schema, &input) {
+        if let Err(err) = validator.validate(&input) {
             return Ok(ActionOutcome::Refused(err));
         }
         if let Err(err) = operation.validate(&input) {
@@ -172,18 +216,20 @@ impl ActionBroker {
         .to_hex()
         .to_string();
 
-        if let Some(recovered) = self.try_recover(ctx, &spec, &invocation_id, &input_id)? {
+        if let Some(recovered) = self.try_recover(ctx, spec, &invocation_id, &input_id)? {
             return Ok(recovered);
         }
 
-        if self.scope_len(&ctx.session, spec.id.as_str()) >= MAX_RETAINED_INVOCATIONS {
+        if !self.ensure_capacity(&ctx.session, spec.id.as_str()) {
             return Ok(ActionOutcome::Refused(ActionError::new(
                 ActionErrorCode::Internal,
                 "this session has reached its retained invocation limit",
             )));
         }
 
-        let invocation = Arc::new(Invocation::new(invocation_id.clone(), input.clone()));
+        let invocation = Arc::new(
+            Invocation::new(invocation_id.clone(), input.clone()).with_input_id(input_id.clone()),
+        );
         let resource_path = format!("{}/{invocation_id}", spec.id.protocol_path());
         persist_object(ctx, &input_id, input_object)?;
         record_event(
@@ -206,7 +252,7 @@ impl ActionBroker {
         spawn_worker(
             ctx.clone(),
             Arc::clone(operation),
-            spec.id,
+            spec.id.clone(),
             Arc::clone(&invocation),
             input,
         );
@@ -225,11 +271,23 @@ impl ActionBroker {
     ) -> io::Result<Option<ActionOutcome>> {
         let resource_path = format!("{}/{invocation_id}", spec.id.protocol_path());
         if let Some(existing) = self.invocation(&ctx.session, spec.id.as_str(), invocation_id) {
-            let dispatch = Dispatch::open(&ctx.database).map_err(io::Error::other)?;
-            if let Some(event) = dispatch
-                .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
-                .map_err(io::Error::other)?
-                && event.payload.get("input_id").and_then(Value::as_str) != Some(input_id)
+            let stored_input_id = match existing.input_id() {
+                Some(stored) => Some(stored.to_owned()),
+                None => Dispatch::open_read_only(&ctx.database)
+                    .map_err(io::Error::other)?
+                    .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
+                    .map_err(io::Error::other)?
+                    .and_then(|event| {
+                        event
+                            .payload
+                            .get("input_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }),
+            };
+            if stored_input_id
+                .as_deref()
+                .is_some_and(|stored| stored != input_id)
             {
                 return Ok(Some(ActionOutcome::Refused(ActionError::new(
                     ActionErrorCode::KeyConflict,
@@ -242,7 +300,11 @@ impl ActionBroker {
             }));
         }
 
-        let dispatch = Dispatch::open(&ctx.database).map_err(io::Error::other)?;
+        let dispatch = match Dispatch::open_read_only(&ctx.database) {
+            Ok(dispatch) => dispatch,
+            Err(_) if !ctx.database.exists() => return Ok(None),
+            Err(error) => return Err(io::Error::other(error)),
+        };
         let Some(admitted) = dispatch
             .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
             .map_err(io::Error::other)?
@@ -256,7 +318,15 @@ impl ActionBroker {
             ))));
         }
 
-        let invocation = Arc::new(Invocation::new(invocation_id.to_owned(), Value::Null));
+        let recovered_input = dispatch
+            .trace_object(input_id)
+            .ok()
+            .flatten()
+            .and_then(|obj| obj.data.get("input").cloned())
+            .unwrap_or(Value::Null);
+        let invocation = Arc::new(
+            Invocation::new(invocation_id.to_owned(), recovered_input).with_input_id(input_id),
+        );
         if let Some(finished) = dispatch
             .get_event(&format!("{ACTION_FINISHED}:{invocation_id}"))
             .map_err(io::Error::other)?
@@ -388,8 +458,8 @@ fn finish_invocation(
 
 struct BrokeredAction {
     broker: Arc<ActionBroker>,
-    id: ActionId,
-    permission: Option<String>,
+    spec: ActionSpec,
+    validator: CompiledSchema,
     actor: Option<String>,
     ctx: Context,
     operation: Arc<dyn Operation>,
@@ -397,17 +467,13 @@ struct BrokeredAction {
 
 impl Action for BrokeredAction {
     fn spec(&self) -> ActionSpec {
-        build_spec(
-            &self.id,
-            self.permission.as_deref(),
-            self.operation.as_ref(),
-        )
+        self.spec.clone()
     }
 
     fn invoke(&self, key: Option<&str>, input: Value) -> io::Result<ActionOutcome> {
-        self.broker.submit(
-            &self.id,
-            self.permission.as_deref(),
+        self.broker.submit_with_spec(
+            &self.spec,
+            &self.validator,
             self.actor.as_deref(),
             &self.ctx,
             &self.operation,
@@ -418,11 +484,12 @@ impl Action for BrokeredAction {
 
     fn invocation(&self, id: &str) -> Option<Arc<Invocation>> {
         self.broker
-            .invocation(&self.ctx.session, self.id.as_str(), id)
+            .invocation(&self.ctx.session, self.spec.id.as_str(), id)
     }
 
     fn invocations(&self) -> Vec<Arc<Invocation>> {
-        self.broker.invocations(&self.ctx.session, self.id.as_str())
+        self.broker
+            .invocations(&self.ctx.session, self.spec.id.as_str())
     }
 }
 

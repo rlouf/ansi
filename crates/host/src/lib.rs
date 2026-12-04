@@ -8,6 +8,7 @@
 
 mod broker;
 mod client;
+mod fs_util;
 mod http_util;
 mod journal;
 mod namespace;
