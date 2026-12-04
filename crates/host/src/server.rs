@@ -242,7 +242,7 @@ impl ApplicationState {
     }
 
     /// Reloads the workspace's declared agents and serves them, as
-    /// `ansi serve` beside a running runtime asks.
+    /// `ansi runtime serve` beside a running runtime asks.
     ///
     /// # Errors
     ///

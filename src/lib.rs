@@ -5,7 +5,7 @@
 //! every turn becomes a queue item on a session in the shared journal, and
 //! `ansi show` replays any turn, request, or session exactly as it
 //! was. The runtime that runs the turns also runs scheduled and event-driven
-//! agents, in this process or behind `ansi serve`.
+//! agents, in this process or behind `ansi runtime serve`.
 //!
 //! The crate exposes the layers that shape that product: [`interpreter`] is
 //! the boundary a user interface talks to, [`host`] runs sessions on the

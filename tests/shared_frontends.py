@@ -207,5 +207,5 @@ with tempfile.TemporaryDirectory(prefix="ansi-shared-") as directory:
         for i, client in enumerate(clients):
             Path(f"/tmp/ansi-shared-{i}.log").write_bytes(client.log)
             client.close()
-        subprocess.run([binary, "--session-store", str(root / "vm.sqlite"), "stop"], cwd=root, capture_output=True, timeout=20)
+        subprocess.run([binary, "--session-store", str(root / "vm.sqlite"), "runtime", "stop"], cwd=root, capture_output=True, timeout=20)
         server.shutdown()

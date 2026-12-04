@@ -146,7 +146,7 @@ fn round_trip_preserves_journal_and_all_projections() {
     assert!(!expected_attempts.is_empty());
     assert!(!expected_sessions.is_empty());
 
-    // Export through a read-only handle just as `ansi journal export` does.
+    // Export through a read-only handle just as `ansi runtime journal export` does.
     let reader_handle = Dispatch::open_read_only(&source_path).unwrap();
     let mut exported = Vec::new();
     let exported_count = reader_handle.export_journal(&mut exported).unwrap();

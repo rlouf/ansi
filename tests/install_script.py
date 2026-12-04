@@ -124,8 +124,11 @@ case ${1:-} in
     completions)
         printf '#compdef ansi\\n_ansi() { :; }\\n'
         ;;
-    restart)
-        exit 0
+    runtime)
+        if [ "${2:-}" = restart ]; then
+            exit 0
+        fi
+        exit 1
         ;;
     *)
         exit 1
@@ -200,14 +203,18 @@ esac
         self.assertIn(str(installed_ansi), result.stdout)
         self.assertIn(str(self.install_root / "bin"), result.stdout)
         self.assertIn("ansi completions bash", result.stdout)
-        self.assertEqual(self.log.read_text().splitlines(), ["--version", "restart"])
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["--version", "runtime restart"]
+        )
 
     def test_release_install_under_fish(self):
         result = self.run_installer(SHELL="/usr/bin/fish")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.zdotdir / ".zshrc").exists())
         self.assertIn("ansi completions fish", result.stdout)
-        self.assertEqual(self.log.read_text().splitlines(), ["--version", "restart"])
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["--version", "runtime restart"]
+        )
 
     def test_release_install_no_shell_init_under_zsh(self):
         result = self.run_installer("--no-shell-init", SHELL=self.zsh)
@@ -218,7 +225,9 @@ esac
         self.assertFalse((self.zdotdir / ".zshrc").exists())
         self.assertIn(str(installed_ansi), result.stdout)
         self.assertIn("ansi completions zsh", result.stdout)
-        self.assertEqual(self.log.read_text().splitlines(), ["--version", "restart"])
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["--version", "runtime restart"]
+        )
 
         # Pre-existing .zshrc is left completely untouched.
         zshrc = self.zdotdir / ".zshrc"
@@ -241,14 +250,21 @@ esac
         self.assertEqual(first_contents.count("# >>> ansi shell integration >>>"), 1)
         self.assertEqual(first_contents.count("# <<< ansi shell integration <<<"), 1)
         self.assertIn("completions zsh", first_contents)
-        self.assertEqual(self.log.read_text().splitlines(), ["completions zsh", "restart"])
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["completions zsh", "runtime restart"]
+        )
 
         second = self.run_installer(SHELL=self.zsh)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(zshrc.read_text(), first_contents)
         self.assertEqual(
             self.log.read_text().splitlines(),
-            ["completions zsh", "restart", "completions zsh", "restart"],
+            [
+                "completions zsh",
+                "runtime restart",
+                "completions zsh",
+                "runtime restart",
+            ],
         )
 
     def test_source_and_no_shell_init_order_independent(self):
@@ -288,7 +304,7 @@ set -eu
 printf '%s\n' "$*" >> "$FIXTURE_LOG"
 case ${1:-} in
     --version) printf 'ansi 0.1.0\n' ;;
-    restart) exit 0 ;;
+    runtime) [ "${2:-}" = restart ] && exit 0 || exit 1 ;;
     *) exit 1 ;;
 esac
 EOF
@@ -318,7 +334,9 @@ chmod 755 "$root_dir/bin/$bin_name"
         self.assertIn("--bin ansi ", invocations[0])
         self.assertIn("--bin ansi-shell ", invocations[1])
         self.assertIn("/crates/shell ", invocations[1])
-        self.assertEqual(self.log.read_text().splitlines(), ["--version", "restart"])
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["--version", "runtime restart"]
+        )
 
 
 if __name__ == "__main__":

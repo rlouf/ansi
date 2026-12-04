@@ -98,7 +98,7 @@ pub(super) struct ShowTurnArgs {
     pub(super) json: bool,
 }
 
-/// `ansi journal`: export or import the hash-chained journal.
+/// `ansi runtime journal`: export or import the hash-chained journal.
 #[derive(Debug, Args)]
 pub(super) struct JournalArgs {
     #[command(subcommand)]
@@ -113,7 +113,7 @@ pub(super) enum JournalCommand {
     Import(JournalImportArgs),
 }
 
-/// `ansi journal export`: write verified journal-v0 JSONL to stdout or a file.
+/// `ansi runtime journal export`: write verified journal-v0 JSONL to stdout or a file.
 #[derive(Debug, Args)]
 pub(super) struct JournalExportArgs {
     #[arg(
@@ -125,7 +125,7 @@ pub(super) struct JournalExportArgs {
     pub(super) output: Option<PathBuf>,
 }
 
-/// `ansi journal import`: load a verified journal-v0 JSONL stream into an empty database.
+/// `ansi runtime journal import`: load a verified journal-v0 JSONL stream into an empty database.
 #[derive(Debug, Args)]
 pub(super) struct JournalImportArgs {
     #[arg(
@@ -436,7 +436,7 @@ fn import_journal(database: &Path, input: Option<&Path>) -> Result<u8, CliError>
         Ok(lease) => lease,
         Err(error) if error.kind() == RuntimeLifecycleErrorKind::LeaseHeld => {
             return Err(session_backend_error(format!(
-                "cannot import into {}: a runtime is actively serving this database; run `ansi stop` first",
+                "cannot import into {}: a runtime is actively serving this database; run `ansi runtime stop` first",
                 database.display()
             )));
         }

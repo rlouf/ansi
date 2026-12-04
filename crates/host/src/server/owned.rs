@@ -1,7 +1,7 @@
 //! One owner for a served runtime: the lease, the application state, both
 //! sockets, and the lifecycle metadata, taken together and released together.
 //!
-//! `ansi serve` owns a runtime for a terminal session or a detached host;
+//! `ansi runtime serve` owns a runtime for a terminal session or a detached host;
 //! a local or ephemeral run owns one inside its own process. They differ in
 //! what they serve and how they wait, not in how the runtime is held.
 

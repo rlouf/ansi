@@ -276,12 +276,12 @@ pub struct WebhookSpec {
     pub idempotency: Option<String>,
 }
 
-/// Supervised background listener/bridge process managed by `ansi serve`.
+/// Supervised background listener/bridge process managed by `ansi runtime serve`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListenerSpec {
     /// Executable and arguments to spawn.
     pub command: Vec<String>,
-    /// When `true`, `ansi serve` reverse-proxies `/hooks/<plugin>/*` to `ANSI_HOOK_SOCKET`.
+    /// When `true`, `ansi runtime serve` reverse-proxies `/hooks/<plugin>/*` to `ANSI_HOOK_SOCKET`.
     pub http: bool,
     /// Host environment variable names forwarded to the listener process.
     pub env: Vec<String>,

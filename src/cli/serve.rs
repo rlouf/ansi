@@ -1,8 +1,8 @@
 //! Runs the runtime as a foreground server and reports on or stops one.
 //!
-//! `ansi serve` owns the runtime lease for one state directory, starts the
+//! `ansi runtime serve` owns the runtime lease for one state directory, starts the
 //! runtime actor with the workspace's declared agents, and serves its
-//! namespace. `ansi status` and `ansi stop` read the namespace root's
+//! namespace. `ansi runtime status` and `ansi runtime stop` read the namespace root's
 //! `status` file and write its `ctl`.
 
 use std::fs::{self, File};
@@ -25,7 +25,7 @@ use crate::host::{
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, usage_error};
 
-/// `ansi serve` takes no options of its own yet.
+/// `ansi runtime serve` takes no options of its own yet.
 #[derive(Debug, Args)]
 pub(super) struct ServeArgs {}
 
@@ -33,9 +33,9 @@ pub(super) struct ServeArgs {}
 const RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often the start is checked.
 const RUNTIME_START_POLL: Duration = Duration::from_millis(25);
-/// How long `ansi status` waits for the runtime's status file to read.
+/// How long `ansi runtime status` waits for the runtime's status file to read.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long `ansi stop` waits for the runtime to release its lease.
+/// How long `ansi runtime stop` waits for the runtime to release its lease.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the release is checked.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -163,7 +163,7 @@ pub(super) fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBu
         {
             if !metadata.vm_execution {
                 return Err(session_backend_error(
-                    "the running runtime predates VM-only execution; run ansi restart",
+                    "the running runtime predates VM-only execution; run ansi runtime restart",
                 ));
             }
             return Ok(metadata.socket);
@@ -323,12 +323,12 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
         writeln!(stdout, "Detail: {detail}")?;
     }
     if report.status == DaemonStatus::Stopped {
-        writeln!(stdout, "Next: ansi serve")?;
+        writeln!(stdout, "Next: ansi runtime serve")?;
     }
     Ok(())
 }
 
-/// Owns the runtime for one state directory until a signal or `ansi stop`.
+/// Owns the runtime for one state directory until a signal or `ansi runtime stop`.
 async fn serve(
     workspace: PathBuf,
     paths: RuntimePaths,
@@ -361,7 +361,7 @@ async fn serve(
     Ok(0)
 }
 
-/// What `ansi serve` does when another process already holds the lease:
+/// What `ansi runtime serve` does when another process already holds the lease:
 /// a detached start quietly yields, a foreground one asks the running
 /// runtime to serve this workspace's agents.
 async fn join_running_runtime(

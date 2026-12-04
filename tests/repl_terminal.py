@@ -177,7 +177,7 @@ def main():
             if fd is not None:
                 os.close(fd)
             if args.vm:
-                subprocess.run([binary, "--session-store", str(root / "vm.sqlite"), "stop"], cwd=root, capture_output=True, timeout=20)
+                subprocess.run([binary, "--session-store", str(root / "vm.sqlite"), "runtime", "stop"], cwd=root, capture_output=True, timeout=20)
             try:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)

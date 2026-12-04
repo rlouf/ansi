@@ -78,7 +78,6 @@ Global flags accepted before subcommands:
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
-| `ansi 9p` | Low-level inspection of the runtime's 9P namespace |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
 
 ## Interactive REPL Commands & Shortcuts

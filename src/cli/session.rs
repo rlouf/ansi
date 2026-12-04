@@ -481,7 +481,7 @@ pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf
         .is_some_and(|metadata| !metadata.vm_execution)
     {
         return Err(session_backend_error(
-            "the running runtime predates VM-only execution; run ansi restart",
+            "the running runtime predates VM-only execution; run ansi runtime restart",
         ));
     }
     Ok(metadata

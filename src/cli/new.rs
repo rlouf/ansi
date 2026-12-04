@@ -280,13 +280,13 @@ fn run_new_agent(args: NewAgentArgs, shared: SharedArgs) -> Result<u8, CliError>
     } else if !args.schedule.is_empty() {
         writeln!(
             stdout,
-            "Next: test with `ansi --agent {} 'Hello'` or run on schedule with `ansi serve`.",
+            "Next: test with `ansi --agent {} 'Hello'` or run on schedule with `ansi runtime serve`.",
             args.slug
         )?;
     } else if let Some(first_event) = args.subscribes.first() {
         writeln!(
             stdout,
-            "Next: trigger with `ansi events emit {first_event}` while `ansi serve` is running."
+            "Next: trigger with `ansi events emit {first_event}` while `ansi runtime serve` is running."
         )?;
     } else {
         writeln!(stdout, "Next: run `ansi --agent {} 'Hello'`.", args.slug)?;

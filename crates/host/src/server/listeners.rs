@@ -1,4 +1,4 @@
-//! Supervises installed plugin `listener` child processes during `ansi serve`.
+//! Supervises installed plugin `listener` child processes during `ansi runtime serve`.
 //!
 //! Each local listener attaches directly to the runtime's 9P root socket via
 //! `ANSI_9P_SOCKET` (using `journal/publish`, `journal/stream`, and
