@@ -1,5 +1,5 @@
 //! Implements REPL slash commands handled by [`InteractiveHost`]:
-//! `/model`, `/diff`, `/compact`, and `/cost`.
+//! `/model`, `/diff`, `/compact`, `/cost`, and `/show`.
 
 use std::fmt::Write as _;
 use std::process::Command;
@@ -279,6 +279,50 @@ impl InteractiveHost {
             out.push_str("\ntokens: no provider usage telemetry recorded yet");
         }
         emit(InterpreterEvent::Notice(out));
+        Ok(InterpreterOutcome::Continue)
+    }
+
+    pub(super) fn handle_show(
+        &self,
+        target: ansi_interpreter::ShowTarget,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<InterpreterOutcome, InterpreterError> {
+        let session = self.session.clone();
+        let requested = match &target {
+            ansi_interpreter::ShowTarget::Turn(turn)
+            | ansi_interpreter::ShowTarget::Output(turn)
+            | ansi_interpreter::ShowTarget::Request(turn) => *turn,
+        };
+        let number = match requested {
+            Some(turn) => turn,
+            None => {
+                let count = self.turns(&self.session)?.len();
+                if count == 0 {
+                    emit(InterpreterEvent::Notice(
+                        "no submitted turns yet".to_owned(),
+                    ));
+                    return Ok(InterpreterOutcome::Continue);
+                }
+                u64::try_from(count).unwrap_or(u64::MAX)
+            }
+        };
+        let inspection = self.project(move |projection| match target {
+            ansi_interpreter::ShowTarget::Turn(_) => Ok(projection
+                .turn_inspection(&session, number)?
+                .map(|turn| InterpreterInspection::Turn(Box::new(turn)))),
+            ansi_interpreter::ShowTarget::Output(_) => Ok(projection
+                .command_output(&session, number)?
+                .map(|output| InterpreterInspection::CommandOutput(Box::new(output)))),
+            ansi_interpreter::ShowTarget::Request(_) => Ok(projection
+                .request(&session, number, "", "")?
+                .map(|request| InterpreterInspection::Request(Box::new(request)))),
+        })?;
+        match inspection {
+            Some(inspection) => self.emit_inspection(inspection, emit)?,
+            None => emit(InterpreterEvent::Notice(format!(
+                "turn {number} has no recorded details"
+            ))),
+        }
         Ok(InterpreterOutcome::Continue)
     }
 }

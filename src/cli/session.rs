@@ -106,7 +106,14 @@ pub(super) fn spawn(
 }
 
 /// Runs one prompt in the foreground on the requested session.
-pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
+pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
+    if args.shell_session.is_none() && args.persistence.resume.as_deref() == Some("") {
+        let Some(selected) = super::inspect::pick_workspace_session(&shared, "Resume session")?
+        else {
+            return Ok(130);
+        };
+        args.persistence.resume = Some(selected);
+    }
     let caller = if args.shell_session.is_some() {
         Caller::IntegratedShell
     } else {
@@ -153,7 +160,9 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
     }
-    let hint = if persistent {
+    let hint = if interactive {
+        DetailHint::ReplShow
+    } else if persistent {
         DetailHint::SessionsShow {
             session: backend.session_name().to_owned(),
         }
@@ -175,10 +184,12 @@ pub(super) fn run_session(args: CliSessionArgs, shared: SharedArgs) -> Result<u8
         std::fs::File::create(notice)?;
     }
     if interactive {
+        let workspace_path = backend.workspace().to_path_buf();
         let frontend = backend.frontend_id().to_owned();
         let journal = backend.observer_journal().map_err(session_backend_error)?;
         super::repl::run_interactive(
             &mut backend,
+            &workspace_path,
             header.to_string(),
             &mut output,
             prompt,
@@ -449,6 +460,8 @@ fn runtime_socket(
 
 /// The header above a turn: only what differs from the defaults.
 fn turn_header(host: &InteractiveHost) -> TurnHeader {
+    let session = (host.session_display_name() != host.session_name())
+        .then(|| host.session_display_name().to_owned());
     let agent = if host.agent_slug() == crate::host::INTERACTIVE_AGENT {
         None
     } else {
@@ -461,6 +474,7 @@ fn turn_header(host: &InteractiveHost) -> TurnHeader {
     };
     TurnHeader {
         workspace: host.workspace().display().to_string(),
+        session,
         model: host.model_name(),
         agent,
         backend,

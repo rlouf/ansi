@@ -4,19 +4,29 @@ use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nu_ansi_term::Color as AnsiColor;
 use reedline::{
-    Color, DefaultCompleter, FileBackedHistory, Prompt, PromptEditMode, PromptHistorySearch,
-    Reedline, Signal,
+    Color, FileBackedHistory, Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal,
 };
+
+use super::completer::ReplCompleter;
 
 use super::{
     InterruptContext, ReplEvent, ReplInput, ReplSession, ReplSubmission, interrupt_event,
     magic_command_completions, parse_event,
 };
+
+/// Shortcuts captured from the terminal while a turn is running.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExecutionKeys {
+    /// User pressed `Tab` to expand the active command (or toggle reasoning peek).
+    pub expand_command: bool,
+    /// User pressed `Ctrl-T` to toggle live reasoning / command-excerpt peek.
+    pub toggle_peek: bool,
+}
 
 /// Reads execution shortcuts and preserves edits for the next prompt.
 pub struct ExecutionInput<'a> {
@@ -25,15 +35,15 @@ pub struct ExecutionInput<'a> {
 }
 
 impl ExecutionInput<'_> {
-    /// Collects pending input and reports a request to reveal the command.
-    pub fn poll(&mut self) -> io::Result<bool> {
-        use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+    /// Collects pending input and reports any execution-time shortcuts.
+    pub fn poll(&mut self) -> io::Result<ExecutionKeys> {
+        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
         use reedline::{EditCommand, EditMode, Emacs, ReedlineEvent, ReedlineRawEvent};
 
         let Some(editor) = self.editor.as_mut() else {
-            return Ok(false);
+            return Ok(ExecutionKeys::default());
         };
-        let mut expand = false;
+        let mut keys = ExecutionKeys::default();
         while event::poll(std::time::Duration::ZERO)? {
             let event = event::read()?;
             if let Event::Key(key) = &event {
@@ -41,7 +51,13 @@ impl ExecutionInput<'_> {
                     continue;
                 }
                 if key.code == KeyCode::Tab {
-                    expand = true;
+                    keys.expand_command = true;
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('t' | 'T'))
+                {
+                    keys.toggle_peek = true;
                     continue;
                 }
                 if key.code == KeyCode::Enter {
@@ -56,7 +72,7 @@ impl ExecutionInput<'_> {
                 editor.run_edit_commands(&commands);
             }
         }
-        Ok(expand)
+        Ok(keys)
     }
 }
 
@@ -187,17 +203,25 @@ impl TerminalRepl {
     /// Creates an editor that also completes selected `$skill-name` mentions.
     #[must_use]
     pub fn with_skill_names(skill_names: &[String]) -> Self {
+        Self::with_context(skill_names, None)
+    }
+
+    /// Creates an editor that completes `/commands`, `$skills`, and (when a
+    /// workspace path is supplied) `@file` paths inside the workspace.
+    #[must_use]
+    pub fn with_context(skill_names: &[String], workspace: Option<&Path>) -> Self {
         let ansi = super::OutputStyle::detect(&io::stdout()) == super::OutputStyle::Ansi;
         let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
         let (editor, editor_file) = if interactive {
-            let mut commands = magic_command_completions();
-            for name in skill_names {
-                commands.push("$".to_owned() + name);
-            }
+            let completer = ReplCompleter::new(
+                magic_command_completions(),
+                skill_names,
+                workspace.map(Path::to_path_buf),
+            );
             let mut editor = Reedline::create()
                 .use_bracketed_paste(true)
                 .with_ansi_colors(ansi)
-                .with_completer(Box::new(DefaultCompleter::new_with_wordlen(commands, 1)));
+                .with_completer(Box::new(completer));
             if let Some(history) = persistent_history() {
                 editor = editor.with_history(Box::new(history));
             }
@@ -330,11 +354,24 @@ impl TerminalRepl {
         if self.displayed_header.as_deref() == Some(&header) {
             return Ok(false);
         }
+        let first_launch = self.displayed_header.is_none();
         let mut output = io::stdout().lock();
         if self.ansi {
             writeln!(output, "\x1b[2m{header}\x1b[0m")?;
+            if first_launch {
+                writeln!(
+                    output,
+                    "\x1b[2m/help commands · /show inspect · @file paths · Tab expand · Ctrl-T peek · Ctrl-O editor\x1b[0m"
+                )?;
+            }
         } else {
             writeln!(output, "{header}")?;
+            if first_launch {
+                writeln!(
+                    output,
+                    "/help commands · /show inspect · @file paths · Tab expand · Ctrl-T peek · Ctrl-O editor"
+                )?;
+            }
         }
         writeln!(output)?;
         output.flush()?;

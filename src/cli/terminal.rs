@@ -46,10 +46,17 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("ansi attach --shell requires a terminal").into());
     }
-    let database = super::session::attachment_database(shared.session_store, &args.session)?;
+    let session_selector = match args.session {
+        Some(session) => session,
+        None => match super::inspect::pick_workspace_session(&shared, "Attach to VM shell")? {
+            Some(session) => session,
+            None => return Ok(130),
+        },
+    };
+    let database = super::session::attachment_database(shared.session_store, &session_selector)?;
     let runtime_socket = super::session::served_socket(&database)?
         .ok_or_else(|| io::Error::other("no runtime serves this session"))?;
-    let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &args.session)
+    let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &session_selector)
         .map_err(super::session_backend_error)?;
     let session = host.session_name().to_owned();
     drop(host);

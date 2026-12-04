@@ -290,8 +290,11 @@ pub(super) struct SessionMessageArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct AttachArgs {
-    #[arg(value_name = "SESSION")]
-    pub(super) session: String,
+    #[arg(
+        value_name = "SESSION",
+        help = "Session name, ID, or prefix (omit in a terminal to pick interactively)"
+    )]
+    pub(super) session: Option<String>,
     #[arg(long, help = "Attach to the session's VM shell")]
     pub(super) shell: bool,
 }
@@ -470,9 +473,11 @@ pub(super) struct PersistenceArgs {
     #[arg(
         long,
         value_name = "SESSION",
+        num_args = 0..=1,
+        default_missing_value = "",
         conflicts_with_all = ["ephemeral", "continue_session"],
         help_heading = "Sessions",
-        help = "Resume a session by its full or short ID"
+        help = "Resume a session by name, full or short ID (omit value in a terminal to pick interactively)"
     )]
     pub(super) resume: Option<String>,
     #[arg(

@@ -8,6 +8,7 @@ use super::output::{CliOutput, submit_interpreter_request};
 
 pub(super) fn run_interactive(
     backend: &mut dyn SessionHost,
+    workspace: &std::path::Path,
     header: String,
     output: &mut CliOutput,
     mut initial: Option<String>,
@@ -15,7 +16,7 @@ pub(super) fn run_interactive(
     observation: Option<(Box<dyn crate::host::JournalRead + Send>, &str)>,
 ) -> Result<(), CliError> {
     let mut session = ReplSession::new(header, backend.next_turn());
-    let mut terminal = TerminalRepl::with_skill_names(&backend.skill_names());
+    let mut terminal = TerminalRepl::with_context(&backend.skill_names(), Some(workspace));
     let selected = std::sync::Arc::new(std::sync::Mutex::new(backend.session_name().to_owned()));
     if let Some((journal, frontend)) = observation {
         let observer =
@@ -107,12 +108,20 @@ pub(super) fn attach(
 ) -> Result<u8, CliError> {
     use super::session::{CancellationSignal, Signals};
     use std::sync::{Arc, atomic::AtomicUsize};
+    let session_selector = match args.session {
+        Some(session) => session,
+        None => match super::inspect::pick_workspace_session(&shared, "Attach to session")? {
+            Some(session) => session,
+            None => return Ok(130),
+        },
+    };
     let database =
-        super::session::attachment_database(shared.session_store.clone(), &args.session)?;
+        super::session::attachment_database(shared.session_store.clone(), &session_selector)?;
     let workspace = shared.workspace()?;
     let client = super::session_control::SessionControlClient::ensure(&workspace, &database)?;
-    let mut host = crate::host::InteractiveHost::connect_session(client.socket(), &args.session)
-        .map_err(super::session_backend_error)?;
+    let mut host =
+        crate::host::InteractiveHost::connect_session(client.socket(), &session_selector)
+            .map_err(super::session_backend_error)?;
     let received = Arc::new(AtomicUsize::new(0));
     let _signals = CancellationSignal::register(
         host.cancellation_flag(),
@@ -122,17 +131,24 @@ pub(super) fn attach(
     let mut output = CliOutput::new(
         host.next_turn(),
         super::output::EventEncoding::Rendered,
-        crate::ui::DetailHint::SessionsShow {
-            session: host.session_name().into(),
-        },
+        crate::ui::DetailHint::ReplShow,
     );
-    let header = format!("{} · {}", host.workspace().display(), host.session_name());
+    let mut header = format!(
+        "{} · {}",
+        host.workspace().display(),
+        host.session_display_name()
+    );
+    if let Some(model) = host.model_name() {
+        header.push_str(&format!(" · {model}"));
+    }
+    let workspace_path = host.workspace().to_path_buf();
     let frontend = host.frontend_id().to_owned();
     let journal = host
         .observer_journal()
         .map_err(super::session_backend_error)?;
     run_interactive(
         &mut host,
+        &workspace_path,
         header,
         &mut output,
         None,

@@ -647,6 +647,9 @@ impl SessionHost for InteractiveHost {
                 self.handle_compact(focus, emit)
             }
             InterpreterRequest::Command(InterpreterCommand::Cost) => self.handle_cost(emit),
+            InterpreterRequest::Command(InterpreterCommand::Show(target)) => {
+                self.handle_show(target, emit)
+            }
         }
     }
 

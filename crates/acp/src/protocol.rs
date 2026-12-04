@@ -378,6 +378,7 @@ impl TurnTranslator {
             | InterpreterEvent::Activity(_)
             | InterpreterEvent::ActivityFinished(_)
             | InterpreterEvent::Subagents(_)
+            | InterpreterEvent::TurnUsage(_)
             | InterpreterEvent::FileEdited(_)
             | InterpreterEvent::Status(_)
             | InterpreterEvent::Inspection(_)

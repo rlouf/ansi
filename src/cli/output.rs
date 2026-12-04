@@ -210,9 +210,14 @@ pub(super) fn submit_interpreter_request(
             return;
         }
         if let Some(input) = input.as_mut() {
-            let result = input.poll().and_then(|expand| {
-                if expand && let CliOutput::Human(presenter) = output {
-                    presenter.expand_command()?;
+            let result = input.poll().and_then(|keys| {
+                if let CliOutput::Human(presenter) = output {
+                    if keys.expand_command {
+                        presenter.expand_command()?;
+                    }
+                    if keys.toggle_peek {
+                        presenter.toggle_peek()?;
+                    }
                 }
                 Ok(())
             });

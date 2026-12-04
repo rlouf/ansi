@@ -15,7 +15,7 @@ const MAX_VISIBLE_ROWS: usize = 10;
 
 /// Result of an interactive terminal prompt.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum PromptOutcome<T> {
+pub(in crate::cli) enum PromptOutcome<T> {
     /// User completed the prompt with a value.
     Value(T),
     /// User cancelled with Ctrl-C, Esc, or EOF.
@@ -24,15 +24,15 @@ pub(super) enum PromptOutcome<T> {
 
 /// One selectable item in a list or filterable menu.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct SelectItem {
+pub(in crate::cli) struct SelectItem {
     /// Primary label shown on the row.
-    pub(super) label: String,
+    pub(in crate::cli) label: String,
     /// Optional secondary muted description or badge.
-    pub(super) detail: Option<String>,
+    pub(in crate::cli) detail: Option<String>,
 }
 
 impl SelectItem {
-    pub(super) fn new(label: impl Into<String>, detail: Option<String>) -> Self {
+    pub(in crate::cli) fn new(label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             label: label.into(),
             detail,
@@ -40,7 +40,7 @@ impl SelectItem {
     }
 }
 
-pub(super) fn is_interactive_tty() -> bool {
+pub(in crate::cli) fn is_interactive_tty() -> bool {
     io::stdin().is_terminal()
         && io::stderr().is_terminal()
         && std::env::var("TERM").ok().as_deref() != Some("dumb")
@@ -128,7 +128,7 @@ pub(super) fn select_option(
 
 /// Presents a filterable single-choice selector (for large model catalogs),
 /// returning the original index into `items`.
-pub(super) fn select_filterable(
+pub(in crate::cli) fn select_filterable(
     title: &str,
     items: &[SelectItem],
 ) -> io::Result<PromptOutcome<usize>> {

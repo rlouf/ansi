@@ -18,10 +18,11 @@ ansi --model claude
 ansi --agent reviewer
 ```
 
-Continue your most recent session in this workspace, or pick a specific one by name, full ID, or short ID prefix:
+Continue your most recent session in this workspace, pick one interactively in a terminal, or select by name, full ID, or short ID prefix:
 
 ```sh
 ansi --continue
+ansi --resume                 # opens an interactive filterable session picker
 ansi --resume parser-fix
 ```
 
@@ -29,7 +30,8 @@ ansi --resume parser-fix
 
 | Command / Key | What it does |
 |---|---|
-| `/diff` | Print the workspace's `git diff` |
+| `/show [N \| output [N] \| request [N]]` | Inspect a recorded turn, its captured shell output, or its dispatched model request |
+| `/diff` | Print the workspace's `git diff` (with unified diff color highlighting) |
 | `/cost` | Show token usage for this session |
 | `/model [PROFILE]` | Show the active model profile, or switch to another profile |
 | `/compact [FOCUS]` | Compact earlier turns into a summary (optionally telling the agent what to preserve) |
@@ -37,7 +39,9 @@ ansi --resume parser-fix
 | `/skills` | List available skills (and any diagnostics) |
 | `/help` | Display REPL commands and shortcuts |
 | `/quit` | Exit the REPL |
-| `Tab` | Autocomplete at the prompt, or reveal the full command currently running |
+| `Tab` | Autocomplete `/commands`, `$skills`, and `@file` workspace paths at the prompt; expand a running command (or toggle reasoning peek while thinking) |
+| `Ctrl-T` | Toggle live peek for streaming reasoning and recent command excerpts |
+| `Ctrl-O` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl-C` | Cancel an active turn (or clear the current input draft) |
 | `Ctrl-D` | Exit the REPL |
 
@@ -105,7 +109,8 @@ session=$(ansi spawn --name tests 'Fix the failing integration tests')
 ### Manage running sessions from any terminal
 
 ```sh
-# Attach to watch progress and chat live (multiple terminals can attach at once)
+# Attach to watch progress and chat live (omit the name to pick interactively)
+ansi attach
 ansi attach tests
 
 # Steer an active turn before its next model step (queues normally if idle)

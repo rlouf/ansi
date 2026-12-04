@@ -404,3 +404,102 @@ fn command_preview_handles_length_newlines_and_unicode_width() {
     assert!(wide_preview.contains('界'));
     assert!(wide_preview.ends_with('\''));
 }
+
+#[test]
+fn markdown_and_diff_styling_respects_ansi_monochrome_and_plain_modes() {
+    let markdown = "## Summary\nUse `ansi init` to **connect**.\n```rust\nfn main() {}\n```\n```diff\n@@ -1 +1 @@\n-old\n+new\n```\n";
+
+    let mut ansi = ReplRenderer::new(Vec::new(), 1, OutputStyle::Ansi);
+    ansi.render(&InterpreterEvent::AssistantText(markdown.into()))
+        .unwrap();
+    let ansi_out = String::from_utf8(ansi.into_inner().unwrap()).unwrap();
+    assert!(
+        ansi_out.contains("\x1b[1;36m## Summary\x1b[0m"),
+        "{ansi_out:?}"
+    );
+    assert!(
+        ansi_out.contains("\x1b[36mansi init\x1b[0m"),
+        "{ansi_out:?}"
+    );
+    assert!(ansi_out.contains("\x1b[1mconnect\x1b[0m"), "{ansi_out:?}");
+    assert!(
+        ansi_out.contains("\x1b[36mfn main() {}\x1b[0m"),
+        "{ansi_out:?}"
+    );
+    assert!(ansi_out.contains("\x1b[31m-old\x1b[0m"), "{ansi_out:?}");
+    assert!(ansi_out.contains("\x1b[32m+new\x1b[0m"), "{ansi_out:?}");
+
+    let mut mono = ReplRenderer::new(Vec::new(), 1, OutputStyle::Monochrome);
+    mono.render(&InterpreterEvent::AssistantText(markdown.into()))
+        .unwrap();
+    let mono_out = String::from_utf8(mono.into_inner().unwrap()).unwrap();
+    assert!(
+        mono_out.contains("\x1b[1m## Summary\x1b[0m"),
+        "{mono_out:?}"
+    );
+    assert!(mono_out.contains("\x1b[1mconnect\x1b[0m"), "{mono_out:?}");
+    assert!(!mono_out.contains("\x1b[36m"), "{mono_out:?}");
+    assert!(!mono_out.contains("\x1b[32m"), "{mono_out:?}");
+    assert!(!mono_out.contains("\x1b[31m"), "{mono_out:?}");
+
+    let mut plain = ReplRenderer::new(Vec::new(), 1, OutputStyle::Plain);
+    plain
+        .render(&InterpreterEvent::AssistantText(markdown.into()))
+        .unwrap();
+    let plain_out = String::from_utf8(plain.into_inner().unwrap()).unwrap();
+    assert!(!plain_out.contains('\x1b'), "{plain_out:?}");
+    assert!(plain_out.contains("## Summary"));
+    assert!(plain_out.contains("`ansi init`"));
+    assert!(plain_out.contains("**connect**"));
+}
+
+#[test]
+fn streamed_markdown_deltas_handle_split_tokens_and_unclosed_markers() {
+    let mut renderer = ReplRenderer::new(Vec::new(), 1, OutputStyle::Ansi);
+    for chunk in [
+        "## ",
+        "Plan\n",
+        "Run `cargo ",
+        "test` for **all",
+        " crates**.\n",
+        "Unclosed *star and `tick",
+    ] {
+        renderer
+            .render(&InterpreterEvent::AssistantDelta(chunk.into()))
+            .unwrap();
+    }
+    let output = String::from_utf8(renderer.into_inner().unwrap()).unwrap();
+    assert!(output.contains("\x1b[1;36m## Plan\x1b[0m\n"), "{output:?}");
+    assert!(output.contains("\x1b[36mcargo test\x1b[0m"), "{output:?}");
+    assert!(output.contains("\x1b[1mall crates\x1b[0m"), "{output:?}");
+    assert!(output.contains("Unclosed *star and `tick\n"), "{output:?}");
+}
+
+#[test]
+fn diff_notices_highlight_added_removed_and_hunk_lines() {
+    let diff = "status:\n M src/lib.rs\n\ndiff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old()\n+new()\n ctx()";
+
+    let mut ansi = ReplRenderer::new(Vec::new(), 1, OutputStyle::Ansi);
+    ansi.render(&InterpreterEvent::Notice(diff.into())).unwrap();
+    let ansi_out = String::from_utf8(ansi.into_inner().unwrap()).unwrap();
+    assert!(
+        ansi_out.contains("\x1b[1;36mstatus:\x1b[0m"),
+        "{ansi_out:?}"
+    );
+    assert!(ansi_out.contains("\x1b[1mdiff --git"), "{ansi_out:?}");
+    assert!(
+        ansi_out.contains("\x1b[36m@@ -1,2 +1,2 @@\x1b[0m"),
+        "{ansi_out:?}"
+    );
+    assert!(ansi_out.contains("\x1b[31m-old()\x1b[0m"), "{ansi_out:?}");
+    assert!(ansi_out.contains("\x1b[32m+new()\x1b[0m"), "{ansi_out:?}");
+    assert!(ansi_out.contains("   ctx()\n"), "{ansi_out:?}");
+
+    let mut plain = ReplRenderer::new(Vec::new(), 1, OutputStyle::Plain);
+    plain
+        .render(&InterpreterEvent::Notice(diff.into()))
+        .unwrap();
+    let plain_out = String::from_utf8(plain.into_inner().unwrap()).unwrap();
+    assert!(!plain_out.contains('\x1b'), "{plain_out:?}");
+    assert!(plain_out.contains("+new()"));
+}

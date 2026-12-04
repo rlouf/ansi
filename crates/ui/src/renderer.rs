@@ -1,5 +1,7 @@
 //! Renders structured runtime output beneath a numbered prompt.
 
+mod markdown;
+
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -11,6 +13,7 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use ansi_interpreter::{ActivityKind, InterpreterActivity, InterpreterEvent};
 
 use super::inspection::{error_line, file_edited_line, render_inspection, shell_command_line};
+use markdown::{MarkdownStreamer, is_diff_notice, style_diff_line};
 
 const DEFAULT_COMMAND_COLUMNS: usize = 120;
 
@@ -134,7 +137,7 @@ pub struct ReplRenderer<W> {
     style: OutputStyle,
     turn: u64,
     stream_open: bool,
-    stream_at_line_start: bool,
+    markdown: MarkdownStreamer,
     output_started: bool,
     output_kind: Option<OutputKind>,
     transient_rows: usize,
@@ -163,7 +166,7 @@ impl<W: Write> ReplRenderer<W> {
             style,
             turn,
             stream_open: false,
-            stream_at_line_start: true,
+            markdown: MarkdownStreamer::new(),
             output_started: false,
             output_kind: None,
             transient_rows: 0,
@@ -206,6 +209,7 @@ impl<W: Write> ReplRenderer<W> {
     pub fn set_turn(&mut self, turn: u64) -> io::Result<()> {
         self.clear_activity()?;
         self.finish_stream()?;
+        self.markdown.reset();
         self.turn = turn;
         self.output_started = false;
         self.output_kind = None;
@@ -232,6 +236,7 @@ impl<W: Write> ReplRenderer<W> {
             } => return Ok(()),
             InterpreterEvent::Activity(activity) => return self.render_activity(*activity),
             InterpreterEvent::Subagents(_activity) => return Ok(()),
+            InterpreterEvent::TurnUsage(_usage) => return Ok(()),
             InterpreterEvent::ActivityFinished(activity) => return self.finish_activity(*activity),
             InterpreterEvent::AssistantDelta(text) => DurableOutput::Delta(text),
             InterpreterEvent::AssistantText(text) => {
@@ -268,7 +273,12 @@ impl<W: Write> ReplRenderer<W> {
                 render_inspection(inspection),
             ),
             InterpreterEvent::Notice(notice) => {
-                DurableOutput::block(OutputKind::Action, LineKind::Notice, notice.clone())
+                let kind = if is_diff_notice(notice) {
+                    LineKind::DiffNotice
+                } else {
+                    LineKind::Notice
+                };
+                DurableOutput::block(OutputKind::Action, kind, notice.clone())
             }
             InterpreterEvent::Error(error) => {
                 DurableOutput::block(OutputKind::Action, LineKind::Error, error_line(error))
@@ -443,7 +453,7 @@ impl<W: Write> ReplRenderer<W> {
         if terminal.refresh() {
             self.transient_rows = 0;
             self.stream_open = false;
-            self.stream_at_line_start = true;
+            self.markdown.reset();
             self.output_kind = None;
             self.fresh_line = true;
         }
@@ -541,25 +551,28 @@ impl<W: Write> ReplRenderer<W> {
     fn render_delta(&mut self, text: &str) -> io::Result<()> {
         self.stream_open = true;
         let indentation = self.indentation();
-        for character in text.chars() {
-            if self.stream_at_line_start {
-                self.writer.write_all(indentation.as_bytes())?;
-                self.stream_at_line_start = false;
-            }
-            write!(self.writer, "{character}")?;
-            if character == '\n' {
-                self.stream_at_line_start = true;
-            }
-        }
+        let style = self.style;
+        let writer = &mut self.writer;
+        self.markdown
+            .push_delta(text, style, &indentation, |chunk| {
+                writer.write_all(chunk.as_bytes())
+            })?;
         self.writer.flush()
     }
 
     fn finish_stream(&mut self) -> io::Result<()> {
-        if self.stream_open && !self.stream_at_line_start {
-            self.writer.write_all(b"\n")?;
+        if self.stream_open {
+            let indentation = self.indentation();
+            let style = self.style;
+            let writer = &mut self.writer;
+            let need_newline = self.markdown.finish(style, &indentation, |chunk| {
+                writer.write_all(chunk.as_bytes())
+            })?;
+            if need_newline {
+                self.writer.write_all(b"\n")?;
+            }
         }
         self.stream_open = false;
-        self.stream_at_line_start = true;
         Ok(())
     }
 
@@ -567,10 +580,34 @@ impl<W: Write> ReplRenderer<W> {
         let indentation = self.indentation();
         let indentation = match kind {
             LineKind::CommandOutput | LineKind::ShellAnswer => format!("{indentation}  "),
-            LineKind::Assistant | LineKind::Tool | LineKind::Notice | LineKind::Error => {
-                indentation
-            }
+            LineKind::Assistant
+            | LineKind::Tool
+            | LineKind::Notice
+            | LineKind::DiffNotice
+            | LineKind::Error => indentation,
         };
+
+        if matches!(kind, LineKind::Assistant | LineKind::ShellAnswer) {
+            for line in MarkdownStreamer::render_block(text, self.style) {
+                writeln!(self.writer, "{indentation}{line}")?;
+            }
+            return Ok(());
+        }
+
+        if matches!(kind, LineKind::DiffNotice) {
+            if text.is_empty() {
+                return self.render_line(&indentation, "", LineKind::Notice);
+            }
+            for line in text.split_inclusive('\n') {
+                let line = line.strip_suffix('\n').unwrap_or(line);
+                if let Some(styled) = style_diff_line(line, self.style) {
+                    writeln!(self.writer, "{indentation}{styled}")?;
+                } else {
+                    writeln!(self.writer, "{indentation}{line}")?;
+                }
+            }
+            return Ok(());
+        }
 
         if text.is_empty() {
             return self.render_line(&indentation, "", kind);
@@ -593,15 +630,18 @@ impl<W: Write> ReplRenderer<W> {
             (OutputStyle::Ansi, LineKind::Error) => Some("\x1b[31m"),
             (OutputStyle::Ansi, LineKind::Assistant)
             | (OutputStyle::Ansi, LineKind::ShellAnswer)
+            | (OutputStyle::Ansi, LineKind::DiffNotice)
             | (OutputStyle::Monochrome, LineKind::Assistant)
             | (OutputStyle::Monochrome, LineKind::ShellAnswer)
             | (OutputStyle::Monochrome, LineKind::Notice)
+            | (OutputStyle::Monochrome, LineKind::DiffNotice)
             | (OutputStyle::Monochrome, LineKind::Error)
             | (OutputStyle::Plain, LineKind::Assistant)
             | (OutputStyle::Plain, LineKind::ShellAnswer)
             | (OutputStyle::Plain, LineKind::Tool)
             | (OutputStyle::Plain, LineKind::CommandOutput)
             | (OutputStyle::Plain, LineKind::Notice)
+            | (OutputStyle::Plain, LineKind::DiffNotice)
             | (OutputStyle::Plain, LineKind::Error) => None,
         };
         if let Some(escape) = escape {
@@ -639,6 +679,7 @@ enum LineKind {
     Tool,
     CommandOutput,
     Notice,
+    DiffNotice,
     Error,
 }
 

@@ -79,7 +79,8 @@ fn run_models_doctor(
         });
         writeln!(stdout, "{}", serde_json::to_string(&doc).map_err(io_error)?)?;
     } else {
-        write!(stdout, "{}", format_model_doctor(&results))?;
+        let styled = crate::ui::OutputStyle::detect(&io::stdout()) == crate::ui::OutputStyle::Ansi;
+        write!(stdout, "{}", format_model_doctor_styled(&results, styled))?;
     }
     Ok(u8::from(!all_ok))
 }
@@ -126,10 +127,20 @@ fn format_model_list(profiles: &[ModelProfileSummary]) -> String {
     out
 }
 
+#[cfg(test)]
 fn format_model_doctor(results: &[ModelDoctorResult]) -> String {
+    format_model_doctor_styled(results, false)
+}
+
+fn format_model_doctor_styled(results: &[ModelDoctorResult], styled: bool) -> String {
     let mut out = String::new();
     for entry in results {
-        let status = if entry.ok { "ok" } else { "error" };
+        let badge = match (entry.ok, styled) {
+            (true, true) => "\x1b[32m[ok]\x1b[0m",
+            (false, true) => "\x1b[31m[error]\x1b[0m",
+            (true, false) => "[ok]",
+            (false, false) => "[error]",
+        };
         let marker = if entry.default { "* " } else { "" };
         let timing = match (entry.ok, entry.latency_ms) {
             (true, Some(ms)) => format!(" ({ms}ms)"),
@@ -137,7 +148,7 @@ fn format_model_doctor(results: &[ModelDoctorResult]) -> String {
         };
         let _ = writeln!(
             out,
-            "[{status}] {marker}{} ({}, {}, {}): {}{timing}",
+            "{badge} {marker}{} ({}, {}, {}): {}{timing}",
             entry.name, entry.model, entry.api, entry.source, entry.detail
         );
     }

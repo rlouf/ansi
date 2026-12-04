@@ -16,6 +16,10 @@ pub fn runtime_event_value(event: &InterpreterEvent) -> Value {
         InterpreterEvent::ActionFinished(summary) => {
             json!({"kind": "action_finished", "action": summary})
         }
+        InterpreterEvent::TurnUsage(usage) => json!({
+            "kind": "turn_usage",
+            "usage": usage,
+        }),
         InterpreterEvent::TurnFinished {
             turn,
             outcome,

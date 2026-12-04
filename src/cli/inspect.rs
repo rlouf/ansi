@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::host::{ProjectRevisionStore, Projection, Selection, validate_session_name};
 use crate::interpreter::InterpreterInspection;
-use crate::ui::render_inspection;
-use crate::ui::terminal::{SessionRow, session_line};
+use crate::ui::terminal::{SessionRow, SessionTableRow, format_session_table};
+use crate::ui::{OutputStyle, render_inspection};
 
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
@@ -272,33 +272,37 @@ fn list_sessions(
                 println!("no sessions in {}", workspace.display());
                 return Ok(0);
             }
+            let styled = OutputStyle::detect(&io::stdout()) == OutputStyle::Ansi;
             let mut stdout = io::stdout().lock();
             for setup in setups {
+                let badge = if styled {
+                    "\x1b[31msetup_failed\x1b[0m"
+                } else {
+                    "setup_failed"
+                };
                 writeln!(
                     stdout,
-                    "{}  setup_failed  {}",
+                    "{}  {badge}  {}",
                     setup["id"].as_str().unwrap_or_default(),
                     setup["directory"].as_str().unwrap_or_default()
                 )?;
             }
+            let mut table_rows = Vec::with_capacity(sessions.len());
             for session in sessions {
                 let status =
                     crate::host::runtime_services::session_status(dispatch, &session.id, None)
                         .map_err(session_backend_error)?;
-                write!(
-                    stdout,
-                    "{}  {}",
-                    session_line(&session),
-                    status["status"].as_str().unwrap_or_default()
-                )?;
-                if let Some(delegation) = delegations
+                let parent = delegations
                     .iter()
                     .find(|delegation| delegation.session_id == session.id)
-                {
-                    write!(stdout, "  parent: {}", delegation.parent_session)?;
-                }
-                writeln!(stdout)?;
+                    .map(|delegation| delegation.parent_session.clone());
+                table_rows.push(SessionTableRow {
+                    session,
+                    status: status["status"].as_str().unwrap_or_default().to_owned(),
+                    parent,
+                });
             }
+            write!(stdout, "{}", format_session_table(&table_rows, styled))?;
         }
     }
     Ok(0)
@@ -647,6 +651,77 @@ fn show_inspection(
             Ok(InterpreterInspection::Turn(Box::new(turn)))
         }
     }
+}
+
+/// Opens an interactive filterable session picker for the current workspace
+/// when `--resume` or `attach` is invoked without a session selector.
+///
+/// Returns `Ok(None)` when the user cancels cleanly (`Esc` / `Ctrl-C`).
+pub(super) fn pick_workspace_session(
+    shared: &SharedArgs,
+    title: &str,
+) -> Result<Option<String>, CliError> {
+    use super::init::prompt::{PromptOutcome, SelectItem, is_interactive_tty, select_filterable};
+
+    if !is_interactive_tty() {
+        return Err(usage_error(
+            "provide a SESSION name or ID (or run in a terminal to pick interactively)",
+        ));
+    }
+    let database = shared.database()?;
+    let workspace = shared.workspace()?;
+    if !database.exists() {
+        return Err(usage_error(format!(
+            "no sessions exist in {} yet; run ansi to start one",
+            workspace.display()
+        )));
+    }
+    let dispatch = open_dispatch(&database)?;
+    let revisions = revision_store(&database);
+    let projection = Projection::new(&dispatch);
+    let mut sessions = workspace_sessions(&projection, &revisions, &workspace)?;
+    if sessions.is_empty() {
+        return Err(usage_error(format!(
+            "no sessions exist in {} yet; run ansi to start one",
+            workspace.display()
+        )));
+    }
+    sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
+
+    let items: Vec<SelectItem> = sessions
+        .iter()
+        .map(|session| {
+            let status =
+                crate::host::runtime_services::session_status(&dispatch, &session.id, None)
+                    .ok()
+                    .and_then(|value| value["status"].as_str().map(ToOwned::to_owned))
+                    .unwrap_or_default();
+            let turns_unit = if session.turns == 1 { "turn" } else { "turns" };
+            let label = match &session.name {
+                Some(name) => format!("{name} ({})", short_session_id(&session.id)),
+                None => session.id.clone(),
+            };
+            let preview = session.preview.lines().next().unwrap_or_default().trim();
+            let mut detail = format!("{} · {} {turns_unit}", session.agent, session.turns);
+            if !status.is_empty() {
+                detail.push_str(&format!(" · {status}"));
+            }
+            if !preview.is_empty() {
+                let clipped: String = preview.chars().take(60).collect();
+                detail.push_str(&format!(" · {clipped}"));
+            }
+            SelectItem::new(label, Some(detail))
+        })
+        .collect();
+
+    match select_filterable(title, &items).map_err(io_error)? {
+        PromptOutcome::Value(index) => Ok(Some(sessions[index].id.clone())),
+        PromptOutcome::Cancelled => Ok(None),
+    }
+}
+
+fn short_session_id(id: &str) -> String {
+    id.chars().take(16).collect()
 }
 
 /// Opens the store for inspection. Frontends only ever read it; the runtime
