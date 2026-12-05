@@ -153,6 +153,10 @@ if [ "$mode" = source ]; then
     printf 'Installing ANSI from %s into %s/bin\n' "$source_directory" "$install_root"
     cargo install --locked --path "$source_directory" --bin ansi --root "$install_root" --force ||
         fail 'Cargo installation of ansi failed; shell startup configuration was not changed.'
+    cargo install --locked --path "$source_directory/crates/ansi" --no-default-features --bin ansi-runtime --root "$install_root" --force ||
+        fail 'Cargo installation of ansi-runtime failed.'
+    cargo install --locked --path "$source_directory/crates/acp" --bin ansi-acp --root "$install_root" --force ||
+        fail 'Cargo installation of ansi-acp failed.'
     installed_binary=$install_root/bin/ansi
     [ -x "$installed_binary" ] || fail "Cargo did not install an executable at $installed_binary"
 
@@ -198,9 +202,15 @@ else
     fi
     [ "${actual%% *}" = "$expected" ] || fail 'Release checksum mismatch; installation aborted.'
     tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi || fail 'Cannot extract the release binary.'
-    if tar -tzf "$temporary_directory/$archive" | grep -Fx ansi-shell-guest >/dev/null; then
-        tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi-shell-guest || fail 'Cannot extract ansi-shell-guest.'
-        [ -f "$temporary_directory/ansi-shell-guest" ] && [ ! -L "$temporary_directory/ansi-shell-guest" ] || fail 'Invalid ansi-shell-guest in release.'
+    for companion in ansi-runtime ansi-acp ansi-shell-guest; do
+        if tar -tzf "$temporary_directory/$archive" | grep -Fx "$companion" >/dev/null; then
+            tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" "$companion" || fail "Cannot extract $companion."
+            [ -f "$temporary_directory/$companion" ] && [ ! -L "$temporary_directory/$companion" ] || fail "Invalid $companion in release."
+        fi
+    done
+    # Older releases shipped a single executable. A split release needs both companions.
+    if [ -f "$temporary_directory/ansi-acp" ] || [ -f "$temporary_directory/ansi-runtime" ]; then
+        [ -f "$temporary_directory/ansi-acp" ] && [ -f "$temporary_directory/ansi-runtime" ] || fail 'Incomplete runtime and ACP release.'
     fi
     candidate_binary=$temporary_directory/ansi
     [ -f "$candidate_binary" ] && [ ! -L "$candidate_binary" ] || fail 'Release does not contain a regular ansi binary.'
@@ -224,13 +234,14 @@ if [ "$mode" = release ]; then
     chmod 755 "$binary_temporary"
     mv -f "$binary_temporary" "$installed_binary" || fail 'Cannot install the binary.'
     binary_temporary=
-    if [ -f "$temporary_directory/ansi-shell-guest" ]; then
+    for companion in ansi-runtime ansi-acp ansi-shell-guest; do
+        [ -f "$temporary_directory/$companion" ] || continue
         binary_temporary=$(mktemp "$install_root/bin/.ansi-install.XXXXXX") || fail 'Cannot prepare companion installation.'
-        cp "$temporary_directory/ansi-shell-guest" "$binary_temporary"
+        cp "$temporary_directory/$companion" "$binary_temporary"
         chmod 755 "$binary_temporary"
-        mv -f "$binary_temporary" "$install_root/bin/ansi-shell-guest" || fail 'Cannot install ansi-shell-guest.'
+        mv -f "$binary_temporary" "$install_root/bin/$companion" || fail "Cannot install $companion."
         binary_temporary=
-    fi
+    done
     rm -f "$install_root/bin/ansi-shell"
 fi
 
