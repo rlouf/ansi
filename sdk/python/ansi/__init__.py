@@ -17,6 +17,10 @@ class TurnFailed(RuntimeError):
     """The turn reached a non-success terminal state."""
 
 
+class RemoteError(OSError):
+    """An errno reported by the remote 9P server."""
+
+
 def _string(value: str) -> bytes:
     data = value.encode("utf-8")
     return struct.pack("<H", len(data)) + data
@@ -55,7 +59,7 @@ class _Connection:
             if len(data) != 4:
                 raise ProtocolError("invalid Rlerror")
             number, = struct.unpack("<I", data)
-            raise OSError(number, f"9P server error {number}")
+            raise RemoteError(number, f"9P server error {number}")
         if actual != reply:
             raise ProtocolError(f"expected message {reply}, got {actual}")
         return data
@@ -164,9 +168,12 @@ class Namespace:
             fid = await conn.open(path, 2)
             try:
                 await conn.write(fid, data, atomic=True)
-            except OSError as error:
+            except RemoteError as error:
                 # The runtime may expose a human-readable control refusal.
-                detail = await conn.read_all(fid)
+                try:
+                    detail = await conn.read_all(fid)
+                except (OSError, EOFError):
+                    raise error
                 if detail:
                     raise RuntimeError(detail.decode(errors="replace").strip()) from error
                 raise
@@ -283,6 +290,13 @@ class Session:
     async def run(self, prompt: str, *, key: str | None = None) -> str:
         return await (await self.send(prompt, key=key)).result()
 
+    async def steer(self, prompt: str, *, key: str | None = None) -> dict:
+        """Steer an active session; if idle, the runtime queues a new turn."""
+        return await self.runtime.publish(
+            "sdk.steer", {"text": prompt}, session_id=self.id,
+            delivery="steer", idempotency_key=key or str(uuid.uuid4()),
+        )
+
     async def status(self) -> dict:
         return json.loads(await self.namespace.read("sessions/self/status"))
 
@@ -329,12 +343,18 @@ class Turn:
             yield record
 
     async def cancel(self):
-        # The retained run ID is available on submitted turns; don't cancel
-        # an entire session accidentally when reconnecting to a numbered turn.
+        # Recover the reserved run ID of a previously submitted user turn.
+        # Never fall back to cancelling an entire session.
         if self.run_id is None:
-            raise ValueError("cancelling a reattached turn needs its run ID")
+            item = json.loads(await self.session.namespace.read(f"{self.path}/item.json"))
+            event = json.loads(await self.session.runtime.namespace.read(
+                f"journal/events/{item['event_id']}"
+            ))
+            self.run_id = event.get("run_id") or event.get("payload", {}).get("run_id")
+        if not self.run_id:
+            raise ValueError("this turn has no reserved run ID")
         await self.session._control({"op": "cancel", "run": self.run_id,
                                      "cascade": False})
 
 
-__all__ = ["Runtime", "Session", "Turn", "Namespace", "ProtocolError", "TurnFailed"]
+__all__ = ["Runtime", "Session", "Turn", "Namespace", "ProtocolError", "TurnFailed", "RemoteError"]
