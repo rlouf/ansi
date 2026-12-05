@@ -120,6 +120,7 @@ pub(super) struct AnthropicStreamDecoder {
     thinking_blocks: BTreeMap<u64, ThinkingBlock>,
     tool_calls: BTreeMap<u64, ToolUseBlock>,
     stop_reason: Option<String>,
+    base_input_tokens: Option<u64>,
     input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
@@ -401,6 +402,9 @@ impl AnthropicStreamDecoder {
             get("cache_creation_input_tokens"),
             get("cache_read_input_tokens"),
         );
+        if let Some(base) = base {
+            self.base_input_tokens = Some(base);
+        }
         if let Some(create) = create {
             self.cache_creation_input_tokens = Some(create);
         }
@@ -409,9 +413,10 @@ impl AnthropicStreamDecoder {
         }
         if base.is_some() || create.is_some() || read.is_some() {
             self.input_tokens = Some(
-                base.unwrap_or(0)
-                    .saturating_add(create.unwrap_or(0))
-                    .saturating_add(read.unwrap_or(0)),
+                self.base_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(self.cache_read_input_tokens.unwrap_or(0)),
             );
         }
         if let Some(out) = get("output_tokens") {

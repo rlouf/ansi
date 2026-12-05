@@ -142,7 +142,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
         if line.is_empty() {
             continue;
         }
-        if let Some(next_section) = parse_section_header(line) {
+        if let Some(next_section) = parse_section_header(line, line_number)? {
             if next_section == Section::Http && http.is_none() {
                 http = Some(RawHttp::default());
             }
@@ -310,13 +310,16 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
     })
 }
 
-fn parse_section_header(line: &str) -> Option<Section> {
-    Some(match parse_table_header(line)? {
+fn parse_section_header(line: &str, line_number: usize) -> Result<Option<Section>, String> {
+    let Some(header) = parse_table_header(line, line_number)? else {
+        return Ok(None);
+    };
+    Ok(Some(match header {
         TableHeader::ArrayTable(_) => Section::Other,
         TableHeader::Table("http") => Section::Http,
         TableHeader::Table("vm") => Section::Vm,
         TableHeader::Table(_) => Section::Other,
-    })
+    }))
 }
 
 fn is_valid_package_name(name: &str) -> bool {

@@ -182,42 +182,14 @@ pub enum ManifestErrorKind {
     InvalidSchema,
     /// Two declarations assign different values to the same identity.
     ConflictingDeclaration,
-    /// A declaration identity occurs more than once where merging is forbidden.
-    DuplicateDeclaration,
-    /// An agent references an event outside the supplied vocabulary.
-    UnknownEvent,
-    /// An authored prompt is not valid template syntax.
-    InvalidPromptSyntax,
-    /// An authored prompt references a root other than `event`.
-    UnknownPromptRoot,
-    /// A valid authored prompt cannot render its supplied event.
-    PromptRender,
     /// A supplied skill declaration is malformed.
     InvalidSkill,
-    /// A supplied connector declaration is malformed.
-    InvalidConnector,
     /// A supplied capability declaration is malformed.
     InvalidCapability,
-    /// A supplied executor-provider declaration is malformed.
-    InvalidExecutorProvider,
-    /// A supplied model-selection declaration is malformed.
-    InvalidModel,
     /// A supplied typed agent declaration violates the parser contract.
     InvalidAgent,
-    /// An agent references a skill outside the supplied vocabulary.
-    UnknownSkill,
-    /// An agent selects an executor provider outside the supplied vocabulary.
-    UnknownExecutorProvider,
     /// An agent carries a frontmatter extension without a declared owner.
     UnknownExtension,
-    /// A connector binding does not satisfy its declaration or schema.
-    InvalidBinding,
-    /// A project or execution manifest has an invalid shape or version.
-    InvalidManifest,
-    /// A content-addressed declaration fails identity verification.
-    InvalidIdentity,
-    /// An operation names an agent outside the compiled project.
-    UnknownAgent,
 }
 
 impl ManifestErrorKind {
@@ -227,32 +199,18 @@ impl ManifestErrorKind {
     ///
     /// ```
     /// assert_eq!(
-    ///     ansi_manifest::ManifestErrorKind::UnknownEvent.reason(),
-    ///     "unknown_event"
+    ///     ansi_manifest::ManifestErrorKind::InvalidAgent.reason(),
+    ///     "invalid_agent"
     /// );
     /// ```
     pub fn reason(self) -> &'static str {
         match self {
             ManifestErrorKind::InvalidSchema => "invalid_schema",
             ManifestErrorKind::ConflictingDeclaration => "conflicting_declaration",
-            ManifestErrorKind::DuplicateDeclaration => "duplicate_declaration",
-            ManifestErrorKind::UnknownEvent => "unknown_event",
-            ManifestErrorKind::InvalidPromptSyntax => "invalid_prompt_syntax",
-            ManifestErrorKind::UnknownPromptRoot => "unknown_prompt_root",
-            ManifestErrorKind::PromptRender => "prompt_render",
             ManifestErrorKind::InvalidSkill => "invalid_skill",
-            ManifestErrorKind::InvalidConnector => "invalid_connector",
             ManifestErrorKind::InvalidCapability => "invalid_capability",
-            ManifestErrorKind::InvalidExecutorProvider => "invalid_executor_provider",
-            ManifestErrorKind::InvalidModel => "invalid_model",
             ManifestErrorKind::InvalidAgent => "invalid_agent",
-            ManifestErrorKind::UnknownSkill => "unknown_skill",
-            ManifestErrorKind::UnknownExecutorProvider => "unknown_executor_provider",
             ManifestErrorKind::UnknownExtension => "unknown_extension",
-            ManifestErrorKind::InvalidBinding => "invalid_binding",
-            ManifestErrorKind::InvalidManifest => "invalid_manifest",
-            ManifestErrorKind::InvalidIdentity => "invalid_identity",
-            ManifestErrorKind::UnknownAgent => "unknown_agent",
         }
     }
 }

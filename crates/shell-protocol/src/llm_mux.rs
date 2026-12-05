@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 const FRAME_OPEN: u8 = 1;
 const FRAME_DATA: u8 = 2;
@@ -24,7 +25,8 @@ const FRAME_RESET: u8 = 4;
 const HEADER_LEN: usize = 9;
 const MAX_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-const STREAM_QUEUE_CAPACITY: usize = 32;
+const MAX_CONCURRENT_STREAMS: usize = 256;
+const STREAM_QUEUE_CAPACITY: usize = 64;
 const CHANNEL_QUEUE_CAPACITY: usize = 128;
 
 #[derive(Debug)]
@@ -37,7 +39,42 @@ struct Frame {
 enum StreamCommand {
     Data(Vec<u8>),
     Eof,
-    Reset,
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<StreamCommand>,
+    read_abort: AbortHandle,
+    write_abort: AbortHandle,
+    read_done: Arc<AtomicBool>,
+    write_done: Arc<AtomicBool>,
+}
+
+impl StreamEntry {
+    fn abort(&self) {
+        self.read_abort.abort();
+        self.write_abort.abort();
+    }
+}
+
+type StreamTable = Arc<Mutex<HashMap<u32, StreamEntry>>>;
+
+/// Aborts all tracked background tasks and open streams on exit or external abort.
+struct MuxCleanup {
+    streams: StreamTable,
+    tasks: Vec<AbortHandle>,
+}
+
+impl Drop for MuxCleanup {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        if let Ok(mut table) = self.streams.try_lock() {
+            for (_, entry) in table.drain() {
+                entry.abort();
+            }
+        }
+    }
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io::Result<()> {
@@ -56,11 +93,13 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io
 
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
     let mut header = [0_u8; HEADER_LEN];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+    // Read byte 0 first so a clean 0-byte EOF returns Ok(None) while a
+    // truncated 1..8 byte partial header surfaces UnexpectedEof.
+    let first = reader.read(&mut header[..1]).await?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut header[1..]).await?;
     let kind = header[0];
     let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
     let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
@@ -81,31 +120,37 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<F
     }))
 }
 
-type StreamTable = Arc<Mutex<HashMap<u32, mpsc::Sender<StreamCommand>>>>;
+async fn cleanup_if_both_done(streams: &StreamTable, stream_id: u32) {
+    let mut table = streams.lock().await;
+    if table.get(&stream_id).is_some_and(|entry| {
+        entry.read_done.load(Ordering::Acquire) && entry.write_done.load(Ordering::Acquire)
+    }) {
+        table.remove(&stream_id);
+    }
+}
 
 fn spawn_local_stream(
     stream_id: u32,
     local: UnixStream,
     out_tx: mpsc::Sender<Frame>,
     streams: StreamTable,
-) -> mpsc::Sender<StreamCommand> {
+    start_read: Option<oneshot::Receiver<()>>,
+) -> StreamEntry {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<StreamCommand>(STREAM_QUEUE_CAPACITY);
     let (mut local_read, mut local_write) = local.into_split();
+    let read_done = Arc::new(AtomicBool::new(false));
+    let write_done = Arc::new(AtomicBool::new(false));
 
     let writer_streams = Arc::clone(&streams);
     let writer_out = out_tx.clone();
-    tokio::spawn(async move {
+    let writer_done = Arc::clone(&write_done);
+    let write_task = tokio::spawn(async move {
+        let mut reset_peer = false;
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 StreamCommand::Data(data) => {
                     if local_write.write_all(&data).await.is_err() {
-                        let _ = writer_out
-                            .send(Frame {
-                                kind: FRAME_RESET,
-                                stream_id,
-                                payload: Vec::new(),
-                            })
-                            .await;
+                        reset_peer = true;
                         break;
                     }
                 }
@@ -113,16 +158,33 @@ fn spawn_local_stream(
                     let _ = local_write.shutdown().await;
                     break;
                 }
-                StreamCommand::Reset => {
-                    drop(local_write);
-                    break;
-                }
             }
         }
-        writer_streams.lock().await.remove(&stream_id);
+        writer_done.store(true, Ordering::Release);
+        if reset_peer {
+            let _ = writer_out.try_send(Frame {
+                kind: FRAME_RESET,
+                stream_id,
+                payload: Vec::new(),
+            });
+            if let Some(entry) = writer_streams.lock().await.remove(&stream_id) {
+                entry.read_abort.abort();
+            }
+        } else {
+            cleanup_if_both_done(&writer_streams, stream_id).await;
+        }
     });
 
-    tokio::spawn(async move {
+    let reader_streams = Arc::clone(&streams);
+    let reader_done = Arc::clone(&read_done);
+    let read_task = tokio::spawn(async move {
+        if let Some(gate) = start_read
+            && gate.await.is_err()
+        {
+            reader_done.store(true, Ordering::Release);
+            cleanup_if_both_done(&reader_streams, stream_id).await;
+            return;
+        }
         let mut buf = vec![0_u8; MAX_CHUNK_BYTES];
         loop {
             match local_read.read(&mut buf).await {
@@ -150,35 +212,58 @@ fn spawn_local_stream(
                     }
                 }
                 Err(_) => {
-                    let _ = out_tx
-                        .send(Frame {
-                            kind: FRAME_RESET,
-                            stream_id,
-                            payload: Vec::new(),
-                        })
-                        .await;
+                    let _ = out_tx.try_send(Frame {
+                        kind: FRAME_RESET,
+                        stream_id,
+                        payload: Vec::new(),
+                    });
+                    if let Some(entry) = reader_streams.lock().await.remove(&stream_id) {
+                        entry.write_abort.abort();
+                    }
                     break;
                 }
             }
         }
+        reader_done.store(true, Ordering::Release);
+        cleanup_if_both_done(&reader_streams, stream_id).await;
     });
 
-    cmd_tx
+    StreamEntry {
+        tx: cmd_tx,
+        read_abort: read_task.abort_handle(),
+        write_abort: write_task.abort_handle(),
+        read_done,
+        write_done,
+    }
 }
 
-async fn dispatch_incoming(streams: &StreamTable, frame: Frame) {
-    let sender = streams.lock().await.get(&frame.stream_id).cloned();
-    let Some(sender) = sender else {
+async fn dispatch_incoming(streams: &StreamTable, out_tx: &mpsc::Sender<Frame>, frame: Frame) {
+    if frame.kind == FRAME_RESET {
+        if let Some(entry) = streams.lock().await.remove(&frame.stream_id) {
+            entry.abort();
+        }
         return;
-    };
+    }
     let command = match frame.kind {
         FRAME_DATA => StreamCommand::Data(frame.payload),
         FRAME_EOF => StreamCommand::Eof,
-        FRAME_RESET => StreamCommand::Reset,
         _ => return,
     };
-    if sender.send(command).await.is_err() {
-        streams.lock().await.remove(&frame.stream_id);
+    let mut table = streams.lock().await;
+    let Some(entry) = table.get(&frame.stream_id) else {
+        return;
+    };
+    // Never block the demuxer loop on one stalled consumer: reset only the
+    // overflowing/closed stream so other streams and reverse traffic never deadlock.
+    if entry.tx.try_send(command).is_err()
+        && let Some(removed) = table.remove(&frame.stream_id)
+    {
+        removed.abort();
+        let _ = out_tx.try_send(Frame {
+            kind: FRAME_RESET,
+            stream_id: frame.stream_id,
+            payload: Vec::new(),
+        });
     }
 }
 
@@ -203,35 +288,63 @@ where
             }
         }
     });
+    let _cleanup = MuxCleanup {
+        streams: Arc::clone(&streams),
+        tasks: vec![writer_task.abort_handle()],
+    };
 
     let read_result = loop {
         match read_frame(&mut chan_read).await {
             Ok(Some(frame)) => match frame.kind {
                 FRAME_OPEN => {
                     let stream_id = frame.stream_id;
+                    let can_open = {
+                        let table = streams.lock().await;
+                        stream_id != 0
+                            && !table.contains_key(&stream_id)
+                            && table.len() < MAX_CONCURRENT_STREAMS
+                    };
+                    if !can_open {
+                        let _ = out_tx.try_send(Frame {
+                            kind: FRAME_RESET,
+                            stream_id,
+                            payload: Vec::new(),
+                        });
+                        continue;
+                    }
                     match UnixStream::connect(&host_proxy_socket).await {
                         Ok(local) => {
-                            let tx = spawn_local_stream(
-                                stream_id,
-                                local,
-                                out_tx.clone(),
-                                Arc::clone(&streams),
-                            );
-                            streams.lock().await.insert(stream_id, tx);
-                        }
-                        Err(_) => {
-                            let _ = out_tx
-                                .send(Frame {
+                            let mut table = streams.lock().await;
+                            if table.contains_key(&stream_id)
+                                || table.len() >= MAX_CONCURRENT_STREAMS
+                            {
+                                let _ = out_tx.try_send(Frame {
                                     kind: FRAME_RESET,
                                     stream_id,
                                     payload: Vec::new(),
-                                })
-                                .await;
+                                });
+                            } else {
+                                let entry = spawn_local_stream(
+                                    stream_id,
+                                    local,
+                                    out_tx.clone(),
+                                    Arc::clone(&streams),
+                                    None,
+                                );
+                                table.insert(stream_id, entry);
+                            }
+                        }
+                        Err(_) => {
+                            let _ = out_tx.try_send(Frame {
+                                kind: FRAME_RESET,
+                                stream_id,
+                                payload: Vec::new(),
+                            });
                         }
                     }
                 }
                 FRAME_DATA | FRAME_EOF | FRAME_RESET => {
-                    dispatch_incoming(&streams, frame).await;
+                    dispatch_incoming(&streams, &out_tx, frame).await;
                 }
                 _ => {
                     break Err(io::Error::new(
@@ -245,9 +358,10 @@ where
         }
     };
 
-    streams.lock().await.clear();
-    drop(out_tx);
-    let _ = writer_task.await;
+    for (_, entry) in streams.lock().await.drain() {
+        entry.abort();
+    }
+    writer_task.abort();
     read_result
 }
 
@@ -282,7 +396,39 @@ where
             let Ok((local, _addr)) = listener.accept().await else {
                 break;
             };
-            let stream_id = accept_ids.fetch_add(1, Ordering::Relaxed);
+            let (open_tx, open_rx) = oneshot::channel();
+            // Allocate an unused non-zero stream_id and register it in `streams`
+            // BEFORE queueing FRAME_OPEN so early host replies/resets can never
+            // arrive before registration; `open_rx` ensures FRAME_DATA can never
+            // precede FRAME_OPEN.
+            let stream_id = {
+                let mut table = accept_streams.lock().await;
+                if table.len() >= MAX_CONCURRENT_STREAMS {
+                    drop(local);
+                    continue;
+                }
+                let mut candidate = 0_u32;
+                for _ in 0..=MAX_CONCURRENT_STREAMS {
+                    let id = accept_ids.fetch_add(1, Ordering::Relaxed);
+                    if id != 0 && !table.contains_key(&id) {
+                        candidate = id;
+                        break;
+                    }
+                }
+                if candidate == 0 {
+                    drop(local);
+                    continue;
+                }
+                let entry = spawn_local_stream(
+                    candidate,
+                    local,
+                    accept_out.clone(),
+                    Arc::clone(&accept_streams),
+                    Some(open_rx),
+                );
+                table.insert(candidate, entry);
+                candidate
+            };
             if accept_out
                 .send(Frame {
                     kind: FRAME_OPEN,
@@ -292,23 +438,25 @@ where
                 .await
                 .is_err()
             {
+                if let Some(entry) = accept_streams.lock().await.remove(&stream_id) {
+                    entry.abort();
+                }
                 break;
             }
-            let tx = spawn_local_stream(
-                stream_id,
-                local,
-                accept_out.clone(),
-                Arc::clone(&accept_streams),
-            );
-            accept_streams.lock().await.insert(stream_id, tx);
+            let _ = open_tx.send(());
         }
     });
+
+    let _cleanup = MuxCleanup {
+        streams: Arc::clone(&streams),
+        tasks: vec![accept_task.abort_handle(), writer_task.abort_handle()],
+    };
 
     let read_result = loop {
         match read_frame(&mut chan_read).await {
             Ok(Some(frame)) => match frame.kind {
                 FRAME_DATA | FRAME_EOF | FRAME_RESET => {
-                    dispatch_incoming(&streams, frame).await;
+                    dispatch_incoming(&streams, &out_tx, frame).await;
                 }
                 _ => {
                     break Err(io::Error::new(
@@ -323,16 +471,17 @@ where
     };
 
     accept_task.abort();
-    let _ = accept_task.await;
-    streams.lock().await.clear();
-    drop(out_tx);
-    let _ = writer_task.await;
+    for (_, entry) in streams.lock().await.drain() {
+        entry.abort();
+    }
+    writer_task.abort();
     read_result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn multiplexes_concurrent_streams_over_single_unix_socketpair() {
@@ -423,5 +572,55 @@ mod tests {
         host_mux.abort();
         let _ = host_mux.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn channel_eof_exits_promptly_even_with_idle_open_stream() {
+        let dir =
+            std::env::temp_dir().join(format!("ansi-llm-mux-eof-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let host_proxy_path = dir.join("host-proxy.sock");
+        let guest_sock = dir.join("guest.sock");
+        let host_proxy = UnixListener::bind(&host_proxy_path).unwrap();
+        let guest_listener = UnixListener::bind(&guest_sock).unwrap();
+
+        // Keep accepted upstream connection idle forever (like HTTP keep-alive).
+        let _keepalive = tokio::spawn(async move {
+            if let Ok((_conn, _)) = host_proxy.accept().await {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
+        let (host_channel, guest_channel) = UnixStream::pair().unwrap();
+        let host_mux = tokio::spawn(serve_host(host_channel, host_proxy_path));
+        let guest_mux = tokio::spawn(serve_guest(guest_channel, guest_listener));
+
+        let mut client = UnixStream::connect(&guest_sock).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Abort host side to close channel EOF while `client` stays open and idle.
+        host_mux.abort();
+        let _ = host_mux.await;
+
+        let finished = tokio::time::timeout(Duration::from_secs(2), guest_mux)
+            .await
+            .expect("serve_guest must exit promptly on channel EOF with idle streams")
+            .unwrap();
+        assert!(finished.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_frame_distinguishes_clean_eof_from_truncated_header() {
+        let mut empty: &[u8] = &[];
+        assert!(read_frame(&mut empty).await.unwrap().is_none());
+
+        let mut partial: &[u8] = &[FRAME_DATA, 0, 0, 1];
+        let err = read_frame(&mut partial).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

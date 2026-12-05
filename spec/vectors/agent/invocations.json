@@ -2891,7 +2891,7 @@
             "source": "ansi",
             "payload": {
               "content": "The command passed.",
-              "prompt_object_id": "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86",
+              "prompt_object_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-codex-3",
@@ -2937,8 +2937,8 @@
             "assistant_message_object_id": "b3:5063c469af133692c48ad1a4bc1267ed7c96f4ef6f4dc36bd3561ee867cf783c"
           },
           {
-            "prompt_object_id": "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86",
-            "assistant_message_object_id": "b3:6991935ec8b97cd8c74ea9b48d7cc81ddb329c29e6d8d2c171ab36e7337435de"
+            "prompt_object_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
+            "assistant_message_object_id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1"
           }
         ],
         "steps": [
@@ -3013,7 +3013,7 @@
               ]
             },
             {
-              "id": "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86",
+              "id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
               "kind": "prompt",
               "schema": "ansi.prompt.v2",
               "data": {
@@ -3025,7 +3025,7 @@
                 "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
                 "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
                 "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1",
-                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f"
+                "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066"
               ]
             },
             {
@@ -3163,24 +3163,6 @@
               "links": []
             },
             {
-              "id": "b3:6991935ec8b97cd8c74ea9b48d7cc81ddb329c29e6d8d2c171ab36e7337435de",
-              "kind": "assistant_message",
-              "schema": "ansi.model_output.v1",
-              "data": {
-                "message": {
-                  "content": "The command passed."
-                },
-                "model_output": {
-                  "message": {
-                    "content": "The command passed."
-                  }
-                }
-              },
-              "links": [
-                "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86"
-              ]
-            },
-            {
               "id": "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4",
               "kind": "prompt",
               "schema": "ansi.prompt.v2",
@@ -3227,6 +3209,24 @@
                 "representation": "full"
               },
               "links": []
+            },
+            {
+              "id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1",
+              "kind": "assistant_message",
+              "schema": "ansi.model_output.v1",
+              "data": {
+                "message": {
+                  "content": "The command passed."
+                },
+                "model_output": {
+                  "message": {
+                    "content": "The command passed."
+                  }
+                }
+              },
+              "links": [
+                "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b"
+              ]
             },
             {
               "id": "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df",
@@ -3280,9 +3280,54 @@
               "links": [
                 "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df"
               ]
+            },
+            {
+              "id": "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066",
+              "kind": "assistant_message",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call-codex-1",
+                      "type": "function",
+                      "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"pytest\"}"
+                      }
+                    }
+                  ]
+                },
+                "source_event_type": "model",
+                "source_event_role": "",
+                "source_model_tool_calls": [
+                  {
+                    "id": "call-codex-1",
+                    "type": "function",
+                    "function": {
+                      "name": "bash",
+                      "arguments": "{\"command\":\"pytest\"}"
+                    }
+                  }
+                ],
+                "occurrence": 1,
+                "representation": "full"
+              },
+              "links": []
             }
           ],
           "derivations": [
+            {
+              "id": "b3:06fae8ff5b12fdc832d214ff1623d5353d8cbf89516858d441817165390423cf",
+              "producer": "ModelResponse",
+              "output_id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1",
+              "input_ids": [
+                "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b"
+              ],
+              "params": {}
+            },
             {
               "id": "b3:1793e48290f37720abac3bd12590b79d50d9358f0402a58754950837e16f0a75",
               "producer": "ToolCallProjection",
@@ -3334,25 +3379,16 @@
               }
             },
             {
-              "id": "b3:814c67874b0819402eb334b5ad9fdb3ea2b124325bf30f233c4e59d8c37fd0d2",
-              "producer": "ModelResponse",
-              "output_id": "b3:6991935ec8b97cd8c74ea9b48d7cc81ddb329c29e6d8d2c171ab36e7337435de",
-              "input_ids": [
-                "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86"
-              ],
-              "params": {}
-            },
-            {
-              "id": "b3:8a470021a89970ca8dc01c62c12048f97932401559618dc6f4992d275f8fca9f",
+              "id": "b3:66b9d5c1cf8ef4ebfdbef30529b4bf1d3e1cf70eaf471b9578a7cddd688b4ee8",
               "producer": "PromptBuilder",
-              "output_id": "b3:13b23cfeacfd55ba156eadaf16e3ba632c6524b13c7659213de72a1c54d95a86",
+              "output_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
               "input_ids": [
                 "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
                 "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
                 "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
                 "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
                 "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1",
-                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f"
+                "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066"
               ],
               "params": {
                 "max_tokens": 8192,

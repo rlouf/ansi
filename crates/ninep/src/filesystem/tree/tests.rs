@@ -100,3 +100,38 @@ fn only_an_actors_own_directory_names_it() {
         }
     }
 }
+
+#[test]
+fn detached_descendant_cannot_walk_dotdot_into_reclaimed_or_reused_parent_slot() {
+    let mut tree = Tree::new();
+    tree.add_actor("a", "").unwrap();
+    tree.add_actor("b", "").unwrap();
+    let actor_a = tree.walk(0, "a").unwrap();
+    let dir_a = tree.insert(actor_a, "dir", Content::Directory(BTreeMap::new()));
+    let sub_a = tree.insert(dir_a, "sub", Content::Directory(BTreeMap::new()));
+    tree.retain(sub_a);
+
+    // Detach parent while child still has an active ref; parent slot is reclaimed.
+    tree.detach_subtree(dir_a);
+    assert!(tree.nodes[dir_a].is_none());
+    assert_eq!(tree.node(sub_a).parent, sub_a);
+    assert!(tree.walk(sub_a, "..").is_err());
+
+    // Allocate a node under actor B reusing dir_a's freed slot.
+    let actor_b = tree.walk(0, "b").unwrap();
+    let reused = tree.insert(actor_b, "secret", Content::Directory(BTreeMap::new()));
+    assert_eq!(reused, dir_a);
+
+    // Walking ".." or applying lookups on detached sub_a must still fail with ENOENT.
+    assert!(tree.walk(sub_a, "..").is_err());
+    assert!(tree.apply_lookup(sub_a, "x", None).is_err());
+    assert!(tree.apply_listing_entries(sub_a, Vec::new()).is_err());
+    assert!(
+        tree.upsert_mutable_child(sub_a, "x", Content::Directory(BTreeMap::new()))
+            .is_err()
+    );
+
+    tree.release(sub_a);
+    assert!(tree.nodes[sub_a].is_none());
+    assert!(tree.nodes[reused].is_some());
+}

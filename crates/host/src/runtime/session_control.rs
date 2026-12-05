@@ -112,6 +112,7 @@ pub(super) fn session_control(
 ) -> Result<Value, RuntimeError> {
     let SessionEnvelope {
         origin,
+        caller_session,
         mut request,
     } = SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
     let children = state.children(dispatch)?;
@@ -138,6 +139,11 @@ pub(super) fn session_control(
             if state.stopping.is_some() {
                 return Err(RuntimeError::new("the runtime is stopping"));
             }
+            if is_guest && caller_session.as_deref() != Some(admission.parent.as_str()) {
+                return Err(RuntimeError::new(
+                    "an agent can spawn children only under its own session",
+                ));
+            }
             // A request from the session's own namespace, written to
             // /sessions/new, is the session acting for itself; the socket
             // never accepts that origin.
@@ -154,6 +160,18 @@ pub(super) fn session_control(
             cascade,
         } => {
             let id = id.as_str();
+            if is_guest {
+                let target_delegation = children.iter().find(|child| child.session_id == id);
+                let authorized = caller_session.as_deref() == Some(id)
+                    || target_delegation.is_some_and(|d| {
+                        caller_session.as_deref() == Some(d.parent_session.as_str())
+                    });
+                if !authorized {
+                    return Err(RuntimeError::new(
+                        "an agent can cancel only itself or its direct children",
+                    ));
+                }
+            }
             // A cancel that names a run ends that run alone, as a frontend
             // cancels the turn it submitted; without one it ends the
             // session's active turns.
@@ -170,7 +188,12 @@ pub(super) fn session_control(
                         runtime_identity(now),
                     ),
                 )?;
-                if let Some(item) = outcome.queue_item_id() {
+                if !matches!(
+                    outcome.status(),
+                    ansi_dispatch::CancellationStatus::AlreadyTerminal
+                        | ansi_dispatch::CancellationStatus::Unknown
+                ) && let Some(item) = outcome.queue_item_id()
+                {
                     cancel_turn_tree(dispatch, state, item)?;
                 }
                 return crate::runtime_services::session_status(
@@ -237,7 +260,11 @@ pub(super) fn session_control(
                 if state.stopping.is_some() {
                     return Err(RuntimeError::new("the runtime is stopping"));
                 }
-                if is_guest && delegation.is_none() {
+                if is_guest
+                    && !delegation.is_some_and(|d| {
+                        caller_session.as_deref() == Some(d.parent_session.as_str())
+                    })
+                {
                     return Err(RuntimeError::new(
                         "an agent can send follow-ups only to its direct children",
                     ));

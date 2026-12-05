@@ -244,10 +244,7 @@ fn start_guest_llm_vsock_adapter(
     use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
     let _removed = std::fs::remove_file(&socket_path);
-    let listener = match UnixListener::bind(&socket_path) {
-        Ok(listener) => listener,
-        Err(_) => return Ok(None),
-    };
+    let listener = UnixListener::bind(&socket_path)?;
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut unix, _addr)) = listener.accept().await else {
@@ -300,7 +297,9 @@ fn start_guest_llm_virtio_adapter(
             let mut buf = [0_u8; 32 * 1024];
             loop {
                 match port_read.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                     Ok(n) => {
                         if read_tx.blocking_send(buf[..n].to_vec()).is_err() {
                             break;
@@ -322,14 +321,14 @@ fn start_guest_llm_virtio_adapter(
         })?;
 
     let handle = tokio::spawn(async move {
-        let pump_in = tokio::spawn(async move {
+        let pump_in = async {
             while let Some(chunk) = read_rx.recv().await {
                 if duplex_write.write_all(&chunk).await.is_err() {
                     break;
                 }
             }
-        });
-        let pump_out = tokio::spawn(async move {
+        };
+        let pump_out = async {
             let mut buf = [0_u8; 32 * 1024];
             loop {
                 match duplex_read.read(&mut buf).await {
@@ -341,10 +340,12 @@ fn start_guest_llm_virtio_adapter(
                     }
                 }
             }
-        });
-        let _ = ansi_shell_protocol::llm_mux::serve_guest(mux_end, listener).await;
-        pump_in.abort();
-        pump_out.abort();
+        };
+        tokio::select! {
+            _ = ansi_shell_protocol::llm_mux::serve_guest(mux_end, listener) => {}
+            _ = pump_in => {}
+            _ = pump_out => {}
+        }
     });
     Ok(Some(handle))
 }

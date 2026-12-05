@@ -255,7 +255,9 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         }
         None => String::new(),
     };
-    if let Some(controller) = std::env::var_os("ANSI_SHELL_CONTROLLER") {
+    if let Some(controller) =
+        std::env::var_os("ANSI_SHELL_CONTROLLER").filter(|value| !value.is_empty())
+    {
         push(
             "vm",
             "ok",
@@ -268,7 +270,7 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
     }
     match crate::cli::vm::cache_dir() {
         Ok(cache) => {
-            let bundle = cache.join("microvm-v4");
+            let bundle = cache.join("microvm-v5");
             if bundle.join("vmlinuz").is_file() && bundle.join("initramfs.cpio.gz").is_file() {
                 push(
                     "vm",

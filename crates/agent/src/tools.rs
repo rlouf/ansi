@@ -141,22 +141,27 @@ where
         let mut runner = HookedCommandRunner {
             commands: &mut self.commands,
             hooks: &mut self.hooks,
+            post_error: None,
         };
-        bash_with_limits(
+        let outcome = bash_with_limits(
             &invocation.params,
             &base_directory,
             &context,
             &mut runner,
             abort,
             &self.limits,
-        )
-        .map_err(|error| AgentError::tool(error.to_string()))
+        );
+        if let Some(error) = runner.post_error {
+            return Err(error);
+        }
+        outcome.map_err(|error| AgentError::tool(error.to_string()))
     }
 }
 
 struct HookedCommandRunner<'a, C, H> {
     commands: &'a mut C,
     hooks: &'a mut H,
+    post_error: Option<AgentError>,
 }
 
 impl<C, H> CommandRunner for HookedCommandRunner<'_, C, H>
@@ -175,9 +180,14 @@ where
         let mut output =
             self.commands
                 .run_shell(command, base_directory, context, timeout, abort)?;
-        self.hooks
+        if let Err(error) = self
+            .hooks
             .post_command(command, base_directory, &mut output, abort)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        {
+            let message = error.to_string();
+            self.post_error = Some(error);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, message));
+        }
         Ok(output)
     }
 }

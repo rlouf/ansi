@@ -260,7 +260,14 @@ async fn dispatch(
         let new = fs.new_handle();
         let response = fs.rwalk(&handle, &new, &wnames).await?;
         let mut map = handles.lock().await;
-        if (fid != newfid && map.contains_key(&newfid)) || map.len() >= 8192 {
+        if fid == newfid {
+            if !map
+                .get(&fid)
+                .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            {
+                return Err(rs9p::Error::No(rs9p::errno::EBADF));
+            }
+        } else if map.contains_key(&newfid) || map.len() >= 8192 {
             return Err(rs9p::Error::No(rs9p::errno::EBUSY));
         }
         map.insert(newfid, new);

@@ -7,6 +7,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::execute;
 use crossterm::style::{Color, ResetColor, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
+use unicode_width::UnicodeWidthStr as _;
+
+use super::{is_interactive_tty, pad_display_width, sanitize_single_line, truncate_display_width};
 
 /// Color tone for an item's status or permission badge in a checklist picker.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,9 +71,13 @@ struct AltScreenGuard;
 
 impl AltScreenGuard {
     fn enter() -> io::Result<Self> {
-        let mut stderr = io::stderr();
-        execute!(stderr, terminal::EnterAlternateScreen, cursor::Hide)?;
         terminal::enable_raw_mode()?;
+        let mut stderr = io::stderr();
+        if let Err(error) = execute!(stderr, terminal::EnterAlternateScreen, cursor::Hide) {
+            let _ = execute!(stderr, cursor::Show, terminal::LeaveAlternateScreen);
+            let _ = terminal::disable_raw_mode();
+            return Err(error);
+        }
         Ok(Self)
     }
 }
@@ -100,6 +107,12 @@ pub fn run_checklist<T>(
     row: impl Fn(&T) -> ChecklistRow,
     mut apply: impl FnMut(&mut [T], &[usize], ChecklistCommand),
 ) -> io::Result<bool> {
+    if !is_interactive_tty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interactive checklist requires a terminal",
+        ));
+    }
     let _guard = AltScreenGuard::enter()?;
     let mut cursor_pos: usize = 0;
     let mut scroll_offset: usize = 0;
@@ -131,9 +144,9 @@ pub fn run_checklist<T>(
         }
 
         let (cols, term_rows) = terminal::size().unwrap_or((100, 24));
-        let width = usize::from(cols.max(40));
+        let width = usize::from(cols).max(1);
         let reserved = if notice.is_some() { 7 } else { 6 };
-        let list_height = usize::from(term_rows).saturating_sub(reserved).max(3);
+        let list_height = usize::from(term_rows).saturating_sub(reserved).max(1);
         if cursor_pos < scroll_offset {
             scroll_offset = cursor_pos;
         } else if cursor_pos >= scroll_offset + list_height {
@@ -265,32 +278,43 @@ fn render_checklist(
     } else {
         String::new()
     };
-    write!(
-        stderr,
-        "{title}  ({selected_count}/{} enabled{stale_note})\r\n",
-        items.len()
-    )?;
+    let title_line = truncate_display_width(
+        &format!(
+            "{title}  ({selected_count}/{} enabled{stale_note})",
+            items.len()
+        ),
+        width,
+    );
+    write!(stderr, "{title_line}\r\n")?;
     if filtering {
-        write!(stderr, "Filter: /{filter}_\r\n")?;
+        let filter_line = truncate_display_width(&format!("Filter: /{filter}_"), width);
+        write!(stderr, "{filter_line}\r\n")?;
     } else if !filter.is_empty() {
-        write!(
-            stderr,
-            "Filter: /{filter}  (showing {} matches; Esc clears)\r\n",
-            visible.len()
-        )?;
+        let filter_line = truncate_display_width(
+            &format!(
+                "Filter: /{filter}  (showing {} matches; Esc clears)",
+                visible.len()
+            ),
+            width,
+        );
+        write!(stderr, "{filter_line}\r\n")?;
     } else {
         write!(stderr, "\r\n")?;
     }
 
+    let badge_width = 11usize.min(width.saturating_sub(8));
+    let max_name_cols = width.saturating_sub(6 + if badge_width > 0 { 2 + badge_width } else { 0 });
     let name_width = visible
         .iter()
-        .map(|&idx| items[idx].name.len())
+        .map(|&idx| sanitize_single_line(&items[idx].name).width())
         .max()
         .unwrap_or(12)
-        .clamp(12, 32);
+        .clamp(12, 32)
+        .min(max_name_cols);
 
     if visible.is_empty() {
-        write!(stderr, "  (no items match filter)\r\n")?;
+        let empty = truncate_display_width("  (no items match filter)", width);
+        write!(stderr, "{empty}\r\n")?;
     } else {
         let end = (scroll_offset + list_height).min(visible.len());
         for (row_idx, &item_idx) in visible[scroll_offset..end].iter().enumerate() {
@@ -298,39 +322,42 @@ fn render_checklist(
             let item = &items[item_idx];
             let pointer = if abs_pos == cursor_pos { ">" } else { " " };
             let mark = if item.enabled { "x" } else { " " };
-            let prefix_len = 2 + 4 + name_width + 2 + 12 + 2;
-            let desc_budget = width.saturating_sub(prefix_len);
-            let desc = truncate_text(&item.description, desc_budget);
-            let name_display = truncate_text(&item.name, name_width);
-
-            write!(stderr, "{pointer} [{mark}] {name_display:<name_width$}  ")?;
-            execute!(stderr, SetForegroundColor(item.badge_tone.color()))?;
-            write!(stderr, "{:<11}", item.badge)?;
-            execute!(stderr, ResetColor)?;
-            write!(stderr, "  {desc}\r\n")?;
+            if name_width == 0 {
+                let row =
+                    truncate_display_width(&format!("{pointer} [{mark}] {}", item.name), width);
+                write!(stderr, "{row}\r\n")?;
+                continue;
+            }
+            let name_display = pad_display_width(&item.name, name_width);
+            write!(stderr, "{pointer} [{mark}] {name_display}")?;
+            let mut used = 6 + name_width;
+            if badge_width > 0 && used + 2 + badge_width <= width {
+                let badge_display = pad_display_width(&item.badge, badge_width);
+                write!(stderr, "  ")?;
+                execute!(stderr, SetForegroundColor(item.badge_tone.color()))?;
+                write!(stderr, "{badge_display}")?;
+                execute!(stderr, ResetColor)?;
+                used += 2 + badge_width;
+            }
+            let desc_budget = width.saturating_sub(used + 2);
+            if desc_budget > 0 {
+                let desc = truncate_display_width(&item.description, desc_budget);
+                if !desc.is_empty() {
+                    write!(stderr, "  {desc}")?;
+                }
+            }
+            write!(stderr, "\r\n")?;
         }
     }
 
     write!(stderr, "\r\n")?;
     if let Some(msg) = notice {
+        let notice_line = truncate_display_width(msg, width);
         execute!(stderr, SetForegroundColor(Color::Yellow))?;
-        write!(stderr, "{msg}\r\n")?;
+        write!(stderr, "{notice_line}\r\n")?;
         execute!(stderr, ResetColor)?;
     }
-    write!(stderr, "{footer}")?;
+    let footer_line = truncate_display_width(footer, width);
+    write!(stderr, "{footer_line}")?;
     stderr.flush()
-}
-
-fn truncate_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let prefix: String = text.chars().take(max_chars - 1).collect();
-    format!("{}…", prefix.trim_end())
 }

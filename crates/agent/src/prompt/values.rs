@@ -12,11 +12,13 @@ pub(super) fn runtime_json_object(value: &Map<String, Value>) -> Result<String, 
             keys.push(priority.to_owned());
         }
     }
-    for key in value.keys() {
-        if !contains_string(&keys, key) {
-            keys.push(key.clone());
-        }
-    }
+    let mut extra: Vec<String> = value
+        .keys()
+        .filter(|key| !contains_string(&keys, key))
+        .cloned()
+        .collect();
+    extra.sort();
+    keys.extend(extra);
     let mut output = String::from("{");
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {

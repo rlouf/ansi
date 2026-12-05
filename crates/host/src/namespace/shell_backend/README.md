@@ -13,11 +13,11 @@ kernel and initramfs bundle (`vmlinuz` + `initramfs.cpio.gz`), pulls the
 project's OCI image (default `debian:trixie-slim`, or a custom `[vm]` preset in
 `ansi.toml`), and builds a cached read-only ext4 rootfs once under
 `~/Library/Caches/ansi/vm-v1`. Homebrew must already be installed when `vfkit`
-or build dependencies are missing. Source builds also automatically build the
-controller and Linux executor, installing Zig and cargo-zigbuild if needed.
-Release archives include both companions beside ANSI. Setup prints progress and
-retries safely after a failure; concurrent launches serialize preparation
-through a file lock.
+or build dependencies are missing. Source builds also automatically build the Linux guest executor, installing
+Zig and cargo-zigbuild if needed. Release archives include `ansi-shell-guest`
+beside `ansi`, while the host VM controller runs in-process inside `ansi`. Setup
+prints progress and retries safely after a failure; concurrent launches
+serialize preparation through a file lock.
 
 Linux uses QEMU/KVM and requires QEMU (`qemu-system-x86` or `qemu-system-arm`)
 and `/dev/kvm` access. Its cache lives under
@@ -90,11 +90,12 @@ rootfs, and guest available:
 cargo test --lib real_vm_reuses_controller -- --ignored --nocapture
 ```
 
-The opt-in test reads `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`,
-`MINIMAL_VM_KERNEL`, `MINIMAL_VM_INITRD`, and `MINIMAL_VM_OCI_ROOTFS`. It uses
-two temporary workspaces and one VM, checks actor discovery, persistent state,
-concurrent commands, read-only help, interrupted execution, reopening, and
-shutdown. It needs no model credentials.
+The opt-in test uses the in-process VM launcher with `MINIMAL_VM_EXECUTOR`,
+`MINIMAL_VM_KERNEL`, `MINIMAL_VM_INITRD`, and `MINIMAL_VM_OCI_ROOTFS` (or an
+optional `ANSI_SHELL_CONTROLLER` override). It uses two temporary workspaces
+and one VM, checks actor discovery, persistent state, concurrent commands,
+read-only help, interrupted execution, reopening, and shutdown. It needs no
+model credentials.
 
 ## Ownership
 

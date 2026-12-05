@@ -139,15 +139,35 @@ async fn serve(
     paths: RuntimePaths,
     mode: RuntimeOwnerMode,
 ) -> Result<u8, CliError> {
-    let start = match mode {
-        RuntimeOwnerMode::Foreground => OwnedRuntimeStart::Foreground,
-        RuntimeOwnerMode::Detached => OwnedRuntimeStart::Detached,
-    };
     let instance_id = uuid::Uuid::new_v4().to_string();
-    let owned = match OwnedRuntime::bind(&workspace, paths.clone(), start, &instance_id).await {
-        Ok(owned) => owned,
-        Err(OwnershipError::LeaseHeld) => return join_running_runtime(&paths, mode).await,
-        Err(error) => return Err(session_backend_error(error)),
+    let max_attempts = if mode == RuntimeOwnerMode::Detached {
+        10
+    } else {
+        1
+    };
+    let mut owned = None;
+    for attempt in 0..max_attempts {
+        let start = match mode {
+            RuntimeOwnerMode::Foreground => OwnedRuntimeStart::Foreground,
+            RuntimeOwnerMode::Detached => OwnedRuntimeStart::Detached,
+        };
+        match OwnedRuntime::bind(&workspace, paths.clone(), start, &instance_id).await {
+            Ok(bound) => {
+                owned = Some(bound);
+                break;
+            }
+            Err(OwnershipError::LeaseHeld) if attempt + 1 < max_attempts => {
+                // Retry briefly in detached mode so a transient shared-lock
+                // probe from the parent's `lease_is_held` does not cause this
+                // freshly spawned daemon to yield prematurely.
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(OwnershipError::LeaseHeld) => return join_running_runtime(&paths, mode).await,
+            Err(error) => return Err(session_backend_error(error)),
+        }
+    }
+    let Some(owned) = owned else {
+        return join_running_runtime(&paths, mode).await;
     };
     let mut host_shutdown = owned.server().host_shutdown();
     if mode == RuntimeOwnerMode::Foreground {

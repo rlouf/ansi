@@ -1006,7 +1006,7 @@ fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
         if line.is_empty() {
             continue;
         }
-        if let Some(header) = parse_section_header(line) {
+        if let Some(header) = parse_section_header(line, line_number)? {
             match header {
                 SectionHeader::Models => {
                     if let Some(profile) = current.take() {
@@ -1041,6 +1041,18 @@ fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
                     continue;
                 };
                 let (key, raw_value) = split_key_value(line, line_number, "[[models]]")?;
+                if key == "default" {
+                    profile.default = match raw_value {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "line {line_number}: models.default must be true or false"
+                            ));
+                        }
+                    };
+                    continue;
+                }
                 let value = parse_scalar(raw_value)
                     .map_err(|error| format!("line {line_number}: {error}"))?;
                 match key {
@@ -1051,17 +1063,6 @@ fn parse_profiles(source: &str) -> Result<Vec<ModelProfile>, String> {
                     "api" => profile.api = Some(value),
                     "api_key" => profile.api_key = Some(value),
                     "api_key_env" => profile.api_key_env = Some(value),
-                    "default" => {
-                        profile.default = match value.as_str() {
-                            "true" => true,
-                            "false" => false,
-                            _ => {
-                                return Err(format!(
-                                    "line {line_number}: models.default must be true or false"
-                                ));
-                            }
-                        }
-                    }
                     unknown => {
                         return Err(format!(
                             "line {line_number}: unknown key {unknown:?} in [[models]]"
@@ -1105,10 +1106,13 @@ enum SectionHeader {
     Other,
 }
 
-fn parse_section_header(line: &str) -> Option<SectionHeader> {
-    Some(match parse_table_header(line)? {
+fn parse_section_header(line: &str, line_number: usize) -> Result<Option<SectionHeader>, String> {
+    let Some(header) = parse_table_header(line, line_number)? else {
+        return Ok(None);
+    };
+    Ok(Some(match header {
         TableHeader::ArrayTable("models") => SectionHeader::Models,
         TableHeader::Table("models.headers") => SectionHeader::ModelHeaders,
         TableHeader::ArrayTable(_) | TableHeader::Table(_) => SectionHeader::Other,
-    })
+    }))
 }

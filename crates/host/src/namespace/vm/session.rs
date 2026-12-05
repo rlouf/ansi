@@ -15,7 +15,11 @@ use std::{
     os::unix::net::UnixStream as StdUnixStream,
     path::PathBuf,
     process::ExitStatus,
-    sync::{Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -39,6 +43,7 @@ type LlmProxyBridge = JoinHandle<()>;
 pub(crate) struct InProcessVm {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     done: Mutex<Option<mpsc::Receiver<io::Result<()>>>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl InProcessVm {
@@ -52,6 +57,8 @@ impl InProcessVm {
         let (stop_tx, stop_rx) = oneshot::channel();
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let (spawn_tx, spawn_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let recorded_error = Arc::clone(&last_error);
 
         runtime.spawn(async move {
             let local_stream = match UnixStream::from_std(vm_stream) {
@@ -77,7 +84,13 @@ impl InProcessVm {
             let result = drive_vm(listener, &mut child, nine_p_bridge, local_stream, stop_rx).await;
             stop_llm_proxy_bridge(llm_proxy_bridge).await;
             let cleanup = session.remove();
-            let _ = done_tx.send(combine(result, cleanup));
+            let final_result = combine(result, cleanup);
+            if let Err(error) = &final_result
+                && let Ok(mut slot) = recorded_error.lock()
+            {
+                *slot = Some(error.to_string());
+            }
+            let _ = done_tx.send(final_result);
         });
 
         match spawn_rx.recv() {
@@ -85,6 +98,7 @@ impl InProcessVm {
                 Self {
                     stop: Mutex::new(Some(stop_tx)),
                     done: Mutex::new(Some(done_rx)),
+                    last_error,
                 },
                 host_stream,
             )),
@@ -95,9 +109,41 @@ impl InProcessVm {
         }
     }
 
-    /// Signals the VM session to stop and waits for the hypervisor and temp
-    /// session directory to clean up.
-    pub(crate) fn shutdown(&mut self) {
+    /// Returns the last recorded supervisor error, if the VM exited abnormally.
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Waits briefly for a graceful protocol shutdown, then signals the VM
+    /// supervisor to stop and waits for hypervisor and temp-directory cleanup.
+    /// Returns `true` if the supervisor exited before timing out.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(done) = done {
+            match done.recv_timeout(Duration::from_secs(3)) {
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(stop) = self
+                .stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = stop.send(());
+            }
+            return matches!(
+                done.recv_timeout(Duration::from_secs(17)),
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
         if let Some(stop) = self
             .stop
             .lock()
@@ -106,14 +152,7 @@ impl InProcessVm {
         {
             let _ = stop.send(());
         }
-        if let Some(done) = self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = done.recv_timeout(Duration::from_secs(20));
-        }
+        true
     }
 }
 
@@ -470,15 +509,34 @@ async fn spawn_session(
     Ok((listener, child, nine_p_bridge, llm_proxy_bridge))
 }
 
-async fn shutdown_signal() -> io::Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        received = terminate.recv() => {
-            let Some(()) = received else {
-                return Err(io::Error::other("SIGTERM listener closed"));
-            };
-            Ok(())
+/// Scoped `SIGINT`/`SIGTERM` watcher that unregisters cleanly on drop so
+/// in-process OCI image preparation never permanently hijacks process signals.
+struct SignalGuard {
+    interrupted: Arc<AtomicBool>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl SignalGuard {
+    fn register() -> io::Result<Self> {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let mut ids = Vec::with_capacity(2);
+        for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            ids.push(signal_hook::flag::register(sig, Arc::clone(&interrupted))?);
+        }
+        Ok(Self { interrupted, ids })
+    }
+
+    async fn wait(&self) {
+        while !self.interrupted.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
         }
     }
 }
@@ -486,8 +544,9 @@ async fn shutdown_signal() -> io::Result<()> {
 async fn wait_for_preparation(child: &mut Child) -> io::Result<()> {
     let wait = timeout(IMAGE_PREPARATION_TIMEOUT, child.wait());
     tokio::pin!(wait);
-    let signal = shutdown_signal();
-    tokio::pin!(signal);
+    let signals = SignalGuard::register()?;
+    let interrupted = signals.wait();
+    tokio::pin!(interrupted);
 
     tokio::select! {
         result = &mut wait => {
@@ -502,13 +561,10 @@ async fn wait_for_preparation(child: &mut Child) -> io::Result<()> {
                 ))
             }
         }
-        result = &mut signal => {
-            result?;
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "image preparation interrupted",
-            ))
-        }
+        () = &mut interrupted => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "image preparation interrupted",
+        )),
     }
 }
 

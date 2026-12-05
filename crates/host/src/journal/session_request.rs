@@ -133,6 +133,8 @@ pub struct SessionEnvelope {
     /// `namespace` or `guest` when the session itself wrote the request to its
     /// own files; the socket refuses that origin from clients.
     pub origin: Option<String>,
+    /// Authenticated root session ID for untrusted `"guest"` requests.
+    pub caller_session: Option<String>,
     /// What is asked.
     pub request: SessionRequest,
 }
@@ -189,6 +191,7 @@ impl SessionEnvelope {
     /// Returns a description of what is missing or malformed.
     pub fn parse(mut params: Map<String, Value>) -> Result<Self, String> {
         let origin = take_string(&mut params, "origin")?;
+        let caller_session = take_string(&mut params, "caller_session")?;
         let action = params
             .get("action")
             .and_then(Value::as_str)
@@ -197,7 +200,11 @@ impl SessionEnvelope {
             .to_owned();
         let request = serde_json::from_value(Value::Object(params))
             .map_err(|error| format!("invalid {action} request: {error}"))?;
-        Ok(Self { origin, request })
+        Ok(Self {
+            origin,
+            caller_session,
+            request,
+        })
     }
 }
 

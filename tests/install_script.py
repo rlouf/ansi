@@ -217,6 +217,11 @@ esac
                 )
 
     def test_release_install_under_bash(self):
+        stale_host_shell = self.install_root / "bin" / "ansi-shell"
+        stale_host_shell.parent.mkdir(parents=True, exist_ok=True)
+        stale_host_shell.write_text("#!/bin/sh\nexit 0\n")
+        stale_host_shell.chmod(0o755)
+
         result = self.run_installer(SHELL="/bin/bash")
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -224,6 +229,7 @@ esac
         self.assertTrue(installed_ansi.is_file())
         self.assertTrue(os.access(installed_ansi, os.X_OK))
         self.assertTrue((self.install_root / "bin" / "ansi-shell-guest").is_file())
+        self.assertFalse(stale_host_shell.exists())
 
         self.assertFalse((self.zdotdir / ".zshrc").exists())
         self.assertFalse((self.home / ".zshrc").exists())

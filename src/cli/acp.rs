@@ -74,6 +74,7 @@ pub(super) fn run_acp(args: AcpArgs, shared: SharedArgs) -> Result<u8, CliError>
         agent,
         model,
         step_budget,
+        daemon_executable: None,
     })
     .map_err(|error| match error {
         AcpError::BrokenPipe => CliError::BrokenPipe,

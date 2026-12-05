@@ -30,6 +30,21 @@ pub fn decode_bytes(encoded: &str) -> Result<Vec<u8>, String> {
     if encoded.is_empty() {
         return Ok(Vec::new());
     }
+    let trimmed = encoded.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Ok(Vec::new());
+        }
+        return inner
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .parse::<u8>()
+                    .map_err(|error| format!("invalid legacy byte array terminal payload: {error}"))
+            })
+            .collect();
+    }
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| format!("invalid base64 terminal payload: {error}"))

@@ -90,7 +90,7 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
     for (index, raw_line) in source.lines().enumerate() {
         let line_number = index + 1;
         let trimmed = strip_comment(raw_line).trim();
-        if let Some(header) = parse_section_header(trimmed) {
+        if let Some(header) = parse_section_header(trimmed, line_number)? {
             match header {
                 SectionHeader::Models => {
                     if let Some(chunk) = current.take() {
@@ -153,9 +153,15 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
     let new_lines: Vec<String> = rendered_new.lines().map(str::to_owned).collect();
     let mut replaced = false;
 
-    for chunk in &mut chunks {
-        if let Chunk::Model { name, lines } = chunk {
+    let mut next_chunks = Vec::with_capacity(chunks.len());
+    for mut chunk in chunks {
+        if let Chunk::Model { name, lines } = &mut chunk {
             if name.as_deref() == Some(draft.name.as_str()) {
+                if replaced {
+                    // Drop duplicate profiles sharing the same name so upserting
+                    // with `default = true` never produces duplicate defaults.
+                    continue;
+                }
                 let trailing_blanks = lines
                     .iter()
                     .rev()
@@ -171,7 +177,9 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
                 strip_default_true_line(lines);
             }
         }
+        next_chunks.push(chunk);
     }
+    let chunks = next_chunks;
 
     let mut out = String::new();
     for chunk in &chunks {
@@ -201,7 +209,7 @@ fn strip_default_true_line(lines: &mut Vec<String>) {
     let mut in_headers = false;
     lines.retain(|line| {
         let trimmed = strip_comment(line).trim();
-        if let Some(header) = parse_section_header(trimmed) {
+        if let Ok(Some(header)) = parse_section_header(trimmed, 1) {
             in_headers = matches!(header, SectionHeader::ModelHeaders);
             return true;
         }

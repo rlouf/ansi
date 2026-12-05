@@ -83,12 +83,6 @@ struct SharedAbort {
     cancelled: Arc<AtomicBool>,
 }
 
-impl SharedAbort {
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-}
-
 impl AbortSignal for SharedAbort {
     fn reason(&self) -> Option<AbortReason> {
         self.cancelled
@@ -332,7 +326,6 @@ fn bash_cancellation_propagates_interrupted_error() {
         event_id: None,
     };
     let abort = SharedAbort::default();
-    abort.cancel();
     let error = block_on(executor.execute(&invocation, &abort)).unwrap_err();
     assert_eq!(error.message, "tool execution aborted: cancelled");
 }

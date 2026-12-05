@@ -1,6 +1,6 @@
 [package]
 name = "ansi-manifest"
-description = "Agent declarations, skills, schedules, and project manifests."
+description = "Agent declarations, skills, mounts, and event schemas."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

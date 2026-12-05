@@ -47,8 +47,7 @@ impl RootClient {
         namespace: &Path,
         timeout: std::time::Duration,
     ) -> Result<Self, BackendError> {
-        let client = Client::attach(namespace, "")?;
-        client.set_reply_timeout(Some(timeout))?;
+        let client = Client::attach_with_timeout(namespace, "", timeout)?;
         Ok(Self(Mutex::new(client)))
     }
 

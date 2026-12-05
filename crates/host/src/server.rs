@@ -33,8 +33,8 @@ mod owned;
 mod root;
 
 pub use lifecycle::{
-    DaemonStatus, StatusReport, ensure_runtime, lease_is_held, probe_runtime, runtime_status,
-    served_socket, status_report, stop_runtime, wait_for_shutdown,
+    DaemonStatus, StatusReport, ensure_runtime, ensure_runtime_with_exe, lease_is_held,
+    probe_runtime, runtime_status, served_socket, status_report, stop_runtime, wait_for_shutdown,
 };
 pub use local::LocalServer;
 pub use owned::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
@@ -199,8 +199,8 @@ impl ApplicationState {
     }
 
     /// One session-control request from a client: what `ansi ls` and
-    /// the session files send. Reads are answered from the reader pool with
-    /// the actor's published executor view; writes go to the actor.
+    /// the session files send. Reads are answered from the reader pool;
+    /// writes go to the actor.
     ///
     /// # Errors
     ///
@@ -215,7 +215,7 @@ impl ApplicationState {
                 "this operation belongs to the runtime executor",
             ));
         }
-        if params.contains_key("origin") {
+        if params.contains_key("origin") || params.contains_key("caller_session") {
             return Err(RuntimeError::new(
                 "the request origin is set by the runtime, not by clients",
             ));

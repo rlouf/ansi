@@ -437,6 +437,14 @@ impl ProjectRevision {
                     path.display()
                 )));
             }
+            if agent.enabled && agent.executor.provider != "local" {
+                return Err(ProjectError::new(format!(
+                    "active project '{}' has agent {:?} with unavailable executor provider {:?}",
+                    path.display(),
+                    agent.slug,
+                    agent.executor.provider
+                )));
+            }
         }
         let expected = self.expected_id()?;
         if self.revision_id != expected {

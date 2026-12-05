@@ -243,8 +243,12 @@ pub fn bash_with_limits<C: CommandRunner + ?Sized>(
 }
 
 fn timeout_seconds(value: Option<&Value>, default_seconds: f64) -> f64 {
-    let default = default_seconds.clamp(1.0, MAX_TIMEOUT_SECONDS);
-    let Some(value) = value.and_then(Value::as_f64) else {
+    let default = if default_seconds.is_finite() {
+        default_seconds.clamp(1.0, MAX_TIMEOUT_SECONDS)
+    } else {
+        DEFAULT_TIMEOUT_SECONDS
+    };
+    let Some(value) = value.and_then(Value::as_f64).filter(|v| v.is_finite()) else {
         return default;
     };
     value.clamp(1.0, MAX_TIMEOUT_SECONDS)

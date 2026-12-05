@@ -54,10 +54,8 @@ impl crate::services::Operation for HelperOperation {
 }
 
 #[test]
-#[ignore = "requires macOS, vfkit, prepared image, and the Linux guest executable"]
+#[ignore = "requires macOS/Linux VM hypervisor, prepared image, and the Linux guest executable"]
 fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
-    let executable =
-        PathBuf::from(std::env::var_os("ANSI_SHELL_CONTROLLER").expect("ANSI_SHELL_CONTROLLER"));
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let root_path = root.path().canonicalize().unwrap();
     let a = root_path.join("nested/My project");
@@ -65,11 +63,34 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
     let namespace = Namespace::new().unwrap();
-    let backend = Arc::new(Environment {
-        shell: Arc::new(ShellBackend::for_test(
-            executable,
+    let shell = match std::env::var_os("ANSI_SHELL_CONTROLLER").filter(|value| !value.is_empty()) {
+        Some(executable) => ShellBackend::for_test(
+            PathBuf::from(executable),
             namespace.server.socket().to_owned(),
-        )),
+        ),
+        None => {
+            let env_path = |name: &str| {
+                PathBuf::from(
+                    std::env::var_os(name)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| panic!("{name}")),
+                )
+            };
+            ShellBackend::for_test_vm(
+                crate::vm::VmLaunchConfig {
+                    executor: env_path("MINIMAL_VM_EXECUTOR"),
+                    kernel: env_path("MINIMAL_VM_KERNEL"),
+                    initrd: env_path("MINIMAL_VM_INITRD"),
+                    oci_rootfs: env_path("MINIMAL_VM_OCI_ROOTFS"),
+                    cpus: None,
+                    memory_mib: None,
+                },
+                namespace.server.socket().to_owned(),
+            )
+        }
+    };
+    let backend = Arc::new(Environment {
+        shell: Arc::new(shell),
         namespace,
         _llm_proxy: None,
         direct_session_preparer: Mutex::new(None),

@@ -1,15 +1,55 @@
 //! Presenters for a turn run from a shell: the narration goes to stderr while
 //! the answer goes wherever a pipeline can compose it.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer};
 use ansi_interpreter::{InterpreterEvent, TurnOutcome};
 
+use super::background_process;
+
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
+
+/// Wraps a stream so writes aimed at the controlling terminal are silently
+/// dropped while the process runs in the background (avoiding `SIGTTOU` stops
+/// or interleaving narration over the user's shell prompt), while redirected
+/// files and pipes receive output normally.
+pub struct BackgroundSafeWriter<W> {
+    stream: W,
+    invalidated: Arc<AtomicBool>,
+}
+
+impl<W> BackgroundSafeWriter<W> {
+    /// Wraps `stream`, marking `invalidated` whenever background terminal
+    /// writes are suppressed so foreground resumption redraws cleanly.
+    #[must_use]
+    pub fn new(stream: W, invalidated: Arc<AtomicBool>) -> Self {
+        Self {
+            stream,
+            invalidated,
+        }
+    }
+}
+
+impl<W: Write + IsTerminal> Write for BackgroundSafeWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if background_process() && self.stream.is_terminal() {
+            self.invalidated.store(true, Ordering::SeqCst);
+            return Ok(bytes.len());
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if background_process() && self.stream.is_terminal() {
+            return Ok(());
+        }
+        self.stream.flush()
+    }
+}
 
 /// Where a shell turn's final answer goes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

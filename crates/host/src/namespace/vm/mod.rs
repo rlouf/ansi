@@ -15,8 +15,11 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const EXECUTOR_PORT: u32 = 1024;
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const NINE_P_PORT: u32 = 1025;
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const LLM_PROXY_PORT: u32 = 1026;
 
 /// Resolved host-side micro-VM artifacts and optional resource sizing.

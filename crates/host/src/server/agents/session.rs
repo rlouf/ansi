@@ -344,6 +344,12 @@ impl Control for Ctl {
             .to_owned();
         let own = self.session == self.agents.session;
         if !trusted {
+            if self.agents.session != self.agents.root_session {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an agent can control only itself or its direct children",
+                ));
+            }
             if matches!(op.as_str(), "name" | "fork" | "bind" | "command") {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -366,7 +372,7 @@ impl Control for Ctl {
         // latest turn.
         for (field, value) in record {
             match field.as_str() {
-                "op" | "id" | "action" | "origin" => {}
+                "op" | "id" | "action" | "origin" | "caller_session" => {}
                 "key" if op == "send" => {
                     params.insert("key".to_owned(), value);
                 }

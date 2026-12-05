@@ -328,8 +328,22 @@ fn handle_pin(
 
 fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result<Value> {
     let snap = CtlSnapshot::capture(inner, None)?;
-    let resolved_id = resolve_single_selector(&snap.components, object_id)
-        .unwrap_or_else(|_| object_id.to_owned());
+    let resolved_id = match resolve_single_selector(&snap.components, object_id) {
+        Ok(id) => id,
+        Err(_) => {
+            let matches: Vec<&str> = snap
+                .state
+                .pins
+                .iter()
+                .map(|pin| pin.object_id.as_str())
+                .filter(|id| *id == object_id || id.starts_with(object_id))
+                .collect();
+            match matches.as_slice() {
+                [only] => (*only).to_owned(),
+                _ => object_id.to_owned(),
+            }
+        }
+    };
     let removed =
         validate_unpin(&snap.components, &snap.state, &resolved_id).map_err(validation_io_error)?;
     let payload = serde_json::json!({

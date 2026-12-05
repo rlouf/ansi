@@ -246,11 +246,13 @@ mount -t tmpfs tmpfs /tmp
 
 AGENT_UID=1000
 ANSI_MODE=session
+ANSI_LLM=0
 read -r cmdline < /proc/cmdline || cmdline=""
 for arg in $cmdline; do
     case "$arg" in
         ansi.uid=*) AGENT_UID=${arg#ansi.uid=} ;;
         ansi.mode=*) ANSI_MODE=${arg#ansi.mode=} ;;
+        ansi.llm=1) ANSI_LLM=1 ;;
     esac
 done
 
@@ -451,7 +453,9 @@ else
     attempts=0
     while [ "$attempts" -lt 100 ]; do
         populate_virtio_ports
-        if [ -e /dev/virtio-ports/ansi-executor ] && [ -e /dev/virtio-ports/ansi-9p ]; then
+        if [ -e /dev/virtio-ports/ansi-executor ] \
+            && [ -e /dev/virtio-ports/ansi-9p ] \
+            && { [ "$ANSI_LLM" != "1" ] || [ -e /dev/virtio-ports/ansi-llm ]; }; then
             break
         fi
         attempts=$((attempts + 1))

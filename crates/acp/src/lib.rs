@@ -21,7 +21,7 @@ use std::thread;
 
 use ansi_host::{
     InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
-    RootClient, ensure_runtime, served_socket,
+    RootClient, ensure_runtime, ensure_runtime_with_exe, served_socket,
 };
 use ansi_interpreter::{InterpreterRequest, SessionHost, StepBudget};
 use serde_json::{Value, json};
@@ -47,6 +47,9 @@ pub struct AcpConfig {
     pub model: Option<ansi_manifest::ModelSpec>,
     /// Maximum model calls per turn.
     pub step_budget: StepBudget,
+    /// Optional explicit `ansi` executable path used to spawn a detached
+    /// durable runtime when none is running (defaults to the current binary).
+    pub daemon_executable: Option<PathBuf>,
 }
 
 /// Failures reported while running the ACP stdio server.
@@ -124,6 +127,7 @@ pub fn serve_stdio(config: AcpConfig) -> Result<(), AcpError> {
         agent: config.agent,
         model: config.model,
         step_budget: config.step_budget,
+        daemon_executable: config.daemon_executable,
         sessions: BTreeMap::new(),
         cancellations,
     };
@@ -205,6 +209,7 @@ struct AcpServer {
     agent: InteractiveAgent,
     model: Option<ansi_manifest::ModelSpec>,
     step_budget: StepBudget,
+    daemon_executable: Option<PathBuf>,
     sessions: BTreeMap<String, InteractiveHost>,
     cancellations: CancellationMap,
 }
@@ -425,7 +430,7 @@ impl AcpServer {
             } else {
                 match served_socket(&self.database).map_err(AcpError::Session)? {
                     Some(socket) => socket,
-                    None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session)?,
+                    None => self.ensure_durable_runtime(workspace)?,
                 }
             };
             InteractiveHost::connect_session(&socket, &selector).map_err(session_err)?
@@ -454,7 +459,7 @@ impl AcpServer {
             } else {
                 let socket = match served_socket(&self.database).map_err(AcpError::Session)? {
                     Some(socket) => socket,
-                    None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session)?,
+                    None => self.ensure_durable_runtime(workspace)?,
                 };
                 InteractiveHost::attach(config, &socket).map_err(session_err)?
             }
@@ -544,6 +549,15 @@ impl AcpServer {
             });
         }
         Ok(results)
+    }
+
+    fn ensure_durable_runtime(&self, workspace: &Path) -> Result<PathBuf, AcpError> {
+        match &self.daemon_executable {
+            Some(exe) => {
+                ensure_runtime_with_exe(workspace, &self.database, exe).map_err(AcpError::Session)
+            }
+            None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session),
+        }
     }
 
     fn shutdown(&mut self) {

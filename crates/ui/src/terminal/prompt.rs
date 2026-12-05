@@ -10,6 +10,9 @@ use crossterm::cursor::{Hide, MoveToColumn, MoveUp, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
+use unicode_width::UnicodeWidthStr as _;
+
+use super::truncate_display_width;
 
 const MAX_VISIBLE_ROWS: usize = 10;
 
@@ -29,6 +32,9 @@ pub struct SelectItem {
     pub label: String,
     /// Optional secondary muted description or badge.
     pub detail: Option<String>,
+    /// Keeps this item visible in [`select_filterable`] even when the active
+    /// filter query does not match its label or detail.
+    pub pinned: bool,
 }
 
 impl SelectItem {
@@ -38,7 +44,16 @@ impl SelectItem {
         Self {
             label: label.into(),
             detail,
+            pinned: false,
         }
+    }
+
+    /// Marks this row as pinned so filter queries in [`select_filterable`]
+    /// always keep it available (for example, a custom manual-entry fallback).
+    #[must_use]
+    pub const fn pinned(mut self) -> Self {
+        self.pinned = true;
+        self
     }
 }
 
@@ -60,20 +75,61 @@ fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|val| val.is_empty()) && is_interactive_tty()
 }
 
-struct RawModeGuard;
+struct RawModeGuard {
+    hide_cursor: bool,
+}
 
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
+        Self::enter_with_cursor(false)
+    }
+
+    fn enter_with_cursor(show_cursor: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let _ = execute!(io::stderr(), Hide);
-        Ok(Self)
+        let hide_cursor = !show_cursor;
+        if hide_cursor {
+            let _ = execute!(io::stderr(), Hide);
+        }
+        Ok(Self { hide_cursor })
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stderr(), Show);
+        if self.hide_cursor {
+            let _ = execute!(io::stderr(), Show);
+        }
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Disables terminal echo on `stdin` for line-oriented secret reads when
+/// `stdin` is a TTY even if `stderr` is redirected or `TERM=dumb`.
+struct NoEchoGuard {
+    original: rustix::termios::Termios,
+}
+
+impl NoEchoGuard {
+    fn enter() -> io::Result<Self> {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+        let stdin = io::stdin();
+        let original = tcgetattr(&stdin).map_err(io::Error::from)?;
+        let mut muted = original.clone();
+        muted.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&stdin, OptionalActions::Now, &muted).map_err(io::Error::from)?;
+        Ok(Self { original })
+    }
+}
+
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        let stdin = io::stdin();
+        let _ = rustix::termios::tcsetattr(
+            &stdin,
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
     }
 }
 
@@ -256,13 +312,29 @@ pub fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutco
 /// Returns an I/O error if reading terminal input or writing to `stderr` fails.
 pub fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
     if !is_interactive_tty() {
+        if io::stdin().is_terminal() {
+            let mut stderr = io::stderr().lock();
+            write!(stderr, "{label}: ")?;
+            stderr.flush()?;
+            drop(stderr);
+
+            let _no_echo = NoEchoGuard::enter()?;
+            let mut line = String::new();
+            let bytes = io::stdin().lock().read_line(&mut line)?;
+            drop(_no_echo);
+            let _ = writeln!(io::stderr());
+            if bytes == 0 {
+                return Ok(PromptOutcome::Cancelled);
+            }
+            return Ok(PromptOutcome::Value(line.trim().to_owned()));
+        }
         return prompt_text(label, None);
     }
     let mut stderr = io::stderr();
     write!(stderr, "{label}: ")?;
     stderr.flush()?;
 
-    let _guard = RawModeGuard::enter()?;
+    let _guard = RawModeGuard::enter_with_cursor(true)?;
     let mut value = String::new();
     loop {
         let Event::Key(key) = event::read()? else {
@@ -398,12 +470,10 @@ fn filter_indices(items: &[SelectItem], filter: &str) -> Vec<usize> {
         })
         .map(|(index, _)| index)
         .collect();
-    // Always keep the final "Custom..." fallback visible when present.
-    if let Some(last) = items.len().checked_sub(1)
-        && items[last].label.starts_with("Custom ")
-        && !matched.contains(&last)
-    {
-        matched.push(last);
+    for (index, item) in items.iter().enumerate() {
+        if item.pinned && !matched.contains(&index) {
+            matched.push(index);
+        }
     }
     matched
 }
@@ -423,10 +493,10 @@ fn render_list(
         .map(|(cols, _)| usize::from(cols))
         .unwrap_or(80)
         .saturating_sub(1)
-        .max(20);
+        .max(1);
     let mut lines = 0usize;
 
-    let heading = truncate_line(title, max_cols);
+    let heading = truncate_display_width(title, max_cols);
     if color {
         write!(stderr, "\x1b[1m{heading}\x1b[0m\r\n")?;
     } else {
@@ -436,19 +506,23 @@ fn render_list(
 
     if let Some(query) = filter {
         if color {
-            let prompt_prefix = "Filter (type to search, ↑/↓ move, Enter select): ";
-            let avail = max_cols.saturating_sub(prompt_prefix.chars().count());
-            let shown_query = truncate_line(query, avail);
+            let prompt_prefix = truncate_display_width(
+                "Filter (type to search, ↑/↓ move, Enter select): ",
+                max_cols,
+            );
+            let avail = max_cols.saturating_sub(prompt_prefix.width());
+            let shown_query = truncate_display_width(query, avail);
             write!(stderr, "\x1b[2m{prompt_prefix}\x1b[0m{shown_query}\r\n")?;
         } else {
-            let line = truncate_line(&format!("Filter: {query}"), max_cols);
+            let line = truncate_display_width(&format!("Filter: {query}"), max_cols);
             write!(stderr, "{line}\r\n")?;
         }
         lines += 1;
     }
 
     if items.is_empty() {
-        write!(stderr, "  (no matches)\r\n")?;
+        let line = truncate_display_width("  (no matches)", max_cols);
+        write!(stderr, "{line}\r\n")?;
         lines += 1;
     } else {
         let total = items.len();
@@ -462,9 +536,14 @@ fn render_list(
 
         if start > 0 {
             if color {
-                write!(stderr, "  \x1b[2m↑ {start} more above\x1b[0m\r\n")?;
+                let text = truncate_display_width(
+                    &format!("↑ {start} more above"),
+                    max_cols.saturating_sub(2),
+                );
+                write!(stderr, "  \x1b[2m{text}\x1b[0m\r\n")?;
             } else {
-                write!(stderr, "  ^ {start} more above\r\n")?;
+                let text = truncate_display_width(&format!("  ^ {start} more above"), max_cols);
+                write!(stderr, "{text}\r\n")?;
             }
             lines += 1;
         }
@@ -473,17 +552,16 @@ fn render_list(
             let idx = start + offset;
             let active = idx == selected;
             let prefix = if active { "› " } else { "  " };
-            let prefix_len = 2usize;
-            let label = truncate_line(&item.label, max_cols.saturating_sub(prefix_len));
-            let label_len = label.chars().count();
+            let prefix_len = prefix.width();
+            let label = truncate_display_width(&item.label, max_cols.saturating_sub(prefix_len));
+            let label_len = label.width();
             let detail_sep = if color { "  " } else { "  — " };
-            let remaining =
-                max_cols.saturating_sub(prefix_len + label_len + detail_sep.chars().count());
+            let remaining = max_cols.saturating_sub(prefix_len + label_len + detail_sep.width());
             let detail = item
                 .detail
                 .as_deref()
                 .filter(|_| remaining >= 4)
-                .map(|text| truncate_line(text, remaining));
+                .map(|text| truncate_display_width(text, remaining));
             match (detail, active, color) {
                 (Some(detail), true, true) => {
                     write!(
@@ -516,9 +594,14 @@ fn render_list(
         if end < total {
             let remaining = total - end;
             if color {
-                write!(stderr, "  \x1b[2m↓ {remaining} more below\x1b[0m\r\n")?;
+                let text = truncate_display_width(
+                    &format!("↓ {remaining} more below"),
+                    max_cols.saturating_sub(2),
+                );
+                write!(stderr, "  \x1b[2m{text}\x1b[0m\r\n")?;
             } else {
-                write!(stderr, "  v {remaining} more below\r\n")?;
+                let text = truncate_display_width(&format!("  v {remaining} more below"), max_cols);
+                write!(stderr, "{text}\r\n")?;
             }
             lines += 1;
         }
@@ -526,32 +609,6 @@ fn render_list(
 
     stderr.flush()?;
     Ok(lines)
-}
-
-fn truncate_line(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let clean: String = text
-        .chars()
-        .map(|ch| {
-            if ch == '\n' || ch == '\r' || ch == '\t' {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
-    let count = clean.chars().count();
-    if count <= max_chars {
-        return clean;
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = clean.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }
 
 fn clear_drawn(lines: usize) -> io::Result<()> {
@@ -586,14 +643,15 @@ fn print_confirmed(title: &str, choice: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SelectItem, filter_indices, truncate_line};
+    use super::super::truncate_display_width;
+    use super::{SelectItem, filter_indices};
 
     #[test]
-    fn filter_indices_matches_substring_and_keeps_custom_fallback() {
+    fn filter_indices_matches_substring_and_respects_explicit_pinned_flag() {
         let items = vec![
             SelectItem::new("claude-sonnet-4-6", Some("Claude Sonnet 4.6".to_owned())),
-            SelectItem::new("gpt-5.3-codex", None),
-            SelectItem::new("Custom model ID...", None),
+            SelectItem::new("Custom unpinned entry", None),
+            SelectItem::new("Custom model ID...", None).pinned(),
         ];
         assert_eq!(filter_indices(&items, ""), vec![0, 1, 2]);
         assert_eq!(filter_indices(&items, "sonnet"), vec![0, 2]);
@@ -602,8 +660,8 @@ mod tests {
 
     #[test]
     fn truncate_line_clamps_long_rows_with_ellipsis() {
-        assert_eq!(truncate_line("short", 10), "short");
-        assert_eq!(truncate_line("abcdefghij", 5), "abcd…");
-        assert_eq!(truncate_line("line1\nline2", 20), "line1 line2");
+        assert_eq!(truncate_display_width("short", 10), "short");
+        assert_eq!(truncate_display_width("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate_display_width("line1\nline2", 20), "line1 line2");
     }
 }

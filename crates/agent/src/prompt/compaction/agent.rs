@@ -17,8 +17,7 @@ use super::super::{PromptComponent, insert_component};
 use super::{
     AGENT_COMPACTION_PRODUCER, ContextCompaction, ContextPin, ContextState, ContextValidationError,
     MAX_COMPACTION_SUMMARY_BYTES, MAX_PIN_REASON_CHARS, PreparedCompaction, assistant_call_ids,
-    is_harness_pinned, matching_agent_pin, resolve_pinned_object_ids, tool_result_call_id,
-    validate_b3_object_id,
+    is_harness_pinned, resolve_pinned_object_ids, tool_result_call_id, validate_b3_object_id,
 };
 
 /// Validates a compaction request against the currently projected prompt and
@@ -256,13 +255,6 @@ pub fn validate_unpin(
     if let Some(pin) = state.pins.iter().find(|pin| pin.object_id == object_id) {
         return Ok(pin.clone());
     }
-    if let Some(component) = components
-        .iter()
-        .find(|component| component.object_id.as_deref() == Some(object_id))
-        && let Some(pin) = matching_agent_pin(component, state)
-    {
-        return Ok(pin.clone());
-    }
     Err(ContextValidationError::invalid(format!(
         "component {object_id} is not pinned by the agent"
     )))
@@ -291,6 +283,7 @@ pub(super) fn apply_agent_compactions(
             &compaction.summary,
             compaction.tool_call_id.as_deref(),
         );
+        compacted.historical = matched_indices.iter().all(|&i| components[i].historical);
         let summary_object_id = insert_component(trace, &compacted)?;
         compacted.object_id = Some(summary_object_id.clone());
         trace.insert_derivation(Derivation {

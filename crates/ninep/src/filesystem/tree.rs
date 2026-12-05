@@ -92,6 +92,12 @@ impl Tree {
                 break;
             }
             if !node.attached {
+                if has_children(&node.content) {
+                    let children = take_children(&mut self.node_mut(id).content);
+                    for child in children {
+                        self.detach_subtree(child);
+                    }
+                }
                 self.reclaim_slot(id);
                 break;
             }
@@ -214,6 +220,9 @@ impl Tree {
             return;
         };
         node.attached = false;
+        // Self-parent detached nodes so live descendants never hold a dangling
+        // slot index into a reclaimed (or cross-actor reused) parent slot.
+        node.parent = id;
         let child_ids = take_children(&mut node.content);
         let refs = node.refs;
         self.host_mounts.remove(&id);
@@ -402,7 +411,26 @@ impl Tree {
         }
     }
 
+    pub(super) fn upsert_mutable_child(
+        &mut self,
+        parent: usize,
+        name: &str,
+        content: Content,
+    ) -> rs9p::Result<usize> {
+        let node = self.node(parent);
+        if !node.attached {
+            return Err(Error::No(rs9p::errno::ENOENT));
+        }
+        if !matches!(node.content, Content::MutableListing { .. }) {
+            return Err(Error::No(rs9p::errno::ENOTDIR));
+        }
+        Ok(self.upsert_child(parent, name, content))
+    }
+
     pub(super) fn remove_child(&mut self, parent: usize, name: &str) {
+        if !self.node(parent).attached {
+            return;
+        }
         let removed = match &mut self.node_mut(parent).content {
             Content::Directory(children)
             | Content::Listing { children, .. }
@@ -421,7 +449,11 @@ impl Tree {
         name: &str,
         entry: Option<Entry>,
     ) -> rs9p::Result<usize> {
-        let known = match &self.node(node).content {
+        let dir_node = self.node(node);
+        if !dir_node.attached {
+            return Err(Error::No(rs9p::errno::ENOENT));
+        }
+        let known = match &dir_node.content {
             Content::Listing { children, .. } | Content::MutableListing { children, .. } => {
                 children.get(name).copied()
             }
@@ -482,8 +514,12 @@ impl Tree {
         node: usize,
         entries: Vec<(String, Entry)>,
     ) -> rs9p::Result<Vec<(String, usize)>> {
+        let dir_node = self.node(node);
+        if !dir_node.attached {
+            return Err(Error::No(rs9p::errno::ENOENT));
+        }
         if !matches!(
-            self.node(node).content,
+            dir_node.content,
             Content::Listing { .. } | Content::MutableListing { .. }
         ) {
             return Err(Error::No(rs9p::errno::ENOTDIR));
@@ -514,6 +550,7 @@ impl Tree {
         let Node {
             parent,
             actor,
+            attached,
             content,
             ..
         } = self.node(node);
@@ -527,7 +564,13 @@ impl Tree {
             return Ok(node);
         }
         if name == ".." {
+            if !*attached {
+                return Err(Error::No(rs9p::errno::ENOENT));
+            }
             return Ok(if *actor == Some(node) { node } else { *parent });
+        }
+        if !*attached {
+            return Err(Error::No(rs9p::errno::ENOENT));
         }
         children
             .get(name)

@@ -334,8 +334,15 @@ pub(in crate::runtime) fn commit_agent_execution(
             }
             let events =
                 dispatch.complete_claimed_attempt(claim, now_ms, &identities, &completion)?;
+            let mut resumed_ansi = 0_usize;
+            for event in &events {
+                if event.event_type.starts_with("ansi.") {
+                    resumed_ansi = resumed_ansi
+                        .saturating_add(resume_waits_for_event_id(dispatch, &event.id)?);
+                }
+            }
             let routed = route_unrouted(dispatch, routes)?;
-            Ok(!events.is_empty() || routed > 0)
+            Ok(!events.is_empty() || resumed_ansi > 0 || routed > 0)
         }
         AgentExecution::Failed(error) => {
             fail_claimed_agent_with_code(dispatch, claim, retry_policy, error.detail, error.code)
@@ -482,6 +489,19 @@ pub(in crate::runtime) fn renew_due_agents(
     Ok(changed)
 }
 
+pub(in crate::runtime) fn resume_waits_for_event_id(
+    dispatch: &mut Dispatch,
+    event_id: &str,
+) -> Result<usize, RuntimeError> {
+    let resumed = dispatch.resume_waits_for_event_with(event_id, || {
+        let now_ms = current_time_ms().map_err(|_error| {
+            ansi_dispatch::DispatchError::InvalidCoordinationInput { field: "clock" }
+        })?;
+        Ok(runtime_identity(now_ms))
+    })?;
+    Ok(resumed.len() / 2)
+}
+
 pub(in crate::runtime) fn route_unrouted(
     dispatch: &mut Dispatch,
     routes: &[Route],
@@ -489,13 +509,7 @@ pub(in crate::runtime) fn route_unrouted(
     let event_ids = dispatch.unrouted_ingress_events()?;
     let mut route_count: usize = 0;
     for event_id in event_ids {
-        let resumed = dispatch.resume_waits_for_event_with(&event_id, || {
-            let now_ms = current_time_ms().map_err(|_error| {
-                ansi_dispatch::DispatchError::InvalidCoordinationInput { field: "clock" }
-            })?;
-            Ok(runtime_identity(now_ms))
-        })?;
-        route_count = route_count.saturating_add(resumed.len() / 2);
+        route_count = route_count.saturating_add(resume_waits_for_event_id(dispatch, &event_id)?);
         let event = dispatch
             .get_event(&event_id)?
             .ok_or_else(|| RuntimeError::new("an unrouted event is absent from the journal"))?;

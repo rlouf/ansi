@@ -150,7 +150,7 @@ pub(super) fn agent_invocation(
         max_tokens,
         tool_choice: Value::String("auto".to_owned()),
         base_directory: Some(base_directory.to_owned()),
-        effect_scope: Some(task.queue_item_id.clone()),
+        effect_scope: Some(task.run_id.clone()),
         source_queue_item_id: Some(task.queue_item_id.clone()),
         caused_by: Some(task.event.id.clone()),
         event_source: format!("agent:{}", task.agent.slug),

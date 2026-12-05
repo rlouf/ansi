@@ -776,7 +776,10 @@ impl PersistentShell {
                     Err(elapsed) => {
                         let _ = kill(Pid::from_raw(-id), Signal::SIGKILL);
                         let _kill = self.child.start_kill();
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, elapsed));
+                        match timeout(Duration::from_secs(2), self.child.wait()).await {
+                            Ok(result) => result,
+                            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, elapsed)),
+                        }
                     }
                 }
             }

@@ -114,11 +114,14 @@ pub(super) fn attach(
     let database =
         super::session::attachment_database(shared.session_store.clone(), &session_selector)?;
     let workspace = shared.workspace()?;
-    let client = crate::host::SessionControlClient::ensure(&workspace, &database)
+    let socket =
+        match crate::host::served_socket(&database).map_err(super::session_backend_error)? {
+            Some(socket) => socket,
+            None => crate::host::ensure_runtime(&workspace, &database)
+                .map_err(super::session_backend_error)?,
+        };
+    let mut host = crate::host::InteractiveHost::connect_session(&socket, &session_selector)
         .map_err(super::session_backend_error)?;
-    let mut host =
-        crate::host::InteractiveHost::connect_session(client.socket(), &session_selector)
-            .map_err(super::session_backend_error)?;
     let received = Arc::new(AtomicUsize::new(0));
     let _signals = CancellationSignal::register(
         host.cancellation_flag(),

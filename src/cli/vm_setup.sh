@@ -60,7 +60,7 @@ if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
 fi
 [ -x "$executor" ] || fail "Linux executor missing beside ANSI; reinstall an ANSI build that includes VM support"
 
-bundle_dir=$cache/microvm-v4
+bundle_dir=$cache/microvm-v5
 kernel=${MINIMAL_VM_KERNEL:-$bundle_dir/vmlinuz}
 initrd=${MINIMAL_VM_INITRD:-$bundle_dir/initramfs.cpio.gz}
 

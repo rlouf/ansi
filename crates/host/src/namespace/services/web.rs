@@ -24,12 +24,28 @@ const MAX_SOURCE_LIMIT: usize = 20;
 const MAX_OUTPUT_TOKENS: u64 = 4_096;
 
 /// Configures one Codex standalone web search service mount.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WebSearchConfig {
     endpoint: String,
     model: String,
     session_id: String,
     headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for WebSearchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|key| (key.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("WebSearchConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("session_id", &self.session_id)
+            .field("headers", &redacted_headers)
+            .finish()
+    }
 }
 
 impl WebSearchConfig {
@@ -167,14 +183,27 @@ fn parse_input(value: &Value) -> io::Result<ParsedSearch> {
             "invalid query or source limit",
         ));
     }
-    if let Some(domains) = &domains
-        && domains.iter().any(|domain| domain.trim().is_empty())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "web search domains must be non-empty strings",
-        ));
-    }
+    let domains = match domains {
+        Some(domains) => {
+            let mut cleaned = Vec::with_capacity(domains.len());
+            for domain in domains {
+                let trimmed = domain.trim();
+                if trimmed.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "web search domains must be non-empty strings",
+                    ));
+                }
+                cleaned.push(trimmed.to_owned());
+            }
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        None => None,
+    };
     Ok(ParsedSearch {
         query: trimmed.to_owned(),
         domains,

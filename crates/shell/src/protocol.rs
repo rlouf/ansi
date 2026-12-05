@@ -710,6 +710,7 @@ where
     let operation = match negotiation {
         Ok(Negotiation::Accepted { llm_proxy }) => match on_negotiated(llm_proxy) {
             Ok(()) => {
+                send_response(&responses, CommandResponse::ready(limits)).await?;
                 run_requests(
                     &mut input,
                     RequestEnv {
@@ -724,7 +725,19 @@ where
                 )
                 .await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                let _ = send_response(
+                    &responses,
+                    CommandResponse::request_error(
+                        None,
+                        None,
+                        ErrorCode::Internal,
+                        format!("guest initialization failed: {error}"),
+                    ),
+                )
+                .await;
+                Err(error)
+            }
         },
         Ok(Negotiation::Rejected) => Ok(ProtocolEnd::ProtocolError),
         Err(error) => Err(error),

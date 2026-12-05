@@ -33,10 +33,11 @@ pub fn configure_shell_controller(executable: impl Into<PathBuf>) {
 /// The controller executable to use: the configured one, else the
 /// environment's.
 pub fn controller_executable() -> Option<PathBuf> {
-    CONTROLLER
-        .get()
-        .cloned()
-        .or_else(|| std::env::var_os("ANSI_SHELL_CONTROLLER").map(PathBuf::from))
+    CONTROLLER.get().cloned().or_else(|| {
+        std::env::var_os("ANSI_SHELL_CONTROLLER")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 enum LaunchMode {
@@ -141,6 +142,16 @@ impl ShellBackend {
     pub fn for_test(executable: PathBuf, socket: PathBuf) -> Self {
         Self::with_mode(
             LaunchMode::Subprocess(executable),
+            socket,
+            None,
+            Some(PathBuf::from("/")),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn for_test_vm(config: VmLaunchConfig, socket: PathBuf) -> Self {
+        Self::with_mode(
+            LaunchMode::InProcessVm(config),
             socket,
             None,
             Some(PathBuf::from("/")),
@@ -373,9 +384,9 @@ impl ShellBackend {
                 id: String::new(),
                 session: session.incarnation.clone(),
             })?
-            .wait(Duration::from_secs(15))?;
-        expect_closed(close)?;
+            .wait(Duration::from_secs(15));
         session.lost();
+        expect_closed(close?)?;
         Ok(())
     }
 
@@ -429,9 +440,9 @@ impl ShellBackend {
         if let Err(error) = started() {
             let response = controller
                 .request(abort_request(&session.incarnation))?
-                .wait(Duration::from_secs(15))?;
-            expect_aborted(response)?;
+                .wait(Duration::from_secs(15));
             session.lost();
+            expect_aborted(response?)?;
             return Err(error);
         }
         let mut interrupted = false;
@@ -439,9 +450,9 @@ impl ShellBackend {
             if abort.reason().is_some() || begin.elapsed() > timeout + Duration::from_secs(5) {
                 let reason = controller
                     .request(abort_request(&session.incarnation))?
-                    .wait(Duration::from_secs(15))?;
-                expect_aborted(reason)?;
+                    .wait(Duration::from_secs(15));
                 session.lost();
+                expect_aborted(reason?)?;
                 interrupted = true;
                 break reply.wait(Duration::from_secs(5))?;
             }
@@ -468,9 +479,9 @@ impl ShellBackend {
                         id: String::new(),
                         session: session.incarnation.clone(),
                     })?
-                    .wait(Duration::from_secs(15))?;
-                expect_closed(close)?;
+                    .wait(Duration::from_secs(15));
                 session.lost();
+                expect_closed(close?)?;
                 return Ok(CommandOutput {
                     status: -1,
                     stdout: String::new(),

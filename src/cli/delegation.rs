@@ -13,7 +13,7 @@ use super::session::{
 };
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
 use crate::host::session_request::Admission;
-use crate::host::{Backend, InteractiveAgent, InteractiveConfig, InteractiveHost, SessionRequest};
+use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, SessionRequest};
 use crate::host::{SessionControlClient, SessionReply};
 use crate::interpreter::{
     InterpreterError, SessionErrorKind, SessionHost, StepBudget, TurnOutcome,
@@ -78,9 +78,11 @@ fn bind_anonymous_shell(
     workspace: &Path,
 ) -> Result<String, CliError> {
     let parent = format!("shell-{}", uuid::Uuid::new_v4());
-    let backend = Backend::attach(client.socket()).map_err(session_backend_error)?;
-    backend
-        .bind_shell(&parent, workspace)
+    client
+        .call(&SessionRequest::Bind {
+            id: parent.clone(),
+            workspace: workspace.display().to_string(),
+        })
         .map_err(session_backend_error)?;
     Ok(parent)
 }
@@ -91,6 +93,7 @@ pub(super) fn run_cancel(
     cascade: bool,
     format: OutputFormat,
 ) -> Result<u8, CliError> {
+    let id = id.trim();
     let database = super::session::attachment_database(shared.session_store.clone(), id)?;
     let workspace = shared.workspace()?;
     let client =
@@ -118,6 +121,7 @@ pub(super) fn run_session_attachment(
     id: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
+    let id = id.trim();
     let database = shared.database()?;
     let workspace = shared.workspace()?;
     let client =

@@ -48,6 +48,14 @@ impl SessionControlClient {
         &self.socket
     }
 
+    /// Returns the underlying root 9P client for callers that also issue
+    /// non-session root RPCs (such as `journal/publish`) without opening a
+    /// redundant connection.
+    #[must_use]
+    pub fn root(&self) -> &RootClient {
+        &self.client
+    }
+
     /// Sends one session-control request and returns the runtime's JSON reply.
     ///
     /// # Errors
@@ -73,8 +81,23 @@ impl SessionControlClient {
                 self.status(&child)
             }
             SessionRequest::Show { id } => self.status(id),
-            _ctl => {
-                let id = request.session_id().unwrap_or_default();
+            SessionRequest::List => {
+                let entries = self
+                    .client
+                    .session_index()
+                    .map_err(|error| error.to_string())?;
+                let mut sessions = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    sessions.push(self.status(&entry.id)?);
+                }
+                Ok(serde_json::json!({ "sessions": sessions }))
+            }
+            SessionRequest::Cancel { id, .. }
+            | SessionRequest::Send(crate::session_request::Message { id, .. })
+            | SessionRequest::Name { id, .. }
+            | SessionRequest::Fork { id, .. }
+            | SessionRequest::Bind { id, .. }
+            | SessionRequest::Command { id, .. } => {
                 let line = Value::Object(request.to_ctl_line());
                 self.client
                     .call(&format!("sessions/{id}/ctl"), &line)

@@ -147,7 +147,7 @@ pub fn lease_is_held(paths: &RuntimePaths) -> Result<bool, String> {
     )
     .map_err(|error| format!("cannot open '{}': {error}", paths.lock().display()))?;
     let file = File::from(descriptor);
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
         Ok(()) => Ok(false),
         Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
         Err(error) => Err(format!(
@@ -192,6 +192,27 @@ pub fn served_socket(database: &Path) -> Result<Option<PathBuf>, String> {
 /// Returns an error when spawning fails, the child exits unsuccessfully, or
 /// the runtime does not become healthy before timeout.
 pub fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    ensure_runtime_with_exe(workspace, database, &exe)
+}
+
+/// Ensures a durable detached runtime is serving `workspace` and `database`,
+/// spawning one via `executable` (an `ansi` binary supporting `__shell-host`)
+/// when none holds the lease, and returns its control socket path.
+///
+/// Library embedders linking `ansi-host` or `ansi-acp` into a non-`ansi` binary
+/// should use this entry point so detached runtime startup invokes the `ansi`
+/// executable rather than the embedding binary.
+///
+/// # Errors
+///
+/// Returns an error when spawning fails, the child exits unsuccessfully, or
+/// the runtime does not become healthy before timeout.
+pub fn ensure_runtime_with_exe(
+    workspace: &Path,
+    database: &Path,
+    executable: &Path,
+) -> Result<PathBuf, String> {
     let paths = RuntimePaths::for_database(database).map_err(|error| error.to_string())?;
     fs::create_dir_all(paths.state_dir()).map_err(|error| error.to_string())?;
     let mut child = None;
@@ -203,8 +224,7 @@ pub fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, Stri
                 .append(true)
                 .open(paths.log())
                 .map_err(|error| error.to_string())?;
-            let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            let mut command = std::process::Command::new(exe);
+            let mut command = std::process::Command::new(executable);
             command
                 .arg("__shell-host")
                 .arg(workspace)
@@ -246,14 +266,19 @@ pub fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, Stri
             }
             return Ok(metadata.socket);
         }
-        if let Some(child) = &mut child
-            && let Some(status) = child.try_wait().map_err(|error| error.to_string())?
-            && !status.success()
+        if let Some(spawned) = &mut child
+            && let Some(status) = spawned.try_wait().map_err(|error| error.to_string())?
         {
-            return Err(format!(
-                "job runtime startup failed ({status}); see {}",
-                paths.log().display()
-            ));
+            if !status.success() {
+                return Err(format!(
+                    "job runtime startup failed ({status}); see {}",
+                    paths.log().display()
+                ));
+            }
+            // The child exited cleanly (e.g., it yielded to a concurrent starter
+            // or a transient lease probe); clear the handle so the loop can
+            // respawn immediately if no other daemon ended up holding the lease.
+            child = None;
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
@@ -266,14 +291,15 @@ pub fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, Stri
 }
 
 /// Reads the `status` file of the runtime serving `socket` and verifies it
-/// matches `instance_id`.
+/// matches `instance_id`, bounding socket I/O by the health probe timeout.
 ///
 /// # Errors
 ///
-/// Returns an error when the socket cannot be attached, read, or answers with
-/// a different instance ID.
+/// Returns an error when the socket cannot be attached, read, times out, or
+/// answers with a different instance ID.
 pub fn runtime_status(socket: &Path, instance_id: &str) -> Result<serde_json::Value, String> {
-    let client = RootClient::attach(socket).map_err(|error| error.to_string())?;
+    let client = RootClient::attach_with_timeout(socket, HEALTH_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let status = client.read("status").map_err(|error| error.to_string())?;
     let found = status["instance_id"].as_str().unwrap_or_default();
     if found != instance_id {
@@ -286,25 +312,42 @@ pub fn runtime_status(socket: &Path, instance_id: &str) -> Result<serde_json::Va
 
 /// Probes the state directory and checks liveness of any lease-holding runtime.
 pub async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
+    probe_runtime_with_status(paths).await.0
+}
+
+async fn probe_runtime_with_status(
+    paths: &RuntimePaths,
+) -> (StatusReport, Option<serde_json::Value>) {
     match fs::metadata(paths.state_dir()) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_other) => {
-            return StatusReport::bare(
-                DaemonStatus::Stale,
-                paths,
-                Some("the runtime state path is not a directory".to_owned()),
+            return (
+                StatusReport::bare(
+                    DaemonStatus::Stale,
+                    paths,
+                    Some("the runtime state path is not a directory".to_owned()),
+                ),
+                None,
             );
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return StatusReport::bare(DaemonStatus::Stopped, paths, None);
+            return (StatusReport::bare(DaemonStatus::Stopped, paths, None), None);
         }
         Err(error) => {
-            return StatusReport::bare(DaemonStatus::Degraded, paths, Some(error.to_string()));
+            return (
+                StatusReport::bare(DaemonStatus::Degraded, paths, Some(error.to_string())),
+                None,
+            );
         }
     }
     let held = match lease_is_held(paths) {
         Ok(held) => held,
-        Err(error) => return StatusReport::bare(DaemonStatus::Degraded, paths, Some(error)),
+        Err(error) => {
+            return (
+                StatusReport::bare(DaemonStatus::Degraded, paths, Some(error)),
+                None,
+            );
+        }
     };
     if !held {
         let has_artifacts = [paths.metadata(), paths.socket()]
@@ -315,62 +358,74 @@ pub async fn probe_runtime(paths: &RuntimePaths) -> StatusReport {
         } else {
             DaemonStatus::Stopped
         };
-        return StatusReport::bare(status, paths, None);
+        return (StatusReport::bare(status, paths, None), None);
     }
     let metadata = match RuntimeMetadata::read(paths) {
         Ok(Some(metadata)) => metadata,
         Ok(None) => {
-            return StatusReport::bare(
-                DaemonStatus::Degraded,
-                paths,
-                Some("the runtime lease is held without owner metadata".to_owned()),
+            return (
+                StatusReport::bare(
+                    DaemonStatus::Degraded,
+                    paths,
+                    Some("the runtime lease is held without owner metadata".to_owned()),
+                ),
+                None,
             );
         }
         Err(error) => {
-            return StatusReport::bare(DaemonStatus::Degraded, paths, Some(error.to_string()));
+            return (
+                StatusReport::bare(DaemonStatus::Degraded, paths, Some(error.to_string())),
+                None,
+            );
         }
     };
     if metadata.phase == RuntimePhase::Stopping {
-        return StatusReport::from_metadata(DaemonStatus::Stopping, paths, metadata, None);
+        return (
+            StatusReport::from_metadata(DaemonStatus::Stopping, paths, metadata, None),
+            None,
+        );
     }
     let (socket, instance_id) = (metadata.socket.clone(), metadata.instance_id.clone());
-    let health = tokio::time::timeout(
-        HEALTH_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            runtime_status(&socket, &instance_id).map(|_status| ())
-        }),
-    )
-    .await;
+    // `runtime_status` sets kernel read/write timeouts (`HEALTH_TIMEOUT`) on the
+    // socket before `TVersion`, so this blocking task always terminates promptly
+    // even if a degraded daemon stops answering.
+    let health = tokio::task::spawn_blocking(move || runtime_status(&socket, &instance_id)).await;
     match health {
-        Ok(Ok(Ok(()))) => StatusReport::from_metadata(DaemonStatus::Running, paths, metadata, None),
-        Ok(Ok(Err(error))) => {
-            StatusReport::from_metadata(DaemonStatus::Degraded, paths, metadata, Some(error))
-        }
-        Ok(Err(join)) => StatusReport::from_metadata(
-            DaemonStatus::Degraded,
-            paths,
-            metadata,
-            Some(join.to_string()),
+        Ok(Ok(status)) => (
+            StatusReport::from_metadata(DaemonStatus::Running, paths, metadata, None),
+            Some(status),
         ),
-        Err(_elapsed) => StatusReport::from_metadata(
-            DaemonStatus::Degraded,
-            paths,
-            metadata,
-            Some("the control endpoint did not answer in time".to_owned()),
+        Ok(Err(error)) => (
+            StatusReport::from_metadata(DaemonStatus::Degraded, paths, metadata, Some(error)),
+            None,
+        ),
+        Err(join) => (
+            StatusReport::from_metadata(
+                DaemonStatus::Degraded,
+                paths,
+                metadata,
+                Some(join.to_string()),
+            ),
+            None,
         ),
     }
 }
 
 /// Probes the state directory and, when running, queries live project and runtime status.
 pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
-    let mut report = probe_runtime(paths).await;
+    let (mut report, status) = probe_runtime_with_status(paths).await;
     if report.status != DaemonStatus::Running {
         return report;
     }
-    match query_running_runtime(&report) {
-        Ok((project, status)) => {
+    let Some(status) = status else {
+        report.status = DaemonStatus::Degraded;
+        report.detail = Some("running runtime returned no status document".to_owned());
+        return report;
+    };
+    match parse_running_runtime(&status) {
+        Ok((project, runtime)) => {
             report.project = Some(project);
-            report.runtime = Some(status);
+            report.runtime = Some(runtime);
         }
         Err(error) => {
             report.status = DaemonStatus::Degraded;
@@ -380,18 +435,9 @@ pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
     report
 }
 
-fn query_running_runtime(
-    report: &StatusReport,
+fn parse_running_runtime(
+    status: &serde_json::Value,
 ) -> Result<(ActiveProjectStatus, RuntimeStatus), String> {
-    let instance_id = report
-        .instance_id
-        .as_deref()
-        .ok_or_else(|| "running metadata has no instance id".to_owned())?;
-    let socket = report
-        .socket
-        .as_deref()
-        .ok_or_else(|| "running metadata has no socket".to_owned())?;
-    let status = runtime_status(socket, instance_id)?;
     let project = serde_json::from_value(status["project"].clone())
         .map_err(|error| format!("the runtime's project status is invalid: {error}"))?;
     let runtime = serde_json::from_value(status["runtime"].clone())
@@ -406,25 +452,27 @@ fn query_running_runtime(
 /// Returns an error when the runtime is degraded, refuses shutdown, or does not
 /// release its lease within the stop timeout.
 pub async fn stop_runtime(paths: &RuntimePaths) -> Result<(), String> {
-    let report = probe_runtime(paths).await;
+    let (report, _status) = probe_runtime_with_status(paths).await;
     match report.status {
         DaemonStatus::Stopped => Ok(()),
         DaemonStatus::Stale => clean_stale_runtime(paths.clone()),
         DaemonStatus::Running => {
-            let instance_id = report
-                .instance_id
-                .as_deref()
-                .ok_or_else(|| "running metadata has no instance id".to_owned())?;
             let socket = report
                 .socket
-                .as_deref()
                 .ok_or_else(|| "running metadata has no socket".to_owned())?;
-            runtime_status(socket, instance_id)?;
-            // The host stops once the reply is out; a reply lost to the stop
-            // itself is not a failure.
-            let _stopping = RootClient::attach(socket)
-                .map_err(|error| error.to_string())?
-                .call("ctl", &serde_json::json!({"op": "shutdown"}));
+            // `probe_runtime_with_status` already verified the instance ID over
+            // `socket`. Send shutdown with a bounded timeout so a stalled daemon
+            // cannot hang the caller indefinitely.
+            tokio::task::spawn_blocking(move || {
+                let client = RootClient::attach_with_timeout(&socket, HEALTH_TIMEOUT)
+                    .map_err(|error| error.to_string())?;
+                // The host stops once the reply is out; a reply lost to the stop
+                // itself is not a failure.
+                let _stopping = client.call("ctl", &serde_json::json!({"op": "shutdown"}));
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
             wait_until_stopped(paths).await
         }
         DaemonStatus::Stopping => wait_until_stopped(paths).await,
@@ -509,5 +557,53 @@ async fn wait_until_stopped(paths: &RuntimePaths) -> Result<(), String> {
             return Err("the runtime did not release its lease in time".to_owned());
         }
         tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    #[test]
+    fn probe_runtime_returns_degraded_promptly_on_unresponsive_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ansi.sqlite");
+        let paths = RuntimePaths::for_database(&db).unwrap();
+        let lease = RuntimeLease::acquire(paths.clone()).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let _stalled = std::thread::spawn(move || {
+            let _accepted = listener.accept();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let metadata = RuntimeMetadata::new(
+            "inst-stalled",
+            std::process::id(),
+            crate::runtime_services::RuntimeOwnerMode::Detached,
+            RuntimePhase::Running,
+            dir.path(),
+            &paths,
+            0,
+        );
+        lease.write_metadata(&metadata).unwrap();
+
+        let started = Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime.block_on(probe_runtime(&paths));
+        // Dropping the Tokio runtime must NOT hang waiting on a leaked blocking
+        // thread stuck in an unbounded UnixStream::read.
+        drop(runtime);
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.status, DaemonStatus::Degraded);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "probe_runtime + runtime drop took too long: {elapsed:?}"
+        );
+        drop(lease);
     }
 }

@@ -424,7 +424,9 @@ pub(super) fn effect_terminal_status(
             .get("metadata")
             .and_then(Value::as_object)
             .is_some_and(|meta| {
-                meta.get("status").and_then(Value::as_i64).is_some()
+                meta.get("status")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|status| status >= 0)
                     && meta.get("timed_out") == Some(&Value::Bool(false))
             });
         if observed_exit {
@@ -475,6 +477,18 @@ mod tests {
             effect_terminal_status(
                 DeliverySemantics::UnsafeToRetry,
                 crashed_without_status.as_object().unwrap()
+            ),
+            "ambiguous"
+        );
+
+        let killed_shell = json!({
+            "ok": false,
+            "metadata": { "status": -1, "timed_out": false }
+        });
+        assert_eq!(
+            effect_terminal_status(
+                DeliverySemantics::UnsafeToRetry,
+                killed_shell.as_object().unwrap()
             ),
             "ambiguous"
         );

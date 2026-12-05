@@ -206,20 +206,26 @@ impl ActorFilesystem {
         let mut wqids = Vec::new();
         for name in names {
             enum Step {
-                Resolved(usize, rs9p::QId),
+                Resolved(NodePin, rs9p::QId),
                 Lookup(DynamicLookup),
                 Error(Error),
             }
             let step = {
-                let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
                 if name == "." || name == ".." {
                     match tree.walk(pin.node, name) {
                         Ok(next) if self.resolver.is_none() && tree.host_mounts.contains(&next) => {
                             Step::Error(Error::No(rs9p::errno::ENOENT))
                         }
-                        Ok(next) => Step::Resolved(next, tree.qid(next)),
+                        Ok(next) => {
+                            let qid = tree.qid(next);
+                            let next_pin = NodePin::acquire(&self.tree, &mut tree, next);
+                            Step::Resolved(next_pin, qid)
+                        }
                         Err(error) => Step::Error(error),
                     }
+                } else if !tree.node(pin.node).attached {
+                    Step::Error(Error::No(rs9p::errno::ENOENT))
                 } else {
                     match &tree.node(pin.node).content {
                         Content::Listing { listing, .. } => {
@@ -234,14 +240,18 @@ impl ActorFilesystem {
                             {
                                 Step::Error(Error::No(rs9p::errno::ENOENT))
                             }
-                            Ok(next) => Step::Resolved(next, tree.qid(next)),
+                            Ok(next) => {
+                                let qid = tree.qid(next);
+                                let next_pin = NodePin::acquire(&self.tree, &mut tree, next);
+                                Step::Resolved(next_pin, qid)
+                            }
                             Err(error) => Step::Error(error),
                         },
                     }
                 }
             };
             let resolved = match step {
-                Step::Resolved(next, qid) => Ok((next, qid)),
+                Step::Resolved(next_pin, qid) => Ok((next_pin, qid)),
                 Step::Error(error) => Err(error),
                 Step::Lookup(source) => {
                     let lookup_name = name.clone();
@@ -259,7 +269,9 @@ impl ActorFilesystem {
                                 if self.resolver.is_none() && tree.host_mounts.contains(&next) {
                                     return Err(Error::No(rs9p::errno::ENOENT));
                                 }
-                                Ok((next, tree.qid(next)))
+                                let qid = tree.qid(next);
+                                let next_pin = NodePin::acquire(&self.tree, &mut tree, next);
+                                Ok((next_pin, qid))
                             })
                         }
                         Err(error) => Err(error),
@@ -267,11 +279,7 @@ impl ActorFilesystem {
                 }
             };
             match resolved {
-                Ok((next, qid)) => {
-                    let next_pin = {
-                        let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-                        NodePin::acquire(&self.tree, &mut tree, next)
-                    };
+                Ok((next_pin, qid)) => {
                     pin = next_pin;
                     wqids.push(qid);
                 }
@@ -443,6 +451,7 @@ impl ActorFilesystem {
         valid: rs9p::SetAttrMask,
         stat: rs9p::SetAttr,
     ) -> rs9p::Result<FCall> {
+        let _operation = fid.operation.lock().await;
         let content = self
             .tree
             .lock()
@@ -552,13 +561,22 @@ impl ActorFilesystem {
             .node(fid.node())
             .content
             .clone();
-        let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.opened != Some(1) && state.opened != Some(2) {
-            return Err(Error::No(rs9p::errno::EBADF));
-        }
         if let Content::MutableFile(file) = content {
-            if state.file_buffer.is_none() {
-                state.file_buffer = Some(file.read().map_err(service_error)?);
+            let needs_read = {
+                let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.opened != Some(1) && state.opened != Some(2) {
+                    return Err(Error::No(rs9p::errno::EBADF));
+                }
+                state.file_buffer.is_none()
+            };
+            let loaded = if needs_read {
+                Some(file.read().map_err(service_error)?)
+            } else {
+                None
+            };
+            let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(bytes) = loaded {
+                state.file_buffer = Some(bytes);
             }
             let append = state.append;
             let buf = state.file_buffer.as_mut().expect("initialized above");
@@ -582,31 +600,41 @@ impl ActorFilesystem {
                 count: data.0.len() as u32,
             });
         }
-        if state.reply.is_some() {
-            return Err(Error::No(rs9p::errno::EBUSY));
-        }
-        if state.input.len().saturating_add(data.0.len()) > MAX_LINE {
-            return Err(Error::No(rs9p::errno::EFBIG));
-        }
-        state.input.extend_from_slice(&data.0);
-        let Some(end) = state.input.iter().position(|byte| *byte == b'\n') else {
-            return Ok(FCall::RWrite {
-                count: data.0.len() as u32,
-            });
+        let line = {
+            let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.opened != Some(1) && state.opened != Some(2) {
+                return Err(Error::No(rs9p::errno::EBADF));
+            }
+            if state.reply.is_some() {
+                return Err(Error::No(rs9p::errno::EBUSY));
+            }
+            if state.input.len().saturating_add(data.0.len()) > MAX_LINE {
+                return Err(Error::No(rs9p::errno::EFBIG));
+            }
+            state.input.extend_from_slice(&data.0);
+            let Some(end) = state.input.iter().position(|byte| *byte == b'\n') else {
+                return Ok(FCall::RWrite {
+                    count: data.0.len() as u32,
+                });
+            };
+            if end + 1 != state.input.len() {
+                state.input.clear();
+                return Err(Error::No(rs9p::errno::EINVAL));
+            }
+            std::mem::take(&mut state.input)
         };
-        if end + 1 != state.input.len() {
-            state.input.clear();
-            return Err(Error::No(rs9p::errno::EINVAL));
-        }
         let Content::Writable(control) = content else {
             return Err(Error::No(rs9p::errno::EROFS));
         };
-        let line = std::mem::take(&mut state.input);
         match control.write_with_trust(&line, self.resolver.is_some()) {
-            Ok(reply) => state.reply = Some(reply),
+            Ok(reply) => {
+                let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.reply = Some(reply);
+            }
             Err(error) => {
                 // The wire carries only an errno; the reason is left
                 // where the client reads next.
+                let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.reply = Some(format!("{error}\n").into_bytes());
                 return Err(service_error(error));
             }
@@ -628,17 +656,19 @@ impl ActorFilesystem {
             return Ok(());
         };
         let payload = {
-            let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !state.file_dirty {
                 return Ok(());
             }
-            state.file_dirty = false;
             state.file_buffer.clone().unwrap_or_default()
         };
         tokio::task::spawn_blocking(move || file.write_all(&payload))
             .await
             .map_err(|_error| Error::No(rs9p::errno::EIO))?
-            .map_err(service_error)
+            .map_err(service_error)?;
+        let mut state = fid.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.file_dirty = false;
+        Ok(())
     }
 
     pub(crate) async fn rfsync(&self, fid: Arc<Handle>) -> rs9p::Result<FCall> {
@@ -676,7 +706,8 @@ impl ActorFilesystem {
                 .map_err(service_error)?;
         let qid = {
             let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-            let child = tree.upsert_child(parent_node, &name, Content::MutableFile(file));
+            let child =
+                tree.upsert_mutable_child(parent_node, &name, Content::MutableFile(file))?;
             let qid = tree.qid(child);
             fid.set_with_tree(&mut tree, child);
             qid
@@ -711,14 +742,14 @@ impl ActorFilesystem {
             .map_err(service_error)?;
         let qid = {
             let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-            let child = tree.upsert_child(
+            let child = tree.upsert_mutable_child(
                 parent_node,
                 &name,
                 Content::MutableListing {
                     dir: sub,
                     children: BTreeMap::new(),
                 },
-            );
+            )?;
             tree.qid(child)
         };
         Ok(FCall::RMkDir { qid })
@@ -775,25 +806,34 @@ impl ActorFilesystem {
         })
     }
 
-    async fn snapshot_directory(&self, node: usize) -> rs9p::Result<(usize, Vec<(String, usize)>)> {
-        enum DirSource {
-            Static(usize, Vec<(String, usize)>),
+    async fn snapshot_directory<T>(
+        &self,
+        node: usize,
+        extract: impl FnOnce(&Tree, usize, Vec<(String, usize)>) -> T,
+    ) -> rs9p::Result<T> {
+        enum DirSource<T> {
+            Ready(T),
             Dynamic(DynamicLookup, NodePin),
         }
+        let mut extract = Some(extract);
         let source = {
             let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
             if node == 0 && self.resolver.is_none() {
                 return Err(Error::No(rs9p::errno::EACCES));
             }
+            if !tree.node(node).attached {
+                return Err(Error::No(rs9p::errno::ENOENT));
+            }
             let parent = tree.node(node).parent;
             match &tree.node(node).content {
-                Content::Directory(children) => DirSource::Static(
-                    parent,
-                    children
+                Content::Directory(children) => {
+                    let listed: Vec<(String, usize)> = children
                         .iter()
                         .map(|(name, child)| (name.clone(), *child))
-                        .collect(),
-                ),
+                        .collect();
+                    let snapshot = (extract.take().expect("once"))(&tree, parent, listed);
+                    DirSource::Ready(snapshot)
+                }
                 Content::Listing { listing, .. } => {
                     let listing = Arc::clone(listing);
                     let pin = NodePin::acquire(&self.tree, &mut tree, node);
@@ -808,7 +848,7 @@ impl ActorFilesystem {
             }
         };
         match source {
-            DirSource::Static(parent, listed) => Ok((parent, listed)),
+            DirSource::Ready(snapshot) => Ok(snapshot),
             DirSource::Dynamic(lookup, _pin) => {
                 let entries = tokio::task::spawn_blocking(move || match lookup {
                     DynamicLookup::Listing(listing) => listing.entries(),
@@ -818,9 +858,9 @@ impl ActorFilesystem {
                 .map_err(|_error| Error::No(rs9p::errno::EIO))?
                 .map_err(service_error)?;
                 let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-                let parent = tree.node(node).parent;
                 let listed = tree.apply_listing_entries(node, entries)?;
-                Ok((parent, listed))
+                let parent = tree.node(node).parent;
+                Ok((extract.take().expect("once"))(&tree, parent, listed))
             }
         }
     }
@@ -832,32 +872,37 @@ impl ActorFilesystem {
         count: u32,
     ) -> rs9p::Result<FCall> {
         let node = fid.node();
-        let (parent, listed) = self.snapshot_directory(node).await?;
-        let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut entries = vec![(".".to_owned(), node), ("..".to_owned(), parent)];
-        entries.extend(listed);
+        let entries: Vec<(String, rs9p::QId, u8)> = self
+            .snapshot_directory(node, |tree, parent, listed| {
+                let mut raw = vec![(".".to_owned(), node), ("..".to_owned(), parent)];
+                raw.extend(listed);
+                raw.into_iter()
+                    .filter_map(|(name, child)| {
+                        let child_node = tree.nodes.get(child).and_then(Option::as_ref)?;
+                        let typ = match &child_node.content {
+                            Content::Directory(_)
+                            | Content::Listing { .. }
+                            | Content::MutableListing { .. } => 4,
+                            Content::File(_)
+                            | Content::View(_)
+                            | Content::MutableFile(_)
+                            | Content::Executable(_)
+                            | Content::Stream(_)
+                            | Content::Writable(_) => 8,
+                        };
+                        Some((name, tree.qid(child), typ))
+                    })
+                    .collect()
+            })
+            .await?;
         let mut data = DirEntryData::new();
-        for (position, (name, child)) in entries.into_iter().enumerate() {
+        for (position, (name, qid, typ)) in entries.into_iter().enumerate() {
             let cursor = position as u64 + 1;
             if cursor <= offset {
                 continue;
             }
-            if tree.nodes.get(child).and_then(Option::as_ref).is_none() {
-                continue;
-            }
-            let typ = match &tree.node(child).content {
-                Content::Directory(_)
-                | Content::Listing { .. }
-                | Content::MutableListing { .. } => 4,
-                Content::File(_)
-                | Content::View(_)
-                | Content::MutableFile(_)
-                | Content::Executable(_)
-                | Content::Stream(_)
-                | Content::Writable(_) => 8,
-            };
             let entry = DirEntry {
-                qid: tree.qid(child),
+                qid,
                 offset: cursor,
                 typ,
                 name,
@@ -905,17 +950,17 @@ impl ActorFilesystem {
         count: u32,
     ) -> rs9p::Result<FCall> {
         let node = fid.node();
-        let (_parent, listed) = self.snapshot_directory(node).await?;
-        let plans: Vec<(String, rs9p::QId, StatPlan)> = {
-            let tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
-            listed
-                .into_iter()
-                .filter_map(|(name, child)| {
-                    tree.nodes.get(child).and_then(Option::as_ref)?;
-                    Some((name, tree.qid(child), tree.stat_plan(child)))
-                })
-                .collect()
-        };
+        let plans: Vec<(String, rs9p::QId, StatPlan)> = self
+            .snapshot_directory(node, |tree, _parent, listed| {
+                listed
+                    .into_iter()
+                    .filter_map(|(name, child)| {
+                        tree.nodes.get(child).and_then(Option::as_ref)?;
+                        Some((name, tree.qid(child), tree.stat_plan(child)))
+                    })
+                    .collect()
+            })
+            .await?;
         let mut position = 0_u64;
         let mut data = Vec::new();
         for (name, qid, plan) in plans {

@@ -147,7 +147,10 @@ pub(crate) async fn session_command(
     paths: &SessionPaths,
 ) -> io::Result<Command> {
     let AgentUid(uid) = inputs.agent_uid;
-    let cmdline = format!("console={} rdinit=/init ansi.uid={uid}", console_device());
+    let mut cmdline = format!("console={} rdinit=/init ansi.uid={uid}", console_device());
+    if paths.llm_proxy_socket.is_some() {
+        cmdline.push_str(" ansi.llm=1");
+    }
     let mut arguments = base_arguments(&BootSpec {
         architecture: std::env::consts::ARCH,
         root: &paths.root,

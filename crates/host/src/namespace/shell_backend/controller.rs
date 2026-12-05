@@ -74,11 +74,26 @@ impl ControllerOutput {
             let _ = stream.shutdown(Shutdown::Write);
         }
     }
+
+    fn close_both(&mut self) {
+        if let Self::Socket(stream) = self {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 enum ControllerLifecycle {
     Subprocess(Child),
     InProcessVm(InProcessVm),
+}
+
+impl ControllerLifecycle {
+    fn last_error(&self) -> Option<String> {
+        match self {
+            Self::Subprocess(_) => None,
+            Self::InProcessVm(vm) => vm.last_error(),
+        }
+    }
 }
 
 pub(super) struct Controller {
@@ -190,7 +205,9 @@ impl Controller {
                         let _killed = child.kill();
                         let _waited = child.wait();
                     }
-                    ControllerLifecycle::InProcessVm(vm) => vm.shutdown(),
+                    ControllerLifecycle::InProcessVm(vm) => {
+                        let _ = vm.shutdown();
+                    }
                 }
                 return Err(error);
             }
@@ -206,9 +223,20 @@ impl Controller {
             version: PROTOCOL_VERSION,
             llm_proxy,
         })?;
-        let response = ready
-            .recv_timeout(Duration::from_secs(190))
-            .map_err(io::Error::other)??;
+        let response = match ready.recv_timeout(Duration::from_secs(190)) {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Err(error),
+            Err(error) => {
+                // Give the supervisor a brief moment to record its exit diagnostic.
+                thread::sleep(Duration::from_millis(25));
+                if let Some(detail) = controller.lifecycle.last_error() {
+                    return Err(io::Error::other(format!(
+                        "shell controller failed before negotiation: {detail}"
+                    )));
+                }
+                return Err(io::Error::other(error));
+            }
+        };
         match response {
             Response::Ready { version, .. } if version == PROTOCOL_VERSION => Ok(controller),
             _ => Err(io::Error::new(
@@ -323,7 +351,12 @@ impl Drop for Controller {
                 }
             }
             ControllerLifecycle::InProcessVm(vm) => {
-                vm.shutdown();
+                if !vm.shutdown()
+                    && let Ok(mut input) = self.input.lock()
+                {
+                    // Ensure reader_stream unblocks if the VM supervisor timed out.
+                    input.close_both();
+                }
             }
         }
         if let Some(reader) = self.reader.take() {

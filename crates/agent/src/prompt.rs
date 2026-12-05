@@ -295,9 +295,27 @@ pub fn build_prompt(
     components.extend(project_timeline(current_events, false)?);
 
     let mut trace = TraceBatch::default();
+    let mut occurrences: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for component in &mut components {
-        let object_id = insert_component(&mut trace, component)?;
-        component.object_id = Some(object_id.clone());
+        let base_id = component_object_id(component)?;
+        let count = occurrences.entry(base_id).or_insert(0);
+        let mut occurrence = *count;
+        *count = occurrence.saturating_add(1);
+        let object_id = loop {
+            if occurrence > 0 {
+                component
+                    .data
+                    .insert("occurrence".to_owned(), json!(occurrence));
+            }
+            let candidate = component_object_id(component)?;
+            if seen_ids.insert(candidate) {
+                break insert_component(&mut trace, component)?;
+            }
+            occurrence = occurrence.saturating_add(1);
+        };
+        component.object_id = Some(object_id);
     }
     let components = compaction::apply(components, context_state, transform, &mut trace)?;
     let mut component_object_ids = Vec::new();
@@ -356,10 +374,7 @@ pub fn build_prompt(
     })
 }
 
-pub(super) fn insert_component(
-    trace: &mut TraceBatch,
-    component: &PromptComponent,
-) -> Result<String, AgentError> {
+fn component_object(component: &PromptComponent) -> Object {
     let mut data = component.data.clone();
     if !data.contains_key("message")
         && let Some(message) = &component.message
@@ -376,12 +391,26 @@ pub(super) fn insert_component(
             Value::String(source_object_id.clone()),
         );
     }
-    trace.insert_object(Object {
+    Object {
         kind: component.kind.clone(),
         schema: "ansi.prompt_component.v2".to_owned(),
         data,
         links: component.links.clone(),
-    })
+    }
+}
+
+fn component_object_id(component: &PromptComponent) -> Result<String, AgentError> {
+    component_object(component)
+        .content_address()
+        .map(|id| id.to_string())
+        .map_err(|error| AgentError::trace(error.to_string()))
+}
+
+pub(super) fn insert_component(
+    trace: &mut TraceBatch,
+    component: &PromptComponent,
+) -> Result<String, AgentError> {
+    trace.insert_object(component_object(component))
 }
 
 fn request_payload(input: &ModelInput) -> Map<String, Value> {

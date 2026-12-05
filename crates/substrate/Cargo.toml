@@ -1,6 +1,6 @@
 [package]
 name = "ansi-substrate"
-description = "Content-addressed values and blob storage (substrate-v0)."
+description = "Content-addressed values, canonical JSON, and domain-separated hashing (substrate-v0)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -135,7 +135,6 @@ where
     };
     match request {
         CommandRequest::Hello { version, llm_proxy } if version == PROTOCOL_VERSION => {
-            send_response(responses, CommandResponse::ready(limits)).await?;
             Ok(Negotiation::Accepted { llm_proxy })
         }
         CommandRequest::Hello { version, .. } => {

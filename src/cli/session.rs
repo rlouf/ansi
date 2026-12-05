@@ -538,54 +538,51 @@ pub(super) fn attachment_database(
     })
 }
 
-/// Connects to the runtime that serves `session`, starting one when none
-/// does, and returns the session's host, its database, and the control
-/// client that reached it.
-fn connect_control(
-    shared: &SharedArgs,
-    session: &str,
-) -> Result<(InteractiveHost, PathBuf, crate::host::SessionControlClient), CliError> {
-    let database = attachment_database(shared.session_store.clone(), session)?;
-    let client = crate::host::SessionControlClient::ensure(&shared.workspace()?, &database)
-        .map_err(session_backend_error)?;
-    let host = InteractiveHost::connect_session(client.socket(), session)
-        .map_err(session_backend_error)?;
-    Ok((host, database, client))
-}
-
 pub(super) fn send(
     shared: SharedArgs,
     session: &str,
     text: String,
     steer: bool,
 ) -> Result<u8, CliError> {
-    let (host, _database, client) = connect_control(&shared, session)?;
-    if steer {
-        let root =
-            crate::host::RootClient::attach(client.socket()).map_err(session_backend_error)?;
-        root.call(
-            "journal/publish",
-            &serde_json::json!({
-                "type": "session.message",
-                "source": "cli",
-                "session_id": host.session_name(),
-                "delivery": "steer",
-                "payload": {"text": text},
-            }),
-        )
+    let selector = session.trim();
+    let database = attachment_database(shared.session_store.clone(), selector)?;
+    let client = crate::host::SessionControlClient::ensure(&shared.workspace()?, &database)
         .map_err(session_backend_error)?;
+    let status = client
+        .call(&SessionRequest::Show {
+            id: selector.to_owned(),
+        })
+        .map_err(session_backend_error)?;
+    let session_id = status["id"]
+        .as_str()
+        .ok_or_else(|| session_backend_error("the runtime's session reply has no id"))?
+        .to_owned();
+    if steer {
+        client
+            .root()
+            .call(
+                "journal/publish",
+                &serde_json::json!({
+                    "type": "session.message",
+                    "source": "cli",
+                    "session_id": session_id,
+                    "delivery": "steer",
+                    "payload": {"text": text},
+                }),
+            )
+            .map_err(session_backend_error)?;
     } else {
         client
             .call(&SessionRequest::Send(
                 crate::host::session_request::Message {
-                    id: host.session_name().to_owned(),
+                    id: session_id.clone(),
                     text,
                     ..Default::default()
                 },
             ))
             .map_err(session_backend_error)?;
     }
-    println!("{}", host.session_name());
+    println!("{session_id}");
     Ok(0)
 }
 
@@ -594,12 +591,13 @@ pub(super) fn wait(
     session: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
-    let (host, database, _client) = connect_control(&shared, session)?;
+    let selector = session.trim();
+    let database = attachment_database(shared.session_store.clone(), selector)?;
     let shared = SharedArgs {
         workspace: shared.workspace,
         session_store: Some(database),
     };
-    super::delegation::run_session_attachment(shared, host.session_name(), format)
+    super::delegation::run_session_attachment(shared, selector, format)
 }
 
 #[cfg(test)]

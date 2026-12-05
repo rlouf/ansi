@@ -113,45 +113,25 @@ impl NormalizedUsage {
     /// Returns `None` when the object contains none of the recognized token count fields.
     #[must_use]
     pub fn from_json(map: &Map<String, Value>) -> Option<Self> {
-        let input = map
-            .get("input_tokens")
-            .or_else(|| map.get("prompt_tokens"))
-            .and_then(Value::as_u64);
-        let output = map
-            .get("output_tokens")
-            .or_else(|| map.get("completion_tokens"))
-            .and_then(Value::as_u64);
-        let total = map.get("total_tokens").and_then(Value::as_u64);
-        let cached = map
-            .get("cache_read_input_tokens")
-            .or_else(|| map.get("cached_tokens"))
-            .or_else(|| {
-                map.get("input_tokens_details")
-                    .and_then(Value::as_object)
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .or_else(|| {
-                map.get("prompt_tokens_details")
-                    .and_then(Value::as_object)
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .and_then(Value::as_u64);
-        let cache_creation = map
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64);
-        let reasoning = map
-            .get("reasoning_tokens")
-            .or_else(|| {
-                map.get("output_tokens_details")
-                    .and_then(Value::as_object)
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .or_else(|| {
-                map.get("completion_tokens_details")
-                    .and_then(Value::as_object)
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64);
+        let u64_field = |key: &str| map.get(key).and_then(Value::as_u64);
+        let nested_u64 = |outer: &str, inner: &str| {
+            map.get(outer)
+                .and_then(Value::as_object)
+                .and_then(|details| details.get(inner))
+                .and_then(Value::as_u64)
+        };
+        let input = u64_field("input_tokens").or_else(|| u64_field("prompt_tokens"));
+        let output = u64_field("output_tokens").or_else(|| u64_field("completion_tokens"));
+        let total = u64_field("total_tokens");
+        let cached = u64_field("cache_read_input_tokens")
+            .or_else(|| u64_field("cached_input_tokens"))
+            .or_else(|| u64_field("cached_tokens"))
+            .or_else(|| nested_u64("input_tokens_details", "cached_tokens"))
+            .or_else(|| nested_u64("prompt_tokens_details", "cached_tokens"));
+        let cache_creation = u64_field("cache_creation_input_tokens");
+        let reasoning = u64_field("reasoning_tokens")
+            .or_else(|| nested_u64("output_tokens_details", "reasoning_tokens"))
+            .or_else(|| nested_u64("completion_tokens_details", "reasoning_tokens"));
 
         if input.is_none()
             && output.is_none()

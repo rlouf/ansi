@@ -198,12 +198,10 @@ else
     fi
     [ "${actual%% *}" = "$expected" ] || fail 'Release checksum mismatch; installation aborted.'
     tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi || fail 'Cannot extract the release binary.'
-    for companion in ansi-shell-guest; do
-        if tar -tzf "$temporary_directory/$archive" | grep -Fx "$companion" >/dev/null; then
-            tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" "$companion" || fail "Cannot extract $companion."
-            [ -f "$temporary_directory/$companion" ] && [ ! -L "$temporary_directory/$companion" ] || fail "Invalid $companion in release."
-        fi
-    done
+    if tar -tzf "$temporary_directory/$archive" | grep -Fx ansi-shell-guest >/dev/null; then
+        tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi-shell-guest || fail 'Cannot extract ansi-shell-guest.'
+        [ -f "$temporary_directory/ansi-shell-guest" ] && [ ! -L "$temporary_directory/ansi-shell-guest" ] || fail 'Invalid ansi-shell-guest in release.'
+    fi
     candidate_binary=$temporary_directory/ansi
     [ -f "$candidate_binary" ] && [ ! -L "$candidate_binary" ] || fail 'Release does not contain a regular ansi binary.'
     chmod +x "$candidate_binary"
@@ -226,15 +224,14 @@ if [ "$mode" = release ]; then
     chmod 755 "$binary_temporary"
     mv -f "$binary_temporary" "$installed_binary" || fail 'Cannot install the binary.'
     binary_temporary=
-    for companion in ansi-shell-guest; do
-        if [ -f "$temporary_directory/$companion" ]; then
-            binary_temporary=$(mktemp "$install_root/bin/.ansi-install.XXXXXX") || fail 'Cannot prepare companion installation.'
-            cp "$temporary_directory/$companion" "$binary_temporary"
-            chmod 755 "$binary_temporary"
-            mv -f "$binary_temporary" "$install_root/bin/$companion" || fail "Cannot install $companion."
-            binary_temporary=
-        fi
-    done
+    if [ -f "$temporary_directory/ansi-shell-guest" ]; then
+        binary_temporary=$(mktemp "$install_root/bin/.ansi-install.XXXXXX") || fail 'Cannot prepare companion installation.'
+        cp "$temporary_directory/ansi-shell-guest" "$binary_temporary"
+        chmod 755 "$binary_temporary"
+        mv -f "$binary_temporary" "$install_root/bin/ansi-shell-guest" || fail 'Cannot install ansi-shell-guest.'
+        binary_temporary=
+    fi
+    rm -f "$install_root/bin/ansi-shell"
 fi
 
 if [ "$configure_zsh" -eq 1 ]; then

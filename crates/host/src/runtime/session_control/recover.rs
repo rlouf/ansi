@@ -17,6 +17,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
     recover_session_cancellations(dispatch, &children, &events)?;
     let attempts = dispatch.list_attempts()?;
     let mut interrupted = Vec::new();
+    let mut dead = BTreeSet::new();
     for attempt in attempts {
         if attempt.status() != ansi_dispatch::AttemptStatus::Running {
             continue;
@@ -24,6 +25,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
         let Some(session) = attempt.session_id().map(|session| session.as_str()) else {
             continue;
         };
+        dead.insert(session.to_owned());
         let Some(run) = attempt.run_id().map(|run| run.as_str()) else {
             continue;
         };
@@ -47,6 +49,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
         let Some(session) = item.session_id().map(|session| session.as_str().to_owned()) else {
             continue;
         };
+        dead.insert(session.clone());
         if !children.iter().any(|child| child.session_id == session)
             || interrupted
                 .iter()
@@ -62,7 +65,6 @@ pub(in crate::runtime) fn recover_interrupted_children(
     // A child whose parent died with the runtime must not start on its own:
     // its parent will never join it, and its brief describes a run that
     // was cut short.
-    let mut dead = BTreeSet::new();
     for (_item, session, _run) in &interrupted {
         dead.insert(session.clone());
     }
