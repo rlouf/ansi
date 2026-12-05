@@ -92,8 +92,7 @@ uuid.workspace = true
 
 [features]
 default = ["tui"]
-# The terminal frontend: the `ansi` command line, its line editor, and the
-# renderer. Without it the library is the headless host and interpreter.
+# The CLI, its line editor, and the renderer. The embedding library lives in crates/ansi.
 tui = [
     "dep:ansi-acp",
     "dep:ansi-ui",

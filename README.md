@@ -174,6 +174,23 @@ Want to dive into the implementation, protocol contracts, or internals?
 
 ## Development
 
+`cargo build --locked` builds the CLI, the standalone ACP server, and the
+runtime together. Keep `ansi-runtime` beside the frontends for automatic
+startup, ephemeral sessions, VM preparation, and offline journal import.
+The installed CLI also provides the plugin invocation shim. Editors can
+launch `ansi-acp` directly or use `ansi acp`.
+
+Build each frontend independently with the following commands.
+
+```sh
+cargo build --locked -p ansi-cli --bin ansi
+cargo build --locked -p ansi-acp --bin ansi-acp
+```
+
+For the headless runtime use `cargo build --locked -p ansi --no-default-features --bin ansi-runtime`.
+Run the integration suite from the workspace so Cargo builds all companions.
+Set `ANSI_TEST_PYTHON_SDK=1` to include the live Python transport comparison.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
