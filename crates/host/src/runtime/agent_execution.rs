@@ -198,13 +198,18 @@ impl AgentExecutor {
             )));
         }
 
+        let mounted_tools = self
+            .environment
+            .mounted_tool_groups(&task.session_id)
+            .unwrap_or_default();
+        let prompt = invocation::TurnPrompt::prepare(task, &mounted_tools, &skill_catalog);
         let turn = RunnerTurn {
             task,
             readers: &self.readers,
             environment: &self.environment,
             workspace: &base_directory,
             path_prelude: prepared_bins.path_prelude(),
-            skill_catalog: &skill_catalog,
+            prompt: &prompt,
             resolved_model: prepared_turn.resolved_model.as_ref(),
             cancellation,
         };

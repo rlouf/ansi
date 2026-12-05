@@ -53,7 +53,7 @@ pub(super) struct RunnerTurn<'a> {
     pub(super) environment: &'a Arc<crate::environment::Environment>,
     pub(super) workspace: &'a Path,
     pub(super) path_prelude: Option<&'a str>,
-    pub(super) skill_catalog: &'a crate::skills::SkillCatalog,
+    pub(super) prompt: &'a super::invocation::TurnPrompt,
     pub(super) resolved_model: Option<&'a crate::model::ModelSelection>,
     pub(super) cancellation: &'a CancellationToken,
 }
