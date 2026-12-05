@@ -300,6 +300,7 @@ pub(super) fn session_control(
                 };
                 let revision_id = match revision_id {
                     Some(revision_id) if !revision_id.is_empty() => revision_id,
+                    None if latest.is_none() && !is_guest => state.project.revision.revision_id().to_owned(),
                     _inherited => latest
                         .as_ref()
                         .and_then(|(turn, _event)| turn.project_revision())
@@ -335,6 +336,17 @@ pub(super) fn session_control(
                 let agent = revision
                     .agent(&agent_slug)
                     .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
+                let context = if latest.is_none() && context.is_empty() && !is_guest {
+                    let invocation = InvocationContext::Standalone {
+                        cwd: super::agent_base_directory(agent, revision.project_root()),
+                    };
+                    serde_json::to_value(invocation)?
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| RuntimeError::new("invalid standalone invocation context"))?
+                } else {
+                    context
+                };
                 let run_id = format!("run-{}", Uuid::new_v4());
                 let request = ansi_dispatch::SessionMessageRequest::new(
                     &text,
@@ -360,6 +372,14 @@ pub(super) fn session_control(
                         runtime_identity(now),
                     ),
                 )?;
+                // A keyed retry may have retained an earlier message and queue item.
+                let turn_number = turns.iter()
+                    .position(|turn| turn.event_id() == queued.event_id())
+                    .map_or(turn_number, |index| index + 1);
+                let retained = dispatch.get_event(queued.event_id())?
+                    .ok_or_else(|| RuntimeError::new("the queued request is missing"))?;
+                let run_id = retained.payload.get("run_id").and_then(Value::as_str)
+                    .ok_or_else(|| RuntimeError::new("the queued request has no run id"))?;
                 let mut status = crate::runtime_services::session_status(dispatch, id, delegation)?;
                 status["queued"] = serde_json::json!({
                     "turn": turn_number,
