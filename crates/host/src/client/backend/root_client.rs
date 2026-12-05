@@ -9,11 +9,10 @@
 //! answers: a filter written as a line, the matching events read back.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use ansi_client::Namespace;
 use ansi_dispatch::{Attempt, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
-use ansi_ninep::Client;
 use ansi_substrate::Object;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -24,7 +23,7 @@ use crate::session_index::SessionIndexEntry;
 
 /// A connection attached at the namespace's root, where the runtime's
 /// journal and project files are. One request at a time, from any thread.
-pub struct RootClient(Mutex<Client>);
+pub struct RootClient(Namespace);
 
 impl RootClient {
     /// Attaches at the root of the namespace served at `namespace`.
@@ -33,7 +32,7 @@ impl RootClient {
     ///
     /// Returns [`BackendError`] when the socket refuses the connection.
     pub fn attach(namespace: &Path) -> Result<Self, BackendError> {
-        Ok(Self(Mutex::new(Client::attach(namespace, "")?)))
+        Ok(Self(Namespace::attach(namespace, "")?))
     }
 
     /// Attaches at the root, giving up on any one reply that takes longer
@@ -47,12 +46,9 @@ impl RootClient {
         namespace: &Path,
         timeout: std::time::Duration,
     ) -> Result<Self, BackendError> {
-        let client = Client::attach_with_timeout(namespace, "", timeout)?;
-        Ok(Self(Mutex::new(client)))
-    }
-
-    fn client(&self) -> MutexGuard<'_, Client> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        Ok(Self(Namespace::attach_with_timeout(
+            namespace, "", timeout,
+        )?))
     }
 
     /// Writes one JSON record to a control file and returns its raw reply.
@@ -62,7 +58,7 @@ impl RootClient {
     /// Returns [`BackendError`] with the control file's refusal, or the
     /// transport's failure.
     pub fn call_raw(&self, path: &str, record: &Value) -> Result<Vec<u8>, BackendError> {
-        Ok(self.client().call(path, format!("{record}\n").as_bytes())?)
+        Ok(self.0.call(path, record)?)
     }
 
     /// Writes one JSON record to a control file and returns its JSON reply.
@@ -83,7 +79,7 @@ impl RootClient {
     ///
     /// Returns [`BackendError`] when the file cannot be read.
     pub fn read_raw(&self, path: &str) -> Result<Vec<u8>, BackendError> {
-        Ok(self.client().read(path)?)
+        Ok(self.0.read(path)?)
     }
 
     /// Reads one JSON file.
@@ -103,7 +99,7 @@ impl RootClient {
     ///
     /// Returns [`BackendError`] when the directory cannot be listed.
     pub fn list(&self, path: &str) -> Result<Vec<String>, BackendError> {
-        Ok(self.client().list(path)?)
+        Ok(self.0.list(path)?)
     }
 
     /// Reads `sessions/index`: every session the runtime records, one
@@ -119,7 +115,7 @@ impl RootClient {
 
     /// Reads one JSON file as a value, or none when there is no such file.
     fn optional<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, DispatchError> {
-        let bytes = match self.client().read(path) {
+        let bytes = match self.0.read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(transport(path, error)),
@@ -131,10 +127,7 @@ impl RootClient {
 
     /// Reads one JSON file that must exist.
     fn document<T: DeserializeOwned>(&self, path: &str) -> Result<T, DispatchError> {
-        let bytes = self
-            .client()
-            .read(path)
-            .map_err(|error| transport(path, error))?;
+        let bytes = self.0.read(path).map_err(|error| transport(path, error))?;
         serde_json::from_slice(&bytes).map_err(|error| transport(path, error))
     }
 
@@ -152,9 +145,7 @@ impl RootClient {
     }
 
     fn entries(&self, path: &str) -> Result<Vec<String>, DispatchError> {
-        self.client()
-            .list(path)
-            .map_err(|error| transport(path, error))
+        self.0.list(path).map_err(|error| transport(path, error))
     }
 }
 
@@ -187,7 +178,7 @@ impl JournalRead for RootClient {
 
     fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
         let path = format!("sessions/{session}/turns");
-        let mut numbers: Vec<usize> = match self.client().list(&path) {
+        let mut numbers: Vec<usize> = match self.0.list(&path) {
             Ok(names) => names.iter().filter_map(|name| name.parse().ok()).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(transport(&path, error)),
@@ -212,7 +203,7 @@ impl JournalRead for RootClient {
 
     fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
         let path = format!("journal/queue/{}/attempts", id.as_str());
-        match self.client().read(&path) {
+        match self.0.read(&path) {
             Ok(bytes) => self.records(&bytes, &path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(transport(&path, error)),

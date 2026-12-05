@@ -95,6 +95,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-client"
+version = "0.6.1"
+dependencies = [
+ "ansi-ninep",
+ "serde_json",
+]
+
+[[package]]
 name = "ansi-dispatch"
 version = "0.6.1"
 dependencies = [
@@ -112,6 +120,7 @@ name = "ansi-host"
 version = "0.6.1"
 dependencies = [
  "ansi-agent",
+ "ansi-client",
  "ansi-dispatch",
  "ansi-interpreter",
  "ansi-journal",
