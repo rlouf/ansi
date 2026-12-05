@@ -3,6 +3,8 @@ import asyncio
 from contextlib import aclosing
 import json
 import struct
+import tempfile
+from pathlib import Path
 import unittest
 
 from ansi import Runtime, TurnFailed, ProtocolError
@@ -157,3 +159,26 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProtocolError):
             async with Runtime.connect(self.address):
                 pass
+
+
+    async def test_unix_socket_and_tcp_url_are_equivalent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "runtime.sock"
+            server = await asyncio.start_unix_server(self.peer.serve, path=socket)
+            try:
+                async with Runtime.connect(f"tcp://{self.address}") as tcp:
+                    expected = await tcp.status()
+                async with Runtime.connect(f"unix://{socket}") as local:
+                    self.assertEqual(await local.status(), expected)
+                    session = await local.spawn("researcher", session_id="local-session")
+                    self.assertEqual(await session.run("hello"), "hello")
+                    self.assertEqual(self.peer.controls[-1][0], "local-session")
+            finally:
+                server.close()
+                await server.wait_closed()
+
+    def test_invalid_endpoints(self):
+        for endpoint in ("http://localhost:5640", "localhost", "unix://relative",
+                         "tcp://localhost:0", "tcp://localhost:5640/path"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                Runtime.connect(endpoint)
