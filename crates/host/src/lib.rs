@@ -19,11 +19,11 @@ pub mod server;
 
 // Internal and public module aliases preserving the flat host API surface.
 pub use ansi_oci as oci;
-pub use client::{backend, interactive, observation};
+pub use client::{backend, interactive, observation, session_control};
 use journal::{context_state, session_facts, timeline};
 pub use journal::{event_types, journal_read, projection, session_index, session_request};
 use namespace::{environment, shell_backend};
-pub use namespace::{llm_proxy, services, terminal};
+pub use namespace::{llm_proxy, services, terminal, vm};
 pub use plugins::mcp;
 use project::skills;
 pub use project::{config as project_config, model, revision as project_revision};
@@ -33,7 +33,6 @@ use server::{agents, documents};
 
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use builtin_agent::INTERACTIVE_AGENT;
-pub use environment::{namespace_actor, namespace_socket};
 pub use interactive::{
     FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
 };
@@ -42,8 +41,7 @@ pub use mcp::{McpError, McpPluginClient, McpServerMetadata, McpToolDescriptor};
 pub use model::codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
 pub use project_config::{ProjectConfig, VmConfig};
 pub use project_revision::{
-    ActiveAgent, ActiveProjectStatus, ExecutorProfile, ExecutorReuse, Project, ProjectError,
-    ProjectRevision, ProjectRevisionStore, routes_from_project,
+    ActiveAgent, ActiveProjectStatus, Project, ProjectError, ProjectRevision, ProjectRevisionStore,
 };
 pub use projection::Projection;
 pub use runtime::{
@@ -51,13 +49,16 @@ pub use runtime::{
     PLAN9_RUNNER_GUIDE, Runtime, RuntimeError, RuntimeStatus, RuntimeWake, attempt_completion,
 };
 pub use runtime_services::{
-    CancellationToken, ExecutorSelection, InvocationInputs, PrepareAgentError,
-    PrepareAgentErrorKind, PreparedAgent, ScheduleStatus, Scheduler, SchedulerError,
-    SchedulerErrorKind, SystemClock, UuidIdSource, prepare_agent,
+    CancellationToken, ScheduleStatus, Scheduler, SchedulerError, SchedulerErrorKind, SystemClock,
+    UuidIdSource,
 };
 pub use server::{
-    ApplicationState, LocalServer, OwnedRuntime, OwnedRuntimeStart, OwnershipError, Server,
+    ApplicationState, DaemonStatus, LocalServer, OwnedRuntime, OwnedRuntimeStart, OwnershipError,
+    Server, StatusReport, ensure_runtime, lease_is_held, probe_runtime, runtime_status,
+    served_socket, status_report, stop_runtime, wait_for_shutdown,
 };
+pub use services::WebSearchConfig;
+pub use session_control::{SessionControlClient, SessionReply};
 pub use session_facts::{
     ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
     shell_command_event, validate_session_name,
@@ -66,6 +67,7 @@ pub use session_index::{Selection, SessionIndexEntry, select_session, session_in
 pub use session_request::{SessionEnvelope, SessionRequest};
 pub use shell_backend::configure_shell_controller;
 pub use skills::{SkillCatalog, discover_skills, instructions_with_skills};
+pub use vm::{VmLaunchConfig, configure_vm_launch, vm_launch_config};
 
 /// Checks model profiles and verifies their endpoints before runtime startup.
 pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<String>, String> {

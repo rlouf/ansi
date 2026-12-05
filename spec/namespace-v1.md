@@ -47,7 +47,7 @@ parameter keeps the bare flag and the runtime option automatically falls back to
 | `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
 | `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
 | `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous) |
-| `sessions/{spawn,send,cancel,answer}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
+| `sessions/{spawn,send,cancel}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
 
 The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.
 

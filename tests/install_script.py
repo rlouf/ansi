@@ -139,7 +139,6 @@ esac
         with tarfile.open(destination, "w:gz") as archive:
             for name, content in (
                 ("ansi", fake_ansi),
-                ("ansi-shell", fake_companion),
                 ("ansi-shell-guest", fake_companion),
             ):
                 info = tarfile.TarInfo(name)
@@ -212,7 +211,6 @@ esac
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((install_root / "bin" / "ansi").is_file())
-                self.assertTrue((install_root / "bin" / "ansi-shell").is_file())
                 self.assertTrue((install_root / "bin" / "ansi-shell-guest").is_file())
                 self.assertEqual(
                     log_path.read_text().splitlines(), ["--version", "runtime restart"]
@@ -225,7 +223,6 @@ esac
         installed_ansi = self.install_root / "bin" / "ansi"
         self.assertTrue(installed_ansi.is_file())
         self.assertTrue(os.access(installed_ansi, os.X_OK))
-        self.assertTrue((self.install_root / "bin" / "ansi-shell").is_file())
         self.assertTrue((self.install_root / "bin" / "ansi-shell-guest").is_file())
 
         self.assertFalse((self.zdotdir / ".zshrc").exists())
@@ -307,7 +304,7 @@ esac
                 self.assertNotIn("Usage:", result.stderr)
                 self.assertIn("Cargo is required for --source.", result.stderr)
 
-    def test_source_install_installs_ansi_and_ansi_shell(self):
+    def test_source_install_installs_ansi(self):
         cargo_log = self.root / "cargo.log"
         rustc = self.bin / "rustc"
         rustc.write_text("#!/bin/sh\nprintf 'rustc 1.91.0 (000000000 2025-01-01)\\n'\n")
@@ -357,14 +354,11 @@ chmod 755 "$root_dir/bin/$bin_name"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((source_root / "bin" / "ansi").is_file())
-        self.assertTrue((source_root / "bin" / "ansi-shell").is_file())
         self.assertFalse((self.zdotdir / ".zshrc").exists())
 
         invocations = cargo_log.read_text().splitlines()
-        self.assertEqual(len(invocations), 2)
+        self.assertEqual(len(invocations), 1)
         self.assertIn("--bin ansi ", invocations[0])
-        self.assertIn("--bin ansi-shell ", invocations[1])
-        self.assertIn("/crates/shell ", invocations[1])
         self.assertEqual(
             self.log.read_text().splitlines(), ["--version", "runtime restart"]
         )

@@ -5,7 +5,7 @@
 pub mod client;
 
 use ansi_plugin::{
-    AuthKind, AuthSpec, ErrorCode, McpSpec, OAuthProvider, PluginError, PluginManifest, StdioCwd,
+    AuthSpec, ErrorCode, McpSpec, OAuthProvider, PluginError, PluginManifest, StdioCwd,
     ToolCatalogue, ToolSpec,
 };
 use client::model::{CallToolResult, ContentBlock};
@@ -185,12 +185,12 @@ impl ConnectionPlan {
                     cwd,
                 }
             }
-            McpSpec::Http(url) => match auth.kind {
-                AuthKind::None => ConnectionKind::HttpNone {
+            McpSpec::Http(url) => match auth {
+                AuthSpec::None => ConnectionKind::HttpNone {
                     url: url.clone(),
                     headers: static_headers,
                 },
-                AuthKind::Bearer => {
+                AuthSpec::Bearer { .. } => {
                     let token = resolve_static_secret(manifest, auth, store)?;
                     ConnectionKind::HttpBearer {
                         url: url.clone(),
@@ -198,34 +198,28 @@ impl ConnectionPlan {
                         headers: static_headers,
                     }
                 }
-                AuthKind::Header => {
+                AuthSpec::Header { header, prefix, .. } => {
                     let secret = resolve_static_secret(manifest, auth, store)?;
-                    let header_name = auth.header.as_deref().ok_or_else(|| {
-                        PluginError::new(
-                            ErrorCode::ConnectorUnavailable,
-                            format!("{}: missing auth.header", manifest.name),
-                        )
-                    })?;
-                    let prefix = auth.prefix.as_deref().unwrap_or("");
+                    let prefix = prefix.as_deref().unwrap_or("");
                     ConnectionKind::HttpHeader {
                         url: url.clone(),
-                        header_name: header_name.to_owned(),
+                        header_name: header.clone(),
                         header_value: format!("{prefix}{secret}"),
                         headers: static_headers,
                     }
                 }
-                AuthKind::Oauth2 => {
+                AuthSpec::OAuth2 { provider, .. } => {
                     let store = store.ok_or_else(|| {
                         PluginError::new(
                             ErrorCode::AuthenticationRequired,
                             "no credential store; HOME is not set",
                         )
                     })?;
-                    let key = ProviderKey::of(auth.provider, url);
+                    let key = ProviderKey::of(*provider, url);
                     let account = store.resolve_account(manifest, &key, None)?;
                     ConnectionKind::HttpOauth2 {
                         url: url.clone(),
-                        provider: auth.provider,
+                        provider: *provider,
                         key,
                         account,
                         store: store.clone(),
@@ -537,7 +531,7 @@ pub fn resolve_static_secret(
     auth: &AuthSpec,
     credentials: Option<&CredentialStore>,
 ) -> Result<String, PluginError> {
-    if let Some(env_name) = &auth.env
+    if let Some(env_name) = auth.env()
         && let Ok(value) = std::env::var(env_name)
     {
         let trimmed = value.trim();
@@ -554,12 +548,12 @@ pub fn resolve_static_secret(
         }
     }
     let name = manifest.name.as_str();
-    let kind_label = match auth.kind {
-        AuthKind::Bearer => "a bearer token",
-        AuthKind::Header => "an API key",
-        AuthKind::Oauth2 | AuthKind::None => "credentials",
+    let kind_label = match auth {
+        AuthSpec::Bearer { .. } => "a bearer token",
+        AuthSpec::Header { .. } => "an API key",
+        AuthSpec::OAuth2 { .. } | AuthSpec::None => "credentials",
     };
-    let hint = match &auth.env {
+    let hint = match auth.env() {
         Some(env_name) => format!("set {env_name} or run: ansi plugins connect {name}"),
         None => format!("run: ansi plugins connect {name}"),
     };

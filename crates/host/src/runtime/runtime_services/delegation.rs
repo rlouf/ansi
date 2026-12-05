@@ -87,41 +87,6 @@ pub struct Delegation {
     pub agent: String,
     /// Identifies the workspace directory the child runs in.
     pub workspace: ChildWorkspace,
-    /// Wakes the originating shell's conditional history import.
-    pub history_notice: Option<PathBuf>,
-    /// Prevents a pipeline filter from silently switching to interactive input.
-    pub strict_filter: bool,
-}
-
-pub(crate) fn child_questions(
-    dispatch: &Dispatch,
-    session: &str,
-) -> Result<Vec<Value>, DispatchError> {
-    let mut questions = BTreeMap::new();
-    for event in dispatch.list_events(&EventFilter {
-        session_id: Some(session.to_owned()),
-        ..EventFilter::default()
-    })? {
-        let Some(id) = event.payload.get("question_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if event.event_type == crate::event_types::JOB_QUESTION {
-            questions.insert(id.to_owned(), Value::Object(event.payload));
-        } else if event.event_type == crate::event_types::JOB_ANSWER {
-            if let Some(question) = questions.get_mut(id) {
-                question["answer"] = Value::Object(event.payload);
-            }
-        } else if event.event_type == crate::event_types::JOB_INPUT_CLAIMED
-            && let Some(question) = questions.get_mut(id)
-        {
-            question["owner"] = Value::Object(event.payload);
-        } else if event.event_type == crate::event_types::JOB_QUESTION_CLOSED
-            && let Some(question) = questions.get_mut(id)
-        {
-            question["closed"] = Value::Bool(true);
-        }
-    }
-    Ok(questions.into_values().collect())
 }
 
 /// Lists all delegated child sessions recorded in the journal.
@@ -236,7 +201,6 @@ pub fn session_status(
     result["queue_item_id"] = Value::String(turn.id().as_str().to_owned());
     result["run_id"] = run.clone().map(Value::String).unwrap_or(Value::Null);
     result["answer"] = Value::Null;
-    result["questions"] = Value::Array(child_questions(dispatch, session)?);
     if let Some(run) = run {
         let events = projection.run_events(&run)?;
         if events
@@ -244,24 +208,10 @@ pub fn session_status(
             .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)
         {
             result["status"] = Value::String("interrupted".to_owned());
-        } else if events
-            .iter()
-            .any(|event| event.event_type == crate::event_types::JOB_BLOCKED)
-        {
-            result["status"] = Value::String("blocked".to_owned());
         }
         if let Ok(Some(answer)) = crate::projection::completed_answer(&events) {
             result["answer"] = Value::String(answer.to_owned());
         }
-    }
-    if result["status"] == "running"
-        && result["questions"].as_array().is_some_and(|questions| {
-            questions
-                .iter()
-                .any(|question| question["answer"].is_null() && question["closed"] != true)
-        })
-    {
-        result["status"] = Value::String("waiting".to_owned());
     }
     result["trace"] = Value::String(format!("ansi show {session} --json"));
     for event in projection.session_events(session)? {
@@ -272,39 +222,4 @@ pub fn session_status(
         }
     }
     Ok(result)
-}
-
-/// Lists delegated child setups that recorded preparation or setup failure
-/// without a committed session-message request.
-pub fn incomplete_delegations(
-    dispatch: &dyn crate::JournalRead,
-    children: &[crate::runtime_services::Delegation],
-) -> Result<Vec<Value>, DispatchError> {
-    let mut setups = BTreeMap::new();
-    for event in dispatch.list_events(&EventFilter {
-        event_type_prefix: Some(crate::event_types::JOB_PREFIX.to_owned()),
-        ..EventFilter::default()
-    })? {
-        if event.event_type != crate::event_types::JOB_PREPARING
-            && event.event_type != crate::event_types::JOB_SETUP_FAILED
-        {
-            continue;
-        }
-        let Some(id) = event
-            .payload
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if children.iter().any(|child| child.session_id == id) {
-            continue;
-        }
-        let mut setup = Value::Object(event.payload);
-        setup["status"] = Value::String("setup_failed".to_owned());
-        setup["parent_session"] = event.session_id.map(Value::String).unwrap_or(Value::Null);
-        setups.insert(id, setup);
-    }
-    Ok(setups.into_values().collect())
 }

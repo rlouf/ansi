@@ -4,7 +4,7 @@ use super::{
     ModelFetchError, ModelProvider, ProfileDraft, ProviderAuthKind, ProviderCredentials,
     ProviderDetection, RemoteModel, env_var_present, fetch_bearer_models, resolve_secret,
 };
-use crate::project::model::{CHAT_API, DEFAULT_GEMINI_URL, GEMINI_API_KEY_ENV};
+use crate::project::model::{DEFAULT_GEMINI_URL, GEMINI_API_KEY_ENV, ModelApi};
 
 const GEMINI_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai/models";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-pro";
@@ -25,8 +25,8 @@ impl ModelProvider for GeminiProvider {
         "Gemini API via API key"
     }
 
-    fn api(&self) -> &'static str {
-        CHAT_API
+    fn api(&self) -> ModelApi {
+        ModelApi::ChatCompletions
     }
 
     fn fallback_model(&self) -> Option<&'static str> {
@@ -82,7 +82,7 @@ impl ModelProvider for GeminiProvider {
         ProfileDraft {
             name: profile_name,
             model,
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: Some(DEFAULT_GEMINI_URL.to_owned()),
             api_key: creds.api_key.clone(),
             api_key_env: creds.api_key_env.clone(),
@@ -97,7 +97,7 @@ impl ModelProvider for GeminiProvider {
         Some(ProfileDraft {
             name: "gemini".to_owned(),
             model: DEFAULT_GEMINI_MODEL.to_owned(),
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: Some(DEFAULT_GEMINI_URL.to_owned()),
             api_key: None,
             api_key_env: Some(GEMINI_API_KEY_ENV.to_owned()),

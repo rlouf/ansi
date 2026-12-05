@@ -51,8 +51,8 @@ pub(crate) mod io_runtime;
 pub mod runtime_services;
 
 mod actor;
+pub use actor::Lanes;
 use actor::*;
-pub use actor::{ExecutorView, ExecutorViews, Lanes};
 mod agent_execution;
 use agent_execution::*;
 pub(super) use agent_execution::{AgentEventSink, agent_base_directory};
@@ -60,8 +60,6 @@ pub use agent_execution::{AgentProgress, PLAN9_RUNNER_GUIDE};
 mod session_control;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-use session_control::open_executor;
 use session_control::{
     append_child_fact, is_read_action, record_child_results, recover_interrupted_children,
     recover_open_calls, session_control, session_read,
@@ -77,8 +75,7 @@ const AGENT_WORKER_NAME: &str = "native-agent";
 const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
 
 /// Whether a session-control request only reads, so a server may answer it
-/// from a journal reader and the published executor view instead of the
-/// actor's mailbox.
+/// from a journal reader instead of the actor's mailbox.
 #[must_use]
 pub fn session_read_action(params: &Map<String, Value>) -> bool {
     is_read_action(params)
@@ -88,22 +85,15 @@ pub fn session_read_action(params: &Map<String, Value>) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`RuntimeError`] when the request is malformed, names an unknown
-/// session, or presents a lease the actor does not hold.
+/// Returns [`RuntimeError`] when the request is malformed or names an unknown
+/// session.
 pub fn answer_session_read(
     dispatch: &Dispatch,
-    executors: &ExecutorViews,
     params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
     let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
     let children = crate::runtime_services::delegations(dispatch)?;
-    session_read(
-        dispatch,
-        &children,
-        executors,
-        envelope.lease.as_deref(),
-        &envelope.request,
-    )
+    session_read(dispatch, &children, &envelope.request)
 }
 
 /// Reports a native runtime failure: what went wrong, and the lower-level
@@ -269,10 +259,10 @@ pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
     progress: ProgressSink,
-    executors: watch::Receiver<ExecutorViews>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
     plugins: Arc<LazyPluginService>,
     readers: Arc<crate::journal_read::SharedReaders>,
+    namespace: Arc<crate::services::namespace::Namespace>,
 }
 
 impl Runtime {
@@ -284,6 +274,24 @@ impl Runtime {
     /// Returns the shared read-only journal connection pool for this runtime.
     pub(crate) fn readers(&self) -> Arc<crate::journal_read::SharedReaders> {
         Arc::clone(&self.readers)
+    }
+
+    /// Returns this runtime's private 9P service namespace.
+    pub(crate) fn namespace(&self) -> Arc<crate::services::namespace::Namespace> {
+        Arc::clone(&self.namespace)
+    }
+
+    /// Serves this runtime's 9P namespace at `path` for clients attaching by session id.
+    pub(crate) fn serve_namespace(&self, path: &Path) -> std::io::Result<ansi_ninep::Listener> {
+        self.namespace.serve(path)
+    }
+
+    /// Mounts `entries` at the root of this runtime's 9P namespace.
+    pub(crate) fn mount_root(
+        &self,
+        entries: Vec<(String, ansi_ninep::Entry)>,
+    ) -> std::io::Result<()> {
+        self.namespace.mount_root(entries)
     }
 
     /// Returns a journal that records a person's plugin facts as runtime
@@ -309,14 +317,19 @@ impl Runtime {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
             database_path.as_ref().to_path_buf(),
         ));
-        let (agent_runner, environment) =
-            built_in_agent_runner(database_path.as_ref(), Arc::clone(&readers))?;
+        let namespace = crate::services::namespace::Namespace::new()?;
+        let (agent_runner, environment) = built_in_agent_runner(
+            database_path.as_ref(),
+            Arc::clone(&readers),
+            Arc::clone(&namespace),
+        )?;
         let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::server(),
             readers,
+            namespace,
         )?;
         runtime.mount_agents(&environment)?;
         runtime.configure_context(&environment)?;
@@ -338,14 +351,19 @@ impl Runtime {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
             database_path.as_ref().to_path_buf(),
         ));
-        let (agent_runner, environment) =
-            built_in_agent_runner(database_path.as_ref(), Arc::clone(&readers))?;
+        let namespace = crate::services::namespace::Namespace::new()?;
+        let (agent_runner, environment) = built_in_agent_runner(
+            database_path.as_ref(),
+            Arc::clone(&readers),
+            Arc::clone(&namespace),
+        )?;
         let runtime = Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::interactive_only(),
             readers,
+            namespace,
         )?;
         runtime.mount_agents(&environment)?;
         runtime.configure_context(&environment)?;
@@ -401,6 +419,7 @@ impl Runtime {
         let sink = AgentEventSink {
             sender: self.sender.clone(),
         };
+        let readers = self.readers();
         let database = database.to_path_buf();
         environment
             .set_direct_session_preparer(Arc::new(move |session_id: &str, workspace: &Path| {
@@ -418,12 +437,13 @@ impl Runtime {
                         .map_err(std::io::Error::other)?;
                 environment.configure_skills(session_id, mounted_skills)?;
 
-                let context = crate::services::Context {
-                    session: session_id.to_owned(),
-                    run: format!("run-{}", Uuid::new_v4()),
-                    database: database.clone(),
-                    sink: Some(sink.clone()),
-                };
+                let context = crate::services::Context::with_runtime(
+                    session_id.to_owned(),
+                    format!("run-{}", Uuid::new_v4()),
+                    database.clone(),
+                    Some(sink.clone()),
+                    Arc::clone(&readers),
+                );
                 environment.configure_tool("web", "search", context.clone(), None)?;
                 let mut discovered = crate::plugins::DiscoveredPlugins::default();
                 if let Ok(inventory) = plugins.inventory_for_workspace(Some(workspace))
@@ -489,6 +509,7 @@ impl Runtime {
         agent_runner: Option<Arc<AgentRunner>>,
         lanes: Lanes,
         readers: Arc<crate::journal_read::SharedReaders>,
+        namespace: Arc<crate::services::namespace::Namespace>,
     ) -> Result<Self, RuntimeError> {
         let lanes = lanes.configured()?;
         let routes = revision.routes()?;
@@ -504,14 +525,16 @@ impl Runtime {
         recover_open_calls(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
             .map_err(|error| RuntimeError::new(format!("plugin service: {error}")))?;
-        let plugins = Arc::new(LazyPluginService::new(plugins));
+        let plugins = Arc::new(LazyPluginService::with_namespace(
+            plugins,
+            Arc::clone(&namespace),
+        ));
         let (sender, receiver) = mpsc::channel();
         // One signal wakes every read parked at the end of a session file,
         // whether a commit or an observation is what arrived.
         let readers_wake = ansi_ninep::Wake::new();
         let (wake, _initial_receiver) = RuntimeWake::new(readers_wake.clone());
         let progress = ProgressSink::new(readers_wake);
-        let (views, executors) = watch::channel(ExecutorViews::default());
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
@@ -532,7 +555,6 @@ impl Runtime {
                     sender: actor_sender,
                     wake: actor_wake,
                     progress: actor_progress,
-                    views,
                     agent_runner,
                     lanes,
                     plugins: actor_plugins,
@@ -543,10 +565,10 @@ impl Runtime {
             sender,
             wake,
             progress,
-            executors,
             thread: Mutex::new(Some(thread)),
             plugins,
             readers,
+            namespace,
         })
     }
 
@@ -558,12 +580,14 @@ impl Runtime {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
             database_path.as_ref().to_path_buf(),
         ));
+        let namespace = crate::services::namespace::Namespace::new()?;
         Self::start_inner(
             database_path.as_ref(),
             revision,
             None,
             Lanes::server(),
             readers,
+            namespace,
         )
     }
 
@@ -593,12 +617,14 @@ impl Runtime {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
             database_path.as_ref().to_path_buf(),
         ));
+        let namespace = crate::services::namespace::Namespace::new()?;
         Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             lanes,
             readers,
+            namespace,
         )
     }
 
@@ -611,12 +637,14 @@ impl Runtime {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
             database_path.as_ref().to_path_buf(),
         ));
+        let namespace = crate::services::namespace::Namespace::new()?;
         Self::start_inner(
             database_path.as_ref(),
             revision,
             Some(agent_runner),
             Lanes::interactive_only(),
             readers,
+            namespace,
         )
     }
 
@@ -683,13 +711,6 @@ impl Runtime {
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
         self.request(|reply| RuntimeCommand::SessionControl { params, reply })
-    }
-
-    /// The actor's executor leases as last published, for reads that must
-    /// not wait on the actor.
-    #[must_use]
-    pub fn executor_views(&self) -> ExecutorViews {
-        self.executors.borrow().clone()
     }
 
     /// Returns durable queue and timer state.

@@ -375,8 +375,7 @@ fn run_new_skill(args: NewSkillArgs, shared: SharedArgs) -> Result<u8, CliError>
 
 fn validate_agent_bytes(slug: &str, bytes: &[u8]) -> Result<(), String> {
     let spec = ansi_manifest::parse_agent(slug, bytes).map_err(|error| error.to_string())?;
-    ansi_manifest::validate_agent(&spec, &ansi_manifest::AgentValidationContext::default())
-        .map_err(|error| error.to_string())
+    ansi_manifest::validate_agent(&spec).map_err(|error| error.to_string())
 }
 
 fn home_ansi_dir() -> Result<PathBuf, CliError> {

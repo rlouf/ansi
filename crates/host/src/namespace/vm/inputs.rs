@@ -3,7 +3,7 @@
 //! arguments for `vfkit` (macOS) or QEMU/KVM (Linux).
 
 #[cfg(any(test, target_os = "macos"))]
-use crate::{EXECUTOR_PORT, LLM_PROXY_PORT, NINE_P_PORT};
+use super::{EXECUTOR_PORT, LLM_PROXY_PORT, NINE_P_PORT};
 #[cfg(any(test, target_os = "macos"))]
 use std::ffi::OsString;
 #[cfg(target_os = "macos")]
@@ -114,26 +114,26 @@ pub(crate) struct VmInputs {
 }
 
 impl VmInputs {
-    pub(crate) fn from_environment(workspace: PathBuf) -> io::Result<Self> {
-        let kernel = required_path("MINIMAL_VM_KERNEL")?;
-        let initrd = required_path("MINIMAL_VM_INITRD")?;
-        let oci_rootfs = required_path("MINIMAL_VM_OCI_ROOTFS")?;
-        let executor = required_path("MINIMAL_VM_EXECUTOR")?;
-        let nine_p_socket = required_path("MINIMAL_VM_9P_SOCKET")?;
-        let llm_proxy_socket = match env::var_os("MINIMAL_VM_LLM_PROXY_SOCKET") {
-            Some(path) if !path.is_empty() => Some(canonical_unix_socket_named(
-                Path::new(&path),
+    pub(crate) fn from_launch_config(
+        config: &super::VmLaunchConfig,
+        workspace: PathBuf,
+        nine_p_socket: PathBuf,
+        llm_proxy_socket: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let llm_proxy_socket = match llm_proxy_socket {
+            Some(path) => Some(canonical_unix_socket_named(
+                &path,
                 "MINIMAL_VM_LLM_PROXY_SOCKET",
             )?),
-            _ => None,
+            None => None,
         };
-        let resources = VmResources::from_environment()?;
+        let resources = config.resources()?;
         let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         let mut inputs = Self::for_agent(
-            kernel,
-            initrd,
-            oci_rootfs,
-            executor,
+            config.kernel.clone(),
+            config.initrd.clone(),
+            config.oci_rootfs.clone(),
+            config.executor.clone(),
             workspace,
             nine_p_socket,
             agent_uid,
@@ -186,7 +186,7 @@ impl VmInputs {
     }
 }
 
-/// Inputs for `ansi-shell prepare-oci KERNEL INITRD STAGED_OCI_DIR DEST_ROOTFS.raw`.
+/// Inputs for preparing a cached ext4 OCI rootfs disk image.
 #[derive(Debug)]
 pub(crate) struct OciPreparationInputs {
     pub(crate) kernel: PathBuf,
@@ -401,12 +401,6 @@ fn io_err(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
 
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io_err(io::ErrorKind::InvalidInput, message)
-}
-
-fn required_path(name: &str) -> io::Result<PathBuf> {
-    env::var_os(name)
-        .map(PathBuf::from)
-        .ok_or_else(|| io_err(io::ErrorKind::NotFound, format!("{name} is not set")))
 }
 
 fn canonical_regular_file(path: &Path, description: &str) -> io::Result<PathBuf> {
@@ -675,9 +669,17 @@ pub(crate) async fn launch_command(
     session: &SessionPaths,
 ) -> io::Result<Command> {
     #[cfg(target_os = "linux")]
-    return crate::qemu::session_command(inputs, session).await;
+    return super::qemu::session_command(inputs, session).await;
     #[cfg(target_os = "macos")]
-    vfkit_command(inputs, session)
+    return vfkit_command(inputs, session);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (inputs, session);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the VM launcher supports macOS and Linux",
+        ))
+    }
 }
 
 pub(crate) async fn oci_preparation_launch_command(
@@ -685,9 +687,17 @@ pub(crate) async fn oci_preparation_launch_command(
     paths: &OciPreparationPaths,
 ) -> io::Result<Command> {
     #[cfg(target_os = "linux")]
-    return crate::qemu::oci_preparation_command(inputs, paths).await;
+    return super::qemu::oci_preparation_command(inputs, paths).await;
     #[cfg(target_os = "macos")]
-    oci_preparation_vfkit_command(inputs, paths)
+    return oci_preparation_vfkit_command(inputs, paths);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (inputs, paths);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the VM launcher supports macOS and Linux",
+        ))
+    }
 }
 
 #[cfg(test)]

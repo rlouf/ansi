@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
+use super::DecodedModelStream;
 use super::sse::{decode_stream_event, format_stream_error};
-use super::{DecodedModelStream, ModelInput, Observation};
+use super::{DecodedModelTurn, ModelInput, NormalizedUsage, Observation, StreamFrameError};
 use crate::error::AgentError;
 
 const METADATA_FIELDS: [&str; 5] = ["id", "object", "created", "model", "system_fingerprint"];
-const USAGE_FIELDS: [&str; 3] = ["prompt_tokens", "completion_tokens", "total_tokens"];
 
 /// Builds one OpenAI-compatible chat-completions request.
 ///
@@ -80,9 +81,9 @@ pub fn chat_completions_request(input: &ModelInput) -> Result<Map<String, Value>
 pub fn decode_chat_completions_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = ChatStreamDecoder::default();
     for frame in frames {
-        decoder.push_frame(frame)?;
+        decoder.push_frame(frame).map_err(|failure| failure.error)?;
     }
-    decoder.finish()
+    decoder.finish().map(DecodedModelTurn::into_legacy_stream)
 }
 
 /// Formats one HTTP status failure with a bounded provider detail.
@@ -113,8 +114,8 @@ struct ChatAccumulator {
     content: Vec<String>,
     reasoning: Vec<String>,
     tool_calls: BTreeMap<u64, ToolCall>,
-    finish_reason: Value,
-    usage: Option<Map<String, Value>>,
+    finish_reason: Option<String>,
+    usage: Option<NormalizedUsage>,
     seen_choice: bool,
     observations: Vec<Observation>,
 }
@@ -126,7 +127,7 @@ pub(super) struct ChatStreamDecoder {
 }
 
 impl ChatStreamDecoder {
-    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, AgentError> {
+    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, StreamFrameError> {
         if self.done {
             return Ok(Vec::new());
         }
@@ -135,10 +136,14 @@ impl ChatStreamDecoder {
             return Ok(Vec::new());
         };
         if let Some(error) = chunk.get("error") {
-            return Err(AgentError::model(format!(
-                "model request failed: {}",
-                format_stream_error(error)
-            )));
+            return Err(StreamFrameError::provider(
+                AgentError::model(format!(
+                    "model request failed: {}",
+                    format_stream_error(error)
+                )),
+                error.as_object(),
+                &chunk,
+            ));
         }
         let observation_count = self.accumulator.observations.len();
         self.accumulator.add_chunk(&chunk)?;
@@ -152,7 +157,7 @@ impl ChatStreamDecoder {
             || !self.accumulator.tool_calls.is_empty()
     }
 
-    pub(super) fn finish(self) -> Result<DecodedModelStream, AgentError> {
+    pub(super) fn finish(self) -> Result<DecodedModelTurn, AgentError> {
         if !self.done {
             return Err(AgentError::model(
                 "model stream failed: stream ended before [DONE]",
@@ -172,7 +177,11 @@ impl ChatAccumulator {
                 self.metadata.insert(key.to_owned(), value.clone());
             }
         }
-        if let Some(usage) = chunk.get("usage").and_then(normalized_usage) {
+        if let Some(usage) = chunk
+            .get("usage")
+            .and_then(Value::as_object)
+            .and_then(NormalizedUsage::from_json)
+        {
             self.usage = Some(usage);
         }
         let Some(choices) = chunk.get("choices") else {
@@ -198,8 +207,8 @@ impl ChatAccumulator {
                 continue;
             }
             self.seen_choice = true;
-            if let Some(reason) = choice.get("finish_reason").filter(|value| !value.is_null()) {
-                self.finish_reason = reason.clone();
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.finish_reason = Some(reason.to_owned());
             }
             let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
             let Some(delta) = delta.as_object() else {
@@ -280,7 +289,7 @@ impl ChatAccumulator {
         Ok(())
     }
 
-    fn response(self) -> Result<DecodedModelStream, AgentError> {
+    fn response(mut self) -> Result<DecodedModelTurn, AgentError> {
         if !self.seen_choice {
             return Err(AgentError::model(
                 "model stream failed: no completion choices received",
@@ -305,18 +314,23 @@ impl ChatAccumulator {
             }
             message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
         }
-        let choice = json!({
-            "index": 0,
-            "message": message,
-            "finish_reason": self.finish_reason,
-        });
-        let mut response = self.metadata;
-        if let Some(usage) = self.usage {
-            response.insert("usage".to_owned(), Value::Object(usage));
-        }
-        response.insert("choices".to_owned(), Value::Array(vec![choice]));
-        Ok(DecodedModelStream {
-            response,
+        let id = self
+            .metadata
+            .remove("id")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let model = self
+            .metadata
+            .remove("model")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        Ok(DecodedModelTurn {
+            message,
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            stop_reason: None,
+            model,
+            id,
+            extra_metadata: self.metadata,
+            include_choice_index: true,
             observations: self.observations,
         })
     }
@@ -341,37 +355,6 @@ impl ToolCall {
             },
         })
     }
-}
-
-fn normalized_usage(value: &Value) -> Option<Map<String, Value>> {
-    let value = value.as_object()?;
-    let mut usage = Map::new();
-    for key in USAGE_FIELDS {
-        let Some(tokens) = value
-            .get(key)
-            .filter(|tokens| tokens.is_i64() || tokens.is_u64())
-        else {
-            continue;
-        };
-        usage.insert(key.to_owned(), tokens.clone());
-    }
-    let cached = value
-        .get("cache_read_input_tokens")
-        .or_else(|| value.get("cached_tokens"))
-        .or_else(|| {
-            value
-                .get("prompt_tokens_details")
-                .and_then(Value::as_object)
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .filter(|tokens| tokens.is_i64() || tokens.is_u64());
-    if let Some(tokens) = cached {
-        usage.insert("cache_read_input_tokens".to_owned(), tokens.clone());
-    }
-    if usage.is_empty() {
-        return None;
-    }
-    Some(usage)
 }
 
 fn status_reason(status: u16) -> &'static str {

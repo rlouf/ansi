@@ -1,9 +1,9 @@
 //! Launches the Linux micro-VM with KVM, direct kernel+initrd boot, and
 //! private virtio-serial channels.
 
-use crate::vm::VmResources;
+use super::inputs::VmResources;
 #[cfg(target_os = "linux")]
-use crate::vm::{AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs};
+use super::inputs::{AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs};
 use std::{ffi::OsString, io, path::Path};
 #[cfg(target_os = "linux")]
 use std::{fs, process::Stdio};

@@ -63,14 +63,7 @@ fn should_structurally_trim(
     if is_pinned(component, pinned_ids) {
         return false;
     }
-    if component.data.get("historical") != Some(&Value::Bool(true)) {
-        return false;
-    }
-    if component.kind != "tool_result" {
-        return false;
-    }
-    let name = event_text(&component.data, "source_tool_name");
-    if name != "read" && name != "grep" && name != "bash" {
+    if !component.historical || component.kind != "tool_result" {
         return false;
     }
     component_message_content(component).chars().count() > max_content_chars
@@ -135,6 +128,7 @@ fn trimmed_component(component: PromptComponent) -> Result<PromptComponent, Agen
         source_object_id: Some(source_object_id.clone()),
         links: vec![source_object_id],
         object_id: None,
+        historical: component.historical,
     })
 }
 
@@ -240,9 +234,7 @@ fn oldest_droppable_historical_message(
         active_call_ids.extend(assistant_call_ids(component));
     }
     for (index, component) in components.iter().enumerate() {
-        if component.data.get("historical") != Some(&Value::Bool(true))
-            || component.message.is_none()
-            || is_pinned(component, pinned_ids)
+        if !component.historical || component.message.is_none() || is_pinned(component, pinned_ids)
         {
             continue;
         }

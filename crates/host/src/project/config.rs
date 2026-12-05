@@ -8,6 +8,11 @@
 use std::fs;
 use std::path::Path;
 
+use super::toml::{
+    TableHeader, parse_string, parse_string_array, parse_table_header, parse_u64, parse_usize,
+    split_key_value, strip_comment,
+};
+
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 
 /// Default maximum HTTP request body size (`2 MiB`).
@@ -154,7 +159,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
                 let Some(cfg) = vm.as_mut() else {
                     continue;
                 };
-                let (key, raw_value) = split_key_value(line, line_number)?;
+                let (key, raw_value) = split_key_value(line, line_number, "[vm]")?;
                 match key {
                     "image" => {
                         let value = parse_string(raw_value, line_number)?;
@@ -237,7 +242,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
         let Some(cfg) = http.as_mut() else {
             continue;
         };
-        let (key, raw_value) = split_key_value(line, line_number)?;
+        let (key, raw_value) = split_key_value(line, line_number, "[http]")?;
         match key {
             "bind" => {
                 let value = parse_string(raw_value, line_number)?;
@@ -306,167 +311,12 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 }
 
 fn parse_section_header(line: &str) -> Option<Section> {
-    if line.starts_with("[[") && line.ends_with("]]") {
-        return Some(Section::Other);
-    }
-    if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return Some(match inner.trim() {
-            "http" => Section::Http,
-            "vm" => Section::Vm,
-            _ => Section::Other,
-        });
-    }
-    None
-}
-
-fn split_key_value(line: &str, line_number: usize) -> Result<(&str, &str), String> {
-    let Some((key, value)) = line.split_once('=') else {
-        return Err(format!("line {line_number}: expected 'key = value'"));
-    };
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(format!("line {line_number}: empty key"));
-    }
-    Ok((key, value.trim()))
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_string(raw: &str, line_number: usize) -> Result<String, String> {
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                let Some(next) = chars.next() else {
-                    return Err(format!("line {line_number}: trailing backslash in string"));
-                };
-                match next {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    other => {
-                        return Err(format!(
-                            "line {line_number}: unsupported escape '\\{other}'"
-                        ));
-                    }
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Ok(inner.to_owned());
-    }
-    Err(format!("line {line_number}: expected quoted string"))
-}
-
-fn parse_usize(raw: &str, line_number: usize, field: &str) -> Result<usize, String> {
-    let cleaned: String = raw.chars().filter(|ch| *ch != '_').collect();
-    cleaned
-        .parse::<usize>()
-        .map_err(|_| format!("line {line_number}: invalid integer for {field}"))
-}
-
-fn parse_u64(raw: &str, line_number: usize, field: &str) -> Result<u64, String> {
-    let cleaned: String = raw.chars().filter(|ch| *ch != '_').collect();
-    cleaned
-        .parse::<u64>()
-        .map_err(|_| format!("line {line_number}: invalid integer for {field}"))
-}
-
-fn parse_string_array(raw: &str, line_number: usize, field: &str) -> Result<Vec<String>, String> {
-    let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Err(format!(
-            "line {line_number}: {field} must be an array of strings"
-        ));
-    };
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if in_double {
-            current.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            ',' => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    items.push(parse_string(trimmed, line_number)?);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if in_double || in_single {
-        return Err(format!(
-            "line {line_number}: unterminated string in {field}"
-        ));
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        items.push(parse_string(trimmed, line_number)?);
-    }
-    Ok(items)
+    Some(match parse_table_header(line)? {
+        TableHeader::ArrayTable(_) => Section::Other,
+        TableHeader::Table("http") => Section::Http,
+        TableHeader::Table("vm") => Section::Vm,
+        TableHeader::Table(_) => Section::Other,
+    })
 }
 
 fn is_valid_package_name(name: &str) -> bool {

@@ -6,3 +6,4 @@ pub mod llm_proxy;
 pub mod services;
 pub(crate) mod shell_backend;
 pub mod terminal;
+pub mod vm;

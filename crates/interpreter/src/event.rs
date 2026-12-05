@@ -95,6 +95,122 @@ pub struct InterpreterSessionSummary {
     pub current: bool,
 }
 
+/// Describes the currently active model selection, or why none is resolved.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActiveModelStatus {
+    /// A model selection resolved cleanly.
+    Selected {
+        /// Optional profile name selected on the active agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// Provider model identifier.
+        model: String,
+        /// Wire API protocol name.
+        api: String,
+    },
+    /// No model could be resolved.
+    Unavailable {
+        /// Reason the selection failed.
+        reason: String,
+    },
+}
+
+/// Describes one configured model profile returned by `/model`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelProfileEntry {
+    /// Profile name.
+    pub name: String,
+    /// Provider model identifier.
+    pub model: String,
+    /// Wire API protocol name.
+    pub api: String,
+    /// Origin of the profile (e.g. project, user, environment).
+    pub source: String,
+    /// Reports whether this profile is the default selection.
+    pub default: bool,
+    /// Reports whether credentials for this profile are currently available.
+    pub auth_ready: bool,
+    /// Reports whether this profile is currently active on the session agent.
+    pub active: bool,
+}
+
+/// Structured result of `/model` listing the active selection and available profiles.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelsInspection {
+    /// Currently active model status.
+    pub active: ActiveModelStatus,
+    /// Configured profiles available for switching.
+    pub profiles: Vec<ModelProfileEntry>,
+    /// Optional error encountered while listing profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_error: Option<String>,
+}
+
+/// Structured confirmation emitted after `/model PROFILE` switches the active model.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelSwitchedInspection {
+    /// Selected profile name.
+    pub profile: String,
+    /// Resolved provider model identifier.
+    pub model: String,
+    /// Wire API protocol name.
+    pub api: String,
+}
+
+/// Structured workspace git diff emitted by `/diff`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiffInspection {
+    /// Output of `git status --short`, when non-empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    /// Output of `git diff --stat`, when non-empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stat: String,
+    /// Unified `git diff` body, truncated for display when large.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub patch: String,
+    /// Count of omitted lines when `patch` was truncated.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub truncated_lines: u64,
+}
+
+impl DiffInspection {
+    /// Reports whether the workspace has no status, diffstat, or patch lines.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.status.is_empty() && self.stat.is_empty() && self.patch.is_empty()
+    }
+}
+
+/// Structured token usage and model-call summary emitted by `/cost`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CostInspection {
+    /// Display name (or identifier) of the current session.
+    pub session: String,
+    /// Configured model name, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Number of turns recorded in the session.
+    pub turns: u64,
+    /// Total model calls dispatched in the session.
+    pub model_calls: u64,
+    /// Number of provider attempts that reported token telemetry.
+    pub usage_attempts: u64,
+    /// Total input/prompt tokens reported across attempts.
+    pub input_tokens: u64,
+    /// Total output/completion tokens reported across attempts.
+    pub output_tokens: u64,
+    /// Total tokens reported across attempts.
+    pub total_tokens: u64,
+    /// Cached input tokens read across attempts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_read_tokens: u64,
+    /// Cache creation tokens written across attempts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_tokens: u64,
+}
+
 /// Represents structured inspection data emitted by the interpreter.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -109,6 +225,14 @@ pub enum InterpreterInspection {
     Skills(Box<SkillInspection>),
     /// Preserves one exact dispatched model request.
     Request(Box<RequestInspection>),
+    /// Lists the active model and configured model profiles (`/model`).
+    Models(Box<ModelsInspection>),
+    /// Confirms switching to another model profile (`/model PROFILE`).
+    ModelSwitched(Box<ModelSwitchedInspection>),
+    /// Reports workspace git status, diffstat, and unified patch (`/diff`).
+    Diff(Box<DiffInspection>),
+    /// Summarizes session turns, model calls, and token usage (`/cost`).
+    Cost(Box<CostInspection>),
 }
 
 /// Identifies a transient operation occupying the interpreter.

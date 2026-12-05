@@ -1,24 +1,20 @@
 //! The model's one tool, `bash`, and the executor that runs it through a
-//! [`CommandRunner`]. The web client stays here because the service's `web`
-//! program reaches the network, not the workspace.
-
-mod web;
+//! [`CommandRunner`].
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ansi_executor::{BashLimits, CommandOutput, CommandRunner, ShellContext, SystemCommandRunner};
 use serde_json::{Map, Value, json};
 
+use crate::executor::{BashLimits, CommandOutput, CommandRunner, ShellContext, bash_with_limits};
 use crate::{
     AbortSignal, AgentError, Capability, CapabilityExecutor, CapabilityFuture,
     CapabilityInvocation, CommandHooks, DeliverySemantics, NoopCommandHooks, PreCommandDecision,
 };
 
-pub use ansi_executor::{bounded_output, error_result};
-pub use web::{WebSearchClient, WebSearchConfig};
+pub use crate::executor::{bounded_output, error_result};
 
 /// The `bash` tool as the model sees it, pinned to the default 600s schema ceiling.
 ///
@@ -60,35 +56,15 @@ pub fn bash_capability_with_max_timeout(max_timeout_seconds: f64) -> Capability 
 }
 
 /// Executes `bash` calls through one command runner.
-///
-/// # Examples
-///
-/// ```
-/// let executor = ansi_agent::ShellExecutor::default();
-/// drop(executor);
-/// ```
-pub struct ShellExecutor<C = SystemCommandRunner, H = NoopCommandHooks> {
+pub struct ShellExecutor<C, H = NoopCommandHooks> {
     commands: C,
     limits: BashLimits,
     hooks: H,
 }
 
-impl Default for ShellExecutor<SystemCommandRunner, NoopCommandHooks> {
-    fn default() -> Self {
-        ShellExecutor::new(SystemCommandRunner)
-    }
-}
-
 impl<C> ShellExecutor<C, NoopCommandHooks> {
     /// Creates an executor over one explicit shell boundary, such as a
     /// runner that adds an environment and records each command.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let executor = ansi_agent::ShellExecutor::new(ansi_agent::SystemCommandRunner);
-    /// drop(executor);
-    /// ```
     pub fn new(commands: C) -> Self {
         ShellExecutor {
             commands,
@@ -161,13 +137,12 @@ where
         let context = ShellContext {
             event_id: invocation.event_id.clone(),
             environment: BTreeMap::new(),
-            explicit_timeout: invocation.params.contains_key("timeout"),
         };
         let mut runner = HookedCommandRunner {
             commands: &mut self.commands,
             hooks: &mut self.hooks,
         };
-        ansi_executor::bash_with_limits(
+        bash_with_limits(
             &invocation.params,
             &base_directory,
             &context,

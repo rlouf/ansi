@@ -14,9 +14,7 @@ use crate::interpreter::{
     InterpreterError, InterpreterEvent, InterpreterOutcome, InterpreterRequest,
     RUNTIME_EVENT_SCHEMA, SessionHost, TurnOutcome, runtime_event_value,
 };
-use crate::ui::terminal::{
-    AnswerPlacement, ChildOutput, PipeOutput, ShellOutput, require_open_output,
-};
+use crate::ui::terminal::{AnswerPlacement, PipeOutput, ShellOutput, require_open_output};
 use crate::ui::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode};
 
 use super::CliError;
@@ -45,7 +43,6 @@ pub(super) enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
     OneShot(ShellOutput<io::Stderr, io::Stdout>),
     Shell(ShellOutput<io::Stderr, io::Stdout>),
-    Child(ShellOutput<ChildOutput<io::Stderr>, ChildOutput<io::Stdout>>),
     Pipe(PipeOutput),
     Json,
 }
@@ -83,34 +80,12 @@ impl CliOutput {
         )
     }
 
-    pub(super) fn child(turn: u64, format: EventEncoding) -> Self {
-        match format {
-            EventEncoding::JsonLines => return Self::Json,
-            EventEncoding::Rendered => {}
-        }
-        let stdout = io::stdout();
-        let stderr = io::stderr();
-        let answer = AnswerPlacement::for_streams(stdout.is_terminal(), stderr.is_terminal());
-        let style = OutputStyle::detect(&stderr);
-        let invalidated = Arc::default();
-        Self::Child(
-            ShellOutput::new(
-                ChildOutput::new(stderr, "ANSI_CAPTURE_STDERR", Arc::clone(&invalidated)),
-                ChildOutput::new(stdout, "ANSI_CAPTURE_STDOUT", Arc::clone(&invalidated)),
-                turn,
-                style,
-                answer,
-            )
-            .with_terminal(&io::stderr(), invalidated),
-        )
-    }
-
     pub(super) fn one_shot(turn: u64, format: EventEncoding) -> Self {
         match format {
             EventEncoding::JsonLines => return Self::Json,
             EventEncoding::Rendered => {}
         }
-        if !io::stdout().is_terminal() {
+        if !io::stdout().is_terminal() && !io::stderr().is_terminal() {
             return Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain));
         }
         Self::OneShot(
@@ -129,7 +104,6 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.begin_submission(turn, mode),
             Self::Shell(output) | Self::OneShot(output) => output.begin_submission(turn),
-            Self::Child(output) => output.begin_submission(turn),
             Self::Pipe(output) => output.set_turn(turn),
             Self::Json => Ok(()),
         }
@@ -143,7 +117,6 @@ impl CliOutput {
                 require_open_output(&io::stderr())?;
                 presenter.render(output)
             }
-            Self::Child(presenter) => presenter.render(output),
             Self::Pipe(presenter) => presenter.render(output),
             Self::Json => {
                 let output = serde_json::to_string(&json!({
@@ -162,7 +135,6 @@ impl CliOutput {
         match self {
             Self::Human(presenter) => presenter.flush(),
             Self::Shell(output) | Self::OneShot(output) => output.flush(),
-            Self::Child(output) => output.flush(),
             Self::Pipe(output) => output.finish(),
             Self::Json => io::stdout().flush(),
         }
@@ -173,8 +145,7 @@ impl CliOutput {
             Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Shell(output) => output.finish_turn(completion),
             Self::OneShot(output) => output.finish_one_shot(completion),
-            Self::Child(output) => output.finish_turn(completion),
-            Self::Pipe(output) => output.finish_turn(),
+            Self::Pipe(output) => output.finish_turn(completion),
             Self::Json => io::stdout().flush(),
         }
     }

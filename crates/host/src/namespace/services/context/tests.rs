@@ -37,8 +37,7 @@ fn sample_invocation_and_prompt(session_id: &str) -> (AgentInvocation, PromptBui
 
 #[test]
 fn context_is_private_read_only_and_stable_for_each_open() {
-    let directory = tempfile::tempdir().unwrap();
-    let namespace = Namespace::shared(&directory.path().join("ansi.sqlite")).unwrap();
+    let namespace = Namespace::new().unwrap();
     let own = namespace.binding("own").unwrap();
     let peer = namespace.binding("peer").unwrap();
     let mut client = ansi_ninep::Client::connect(namespace.server.socket(), &own).unwrap();
@@ -130,8 +129,7 @@ fn context_is_private_read_only_and_stable_for_each_open() {
 
 #[test]
 fn ctl_handles_compact_pin_unpin_restore_and_rejects_malformed_or_forbidden_ops() {
-    let directory = tempfile::tempdir().unwrap();
-    let namespace = Namespace::shared(&directory.path().join("ansi.sqlite")).unwrap();
+    let namespace = Namespace::new().unwrap();
     let own = namespace.binding("own").unwrap();
     let mut client = ansi_ninep::Client::connect(namespace.server.socket(), &own).unwrap();
 
@@ -331,9 +329,7 @@ fn ctl_handles_compact_pin_unpin_restore_and_rejects_malformed_or_forbidden_ops(
 
 #[test]
 fn context_ctl_accepts_indices_inclusive_ranges_and_unique_prefixes() {
-    let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("ansi.sqlite");
-    let ns = Namespace::shared(&database).unwrap();
+    let ns = Namespace::new().unwrap();
     let binding = ns.binding("sess-selectors").unwrap();
 
     let (invocation, prompt) = sample_invocation_and_prompt("sess-selectors");

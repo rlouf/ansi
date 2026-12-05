@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use ansi_interpreter::{ActivityKind, InterpreterActivity, InterpreterEvent};
+use ansi_interpreter::{
+    ActivityKind, InterpreterActivity, InterpreterEvent, InterpreterInspection,
+};
 
 use super::inspection::{error_line, file_edited_line, render_inspection, shell_command_line};
-use markdown::{MarkdownStreamer, is_diff_notice, style_diff_line};
+use markdown::{MarkdownStreamer, style_diff_line};
 
 const DEFAULT_COMMAND_COLUMNS: usize = 120;
 
@@ -267,18 +269,15 @@ impl<W: Write> ReplRenderer<W> {
             InterpreterEvent::Status(status) => {
                 DurableOutput::block(OutputKind::Action, LineKind::Tool, status.clone())
             }
-            InterpreterEvent::Inspection(inspection) => DurableOutput::block(
-                OutputKind::Action,
-                LineKind::Notice,
-                render_inspection(inspection),
-            ),
-            InterpreterEvent::Notice(notice) => {
-                let kind = if is_diff_notice(notice) {
-                    LineKind::DiffNotice
-                } else {
-                    LineKind::Notice
+            InterpreterEvent::Inspection(inspection) => {
+                let kind = match inspection {
+                    InterpreterInspection::Diff(diff) if !diff.is_clean() => LineKind::Diff,
+                    _ => LineKind::Notice,
                 };
-                DurableOutput::block(OutputKind::Action, kind, notice.clone())
+                DurableOutput::block(OutputKind::Action, kind, render_inspection(inspection))
+            }
+            InterpreterEvent::Notice(notice) => {
+                DurableOutput::block(OutputKind::Action, LineKind::Notice, notice.clone())
             }
             InterpreterEvent::Error(error) => {
                 DurableOutput::block(OutputKind::Action, LineKind::Error, error_line(error))
@@ -583,7 +582,7 @@ impl<W: Write> ReplRenderer<W> {
             LineKind::Assistant
             | LineKind::Tool
             | LineKind::Notice
-            | LineKind::DiffNotice
+            | LineKind::Diff
             | LineKind::Error => indentation,
         };
 
@@ -594,7 +593,7 @@ impl<W: Write> ReplRenderer<W> {
             return Ok(());
         }
 
-        if matches!(kind, LineKind::DiffNotice) {
+        if matches!(kind, LineKind::Diff) {
             if text.is_empty() {
                 return self.render_line(&indentation, "", LineKind::Notice);
             }
@@ -630,18 +629,18 @@ impl<W: Write> ReplRenderer<W> {
             (OutputStyle::Ansi, LineKind::Error) => Some("\x1b[31m"),
             (OutputStyle::Ansi, LineKind::Assistant)
             | (OutputStyle::Ansi, LineKind::ShellAnswer)
-            | (OutputStyle::Ansi, LineKind::DiffNotice)
+            | (OutputStyle::Ansi, LineKind::Diff)
             | (OutputStyle::Monochrome, LineKind::Assistant)
             | (OutputStyle::Monochrome, LineKind::ShellAnswer)
             | (OutputStyle::Monochrome, LineKind::Notice)
-            | (OutputStyle::Monochrome, LineKind::DiffNotice)
+            | (OutputStyle::Monochrome, LineKind::Diff)
             | (OutputStyle::Monochrome, LineKind::Error)
             | (OutputStyle::Plain, LineKind::Assistant)
             | (OutputStyle::Plain, LineKind::ShellAnswer)
             | (OutputStyle::Plain, LineKind::Tool)
             | (OutputStyle::Plain, LineKind::CommandOutput)
             | (OutputStyle::Plain, LineKind::Notice)
-            | (OutputStyle::Plain, LineKind::DiffNotice)
+            | (OutputStyle::Plain, LineKind::Diff)
             | (OutputStyle::Plain, LineKind::Error) => None,
         };
         if let Some(escape) = escape {
@@ -679,7 +678,7 @@ enum LineKind {
     Tool,
     CommandOutput,
     Notice,
-    DiffNotice,
+    Diff,
     Error,
 }
 

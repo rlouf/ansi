@@ -3,7 +3,7 @@
 mod index;
 mod load;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) use self::index::index_effect;
 use self::load::load_effects;
@@ -35,23 +35,30 @@ impl Dispatch {
         &self,
         queue_item_id: &QueueItemId,
     ) -> Result<Option<String>, DispatchError> {
-        self.connection
-            .query_row(
-                "SELECT effect.effect_key
-                 FROM effects AS effect
-                 JOIN journal_entries AS planned
-                   ON planned.event_id = effect.planned_event_id
-                 WHERE effect.queue_item_id = ?1
-                   AND effect.semantics = 'unsafe_to_retry'
-                   AND effect.status IN ('started', 'ambiguous')
-                 ORDER BY planned.cursor ASC, effect.effect_key ASC
-                 LIMIT 1",
-                params![queue_item_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|database| database_error("read blocking unsafe effect", database))
+        blocking_unsafe_effect_in(&self.connection, queue_item_id)
     }
+}
+
+pub(super) fn blocking_unsafe_effect_in(
+    connection: &Connection,
+    queue_item_id: &QueueItemId,
+) -> Result<Option<String>, DispatchError> {
+    connection
+        .query_row(
+            "SELECT effect.effect_key
+             FROM effects AS effect
+             JOIN journal_entries AS planned
+               ON planned.event_id = effect.planned_event_id
+             WHERE effect.queue_item_id = ?1
+               AND effect.semantics = 'unsafe_to_retry'
+               AND effect.status IN ('started', 'ambiguous')
+             ORDER BY planned.cursor ASC, effect.effect_key ASC
+             LIMIT 1",
+            params![queue_item_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|database| database_error("read blocking unsafe effect", database))
 }
 
 fn parse_effect_status(value: &str) -> Option<EffectStatus> {

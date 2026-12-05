@@ -117,11 +117,7 @@ pub struct InteractiveHost {
     guard: Option<tempfile::TempDir>,
     invocation: InvocationContext,
     input_evidence: Option<String>,
-    question_poll: Option<QuestionPoll>,
 }
-
-/// Answers questions a followed turn asks, given the session id.
-pub type QuestionPoll = Box<dyn FnMut(&str) -> Result<(), InterpreterError>>;
 
 impl InteractiveHost {
     /// Starts the runtime for one workspace and opens or resumes a session.
@@ -226,7 +222,6 @@ impl InteractiveHost {
             disconnected: Arc::default(),
             guard: None,
             input_evidence: None,
-            question_poll: None,
         };
         host.name = host.current_name()?;
         Ok(host)
@@ -236,6 +231,19 @@ impl InteractiveHost {
     #[must_use]
     pub fn frontend_id(&self) -> &str {
         &self.frontend
+    }
+
+    /// Returns the private guest 9P socket and actor binding for the current
+    /// session when this host owns a local runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the session's actor cannot be bound.
+    pub fn private_namespace_binding(&self) -> std::io::Result<Option<(PathBuf, String)>> {
+        self.local_server
+            .as_ref()
+            .map(|server| server.private_namespace_binding(&self.session))
+            .transpose()
     }
 
     /// Opens an independent journal reader for a background observer: a
@@ -417,7 +425,6 @@ impl InteractiveHost {
             skills,
             guard: None,
             input_evidence: None,
-            question_poll: None,
         };
         match session {
             Some(selector) => {
@@ -481,11 +488,6 @@ impl InteractiveHost {
     #[must_use]
     pub fn revision_id(&self) -> &str {
         self.revision.revision_id()
-    }
-
-    /// Installs the callback that answers questions while a turn is followed.
-    pub fn set_question_poll(&mut self, poll: QuestionPoll) {
-        self.question_poll = Some(poll);
     }
 
     /// Returns the name of the model the session's agent resolves to, when

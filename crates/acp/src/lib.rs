@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use ansi_host::{
-    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection, RootClient,
+    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
+    RootClient, ensure_runtime, served_socket,
 };
 use ansi_interpreter::{InterpreterRequest, SessionHost, StepBudget};
 use serde_json::{Value, json};
@@ -31,23 +32,6 @@ use protocol::{
     PromptParams, TurnTranslator, error_response, extract_prompt_text, initialize_result,
     ok_response, parse_message, session_update,
 };
-
-/// Resolves or starts the durable runtime socket that backs ACP sessions.
-pub trait RuntimeConnector {
-    /// Returns the socket path of an already-running runtime for `database`, if any.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic string when runtime metadata cannot be read.
-    fn served_socket(&self, database: &Path) -> Result<Option<PathBuf>, String>;
-
-    /// Ensures a durable runtime is serving `workspace` and `database` and returns its socket.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic string when the runtime cannot be started.
-    fn ensure_runtime(&self, workspace: &Path, database: &Path) -> Result<PathBuf, String>;
-}
 
 /// Configuration for running an ACP v1 stdio server.
 pub struct AcpConfig {
@@ -115,7 +99,7 @@ type CancellationMap = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 /// # Errors
 ///
 /// Returns [`AcpError`] on stdio framing failures or unrecoverable startup errors.
-pub fn serve_stdio(config: AcpConfig, connector: &dyn RuntimeConnector) -> Result<(), AcpError> {
+pub fn serve_stdio(config: AcpConfig) -> Result<(), AcpError> {
     let (database, ephemeral_guard) = if config.ephemeral {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ansi.sqlite");
@@ -140,7 +124,6 @@ pub fn serve_stdio(config: AcpConfig, connector: &dyn RuntimeConnector) -> Resul
         agent: config.agent,
         model: config.model,
         step_budget: config.step_budget,
-        connector,
         sessions: BTreeMap::new(),
         cancellations,
     };
@@ -213,7 +196,7 @@ fn read_stdin_loop(tx: mpsc::Sender<ReaderEvent>, cancellations: CancellationMap
     }
 }
 
-struct AcpServer<'a> {
+struct AcpServer {
     default_workspace: PathBuf,
     database: PathBuf,
     ephemeral: bool,
@@ -222,12 +205,11 @@ struct AcpServer<'a> {
     agent: InteractiveAgent,
     model: Option<ansi_manifest::ModelSpec>,
     step_budget: StepBudget,
-    connector: &'a dyn RuntimeConnector,
     sessions: BTreeMap<String, InteractiveHost>,
     cancellations: CancellationMap,
 }
 
-impl AcpServer<'_> {
+impl AcpServer {
     fn handle_message(
         &mut self,
         message: IncomingMessage,
@@ -436,21 +418,14 @@ impl AcpServer<'_> {
             let socket = if self.ephemeral {
                 self.ephemeral_socket
                     .clone()
-                    .or_else(|| self.connector.served_socket(&self.database).ok().flatten())
+                    .or_else(|| served_socket(&self.database).ok().flatten())
                     .ok_or_else(|| {
                         AcpError::Session(format!("session `{selector}` is not available"))
                     })?
             } else {
-                match self
-                    .connector
-                    .served_socket(&self.database)
-                    .map_err(AcpError::Session)?
-                {
+                match served_socket(&self.database).map_err(AcpError::Session)? {
                     Some(socket) => socket,
-                    None => self
-                        .connector
-                        .ensure_runtime(workspace, &self.database)
-                        .map_err(AcpError::Session)?,
+                    None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session)?,
                 }
             };
             InteractiveHost::connect_session(&socket, &selector).map_err(session_err)?
@@ -468,7 +443,7 @@ impl AcpServer<'_> {
                 if let Some(socket) = self
                     .ephemeral_socket
                     .clone()
-                    .or_else(|| self.connector.served_socket(&self.database).ok().flatten())
+                    .or_else(|| served_socket(&self.database).ok().flatten())
                 {
                     InteractiveHost::attach(config, &socket).map_err(session_err)?
                 } else {
@@ -477,16 +452,9 @@ impl AcpServer<'_> {
                     host
                 }
             } else {
-                let socket = match self
-                    .connector
-                    .served_socket(&self.database)
-                    .map_err(AcpError::Session)?
-                {
+                let socket = match served_socket(&self.database).map_err(AcpError::Session)? {
                     Some(socket) => socket,
-                    None => self
-                        .connector
-                        .ensure_runtime(workspace, &self.database)
-                        .map_err(AcpError::Session)?,
+                    None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session)?,
                 };
                 InteractiveHost::attach(config, &socket).map_err(session_err)?
             }
@@ -528,10 +496,10 @@ impl AcpServer<'_> {
     }
 
     fn list_sessions(&self, cwd_filter: Option<&Path>) -> Result<Vec<AcpSessionInfo>, AcpError> {
-        let socket = self.ephemeral_socket.clone().or(self
-            .connector
-            .served_socket(&self.database)
-            .map_err(AcpError::Session)?);
+        let socket = self
+            .ephemeral_socket
+            .clone()
+            .or(served_socket(&self.database).map_err(AcpError::Session)?);
         let entries = if let Some(socket) = socket {
             let root = RootClient::attach(&socket).map_err(session_err)?;
             root.session_index().map_err(session_err)?

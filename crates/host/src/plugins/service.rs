@@ -110,7 +110,7 @@ pub struct LeaseRequest {
     /// The permission classes granted per plugin name.
     pub grants: BTreeMap<String, Grants>,
     /// Web search mounted at `/tools/web/search`, with credentials kept on the host.
-    pub web_search: Option<ansi_agent::WebSearchConfig>,
+    pub web_search: Option<crate::services::WebSearchConfig>,
     /// The journal event the shell runs under, if any.
     pub event_id: Option<String>,
     /// Where the shell's plugin facts are recorded.
@@ -176,6 +176,7 @@ struct Inner {
     root: PathBuf,
     leases: Mutex<BTreeMap<String, Leased>>,
     shim_dir: Mutex<Option<PathBuf>>,
+    namespace: Option<Arc<crate::services::namespace::Namespace>>,
     namespaces: Mutex<BTreeMap<PathBuf, Arc<crate::services::namespace::Namespace>>>,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<Connection>>>,
 }
@@ -204,6 +205,20 @@ impl PluginService {
     /// Returns [`ServiceError`] when the directories or the shared I/O runtime
     /// cannot be created.
     pub fn start(config: ServiceConfig) -> Result<Arc<Self>, ServiceError> {
+        Self::start_inner(config, None)
+    }
+
+    pub(crate) fn start_with_namespace(
+        config: ServiceConfig,
+        namespace: Arc<crate::services::namespace::Namespace>,
+    ) -> Result<Arc<Self>, ServiceError> {
+        Self::start_inner(config, Some(namespace))
+    }
+
+    fn start_inner(
+        config: ServiceConfig,
+        namespace: Option<Arc<crate::services::namespace::Namespace>>,
+    ) -> Result<Arc<Self>, ServiceError> {
         sweep_stale_roots(&config.runtime_dir);
         let ordinal = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
         let root = config
@@ -217,6 +232,7 @@ impl PluginService {
             root,
             leases: Mutex::new(BTreeMap::new()),
             shim_dir: Mutex::new(None),
+            namespace,
             namespaces: Mutex::default(),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
         });
@@ -319,16 +335,22 @@ impl PluginService {
         owner: Option<Owner>,
         workspace: Option<&Path>,
     ) -> io::Result<(ShellLease, PathBuf, PathBuf)> {
-        let namespace =
-            crate::services::namespace::Namespace::shared(&request.tool_context.database)?;
-        self.inner
-            .namespaces
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .insert(
-                request.tool_context.database.clone(),
-                Arc::clone(&namespace),
-            );
+        let namespace = if let Some(namespace) = &self.inner.namespace {
+            Arc::clone(namespace)
+        } else {
+            let mut namespaces = self
+                .inner
+                .namespaces
+                .lock()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            if let Some(existing) = namespaces.get(&request.tool_context.database) {
+                Arc::clone(existing)
+            } else {
+                let created = crate::services::namespace::Namespace::new()?;
+                namespaces.insert(request.tool_context.database.clone(), Arc::clone(&created));
+                created
+            }
+        };
         if request.tool_context.session != request.session_id {
             return Err(io::Error::other("tool context and lease session differ"));
         }
@@ -416,6 +438,7 @@ impl PluginService {
 /// test, then never pays for a socket, a runtime, or a listener thread.
 pub struct LazyPluginService {
     config: ServiceConfig,
+    namespace: Option<Arc<crate::services::namespace::Namespace>>,
     started: Mutex<Option<Arc<PluginService>>>,
 }
 
@@ -424,6 +447,18 @@ impl LazyPluginService {
     pub fn new(config: ServiceConfig) -> Self {
         LazyPluginService {
             config,
+            namespace: None,
+            started: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_namespace(
+        config: ServiceConfig,
+        namespace: Arc<crate::services::namespace::Namespace>,
+    ) -> Self {
+        LazyPluginService {
+            config,
+            namespace: Some(namespace),
             started: Mutex::new(None),
         }
     }
@@ -485,7 +520,12 @@ impl LazyPluginService {
         if let Some(service) = &*started {
             return Ok(Arc::clone(service));
         }
-        let service = PluginService::start(self.config.clone())?;
+        let service = match &self.namespace {
+            Some(namespace) => {
+                PluginService::start_with_namespace(self.config.clone(), Arc::clone(namespace))?
+            }
+            None => PluginService::start(self.config.clone())?,
+        };
         *started = Some(Arc::clone(&service));
         Ok(service)
     }

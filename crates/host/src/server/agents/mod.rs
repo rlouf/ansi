@@ -55,16 +55,14 @@ Executable commands (run any with --help or --describe):\n\
   /sessions/send --session <name-or-id> --text \"...\" [--key KEY]\n\
       Send a follow-up turn to a child session (or self).\n\
   /sessions/cancel --session <name-or-id> [--cascade]\n\
-      Cancel active turns on a session.\n\
-  /sessions/answer --session <name-or-id> --text \"...\" [--question-id ID]\n\
-      Answer a pending question from a child session.\n\n\
+      Cancel active turns on a session.\n\n\
 The turn is the unit. Each directory has turns/N/ for its turns, numbered from one: \
 input is the prompt, answer is the completed answer and a read of it waits until the \
 answer exists, status is queued, running, completed, cancelled, or failed, progress is \
 what the turn reports while it runs, item.json and attempts are the runtime's records. \
 To wait for a child's answer, read turns/N/answer. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
-record, questions what its runs asked, and sessions/ its own children.\n\n\
+record, and sessions/ its own children.\n\n\
 Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
 and direct 9P clients.\n";
 
@@ -258,8 +256,7 @@ impl Directories {
                         "cwd": { "type": "string", "minLength": 1, "description": "Optional working directory (defaults to parent's cwd)" },
                         "revision_id": { "type": "string", "minLength": 1, "description": "Optional project revision id" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" },
-                        "stdin": { "type": "string", "description": "Optional stdin evidence text" },
-                        "strict_filter": { "type": "boolean", "description": "Enable strict filter mode" }
+                        "stdin": { "type": "string", "description": "Optional stdin evidence text" }
                     }
                 }),
                 Arc::clone(&agents),
@@ -289,21 +286,6 @@ impl Directories {
                     "properties": {
                         "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
                         "cascade": { "type": "boolean", "description": "Also cancel child sessions recursively" }
-                    }
-                }),
-                Arc::clone(&agents),
-            ),
-            SessionAction::new(
-                "answer",
-                "Answer a pending question from a session.",
-                json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["session", "text"],
-                    "properties": {
-                        "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
-                        "text": { "type": "string", "minLength": 1, "description": "Answer text" },
-                        "question_id": { "type": "string", "minLength": 1, "description": "Optional specific question id" }
                     }
                 }),
                 agents,
@@ -343,7 +325,7 @@ impl Listing for AgentsListing {
             ),
         ];
         if self.with_self {
-            for op in ["spawn", "send", "cancel", "answer"] {
+            for op in ["spawn", "send", "cancel"] {
                 entries.push((
                     op.to_owned(),
                     stub_entry(&ActionId::new("sessions", op).expect("valid id")),
@@ -362,9 +344,9 @@ impl Listing for AgentsListing {
         match name {
             "help" => Ok(Some(Entry::File(Arc::from(HELP.as_bytes())))),
             "new" => Ok(Some(Entry::Control(Arc::new(New(Arc::clone(agents)))))),
-            op @ ("spawn" | "send" | "cancel" | "answer") if self.with_self => Ok(Some(
-                stub_entry(&ActionId::new("sessions", op).expect("valid id")),
-            )),
+            op @ ("spawn" | "send" | "cancel") if self.with_self => Ok(Some(stub_entry(
+                &ActionId::new("sessions", op).expect("valid id"),
+            ))),
             "self" if self.with_self => Ok(Some(agents.own()?)),
             other => Ok(agents.child(other)?.map(|child| agents.directory(child))),
         }
@@ -408,12 +390,6 @@ impl New {
         // and working directory so a sandboxed model cannot escalate.
         let named = |field: &str| record.get(field).and_then(Value::as_str);
         let (revision_id, agent, cwd) = if !trusted {
-            if named("lease").is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a guest session cannot supply an executor lease",
-                ));
-            }
             let (parent_revision, parent_agent, parent_cwd) = self
                 .0
                 .read(|dispatch| parent_context(dispatch, &self.0.session))?;
@@ -454,21 +430,8 @@ impl New {
             agent,
             cwd: cwd.map(PathBuf::from),
             stdin: named("stdin").map(str::to_owned),
-            history_notice: if trusted {
-                named("history_notice").map(PathBuf::from)
-            } else {
-                None
-            },
-            strict_filter: record
-                .get("strict_filter")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
         });
-        let mut params = admission.to_params();
-        if trusted && let Some(lease) = named("lease") {
-            params.insert("lease".to_owned(), json!(lease));
-        }
-        let admitted = self.0.act_with_trust(params, trusted)?;
+        let admitted = self.0.act_with_trust(admission.to_params(), trusted)?;
         let id = admitted
             .get("id")
             .and_then(Value::as_str)

@@ -6,7 +6,9 @@
 //! process opens the store, and leaves the interactive host with a single
 //! backend.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 
 use std::thread::JoinHandle;
@@ -26,6 +28,7 @@ const FINISHED_POLL: Duration = Duration::from_millis(250);
 /// A server bound inside this process, stopped when the host shuts down.
 pub struct LocalServer {
     socket: PathBuf,
+    namespace: Arc<crate::services::namespace::Namespace>,
     instance_id: String,
     /// Dropping it asks the serving thread to stop.
     stop: Option<oneshot::Sender<()>>,
@@ -50,7 +53,8 @@ impl LocalServer {
         let instance_id = format!("local-{}", uuid::Uuid::new_v4());
         let socket = paths.socket().to_path_buf();
         let workspace = workspace.to_path_buf();
-        let (ready, bound) = mpsc::channel::<Result<(), OwnershipError>>();
+        let (ready, bound) =
+            mpsc::channel::<Result<Arc<crate::services::namespace::Namespace>, OwnershipError>>();
         let (stop, mut stop_requested) = oneshot::channel::<()>();
         let served_id = instance_id.clone();
         let thread = std::thread::Builder::new()
@@ -76,7 +80,7 @@ impl LocalServer {
                             return Err(detail);
                         }
                     };
-                    let _sent = ready.send(Ok(()));
+                    let _sent = ready.send(Ok(owned.state().runtime().namespace()));
                     let mut host_shutdown = owned.server().host_shutdown();
                     loop {
                         tokio::select! {
@@ -100,8 +104,9 @@ impl LocalServer {
                 RuntimeError::new(format!("cannot start the server thread: {error}"))
             })?;
         match bound.recv_timeout(BIND_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(namespace)) => Ok(Self {
                 socket,
+                namespace,
                 instance_id,
                 stop: Some(stop),
                 thread: Some(thread),
@@ -133,6 +138,14 @@ impl LocalServer {
     #[must_use]
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Returns the private guest 9P socket and actor binding for `session`.
+    pub(crate) fn private_namespace_binding(&self, session: &str) -> io::Result<(PathBuf, String)> {
+        Ok((
+            self.namespace.socket().to_path_buf(),
+            self.namespace.binding(session)?,
+        ))
     }
 
     /// The instance id the server announces.

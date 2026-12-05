@@ -12,61 +12,6 @@ use serde_json::{Map, Value};
 
 use crate::error::{ManifestError, ManifestErrorKind};
 pub use crate::event::{EventRegistry, scheduled_event_type};
-pub use crate::manifest::{
-    EXECUTION_MANIFEST_SCHEMA, EXECUTION_MANIFEST_VERSION, ExecutionManifest, ExecutionManifestId,
-    PROJECT_MANIFEST_SCHEMA, PROJECT_MANIFEST_VERSION, ProjectManifest, ProjectRevisionId,
-    execution_manifest, project_manifest, restore_execution_manifest, restore_project_manifest,
-    verify_execution_manifest, verify_project_manifest,
-};
-pub use crate::project::{
-    AgentProject, AgentProjectInput, AgentValidationContext, compile_project, validate_agent,
-};
-
-/// Identifies the exact implementation behind one host-supplied declaration.
-///
-/// The host decides which bytes define an implementation and supplies their
-/// plain content address. Authoring records the value without inspecting a
-/// process, package, or filesystem path.
-///
-/// # Examples
-///
-/// ```
-/// let fingerprint = ansi_manifest::ImplementationFingerprint::new(
-///     ansi_substrate::hash_bytes(b"implementation"),
-/// );
-/// assert_eq!(fingerprint.as_hash(), ansi_substrate::hash_bytes(b"implementation"));
-/// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct ImplementationFingerprint(Hash);
-
-impl ImplementationFingerprint {
-    /// Creates a fingerprint from a plain content address.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let hash = ansi_substrate::hash_bytes(b"implementation");
-    /// let fingerprint = ansi_manifest::ImplementationFingerprint::new(hash);
-    /// assert_eq!(fingerprint.as_hash(), hash);
-    /// ```
-    pub fn new(hash: Hash) -> Self {
-        ImplementationFingerprint(hash)
-    }
-
-    /// Returns the plain implementation content address.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let hash = ansi_substrate::hash_bytes(b"implementation");
-    /// let fingerprint = ansi_manifest::ImplementationFingerprint::new(hash);
-    /// assert_eq!(fingerprint.as_hash(), hash);
-    /// ```
-    pub fn as_hash(&self) -> Hash {
-        self.0
-    }
-}
 
 /// Names how an effect may be retried after an interrupted call.
 ///
@@ -729,54 +674,6 @@ impl<'de> Deserialize<'de> for CapabilityId {
             .parse::<CapabilityId>()
             .map_err(|error| D::Error::custom(error.to_string()))
     }
-}
-
-/// Declares one host-supplied capability without an executable callback.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilitySpec {
-    /// Carries the canonical provider-qualified identity.
-    pub id: CapabilityId,
-    /// Carries the model-facing name used by authored tool selections.
-    pub name: String,
-    /// Explains the operation to a model.
-    pub description: String,
-    /// Validates canonical JSON arguments.
-    pub input_schema: Map<String, Value>,
-    /// States the retry contract for an effectful operation.
-    pub delivery_semantics: Option<DeliverySemantics>,
-    /// Restricts an authored capability to one agent when present.
-    pub owner: Option<String>,
-    /// Identifies the implementation supplied by the host.
-    pub implementation: ImplementationFingerprint,
-}
-
-/// Declares one host-supplied executor provider.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutorProviderSpec {
-    /// Names the provider selected from agent frontmatter.
-    pub id: String,
-    /// Identifies the provider implementation supplied by the host.
-    pub implementation: ImplementationFingerprint,
-}
-
-/// Declares one host-resolved model selection.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelSelectionSpec {
-    /// Names the configuration profile.
-    pub profile: String,
-    /// Names the provider model.
-    pub model: String,
-    /// Carries the provider endpoint.
-    pub url: String,
-    /// Carries an optional reasoning selection.
-    pub thinking: Option<String>,
-    /// Selects the provider protocol.
-    pub api: String,
-    /// Identifies the model adapter implementation.
-    pub implementation: ImplementationFingerprint,
 }
 
 /// Returns whether an enabled agent subscribes to `event_type` (exact or glob match on event name).

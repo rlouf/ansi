@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 ansi-agent = { path = "../agent" }
 ansi-dispatch = { path = "../dispatch" }
-ansi-executor = { path = "../executor" }
 ansi-interpreter = { path = "../interpreter" }
 ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }

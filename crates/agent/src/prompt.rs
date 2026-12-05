@@ -18,19 +18,17 @@ mod values;
 pub use compaction::{
     AGENT_COMPACTION_PRODUCER, ContextCompaction, ContextErrorKind, ContextPin, ContextState,
     ContextStateProvider, ContextValidationError, HarnessPinInfo, MAX_COMPACTION_SUMMARY_BYTES,
-    MAX_PIN_REASON_CHARS, PreparedCompaction, PromptTransform, component_match_key,
-    estimated_component_tokens, harness_pin_info, is_harness_pinned, matching_agent_pin,
-    prepare_compaction, resolve_pinned_object_ids, validate_b3_object_id, validate_pin,
-    validate_restore, validate_unpin,
+    MAX_PIN_REASON_CHARS, PreparedCompaction, PromptTransform, estimated_component_tokens,
+    harness_pin_info, is_harness_pinned, matching_agent_pin, prepare_compaction,
+    resolve_pinned_object_ids, validate_b3_object_id, validate_pin, validate_restore,
+    validate_unpin,
 };
 
 use system::render_system_prompt;
 use timeline::{component_messages, from_message_boundary, project_timeline};
 use values::object;
 
-const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.";
-const GREP_POLICY: &str =
-    "Use `grep` to locate occurrences before reading files when the target text/symbol is known.";
+const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.";
 /// Bounds the historical timeline considered for each model call.
 pub const TIMELINE_TAIL_LIMIT: usize = 50;
 
@@ -117,6 +115,10 @@ impl Default for PromptInput {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Carries one prompt component before or after trace addressing.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PromptComponent {
@@ -134,6 +136,10 @@ pub struct PromptComponent {
     pub links: Vec<String>,
     /// Identifies the addressed component after trace construction.
     pub object_id: Option<String>,
+    /// Reports whether this component was projected from prior-turn history
+    /// rather than the current turn (excluded from content-addressed identity).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub historical: bool,
 }
 
 /// Returns one fully addressed prompt and its exact model request.
@@ -221,6 +227,7 @@ pub fn build_prompt(
         source_object_id: None,
         links: Vec::new(),
         object_id: None,
+        historical: false,
     }];
     components.push(PromptComponent {
         kind: "tool_descriptor_set".to_owned(),
@@ -233,6 +240,7 @@ pub fn build_prompt(
         source_object_id: None,
         links: Vec::new(),
         object_id: None,
+        historical: false,
     });
     let context = context.trim();
     if !context.is_empty() {
@@ -247,6 +255,7 @@ pub fn build_prompt(
             source_object_id: None,
             links: Vec::new(),
             object_id: None,
+            historical: false,
         });
     }
     components.extend(content_components.clone());
@@ -281,6 +290,7 @@ pub fn build_prompt(
         source_object_id: None,
         links: Vec::new(),
         object_id: None,
+        historical: false,
     });
     components.extend(project_timeline(current_events, false)?);
 

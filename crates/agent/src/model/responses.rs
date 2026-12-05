@@ -5,8 +5,10 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
+use super::DecodedModelStream;
 use super::sse::{decode_stream_event, format_stream_error};
-use super::{DecodedModelStream, ModelInput, Observation};
+use super::{DecodedModelTurn, ModelInput, NormalizedUsage, Observation, StreamFrameError};
 use crate::error::AgentError;
 
 const RESPONSES_ITEMS_FIELD: &str = "_responses_items";
@@ -160,9 +162,9 @@ pub fn codex_request_headers(
 pub fn decode_responses_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = ResponsesStreamDecoder::default();
     for frame in frames {
-        decoder.push_frame(frame)?;
+        decoder.push_frame(frame).map_err(|failure| failure.error)?;
     }
-    decoder.finish()
+    decoder.finish().map(DecodedModelTurn::into_legacy_stream)
 }
 
 #[derive(Default)]
@@ -171,7 +173,7 @@ struct ResponsesAccumulator {
     reasoning: Vec<String>,
     items: Vec<Value>,
     tool_calls: Vec<Value>,
-    usage: Option<Map<String, Value>>,
+    usage: Option<NormalizedUsage>,
     status: Option<String>,
     observations: Vec<Observation>,
 }
@@ -183,7 +185,7 @@ pub(super) struct ResponsesStreamDecoder {
 }
 
 impl ResponsesStreamDecoder {
-    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, AgentError> {
+    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, StreamFrameError> {
         if self.done {
             return Ok(Vec::new());
         }
@@ -204,22 +206,39 @@ impl ResponsesStreamDecoder {
             || !self.accumulator.reasoning.is_empty()
     }
 
-    pub(super) fn finish(self) -> Result<DecodedModelStream, AgentError> {
+    pub(super) fn finish(self) -> Result<DecodedModelTurn, AgentError> {
         self.accumulator.response()
     }
 }
 
 impl ResponsesAccumulator {
-    fn add_event(&mut self, event: &Map<String, Value>) -> Result<(), AgentError> {
+    fn add_event(&mut self, event: &Map<String, Value>) -> Result<(), StreamFrameError> {
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         if event_type == "error" {
-            return Err(AgentError::model(format!(
-                "model request failed: {}",
-                format_stream_error(&Value::Object(event.clone()))
-            )));
+            let error_obj = event
+                .get("error")
+                .and_then(Value::as_object)
+                .unwrap_or(event);
+            return Err(StreamFrameError::provider(
+                AgentError::model(format!(
+                    "model request failed: {}",
+                    format_stream_error(&Value::Object(event.clone()))
+                )),
+                Some(error_obj),
+                event,
+            ));
         }
         if event_type == "response.failed" {
-            return Err(response_failure(event));
+            let error_obj = event
+                .get("response")
+                .and_then(Value::as_object)
+                .and_then(|response| response.get("error"))
+                .and_then(Value::as_object);
+            return Err(StreamFrameError::provider(
+                response_failure(event),
+                error_obj,
+                event,
+            ));
         }
         if event_type == "response.reasoning_summary_text.delta"
             || event_type == "response.reasoning_text.delta"
@@ -301,10 +320,10 @@ impl ResponsesAccumulator {
         else {
             return;
         };
-        self.usage = Some(responses_usage(usage));
+        self.usage = NormalizedUsage::from_json(usage);
     }
 
-    fn response(self) -> Result<DecodedModelStream, AgentError> {
+    fn response(self) -> Result<DecodedModelTurn, AgentError> {
         let Some(status) = &self.status else {
             return Err(AgentError::model(
                 "model stream failed: stream ended before response.completed",
@@ -375,16 +394,15 @@ impl ResponsesAccumulator {
             "incomplete" => "length",
             status => status,
         };
-        let mut response = Map::new();
-        response.insert(
-            "choices".to_owned(),
-            json!([{"message": message, "finish_reason": finish_reason}]),
-        );
-        if let Some(usage) = self.usage {
-            response.insert("usage".to_owned(), Value::Object(usage));
-        }
-        Ok(DecodedModelStream {
-            response,
+        Ok(DecodedModelTurn {
+            message,
+            finish_reason: Some(finish_reason.to_owned()),
+            usage: self.usage,
+            stop_reason: None,
+            model: None,
+            id: None,
+            extra_metadata: Map::new(),
+            include_choice_index: false,
             observations: self.observations,
         })
     }
@@ -511,38 +529,6 @@ fn reasoning_effort(thinking: Option<&str>) -> &'static str {
         return "high";
     }
     "medium"
-}
-
-fn responses_usage(usage: &Map<String, Value>) -> Map<String, Value> {
-    let fields = [
-        ("prompt_tokens", "input_tokens"),
-        ("completion_tokens", "output_tokens"),
-        ("total_tokens", "total_tokens"),
-    ];
-    let mut output = Map::new();
-    for (target, source) in fields {
-        let Some(value) = usage
-            .get(source)
-            .filter(|value| value.is_i64() || value.is_u64())
-        else {
-            continue;
-        };
-        output.insert(target.to_owned(), value.clone());
-    }
-    let cached = usage
-        .get("cache_read_input_tokens")
-        .or_else(|| usage.get("cached_tokens"))
-        .or_else(|| {
-            usage
-                .get("input_tokens_details")
-                .and_then(Value::as_object)
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .filter(|value| value.is_i64() || value.is_u64());
-    if let Some(value) = cached {
-        output.insert("cache_read_input_tokens".to_owned(), value.clone());
-    }
-    output
 }
 
 fn response_failure(event: &Map<String, Value>) -> AgentError {

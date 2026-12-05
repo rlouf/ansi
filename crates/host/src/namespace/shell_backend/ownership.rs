@@ -4,7 +4,7 @@ use std::io;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use ansi_executor::AbortSignal;
+use ansi_agent::AbortSignal;
 
 const LEASE_DURATION: Duration = Duration::from_secs(15);
 

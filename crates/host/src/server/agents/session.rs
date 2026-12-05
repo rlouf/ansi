@@ -21,25 +21,11 @@ use super::{Agents, AgentsListing};
 use crate::Projection;
 use crate::documents::{document, lines};
 use crate::journal_read::JournalRead;
-use crate::runtime_services::{
-    Delegation, child_questions, delegations, incomplete_delegations, session_status,
-};
+use crate::runtime_services::{Delegation, session_status};
 
 /// The operations a session's `ctl` accepts, each the session-control
 /// action of the same name.
-const OPS: [&str; 11] = [
-    "send",
-    "cancel",
-    "answer",
-    "claim_input",
-    "wait_on",
-    "wait_off",
-    "history_notice",
-    "name",
-    "fork",
-    "bind",
-    "command",
-];
+const OPS: [&str; 6] = ["send", "cancel", "name", "fork", "bind", "command"];
 
 /// One session's directory: the session itself at `self`, or a child.
 pub(super) struct Agent {
@@ -56,7 +42,6 @@ impl Listing for Agent {
             "session.json",
             "status",
             "ctl",
-            "questions",
             "turns",
             "events",
             "progress",
@@ -85,7 +70,6 @@ impl Listing for Agent {
             "config.json" => Some(file(Kind::Config)),
             "session.json" => Some(file(Kind::Session)),
             "status" => Some(file(Kind::Status)),
-            "questions" => Some(file(Kind::Questions)),
             "turns" => Some(Entry::Directory(Arc::new(Turns {
                 agents: Arc::clone(&self.agents),
                 session: self.session.clone(),
@@ -118,7 +102,6 @@ enum Kind {
     Config,
     Session,
     Status,
-    Questions,
 }
 
 struct SessionFile {
@@ -155,28 +138,14 @@ impl View for SessionFile {
                     .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error.to_string()))?;
                 document(&serde_json::to_value(record).map_err(io::Error::other)?)
             }
-            Kind::Status => match session_status(dispatch, session, child) {
-                Ok(status) => document(&status),
-                // A child whose setup failed or has not finished has no
-                // turn yet; its record is what the runtime knows of it.
-                Err(error) => {
-                    let children = delegations(dispatch).map_err(io::Error::other)?;
-                    let setup = incomplete_delegations(dispatch, &children)
-                        .map_err(io::Error::other)?
-                        .into_iter()
-                        .find(|setup| setup["id"] == *session);
-                    match setup {
-                        Some(setup) => document(&setup),
-                        None => Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("unknown session ID {session:?}: {error}"),
-                        )),
-                    }
-                }
-            },
-            Kind::Questions => document(&Value::Array(
-                child_questions(dispatch, session).map_err(io::Error::other)?,
-            )),
+            Kind::Status => session_status(dispatch, session, child)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown session ID {session:?}: {error}"),
+                    )
+                })
+                .and_then(|status| document(&status)),
         })
     }
 }
@@ -375,10 +344,7 @@ impl Control for Ctl {
             .to_owned();
         let own = self.session == self.agents.session;
         if !trusted {
-            if matches!(
-                op.as_str(),
-                "name" | "fork" | "bind" | "command" | "history_notice"
-            ) {
+            if matches!(op.as_str(), "name" | "fork" | "bind" | "command") {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "a fact about a session is stated by its frontend, not by an agent",
@@ -401,7 +367,6 @@ impl Control for Ctl {
         for (field, value) in record {
             match field.as_str() {
                 "op" | "id" | "action" | "origin" => {}
-                "lease" if !trusted => {}
                 "key" if op == "send" => {
                     params.insert("key".to_owned(), value);
                 }

@@ -3,7 +3,7 @@
 //! A claim and its locks are coordination state, not journal facts, so they
 //! expire, renew, and are discarded when projections are rebuilt.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -51,6 +51,32 @@ impl Dispatch {
         now_ms: i64,
         lane: QueueLane,
     ) -> Result<Option<QueueClaim>, DispatchError> {
+        self.claim_next_queue_item_in_lane_excluding(
+            worker_name,
+            token,
+            lease_ms,
+            now_ms,
+            lane,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Claims the oldest eligible queue item in `lane` whose session is not in
+    /// `excluded_sessions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] for an empty worker, invalid lease, reused
+    /// token, corrupt projection, or storage failure.
+    pub fn claim_next_queue_item_in_lane_excluding(
+        &mut self,
+        worker_name: &str,
+        token: ClaimToken,
+        lease_ms: u64,
+        now_ms: i64,
+        lane: QueueLane,
+        excluded_sessions: &BTreeSet<String>,
+    ) -> Result<Option<QueueClaim>, DispatchError> {
         if worker_name.is_empty() {
             return Err(DispatchError::InvalidCoordinationInput {
                 field: "worker_name",
@@ -69,6 +95,13 @@ impl Dispatch {
         }
         let candidates = claim_candidates(&transaction, now_ms, lane)?;
         for candidate in candidates {
+            if candidate
+                .session_id
+                .as_deref()
+                .is_some_and(|session| excluded_sessions.contains(session))
+            {
+                continue;
+            }
             if !locks_are_available(&transaction, &candidate.lock_keys, now_ms)? {
                 continue;
             }
@@ -322,6 +355,7 @@ impl Dispatch {
 
 struct ClaimCandidate {
     queue_item_id: QueueItemId,
+    session_id: Option<String>,
     lock_keys: Vec<String>,
 }
 
@@ -370,7 +404,7 @@ fn claim_candidates(
         }
     };
     let query = format!(
-        "SELECT queue.queue_item_id, queue.lock_keys_json
+        "SELECT queue.queue_item_id, queue.session_id, queue.lock_keys_json
              FROM queue_items AS queue
              WHERE queue.status = 'available'
                {lane_predicate}
@@ -408,12 +442,16 @@ fn claim_candidates(
         .map_err(|error| database_error("prepare claim candidates", error))?;
     let rows = statement
         .query_map(params![now_ms], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(|error| database_error("read claim candidates", error))?;
     let mut candidates = Vec::new();
     for row in rows {
-        let (queue_item_id, lock_keys_json) =
+        let (queue_item_id, session_id, lock_keys_json) =
             row.map_err(|error| database_error("read claim candidate", error))?;
         let queue_item_id = QueueItemId::from_str(&queue_item_id)
             .map_err(|_error| corrupt_projection("queue_items", "queue_item_id"))?;
@@ -427,6 +465,7 @@ fn claim_candidates(
         }
         candidates.push(ClaimCandidate {
             queue_item_id,
+            session_id,
             lock_keys,
         });
     }

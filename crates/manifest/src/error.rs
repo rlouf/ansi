@@ -267,18 +267,11 @@ impl ManifestErrorKind {
 /// ```
 /// let spec = ansi_manifest::parse_agent(
 ///     "worker",
-///     b"---\naccepts: missing\n---\n",
+///     b"---\ncustom_ext: 1\n---\n",
 /// )?;
-/// let events = ansi_manifest::EventRegistry::new();
-/// let error = ansi_manifest::validate_agent(
-///     &spec,
-///     &ansi_manifest::AgentValidationContext {
-///         events: Some(&events),
-///         ..Default::default()
-///     },
-/// )
-/// .unwrap_err();
+/// let error = ansi_manifest::validate_agent(&spec).unwrap_err();
 /// assert_eq!(error.subject(), Some("worker"));
+/// assert_eq!(error.field(), Some("custom_ext"));
 /// # Ok::<(), ansi_manifest::AgentSpecError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,17 +322,9 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nsubscribes: missing\n---\n",
+    ///     b"---\ncustom_ext: 1\n---\n",
     /// )?;
-    /// let events = ansi_manifest::EventRegistry::new();
-    /// let error = ansi_manifest::validate_agent(
-    ///     &spec,
-    ///     &ansi_manifest::AgentValidationContext {
-    ///         events: Some(&events),
-    ///         ..Default::default()
-    ///     },
-    /// )
-    /// .unwrap_err();
+    /// let error = ansi_manifest::validate_agent(&spec).unwrap_err();
     /// assert_eq!(error.subject(), Some("worker"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
@@ -354,18 +339,10 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nsubscribes: missing\n---\n",
+    ///     b"---\ncustom_ext: 1\n---\n",
     /// )?;
-    /// let events = ansi_manifest::EventRegistry::new();
-    /// let error = ansi_manifest::validate_agent(
-    ///     &spec,
-    ///     &ansi_manifest::AgentValidationContext {
-    ///         events: Some(&events),
-    ///         ..Default::default()
-    ///     },
-    /// )
-    /// .unwrap_err();
-    /// assert_eq!(error.field(), Some("subscribes"));
+    /// let error = ansi_manifest::validate_agent(&spec).unwrap_err();
+    /// assert_eq!(error.field(), Some("custom_ext"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
     pub fn field(&self) -> Option<&str> {
@@ -379,18 +356,10 @@ impl ManifestError {
     /// ```
     /// let spec = ansi_manifest::parse_agent(
     ///     "worker",
-    ///     b"---\nsubscribes: missing\n---\n",
+    ///     b"---\ncustom_ext: 1\n---\n",
     /// )?;
-    /// let events = ansi_manifest::EventRegistry::new();
-    /// let error = ansi_manifest::validate_agent(
-    ///     &spec,
-    ///     &ansi_manifest::AgentValidationContext {
-    ///         events: Some(&events),
-    ///         ..Default::default()
-    ///     },
-    /// )
-    /// .unwrap_err();
-    /// assert!(error.detail().contains("unknown event"));
+    /// let error = ansi_manifest::validate_agent(&spec).unwrap_err();
+    /// assert!(error.detail().contains("unknown authored extension"));
     /// # Ok::<(), ansi_manifest::AgentSpecError>(())
     /// ```
     pub fn detail(&self) -> &str {

@@ -678,9 +678,7 @@ fn render_documents(
                 "authority": info.authority,
                 "reason": info.reason,
             }));
-        } else if let Some(pin) =
-            matching_agent_pin(component, context_state).map_err(io::Error::other)?
-        {
+        } else if let Some(pin) = matching_agent_pin(component, context_state) {
             pin_by_index.push("agent");
             rendered_agent_pin_ids.insert(pin.object_id.clone());
             pins.push(json!({

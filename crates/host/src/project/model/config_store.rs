@@ -8,10 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::providers::ProfileDraft;
-use super::{
-    SectionHeader, model_config_path, parse_profiles, parse_section_header, parse_value,
-    split_key_value, strip_comment,
-};
+use super::{SectionHeader, model_config_path, parse_profiles, parse_section_header};
+use crate::project::toml::{parse_scalar, split_key_value, strip_comment};
 
 /// Saves `draft` into `~/.ansi/models.toml` (creating parent directories if
 /// needed) and returns the written path.
@@ -61,7 +59,7 @@ pub(crate) fn render_profile_block(draft: &ProfileDraft) -> String {
     out.push_str("[[models]]\n");
     let _ = writeln!(out, "name = {}", toml_quote(&draft.name));
     let _ = writeln!(out, "model = {}", toml_quote(&draft.model));
-    let _ = writeln!(out, "api = {}", toml_quote(&draft.api));
+    let _ = writeln!(out, "api = {}", toml_quote(draft.api.as_str()));
     if let Some(url) = &draft.url {
         let _ = writeln!(out, "url = {}", toml_quote(url));
     }
@@ -132,9 +130,10 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
             Some(Chunk::Model { name, lines }) => {
                 if !in_headers
                     && !trimmed.is_empty()
-                    && let Ok((key, raw_value)) = split_key_value(trimmed, line_number)
+                    && let Ok((key, raw_value)) =
+                        split_key_value(trimmed, line_number, "[[models]]")
                     && key == "name"
-                    && let Ok(parsed) = parse_value(raw_value)
+                    && let Ok(parsed) = parse_scalar(raw_value)
                 {
                     *name = Some(parsed);
                 }
@@ -209,9 +208,9 @@ fn strip_default_true_line(lines: &mut Vec<String>) {
         if in_headers || trimmed.is_empty() {
             return true;
         }
-        if let Ok((key, raw_value)) = split_key_value(trimmed, 1)
+        if let Ok((key, raw_value)) = split_key_value(trimmed, 1, "[[models]]")
             && key == "default"
-            && parse_value(raw_value).ok().as_deref() == Some("true")
+            && parse_scalar(raw_value).ok().as_deref() == Some("true")
         {
             return false;
         }

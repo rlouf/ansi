@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 ansi-substrate = { path = "../substrate" }
-jsonschema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true

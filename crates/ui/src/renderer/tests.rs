@@ -476,11 +476,20 @@ fn streamed_markdown_deltas_handle_split_tokens_and_unclosed_markers() {
 }
 
 #[test]
-fn diff_notices_highlight_added_removed_and_hunk_lines() {
-    let diff = "status:\n M src/lib.rs\n\ndiff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old()\n+new()\n ctx()";
+fn diff_inspections_highlight_added_removed_and_hunk_lines() {
+    use ansi_interpreter::{DiffInspection, InterpreterInspection};
+
+    let diff =
+        InterpreterEvent::Inspection(InterpreterInspection::Diff(Box::new(DiffInspection {
+            status: " M src/lib.rs".into(),
+            stat: String::new(),
+            patch: "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old()\n+new()\n ctx()"
+                .into(),
+            truncated_lines: 0,
+        })));
 
     let mut ansi = ReplRenderer::new(Vec::new(), 1, OutputStyle::Ansi);
-    ansi.render(&InterpreterEvent::Notice(diff.into())).unwrap();
+    ansi.render(&diff).unwrap();
     let ansi_out = String::from_utf8(ansi.into_inner().unwrap()).unwrap();
     assert!(
         ansi_out.contains("\x1b[1;36mstatus:\x1b[0m"),
@@ -496,10 +505,20 @@ fn diff_notices_highlight_added_removed_and_hunk_lines() {
     assert!(ansi_out.contains("   ctx()\n"), "{ansi_out:?}");
 
     let mut plain = ReplRenderer::new(Vec::new(), 1, OutputStyle::Plain);
-    plain
-        .render(&InterpreterEvent::Notice(diff.into()))
-        .unwrap();
+    plain.render(&diff).unwrap();
     let plain_out = String::from_utf8(plain.into_inner().unwrap()).unwrap();
     assert!(!plain_out.contains('\x1b'), "{plain_out:?}");
     assert!(plain_out.contains("+new()"));
+
+    // Plain notices stay plain notices even if they mention diff-like text.
+    let mut notice = ReplRenderer::new(Vec::new(), 1, OutputStyle::Ansi);
+    notice
+        .render(&InterpreterEvent::Notice("status:\n+not-a-diff".into()))
+        .unwrap();
+    let notice_out = String::from_utf8(notice.into_inner().unwrap()).unwrap();
+    assert!(
+        !notice_out.contains("\x1b[32m+not-a-diff"),
+        "{notice_out:?}"
+    );
+    assert!(notice_out.contains("\x1b[36m"), "{notice_out:?}");
 }

@@ -13,7 +13,8 @@ use super::{
     ModelTransportTimeouts, compute_backoff, parse_retry_after,
 };
 use crate::model::{
-    AbortReason, AbortSignal, AgentObserver, ModelGateway, ModelInput, ModelRequest, Observation,
+    AbortReason, AbortSignal, AgentObserver, ModelApi, ModelGateway, ModelInput, ModelRequest,
+    Observation,
 };
 
 #[derive(Default)]
@@ -60,7 +61,7 @@ fn input() -> ModelInput {
 
 fn request() -> ModelRequest {
     ModelRequest {
-        api: Some("chat-completions".to_owned()),
+        api: Some(ModelApi::ChatCompletions),
         model: Some("unit-model".to_owned()),
         url: None,
         thinking: None,
@@ -384,9 +385,9 @@ fn ok_anthropic_sse() -> String {
     ))
 }
 
-fn request_with_api(api: &str) -> ModelRequest {
+fn request_with_api(api: ModelApi) -> ModelRequest {
     ModelRequest {
-        api: Some(api.to_owned()),
+        api: Some(api),
         model: Some("unit-model".to_owned()),
         url: None,
         thinking: None,
@@ -419,7 +420,7 @@ async fn retries_pre_output_responses_overload_sse_error_and_recovers() {
     let output = gateway
         .generate(
             &input(),
-            &request_with_api("codex-responses"),
+            &request_with_api(ModelApi::CodexResponses),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -452,7 +453,7 @@ async fn retries_pre_output_responses_failed_server_error_and_recovers() {
     let output = gateway
         .generate(
             &input(),
-            &request_with_api("codex-responses"),
+            &request_with_api(ModelApi::CodexResponses),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -483,7 +484,7 @@ async fn retries_pre_output_anthropic_overloaded_sse_error_and_recovers() {
     let output = gateway
         .generate(
             &input(),
-            &request_with_api("anthropic-messages"),
+            &request_with_api(ModelApi::AnthropicMessages),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -517,7 +518,7 @@ async fn does_not_retry_sse_overload_after_partial_output() {
     let err = gateway
         .generate(
             &input(),
-            &request_with_api("codex-responses"),
+            &request_with_api(ModelApi::CodexResponses),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -550,7 +551,7 @@ async fn does_not_retry_non_retryable_pre_output_sse_error() {
     let err = gateway
         .generate(
             &input(),
-            &request_with_api("codex-responses"),
+            &request_with_api(ModelApi::CodexResponses),
             &mut RecordingObserver::default(),
             &AtomicAbort::default(),
         )

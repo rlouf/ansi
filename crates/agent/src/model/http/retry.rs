@@ -6,13 +6,14 @@ use jiff::{SignedDuration, Timestamp};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
 
-use super::{ABORT_POLL_INTERVAL, ModelRetryPolicy, Protocol, abort_error};
+use super::{ABORT_POLL_INTERVAL, ModelRetryPolicy, abort_error};
 use crate::error::AgentError;
 use crate::model::AbortSignal;
 
-pub(super) struct RetryableStreamError {
-    pub(super) retry_after: Option<Duration>,
-    pub(super) summary: String,
+#[derive(Debug)]
+pub(crate) struct RetryableStreamError {
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) summary: String,
 }
 
 pub(super) fn is_retryable_status(status: u16) -> bool {
@@ -23,20 +24,16 @@ pub(super) fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
     error.is_connect() || error.is_timeout() || error.is_request()
 }
 
-/// Classifies an SSE error frame as transiently retryable when emitted before any model output.
+/// Classifies an already-parsed provider error object as transiently retryable.
 ///
 /// Providers such as OpenAI Responses (`server_is_overloaded` / `service_unavailable_error`)
 /// and Anthropic (`overloaded_error` / `rate_limit_error` / `api_error`) often deliver
 /// overload or rate-limit failures inside an HTTP 200 SSE stream after connection setup
 /// frames (`response.created`, `message_start`) but before any content or tool call arrives.
-pub(super) fn classify_retryable_stream_error(
-    protocol: Protocol,
-    frame: &str,
+pub(crate) fn classify_provider_error(
+    error_obj: &Map<String, Value>,
+    envelope: &Map<String, Value>,
 ) -> Option<RetryableStreamError> {
-    let Value::Object(event) = serde_json::from_str::<Value>(frame).ok()? else {
-        return None;
-    };
-    let error_obj = extract_stream_error_object(protocol, &event)?;
     let code = error_obj.get("code").and_then(Value::as_str);
     let error_type = error_obj.get("type").and_then(Value::as_str);
     let status = error_obj
@@ -54,7 +51,7 @@ pub(super) fn classify_retryable_stream_error(
         .and_then(Value::as_object)
         .and_then(parse_retry_after_json)
         .or_else(|| {
-            event
+            envelope
                 .get("headers")
                 .and_then(Value::as_object)
                 .and_then(parse_retry_after_json)
@@ -70,38 +67,6 @@ pub(super) fn classify_retryable_stream_error(
         retry_after,
         summary,
     })
-}
-
-fn extract_stream_error_object(
-    protocol: Protocol,
-    event: &Map<String, Value>,
-) -> Option<&Map<String, Value>> {
-    match protocol {
-        Protocol::Responses => match event.get("type").and_then(Value::as_str) {
-            Some("error") => Some(
-                event
-                    .get("error")
-                    .and_then(Value::as_object)
-                    .unwrap_or(event),
-            ),
-            Some("response.failed") => event
-                .get("response")
-                .and_then(Value::as_object)
-                .and_then(|response| response.get("error"))
-                .and_then(Value::as_object),
-            _ => None,
-        },
-        Protocol::Anthropic => match event.get("type").and_then(Value::as_str) {
-            Some("error") => Some(
-                event
-                    .get("error")
-                    .and_then(Value::as_object)
-                    .unwrap_or(event),
-            ),
-            _ => None,
-        },
-        Protocol::ChatCompletions => event.get("error").and_then(Value::as_object),
-    }
 }
 
 fn is_retryable_error_type(error_type: &str) -> bool {

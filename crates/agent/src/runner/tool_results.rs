@@ -4,8 +4,6 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::Capability;
 
-use super::values::object;
-
 pub(super) fn tool_result_status(result: &Map<String, Value>) -> &'static str {
     if result.get("ok") == Some(&Value::Bool(true)) {
         return "completed";
@@ -60,8 +58,4 @@ pub(super) fn validated_tool_result(
         }),
     );
     result
-}
-
-pub(super) fn tool_error(code: &str, message: &str) -> Map<String, Value> {
-    object(json!({"ok": false, "error": {"code": code, "message": message}}))
 }

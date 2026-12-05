@@ -8,8 +8,9 @@ use std::path::Path;
 
 use crate::cli::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::ProjectConfig;
-
-use super::prompt::{PromptOutcome, SelectItem, is_interactive_tty, prompt_text, select_option};
+use crate::ui::terminal::{
+    PromptOutcome, SelectItem, is_interactive_tty, prompt_text, select_option,
+};
 
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 

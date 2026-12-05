@@ -11,22 +11,17 @@ use ansi_dispatch::{EventPattern, Route, SessionRule};
 use ansi_manifest::{AgentSpec, EventRegistry, parse_agent};
 use ansi_substrate::{canonical_json, hash_bytes};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub mod agents;
 pub mod assets;
-mod executors;
 pub use agents::global_agents_dir as global_agents_root;
 pub use assets::{AgentAssets, AssetRef};
-pub use executors::{ExecutorProfile, ExecutorReuse};
-use executors::{default_executor_profiles, load_executor_profiles};
 #[cfg(test)]
 mod tests;
 
 const ACTIVE_PROJECT_SCHEMA: &str = "ansi.active_project";
-const ACTIVE_PROJECT_VERSION: u64 = 4;
-const EXECUTOR_PROFILES_FILE: &str = "executors.yaml";
-const EXECUTOR_PROFILES_VERSION: u64 = 1;
+const ACTIVE_PROJECT_VERSION: u64 = 5;
 
 /// Reports a project-source or revision failure.
 #[derive(Debug)]
@@ -185,8 +180,6 @@ pub struct ProjectRevision {
     project_root: PathBuf,
     revision_id: String,
     agents: BTreeMap<String, AgentSpec>,
-    #[serde(default = "default_executor_profiles")]
-    executor_profiles: BTreeMap<String, ExecutorProfile>,
     #[serde(default, skip_serializing_if = "event_registry_is_empty")]
     event_schemas: EventRegistry,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -304,11 +297,6 @@ impl ProjectRevision {
         self.agents.values()
     }
 
-    /// Returns the named executor profiles selected for this revision.
-    pub fn executor_profiles(&self) -> &BTreeMap<String, ExecutorProfile> {
-        &self.executor_profiles
-    }
-
     /// Returns opt-in event schemas loaded from `<project_root>/events/*.json`.
     pub fn event_schemas(&self) -> &EventRegistry {
         &self.event_schemas
@@ -390,7 +378,6 @@ impl ProjectRevision {
         if !unknown.is_empty() {
             return Err(ProjectError::new(unknown.join("; ")));
         }
-        let executor_profiles = load_executor_profiles(&project_root)?;
         let event_schemas = load_event_schemas(&project_root)?;
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
@@ -398,7 +385,6 @@ impl ProjectRevision {
             project_root,
             revision_id: String::new(),
             agents,
-            executor_profiles,
             event_schemas,
             agent_assets,
         };
@@ -452,7 +438,6 @@ impl ProjectRevision {
                 )));
             }
         }
-        self.validate_provider_references(path)?;
         let expected = self.expected_id()?;
         if self.revision_id != expected {
             return Err(ProjectError::new(format!(
@@ -469,7 +454,6 @@ impl ProjectRevision {
             "version": self.version,
             "project_root": self.project_root,
             "agents": self.agents,
-            "executor_profiles": self.executor_profiles,
         });
         if !event_registry_is_empty(&self.event_schemas)
             && let Some(object) = value.as_object_mut()
@@ -499,21 +483,12 @@ impl ProjectRevision {
 
     fn validate_provider_references(&self, path: &Path) -> Result<(), ProjectError> {
         for agent in self.agents.values().filter(|agent| agent.enabled) {
-            let Some(executor_profile) = self.executor_profiles.get(&agent.executor.provider)
-            else {
+            if agent.executor.provider != "local" {
                 return Err(ProjectError::new(format!(
-                    "active project '{}' has agent {:?} with unavailable executor profile {:?}",
+                    "active project '{}' has agent {:?} with unavailable executor provider {:?}",
                     path.display(),
                     agent.slug,
                     agent.executor.provider
-                )));
-            };
-            if executor_profile.provider() != "local" {
-                return Err(ProjectError::new(format!(
-                    "active project '{}' has agent {:?} with executor driver {:?}, but no executor driver is installed",
-                    path.display(),
-                    agent.slug,
-                    executor_profile.provider()
                 )));
             }
             if agent.runner_kind().is_native()
@@ -688,57 +663,4 @@ fn ensure_archive_directory(directory: &Path) -> Result<(), ProjectError> {
         ))
     })?;
     Ok(())
-}
-
-/// Converts a verified authored project into deterministic runtime routes.
-///
-/// Disabled agents are omitted. The manifest's slug order becomes the stable
-/// route order, and authored accepted event types retain exact-match semantics.
-///
-/// # Examples
-///
-/// ```
-/// # fn convert(
-/// #     manifest: &ansi_manifest::ProjectManifest,
-/// # ) -> Result<(), ansi_manifest::ManifestError> {
-/// let routes = ansi_host::routes_from_project(manifest)?;
-/// assert!(routes.iter().all(|route| !route.agent_id().is_empty()));
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns [`ansi_manifest::ManifestError`] when the manifest body does not
-/// match its canonical project revision or violates its schema contract.
-pub fn routes_from_project(
-    manifest: &ansi_manifest::ProjectManifest,
-) -> Result<Vec<ansi_dispatch::Route>, ansi_manifest::ManifestError> {
-    ansi_manifest::verify_project_manifest(manifest)?;
-    let mut routes = Vec::new();
-    for spec in manifest.agents.values() {
-        if !spec.enabled {
-            continue;
-        }
-        let mut patterns = Vec::new();
-        for sub in &spec.subscribes {
-            patterns
-                .push(ansi_dispatch::EventPattern::new(&sub.event).with_filter(sub.filter.clone()));
-        }
-        let session = if spec.session == "shared" {
-            ansi_dispatch::SessionRule::Shared
-        } else if spec.session == "per-event" {
-            ansi_dispatch::SessionRule::PerEvent
-        } else {
-            ansi_dispatch::SessionRule::Template(spec.session.clone())
-        };
-        routes.push(ansi_dispatch::Route::new(
-            &spec.slug,
-            patterns,
-            session,
-            spec.locks.clone(),
-            Some(manifest.id.to_string()),
-        ));
-    }
-    Ok(routes)
 }

@@ -1,8 +1,6 @@
-//! Behavior tests for hashes, substrate values, domains, and blob storage.
+//! Behavior tests for hashes, substrate values, and domains.
 
-use std::path::Path;
-
-use ansi_substrate::{BlobStore, Derivation, Domain, Hash, HashParseError, Object, Ref, RefUpdate};
+use ansi_substrate::{Derivation, Domain, Hash, HashParseError, Object};
 use serde_json::{Map, Number, Value, json};
 
 fn fields(value: serde_json::Value) -> Map<String, serde_json::Value> {
@@ -38,17 +36,6 @@ fn hash_serde_uses_the_prefixed_string_form() {
     assert_eq!(parsed, hash);
     let bad: Result<Hash, _> = serde_json::from_str("\"b3:nope\"");
     assert!(bad.is_err());
-}
-
-#[test]
-fn hash_file_matches_hash_bytes_for_small_files() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("small.txt");
-    std::fs::write(&path, b"small file, read path").unwrap();
-    assert_eq!(
-        ansi_substrate::hash_file(&path).unwrap(),
-        ansi_substrate::hash_bytes(b"small file, read path")
-    );
 }
 
 #[test]
@@ -166,60 +153,4 @@ fn programmatic_floats_match_python_spelling() {
             expected.as_bytes()
         );
     }
-}
-
-#[test]
-fn refs_preserve_named_pointer_and_conditional_update_fields() {
-    let old_object_id = ansi_substrate::hash_bytes(b"old").to_string();
-    let new_object_id = ansi_substrate::hash_bytes(b"new").to_string();
-    let reference = Ref {
-        name: "session/head".to_owned(),
-        object_id: old_object_id.clone(),
-    };
-    let update = RefUpdate {
-        name: reference.name.clone(),
-        old_object_id: Some(reference.object_id),
-        new_object_id,
-        updated: true,
-    };
-    assert_eq!(update.name, "session/head");
-    assert!(update.old_object_id.is_some());
-    assert!(update.updated);
-}
-
-#[test]
-fn blob_store_put_get_and_verify_round_trip() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = BlobStore::new(directory.path());
-    let hash = store.put(b"the exact payload bytes").unwrap();
-    assert_eq!(store.get(&hash).unwrap(), b"the exact payload bytes");
-    assert_eq!(
-        store.read_verified(&hash).unwrap(),
-        b"the exact payload bytes"
-    );
-    let again = store.put(b"the exact payload bytes").unwrap();
-    assert_eq!(again, hash);
-}
-
-#[test]
-fn blob_store_uses_two_character_fanout() {
-    let hash = ansi_substrate::hash_bytes(b"layout");
-    let hex = hash.to_hex();
-    let store = BlobStore::new(Path::new("/store"));
-    assert_eq!(
-        store.path_of(&hash),
-        Path::new("/store/blobs").join(&hex[..2]).join(&hex[2..])
-    );
-}
-
-#[test]
-fn blob_store_read_verified_names_a_corrupt_blob() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = BlobStore::new(directory.path());
-    let hash = store.put(b"pristine").unwrap();
-    std::fs::write(store.path_of(&hash), b"tampered").unwrap();
-    assert_eq!(store.get(&hash).unwrap(), b"tampered");
-    let error = store.read_verified(&hash).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains(&hash.to_string()));
 }

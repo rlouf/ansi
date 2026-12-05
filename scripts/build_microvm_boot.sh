@@ -458,6 +458,9 @@ else
         sleep 0.05
     done
     chown "${AGENT_UID}:${AGENT_UID}" /dev/virtio-ports/ansi-executor /dev/virtio-ports/ansi-9p
+    if [ -e /dev/virtio-ports/ansi-llm ]; then
+        chown "${AGENT_UID}:${AGENT_UID}" /dev/virtio-ports/ansi-llm
+    fi
     ADAPTER="/usr/bin/socat UNIX-LISTEN:/run/agent-9p/9p.sock FILE:/dev/virtio-ports/ansi-9p"
     EXECUTOR="/run/agent-runtime/executor --guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
 fi

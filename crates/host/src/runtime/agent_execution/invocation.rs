@@ -8,9 +8,9 @@ pub(super) fn execution_failed(detail: impl Into<String>) -> AgentExecutionError
 }
 
 pub(super) fn model_gateway(
-    task: &AgentTask,
+    _task: &AgentTask,
     model: &model::ModelSelection,
-) -> Result<RuntimeModelGateway, AgentExecutionError> {
+) -> Result<ansi_agent::HttpModelGateway, AgentExecutionError> {
     let mut endpoint = ansi_agent::ModelHttpEndpoint::new(&model.url);
     if let Some(token) = &model.bearer_token {
         endpoint = endpoint.with_bearer_token(token);
@@ -18,49 +18,35 @@ pub(super) fn model_gateway(
     for (name, value) in &model.headers {
         endpoint = endpoint.with_header(name, value);
     }
-    let gateway_config = match model.api.as_str() {
-        "chat-completions" => ansi_agent::HttpModelGatewayConfig::new(Some(endpoint), None),
-        "codex-responses" => ansi_agent::HttpModelGatewayConfig::new(None, Some(endpoint)),
-        "anthropic-messages" => {
+    let gateway_config = match model.api {
+        ansi_agent::ModelApi::ChatCompletions => {
+            ansi_agent::HttpModelGatewayConfig::new(Some(endpoint), None)
+        }
+        ansi_agent::ModelApi::CodexResponses => {
+            ansi_agent::HttpModelGatewayConfig::new(None, Some(endpoint))
+        }
+        ansi_agent::ModelApi::AnthropicMessages => {
             ansi_agent::HttpModelGatewayConfig::new(None, None).with_anthropic(endpoint)
         }
-        api => {
-            return Err(execution_failed(format!(
-                "agent {:?} has unsupported model API {api:?}",
-                task.agent.slug
-            )));
-        }
     };
-    let Ok(gateway) = ansi_agent::HttpModelGateway::new(gateway_config) else {
-        return Err(execution_failed(
-            "the native model gateway configuration is invalid",
-        ));
-    };
-    Ok(RuntimeModelGateway {
-        gateway,
-        sink: if task.invocation.is_shell() {
-            task.event_sink.clone()
-        } else {
-            None
-        },
-        run: task.run_id.clone(),
-    })
+    ansi_agent::HttpModelGateway::new(gateway_config)
+        .map_err(|_error| execution_failed("the native model gateway configuration is invalid"))
 }
 
 pub(super) fn web_search_config(
     task: &AgentTask,
     model: &model::ModelSelection,
-) -> Result<Option<ansi_agent::WebSearchConfig>, AgentExecutionError> {
-    if model.api != "codex-responses" {
+) -> Result<Option<crate::services::WebSearchConfig>, AgentExecutionError> {
+    if model.api != ansi_agent::ModelApi::CodexResponses {
         return Ok(None);
     }
-    match ansi_agent::WebSearchConfig::from_responses_endpoint(
+    match crate::services::WebSearchConfig::from_responses_endpoint(
         &model.url,
         model.name.clone(),
         task.session_id.clone(),
     ) {
         Ok(config) => Ok(Some(config.with_headers(model.headers.clone()))),
-        Err(error) => Err(execution_failed(error.to_string())),
+        Err(error) => Err(execution_failed(error)),
     }
 }
 
@@ -115,10 +101,6 @@ pub(super) fn agent_invocation(
             )
         }
     };
-    let mut publishable_events = Map::new();
-    for event_type in &task.agent.publishes {
-        publishable_events.insert(event_type.clone(), Value::Null);
-    }
     let mut system_prompt =
         crate::skills::instructions_with_skill_catalog(&task.agent, skill_catalog);
     system_prompt.push_str(&mounted_tools_section(mounted_tools));
@@ -137,18 +119,6 @@ pub(super) fn agent_invocation(
         system_prompt.push_str(&schema_text);
         system_prompt.push_str("\n```");
     }
-    let profile = crate::runtime_services::InvocationProfile {
-        agent_slug: task.agent.slug.clone(),
-        agent_description: system_prompt,
-        model_name: Some(model.name),
-        model_url: Some(model.url),
-        model_api: model.api,
-        thinking: model.thinking,
-        publishable_events,
-        authored_base_directory: None,
-        working_directory: Some("/workspace".to_owned()),
-        runtime_controls: ansi_agent::RuntimeControls::Disabled,
-    };
     let max_model_calls = task
         .agent
         .effective_max_model_calls()
@@ -163,41 +133,41 @@ pub(super) fn agent_invocation(
     let temperature = task.agent.model.as_ref().and_then(|spec| spec.temperature);
     let timeline_tail_limit = task.agent.context.as_ref().and_then(|ctx| ctx.keep_turns);
     let prompt_transform = agent_prompt_transform(&task.agent);
-    let mut invocation = profile
-        .invocation(crate::runtime_services::InvocationInputs {
-            objective,
-            timeline,
-            context,
-            project_directory: task.project_root.clone(),
-            home_directory: None,
-            base_directory_override: Some(PathBuf::from(base_directory)),
+    Ok(ansi_agent::AgentInvocation {
+        objective,
+        timeline,
+        context,
+        system_prompt: Some(system_prompt),
+        allowed_capabilities: vec![ansi_agent::bash_capability().id],
+        max_model_calls,
+        model_name: Some(model.name),
+        model_url: Some(model.url),
+        model_api: Some(model.api),
+        thinking: model.thinking,
+        temperature,
+        timeline_tail_limit,
+        model_session_id: Some(task.session_id.clone()),
+        max_tokens,
+        tool_choice: Value::String("auto".to_owned()),
+        base_directory: Some(base_directory.to_owned()),
+        effect_scope: Some(task.queue_item_id.clone()),
+        source_queue_item_id: Some(task.queue_item_id.clone()),
+        caused_by: Some(task.event.id.clone()),
+        event_source: format!("agent:{}", task.agent.slug),
+        session_id: Some(task.session_id.clone()),
+        run_id: Some(task.run_id.clone()),
+        turn_id: task.event.turn_id.clone(),
+        environment: ansi_agent::PromptEnvironment {
+            working_directory: "/workspace".to_owned(),
             calendar_date: Timestamp::now()
                 .to_zoned_datetime(TimeZone::UTC)
                 .date()
                 .to_string(),
-            max_model_calls,
-            model_session_id: Some(task.session_id.clone()),
-            max_tokens,
-            temperature,
-            timeline_tail_limit,
-            tool_choice: Value::String("auto".to_owned()),
-            effect_scope: Some(task.queue_item_id.clone()),
-            source_queue_item_id: Some(task.queue_item_id.clone()),
-            source_session_id: Some(task.session_id.clone()),
-            caused_by: Some(task.event.id.clone()),
-            event_source: format!("agent:{}", task.agent.slug),
-            session_id: Some(task.session_id.clone()),
-            run_id: Some(task.run_id.clone()),
-            turn_id: task.event.turn_id.clone(),
-            prompt_transform,
-            compaction_threshold_tokens: None,
-            deadline_ms: None,
-        })
-        .map_err(|error| execution_failed(error.to_string()))?;
-    if let Some(output_spec) = &task.agent.output {
-        invocation.output_schema = Some(output_spec.schema.clone());
-    }
-    Ok(invocation)
+        },
+        prompt_transform,
+        deadline_ms: None,
+        output_schema: task.agent.output.as_ref().map(|spec| spec.schema.clone()),
+    })
 }
 
 fn agent_prompt_transform(agent: &AgentSpec) -> ansi_agent::PromptTransform {

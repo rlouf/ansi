@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ansi_plugin::{AuthKind, Permission, PluginName, WebhookVerify};
+use ansi_plugin::{AuthSpec, Permission, PluginName, WebhookVerify};
 
 use super::super::{CliError, session_backend_error, usage_error};
 use super::BUNDLED;
@@ -161,17 +161,16 @@ pub(super) fn resolve_provider_key(
 }
 
 pub(super) fn key_of(manifest: &ansi_plugin::PluginManifest) -> Option<ProviderKey> {
-    let (Some(mcp_url), Some(auth)) = (manifest.mcp_url(), &manifest.auth) else {
+    let (Some(mcp_url), Some(AuthSpec::OAuth2 { provider, .. })) =
+        (manifest.mcp_url(), &manifest.auth)
+    else {
         return None;
     };
-    if auth.kind != AuthKind::Oauth2 {
-        return None;
-    }
-    Some(ProviderKey::of(auth.provider, mcp_url))
+    Some(ProviderKey::of(*provider, mcp_url))
 }
 
-pub(super) fn static_token_env_set(auth: &ansi_plugin::AuthSpec) -> Option<&str> {
-    let env_name = auth.env.as_deref()?;
+pub(super) fn static_token_env_set(auth: &AuthSpec) -> Option<&str> {
+    let env_name = auth.env()?;
     let value = std::env::var(env_name).ok()?;
     (!value.trim().is_empty()).then_some(env_name)
 }
@@ -235,12 +234,12 @@ pub(super) fn inspect_auth_status(
             };
         };
         if let Some(auth) = &manifest.auth
-            && !auth.scopes.is_empty()
+            && !auth.scopes().is_empty()
             && let Ok(Some(record)) = store.read(&key, active)
         {
             let granted = record.granted_scopes();
             let missing: Vec<&str> = auth
-                .scopes
+                .scopes()
                 .iter()
                 .filter(|needed| !granted.contains(*needed))
                 .map(String::as_str)
@@ -268,7 +267,7 @@ pub(super) fn inspect_auth_status(
     }
 
     if let Some(auth) = &manifest.auth
-        && matches!(auth.kind, AuthKind::Bearer | AuthKind::Header)
+        && matches!(auth, AuthSpec::Bearer { .. } | AuthSpec::Header { .. })
     {
         if let Some(env_name) = static_token_env_set(auth) {
             return AuthSummary {
@@ -286,7 +285,7 @@ pub(super) fn inspect_auth_status(
                 fix_hint: None,
             };
         }
-        let label = match &auth.env {
+        let label = match auth.env() {
             Some(env_name) => format!("token not set (or set ${env_name})"),
             None => "token not set".to_owned(),
         };
@@ -505,10 +504,7 @@ pub(in crate::cli) fn ready_mcp_plugins(workspace: &Path) -> Vec<(String, String
         let scope = plugin_scope_dir(&plugin.directory, Some(&project_dir));
         let ready = match &store {
             Some(store) => inspect_auth_status(&plugin, scope, store).ok,
-            None => matches!(
-                plugin.manifest.auth.as_ref().map(|auth| auth.kind),
-                None | Some(AuthKind::None)
-            ),
+            None => matches!(plugin.manifest.auth, None | Some(AuthSpec::None)),
         };
         if ready {
             mounted.push((

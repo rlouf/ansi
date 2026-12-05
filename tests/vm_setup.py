@@ -112,15 +112,12 @@ fi
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\n")
-        self.assertEqual(len((self.root / "config").read_text().splitlines()), 4)
+        self.assertEqual(len((self.root / "config").read_text().splitlines()), 3)
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_darwin_vfkit_override_and_path_discovery(self):
         if self.platform != "Darwin":
             return
-        controller = self.bin / "ansi-shell"
-        controller.write_text("#!/bin/sh\nexit 0\n")
-        controller.chmod(0o700)
         brew = self.bin / "brew"
         brew.write_text("#!/bin/sh\necho brew-should-not-run >&2\nexit 99\n")
         brew.chmod(0o700)

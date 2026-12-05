@@ -114,7 +114,8 @@ pub(super) fn attach(
     let database =
         super::session::attachment_database(shared.session_store.clone(), &session_selector)?;
     let workspace = shared.workspace()?;
-    let client = super::session_control::SessionControlClient::ensure(&workspace, &database)?;
+    let client = crate::host::SessionControlClient::ensure(&workspace, &database)
+        .map_err(super::session_backend_error)?;
     let mut host =
         crate::host::InteractiveHost::connect_session(client.socket(), &session_selector)
             .map_err(super::session_backend_error)?;

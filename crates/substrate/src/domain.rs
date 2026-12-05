@@ -27,28 +27,6 @@ pub enum Domain {
     Derivation,
     /// Journal entries and deterministic runtime chain links.
     Chain,
-    /// ansi external effects, keyed by attempt and tool-call position.
-    Effect,
-    /// ansi exact model attempts: request, domain, schema mode, skill digests.
-    ModelAttempt,
-    /// ansi exact provider outputs.
-    ModelOutput,
-    /// ansi model-visible context replacements.
-    ContextTransform,
-    /// ansi conversation prefix chain digests.
-    ConversationChain,
-    /// ansi exact provider request payloads.
-    ProviderPayload,
-    /// ansi session workspace namespaces, from the canonical root's OS bytes.
-    Workspace,
-    /// ansi session writer leases and lock files.
-    WriterLease,
-    /// ansi discovered skill manifests.
-    SkillManifest,
-    /// ansi selected skill catalogs.
-    SkillCatalog,
-    /// ansi skill resource reads.
-    SkillResource,
     /// ansi fresh session names.
     SessionName,
 }
@@ -68,17 +46,6 @@ impl Domain {
             Domain::Object => "ansi 2026-09 cas object",
             Domain::Derivation => "ansi 2026-09 cas derivation",
             Domain::Chain => "ansi 2026-09 cas chain",
-            Domain::Effect => "ansi 2026-08 external effect",
-            Domain::ModelAttempt => "ansi 2026-08 model attempt v2",
-            Domain::ModelOutput => "ansi 2026-08 model output",
-            Domain::ContextTransform => "ansi 2026-08 context transform",
-            Domain::ConversationChain => "ansi 2026-09 conversation chain",
-            Domain::ProviderPayload => "ansi 2026-08 provider request payload",
-            Domain::Workspace => "ansi 2026-08 session workspace namespace",
-            Domain::WriterLease => "ansi 2026-08 session writer lease",
-            Domain::SkillManifest => "ansi 2026-08 skill manifest v1",
-            Domain::SkillCatalog => "ansi 2026-08 skill catalog v1",
-            Domain::SkillResource => "ansi 2026-08 skill resource v1",
             Domain::SessionName => "ansi 2026-09 fresh session name",
         }
     }

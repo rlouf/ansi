@@ -63,13 +63,6 @@ pub(super) fn cancel_child_tree(
                 .cancel(ansi_agent::AbortReason::Cancelled);
         }
     }
-    for lease in state.executors.values() {
-        if sessions.contains(&lease.session) {
-            let _cancelled = lease
-                .cancellation
-                .cancel(ansi_agent::AbortReason::Cancelled);
-        }
-    }
     Ok(())
 }
 
@@ -107,13 +100,6 @@ pub(in crate::runtime) fn cancel_turn_tree(
     for active in state.active_agents.values() {
         if active.run == run {
             let _cancelled = active
-                .cancellation
-                .cancel(ansi_agent::AbortReason::Cancelled);
-        }
-    }
-    for lease in state.executors.values() {
-        if lease.run == run {
-            let _cancelled = lease
                 .cancellation
                 .cancel(ansi_agent::AbortReason::Cancelled);
         }

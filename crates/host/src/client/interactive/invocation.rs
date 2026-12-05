@@ -37,9 +37,6 @@ pub enum InvocationContext {
     Shell {
         /// Preserves the invoking shell's directory independently of the project.
         cwd: PathBuf,
-        /// Keeps strict pipeline filters from waiting for a human decision.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        strict_filter: bool,
         /// Delegates command execution to the connected client.
         #[serde(
             default,
@@ -102,15 +99,6 @@ impl InvocationContext {
                 external_execution, ..
             } => external_execution.as_ref(),
             Self::Standalone { .. } | Self::Delegated { .. } => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn strict_filter(&self) -> bool {
-        match self {
-            Self::Shell { strict_filter, .. } => *strict_filter,
-            Self::Delegated { child, .. } => child.strict_filter,
-            Self::Standalone { .. } => false,
         }
     }
 

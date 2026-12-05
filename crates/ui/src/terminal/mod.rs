@@ -5,18 +5,23 @@
 //! Every presentation concern that touches a file descriptor lives here, so
 //! the presenters in the parent module stay generic over [`Write`](std::io::Write).
 
+mod checklist;
 mod input;
 mod oneshot;
 mod picker;
-mod question;
+mod prompt;
 mod shell;
 pub mod zsh;
 
+pub use checklist::{BadgeTone, ChecklistCommand, ChecklistRow, run_checklist};
 pub use input::{MAX_STDIN_BYTES, read_prompt_input};
 pub use oneshot::TurnHeader;
 pub use picker::{SessionRow, SessionTableRow, format_session_table};
-pub use question::TerminalQuestion;
-pub use shell::{AnswerPlacement, ChildOutput, PipeOutput, ShellOutput};
+pub use prompt::{
+    PromptOutcome, SelectItem, is_interactive_tty, prompt_confirm, prompt_secret, prompt_text,
+    select_filterable, select_option, terminal_size,
+};
+pub use shell::{AnswerPlacement, PipeOutput, ShellOutput};
 
 use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;
@@ -37,16 +42,6 @@ pub fn background_process() -> bool {
         return false;
     };
     nix::unistd::tcgetpgrp(&terminal).is_ok_and(|foreground| foreground != nix::unistd::getpgrp())
-}
-
-/// Reports whether the process runs as a filter: stdout is redirected and
-/// stdin is fed from a pipe or a regular file.
-pub fn runs_as_filter() -> bool {
-    let Ok(input) = fstat(io::stdin()) else {
-        return false;
-    };
-    let kind = SFlag::from_bits_truncate(input.st_mode & SFlag::S_IFMT.bits());
-    !io::stdout().is_terminal() && (kind == SFlag::S_IFIFO || kind == SFlag::S_IFREG)
 }
 
 /// Fails with [`io::ErrorKind::BrokenPipe`] when a pipe or socket has lost its

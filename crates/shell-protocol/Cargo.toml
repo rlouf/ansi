@@ -8,7 +8,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 serde.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
 
 [dev-dependencies]
 serde_json.workspace = true

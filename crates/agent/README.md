@@ -7,12 +7,9 @@ content-addressed trace.
 ## Contents
 
 - Ordered prompt construction, history repair, and compaction.
-- Chat Completions and Responses model streams.
+- Chat Completions, Responses, and Anthropic Messages model streams.
 - Capability grants and JSON Schema validation.
-- One native tool, `bash`, plus a web-search client for Codex Responses
-  models.
-- Content queries, transforms, and finish operations.
-- Publish, wait, and cancel proposals.
+- One native tool, `bash`.
 - Durable lifecycle records for side effects.
 - Bounded streaming and cooperative cancellation.
 - Explicit environment, time, identity, network, and persistence inputs.

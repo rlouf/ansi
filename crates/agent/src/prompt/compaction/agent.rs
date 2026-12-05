@@ -17,8 +17,8 @@ use super::super::{PromptComponent, insert_component};
 use super::{
     AGENT_COMPACTION_PRODUCER, ContextCompaction, ContextPin, ContextState, ContextValidationError,
     MAX_COMPACTION_SUMMARY_BYTES, MAX_PIN_REASON_CHARS, PreparedCompaction, assistant_call_ids,
-    component_match_key, is_harness_pinned, matching_agent_pin, resolve_pinned_object_ids,
-    tool_result_call_id, validate_b3_object_id,
+    is_harness_pinned, matching_agent_pin, resolve_pinned_object_ids, tool_result_call_id,
+    validate_b3_object_id,
 };
 
 /// Validates a compaction request against the currently projected prompt and
@@ -83,7 +83,7 @@ pub fn prepare_compaction(
     }
     target_indices.sort_unstable();
 
-    let pinned_ids = resolve_pinned_object_ids(components, state)?;
+    let pinned_ids = resolve_pinned_object_ids(components, state);
     for &index in &target_indices {
         let component = &components[index];
         let id = component.object_id.as_deref().unwrap_or("");
@@ -104,7 +104,6 @@ pub fn prepare_compaction(
     let tool_call_id = validate_pair_integrity(components, &target_indices, &target_set)?;
 
     let mut replaced_object_ids = Vec::with_capacity(target_indices.len());
-    let mut match_keys = Vec::with_capacity(target_indices.len());
     for &index in &target_indices {
         let component = &components[index];
         let id = component
@@ -112,7 +111,6 @@ pub fn prepare_compaction(
             .clone()
             .ok_or_else(|| AgentError::trace("prompt component is missing its object_id"))?;
         replaced_object_ids.push(id);
-        match_keys.push(component_match_key(component)?);
     }
 
     let mut component =
@@ -131,7 +129,6 @@ pub fn prepare_compaction(
         compaction: ContextCompaction {
             object_id,
             replaced_object_ids,
-            match_keys,
             summary: summary.to_owned(),
             tool_call_id,
         },
@@ -228,10 +225,8 @@ pub fn validate_pin(
             component.kind
         )));
     }
-    let match_key = Some(component_match_key(component)?);
     Ok(ContextPin {
         object_id: object_id.to_owned(),
-        match_key,
         reason: normalized_reason,
     })
 }
@@ -264,7 +259,7 @@ pub fn validate_unpin(
     if let Some(component) = components
         .iter()
         .find(|component| component.object_id.as_deref() == Some(object_id))
-        && let Some(pin) = matching_agent_pin(component, state)?
+        && let Some(pin) = matching_agent_pin(component, state)
     {
         return Ok(pin.clone());
     }
@@ -282,7 +277,7 @@ pub(super) fn apply_agent_compactions(
     trace: &mut TraceBatch,
 ) -> Result<Vec<PromptComponent>, AgentError> {
     for compaction in compactions {
-        let Some(matched_indices) = match_compaction_targets(&components, compaction)? else {
+        let Some(matched_indices) = match_compaction_targets(&components, compaction) else {
             continue;
         };
         let target_set: HashSet<usize> = matched_indices.iter().copied().collect();
@@ -321,12 +316,10 @@ pub(super) fn apply_agent_compactions(
 fn match_compaction_targets(
     components: &[PromptComponent],
     compaction: &ContextCompaction,
-) -> Result<Option<Vec<usize>>, AgentError> {
+) -> Option<Vec<usize>> {
     let mut used = HashSet::new();
     let mut matched = Vec::new();
-    let mut match_keys_cache: Option<Vec<Option<String>>> = None;
-
-    for (position, target_id) in compaction.replaced_object_ids.iter().enumerate() {
+    for target_id in &compaction.replaced_object_ids {
         let exact = components.iter().enumerate().find(|(index, component)| {
             !used.contains(index)
                 && !is_harness_pinned(component)
@@ -335,36 +328,13 @@ fn match_compaction_targets(
         if let Some((index, _component)) = exact {
             used.insert(index);
             matched.push(index);
-            continue;
-        }
-        if let Some(expected_key) = compaction.match_keys.get(position) {
-            let keys = match &match_keys_cache {
-                Some(keys) => keys,
-                None => {
-                    let mut computed = Vec::with_capacity(components.len());
-                    for component in components {
-                        if is_harness_pinned(component) {
-                            computed.push(None);
-                        } else {
-                            computed.push(Some(component_match_key(component)?));
-                        }
-                    }
-                    match_keys_cache.insert(computed)
-                }
-            };
-            if let Some((index, _key)) = keys.iter().enumerate().find(|(index, key)| {
-                !used.contains(index) && key.as_deref() == Some(expected_key.as_str())
-            }) {
-                used.insert(index);
-                matched.push(index);
-            }
         }
     }
     if matched.is_empty() {
-        return Ok(None);
+        return None;
     }
     matched.sort_unstable();
-    Ok(Some(matched))
+    Some(matched)
 }
 
 fn validate_pair_integrity(
@@ -483,5 +453,6 @@ fn build_compacted_component(
         source_object_id,
         links: replaced_object_ids.to_vec(),
         object_id: None,
+        historical: false,
     }
 }

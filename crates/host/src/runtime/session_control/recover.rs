@@ -13,42 +13,6 @@ pub(in crate::runtime) fn recover_interrupted_children(
     dispatch: &mut Dispatch,
 ) -> Result<(), RuntimeError> {
     let events = dispatch.list_events(&EventFilter::default())?;
-    let mut executors = BTreeMap::new();
-    let mut effect_runs = BTreeSet::new();
-    for event in &events {
-        if let Some(token) = event.payload.get("executor").and_then(Value::as_str) {
-            if event.event_type == crate::event_types::JOB_EXECUTOR_STARTED {
-                executors.insert(token.to_owned(), event.clone());
-                if let Some(run) = &event.run_id {
-                    effect_runs.insert(run.clone());
-                }
-            } else if event.event_type == crate::event_types::JOB_EXECUTOR_CLOSED {
-                executors.remove(token);
-            }
-        }
-    }
-    for (token, event) in executors {
-        if input_owner_alive(&Value::Object(event.payload.clone()))
-            && let Some(pid) = event
-                .payload
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-            && nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid as i32))).ok()
-                == Some(nix::unistd::Pid::from_raw(pid as i32))
-        {
-            terminate_shell_session(pid);
-        }
-        let session = event.session_id.as_deref().unwrap_or_default();
-        append_child_fact(
-            dispatch,
-            "executor_closed",
-            session,
-            session,
-            serde_json::json!({"executor": token, "run": event.run_id, "reason": "runtime recovery"}),
-            Some(format!("executor-closed:{token}")),
-        )?;
-    }
     let children = crate::runtime_services::delegations(dispatch)?;
     recover_session_cancellations(dispatch, &children, &events)?;
     let attempts = dispatch.list_attempts()?;
@@ -63,7 +27,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
         let Some(run) = attempt.run_id().map(|run| run.as_str()) else {
             continue;
         };
-        if !children.iter().any(|child| child.session_id == session) && !effect_runs.contains(run) {
+        if !children.iter().any(|child| child.session_id == session) {
             continue;
         }
         interrupted.push((
@@ -173,81 +137,8 @@ pub(in crate::runtime) fn recover_interrupted_children(
                 break;
             }
         }
-        for (_item, session, run) in &interrupted {
-            for question in crate::runtime_services::child_questions(dispatch, session)? {
-                if question["answer"].is_null() && question["closed"] != true {
-                    append_child_fact(
-                        dispatch,
-                        "question_closed",
-                        session,
-                        session,
-                        serde_json::json!({"run": run, "question_id": question["question_id"]}),
-                        None,
-                    )?;
-                }
-            }
-        }
     }
     Ok(())
-}
-
-pub(super) fn resume_child_run(
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-    run: &str,
-) -> Result<bool, RuntimeError> {
-    let (root, limits) = active_tree_limits(dispatch, state, run)?;
-    let children = state.children(dispatch)?;
-    let active = state
-        .active_agents
-        .values()
-        .find(|active| active.run == run)
-        .expect("the run was validated");
-    if ansi_agent::AbortSignal::reason(&active.cancellation).is_some() {
-        return Err(RuntimeError::new("the turn was cancelled"));
-    }
-    let lane = active.lane;
-    let capacity = match lane {
-        QueueLane::Interactive => state.lanes.interactive,
-        QueueLane::Delegated => state.lanes.delegated,
-        QueueLane::Background => state.lanes.background,
-        QueueLane::Any => state.lanes.capacity(),
-    };
-    let mut lane_peers = 0;
-    let mut tree_peers = 0;
-    for active in state.active_agents.values() {
-        if active.run == run || active.paused {
-            continue;
-        }
-        if active.lane == lane {
-            lane_peers += 1;
-        }
-        let active_root = children
-            .iter()
-            .find(|child| child.session_id == active.session)
-            .map_or(&active.session, |child| &child.root_session);
-        if active_root == &root && active.lane == QueueLane::Delegated {
-            tree_peers += 1;
-        }
-    }
-    let active = state
-        .active_agents
-        .values_mut()
-        .find(|active| active.run == run)
-        .expect("the run was validated");
-    if lane_peers >= capacity
-        || (lane == QueueLane::Delegated && tree_peers >= limits.max_executing)
-    {
-        dispatch.suspend_claim_locks(&active.claim, current_time_ms()?)?;
-        active.paused = true;
-        return Ok(false);
-    }
-    if !dispatch.resume_claim_locks(&active.claim, current_time_ms()?)? {
-        active.paused = true;
-        return Ok(false);
-    }
-    active.paused = false;
-    Ok(true)
 }
 
 pub(super) fn recover_session_cancellations(

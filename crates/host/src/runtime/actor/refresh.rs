@@ -70,16 +70,22 @@ pub(in crate::runtime) fn fill_agent_lane(
             }
             break;
         }
+        let excluded_sessions = if lane == QueueLane::Delegated {
+            saturated_delegated_sessions(dispatch, state)?
+        } else {
+            BTreeSet::new()
+        };
         let now_ms = current_time_ms()?;
         let token = ClaimToken::new(next_event_id("claim")).map_err(|error| {
             RuntimeError::new(format!("cannot create native agent claim: {error}"))
         })?;
-        let Some(claim) = dispatch.claim_next_queue_item_in_lane(
+        let Some(claim) = dispatch.claim_next_queue_item_in_lane_excluding(
             AGENT_WORKER_NAME,
             token,
             AGENT_LEASE_MS,
             now_ms,
             lane,
+            &excluded_sessions,
         )?
         else {
             if lane == QueueLane::Interactive {
@@ -172,21 +178,55 @@ pub(in crate::runtime) fn fill_agent_lane(
                 lane,
                 session,
                 run,
-                paused: false,
             },
         );
     }
     Ok(claimed)
 }
 
-pub(in crate::runtime) fn active_in_lane(state: &ActorState, lane: QueueLane) -> usize {
-    let mut count = 0;
+fn saturated_delegated_sessions(
+    dispatch: &Dispatch,
+    state: &ActorState,
+) -> Result<BTreeSet<String>, RuntimeError> {
+    if !state
+        .active_agents
+        .values()
+        .any(|active| active.lane == QueueLane::Delegated)
+    {
+        return Ok(BTreeSet::new());
+    }
+    let children = state.children(dispatch)?;
+    let mut active_per_root: BTreeMap<&str, usize> = BTreeMap::new();
     for active in state.active_agents.values() {
-        if active.lane == lane && !active.paused {
-            count += 1;
+        if active.lane != QueueLane::Delegated {
+            continue;
+        }
+        if let Some(child) = children
+            .iter()
+            .find(|child| child.session_id == active.session)
+        {
+            *active_per_root.entry(&child.root_session).or_insert(0) += 1;
         }
     }
-    count
+    let mut excluded = BTreeSet::new();
+    for child in &children {
+        let count = active_per_root
+            .get(child.root_session.as_str())
+            .copied()
+            .unwrap_or(0);
+        if count >= child.limits.max_executing {
+            excluded.insert(child.session_id.clone());
+        }
+    }
+    Ok(excluded)
+}
+
+pub(in crate::runtime) fn active_in_lane(state: &ActorState, lane: QueueLane) -> usize {
+    state
+        .active_agents
+        .values()
+        .filter(|active| active.lane == lane)
+        .count()
 }
 
 pub(in crate::runtime) fn build_agent_task(
@@ -449,6 +489,13 @@ pub(in crate::runtime) fn route_unrouted(
     let event_ids = dispatch.unrouted_ingress_events()?;
     let mut route_count: usize = 0;
     for event_id in event_ids {
+        let resumed = dispatch.resume_waits_for_event_with(&event_id, || {
+            let now_ms = current_time_ms().map_err(|_error| {
+                ansi_dispatch::DispatchError::InvalidCoordinationInput { field: "clock" }
+            })?;
+            Ok(runtime_identity(now_ms))
+        })?;
+        route_count = route_count.saturating_add(resumed.len() / 2);
         let event = dispatch
             .get_event(&event_id)?
             .ok_or_else(|| RuntimeError::new("an unrouted event is absent from the journal"))?;

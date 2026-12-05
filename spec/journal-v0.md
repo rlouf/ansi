@@ -275,15 +275,11 @@ in the requested message; full history is referenced rather than copied.
 
 | type suffix | retained meaning |
 |---|---|
-| `preparing`, `setup_failed` | stable setup identity, parent/key, destination, branch or failure; incomplete setup stays inspectable without replay |
-| `executor_started`, `executor_closed` | executor lease, run, PID/start identity, and eventual closure; source execution waits for the started fact |
-| `question`, `input_claimed`, `answer`, `question_closed` | durable question identity, asking/answering actor, exclusive input owner, answer or closure |
-| `blocked`, `interrupted` | needs-input filter failure, or unknown effects after runtime loss |
+| `interrupted` | unknown effects after runtime loss |
 | `cancelled`, `run_cancelled` | explicit subtree or run cancellation intent, expanded during recovery |
 | `limits` | pinned root delegation depth and concurrency limits |
-| `result` | terminal child turn's queue/run, status, bounded summary, branch/worktree/input snapshot, changes, and trace reference |
+| `result` | terminal child turn's queue/run, status, bounded summary, workspace, and trace reference |
 | `joined` | one compact result on the parent, keyed by child queue identity; source-labelled evidence at a coherent prompt boundary |
-| `history_notice` | registered human shell's conditional import notice path |
 
 Result and join identities are `job-result:<queue ID>` and `job-join:<queue ID>`.
 If result persistence precedes a crash, recovery reuses it to finish the join;

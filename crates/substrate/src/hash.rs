@@ -6,8 +6,6 @@
 //! spellings of one hash exist, which breaks address equality.
 
 use std::fmt;
-use std::io;
-use std::path::Path;
 use std::str::FromStr;
 
 use serde::de::Error as _;
@@ -171,33 +169,6 @@ impl<'de> Deserialize<'de> for Hash {
 /// ```
 pub fn hash_bytes(bytes: &[u8]) -> Hash {
     Hash(*blake3::hash(bytes).as_bytes())
-}
-
-/// Returns the plain BLAKE3 content address of a file's bytes.
-///
-/// Large files hash through a memory map so the whole file never
-/// sits in heap memory; small files read normally because mapping
-/// them costs more than it saves. The output equals [`hash_bytes`]
-/// of the same bytes by construction.
-///
-/// # Errors
-///
-/// Returns [`io::Error`] if the file cannot be opened or read.
-///
-/// [`io::Error`]: std::io::Error
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::Path;
-///
-/// let hash = ansi_substrate::hash_file(Path::new("data.bin")).unwrap();
-/// println!("{hash}");
-/// ```
-pub fn hash_file(path: &Path) -> io::Result<Hash> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_mmap(path)?;
-    Ok(Hash(*hasher.finalize().as_bytes()))
 }
 
 #[cfg(kani)]

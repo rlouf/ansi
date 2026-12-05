@@ -1,90 +1,15 @@
-//! Parses `SKILL.md` declarations and addresses skill resources by content.
+//! Parses `SKILL.md` declarations.
 
 use std::collections::BTreeMap;
 
-use ansi_substrate::{Hash, Object};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::error::{ManifestError, ManifestErrorKind};
 
-/// Stores one flat authored skill with its content identity.
-///
-/// The supplied bytes must be UTF-8 and are retained exactly as a string. The
-/// identity uses a `skill` substrate object with the `ansi.skill.v1` schema.
-///
-/// # Examples
-///
-/// ```
-/// let skill = ansi_manifest::SkillResource::new(
-///     "code-review",
-///     b"Review for correctness.\n",
-/// )?;
-/// assert_eq!(skill.name, "code-review");
-/// assert!(skill.object_id.to_string().starts_with("b3:"));
-/// # Ok::<(), ansi_manifest::ManifestError>(())
-/// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SkillResource {
-    /// Names the resource within its authored project.
-    pub name: String,
-    /// Preserves the exact UTF-8 source text.
-    pub body: String,
-    /// Identifies the `ansi.skill.v1` substrate object.
-    pub object_id: Hash,
-}
-
-impl SkillResource {
-    /// Creates a flat skill resource from a supplied name and exact bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ManifestError`] when `source` is not valid UTF-8.
-    ///
-    /// [`ManifestError`]: crate::ManifestError
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let skill = ansi_manifest::SkillResource::new("review", b"Review.\n")?;
-    /// assert_eq!(skill.body, "Review.\n");
-    /// # Ok::<(), ansi_manifest::ManifestError>(())
-    /// ```
-    pub fn new(name: &str, source: &[u8]) -> Result<Self, ManifestError> {
-        let body = std::str::from_utf8(source).map_err(|error| {
-            ManifestError::new(
-                ManifestErrorKind::InvalidSkill,
-                Some(name),
-                Some("body"),
-                format!("skill body is not valid UTF-8: {error}"),
-            )
-        })?;
-        let mut data = Map::new();
-        data.insert("body".to_owned(), Value::String(body.to_owned()));
-        let object = Object {
-            kind: "skill".to_owned(),
-            schema: "ansi.skill.v1".to_owned(),
-            data,
-            links: Vec::new(),
-        };
-        let object_id = object
-            .content_address()
-            .expect("a skill body contains no fallible canonical JSON numbers");
-        Ok(SkillResource {
-            name: name.to_owned(),
-            body: body.to_owned(),
-            object_id,
-        })
-    }
-}
-
 /// Describes metadata and body parsed from supplied `SKILL.md` bytes.
 ///
-/// Unlike [`SkillResource`], this declaration follows the `SKILL.md`
-/// frontmatter convention and carries model-invocation metadata.
-///
-/// [`SkillResource`]: crate::SkillResource
+/// This declaration follows the `SKILL.md` frontmatter convention and carries
+/// model-invocation metadata.
 ///
 /// # Examples
 ///

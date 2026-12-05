@@ -13,19 +13,16 @@ use crate::spec::{AgentSpec, JobsSpec, scheduled_event_type};
 mod agent_config;
 mod fields;
 mod merge;
-mod prompt;
 mod skill;
 
 use agent_config::{take_context, take_extends, take_limits, take_model, take_runner};
-pub(crate) use fields::validate_where_filter;
 use fields::{
     invalid_field, reject_unknown_fields, take_base_dir, take_bool, take_description,
     take_executor, take_locks, take_mounts, take_name, take_plugins, take_publishes, take_retry,
     take_schedules, take_session, take_string_list, take_subscribes,
 };
 pub use merge::merge_agent_specs;
-pub use prompt::{render_prompt, validate_prompt};
-pub use skill::{SkillResource, SkillSpec, parse_skill};
+pub use skill::{SkillSpec, parse_skill};
 
 /// Loads one authored agent from a Markdown file (`agents/<slug>.md`) or an
 /// agent directory (`agents/<slug>` containing `AGENT.md`, or `agents/<slug>/AGENT.md`).

@@ -1,20 +1,9 @@
+use std::collections::BTreeMap;
+
 use ansi_manifest::{
-    AgentMountResource, AgentProjectInput, EventRegistry, ExecutorProviderSpec,
-    ImplementationFingerprint, ManifestErrorKind, MountMode, MountSpec, SpecErrorKind,
-    compile_project, merge_agent_specs, parse_agent,
+    AgentMountResource, ManifestErrorKind, MountMode, MountSpec, SpecErrorKind, merge_agent_specs,
+    parse_agent, validate_mount_graph,
 };
-use ansi_substrate::hash_bytes;
-
-fn provider() -> ExecutorProviderSpec {
-    ExecutorProviderSpec {
-        id: "local".to_owned(),
-        implementation: ImplementationFingerprint::new(hash_bytes(b"local")),
-    }
-}
-
-fn runtime_fp() -> ImplementationFingerprint {
-    ImplementationFingerprint::new(hash_bytes(b"runtime"))
-}
 
 #[test]
 fn parses_list_and_map_mount_declarations() {
@@ -109,23 +98,17 @@ fn rejects_invalid_mounts() {
 }
 
 #[test]
-fn compile_project_rejects_unknown_target_and_rw_cycles() {
+fn validate_mount_graph_rejects_unknown_target_and_rw_cycles() {
     let coder = parse_agent("coder", b"---\n---\nCode.\n").unwrap();
     let coach = parse_agent(
         "coach",
         b"---\nmounts:\n  - /agents/coder/sessions: ro\n  - /agents/coder/AGENT.md: rw\n---\nCoach.\n",
     )
     .unwrap();
-    compile_project(AgentProjectInput {
-        agents: vec![coder.clone(), coach],
-        events: EventRegistry::new(),
-        skill_resources: vec![],
-        skill_specs: vec![],
-        capabilities: vec![],
-        executor_providers: vec![provider()],
-        model: None,
-        runtime_fingerprint: runtime_fp(),
-    })
+    validate_mount_graph(&BTreeMap::from([
+        ("coder".to_owned(), coder.clone()),
+        ("coach".to_owned(), coach),
+    ]))
     .unwrap();
 
     // Unknown target agent rejected.
@@ -134,16 +117,10 @@ fn compile_project_rejects_unknown_target_and_rw_cycles() {
         b"---\nmounts:\n  - /agents/ghost/sessions: ro\n---\nCoach.\n",
     )
     .unwrap();
-    let err = compile_project(AgentProjectInput {
-        agents: vec![coder, broken],
-        events: EventRegistry::new(),
-        skill_resources: vec![],
-        skill_specs: vec![],
-        capabilities: vec![],
-        executor_providers: vec![provider()],
-        model: None,
-        runtime_fingerprint: runtime_fp(),
-    })
+    let err = validate_mount_graph(&BTreeMap::from([
+        ("coder".to_owned(), coder),
+        ("coach".to_owned(), broken),
+    ]))
     .unwrap_err();
     assert_eq!(err.kind(), ManifestErrorKind::InvalidAgent);
     assert!(err.to_string().contains("unknown agent"));
@@ -159,16 +136,10 @@ fn compile_project_rejects_unknown_target_and_rw_cycles() {
         b"---\nmounts:\n  - /agents/alpha/bin: rw\n---\nB.\n",
     )
     .unwrap();
-    let err = compile_project(AgentProjectInput {
-        agents: vec![alpha, beta],
-        events: EventRegistry::new(),
-        skill_resources: vec![],
-        skill_specs: vec![],
-        capabilities: vec![],
-        executor_providers: vec![provider()],
-        model: None,
-        runtime_fingerprint: runtime_fp(),
-    })
+    let err = validate_mount_graph(&BTreeMap::from([
+        ("alpha".to_owned(), alpha),
+        ("beta".to_owned(), beta),
+    ]))
     .unwrap_err();
     assert_eq!(err.kind(), ManifestErrorKind::InvalidAgent);
     assert!(err.to_string().contains("cycle"));

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::services::{Context, web::WebSearch};
-use ansi_executor::AbortReason;
+use ansi_agent::AbortReason;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -64,7 +64,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     let b = root_path.join("beta");
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
-    let namespace = Namespace::shared(&root_path.join("tools.sqlite")).unwrap();
+    let namespace = Namespace::new().unwrap();
     let backend = Arc::new(Environment {
         shell: Arc::new(ShellBackend::for_test(
             executable,
@@ -93,15 +93,12 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .configure_tool(
             "web",
             "search",
-            Context {
-                session: "first".into(),
-                run: "run-1".into(),
-                database: database.clone(),
-                sink: None,
-            },
+            Context::new("first".into(), "run-1".into(), database.clone()),
             Some(Arc::new(WebSearch::new(
-                ansi_agent::WebSearchConfig::from_responses_endpoint(&endpoint, "test", "first")
-                    .unwrap(),
+                crate::services::WebSearchConfig::from_responses_endpoint(
+                    &endpoint, "test", "first",
+                )
+                .unwrap(),
             ))),
         )
         .unwrap();
@@ -109,12 +106,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .configure_tool(
             "test",
             "echo",
-            Context {
-                session: "first".into(),
-                run: "run-1".into(),
-                database: database.clone(),
-                sink: None,
-            },
+            Context::new("first".into(), "run-1".into(), database.clone()),
             Some(Arc::new(HelperOperation)),
         )
         .unwrap();
@@ -653,11 +645,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
 fn mcp_mounts_are_scoped_and_revoked_cleanly() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let database = directory.path().join("journal.sqlite");
-    let namespace = Namespace::shared(&database).unwrap();
-    assert!(Arc::ptr_eq(
-        &namespace,
-        &Namespace::shared(&database).unwrap()
-    ));
+    let namespace = Namespace::new().unwrap();
     let environment = Environment {
         shell: Arc::new(ShellBackend::for_test(
             "/unused-controller".into(),
@@ -667,12 +655,7 @@ fn mcp_mounts_are_scoped_and_revoked_cleanly() {
         _llm_proxy: None,
         direct_session_preparer: Mutex::new(None),
     };
-    let context = Context {
-        session: "first".into(),
-        run: "run".into(),
-        database,
-        sink: None,
-    };
+    let context = Context::new("first".into(), "run".into(), database);
     environment
         .configure_mcp(
             context.clone(),

@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ansi_executor::{AbortSignal, CommandOutput};
-use ansi_shell_protocol::{ErrorCode, Request, Response, ResponseKind};
+use ansi_agent::{AbortSignal, CommandOutput};
+use ansi_shell_protocol::{ErrorCode, Request, Response};
 
+use crate::vm::VmLaunchConfig;
 use controller::Controller;
 
 /// The controller executable this process was told to use, ahead of the
@@ -38,8 +39,13 @@ pub fn controller_executable() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("ANSI_SHELL_CONTROLLER").map(PathBuf::from))
 }
 
+enum LaunchMode {
+    Subprocess(PathBuf),
+    InProcessVm(VmLaunchConfig),
+}
+
 pub struct ShellBackend {
-    executable: PathBuf,
+    mode: LaunchMode,
     root: Option<PathBuf>,
     vms: Mutex<BTreeMap<PathBuf, SharedVm>>,
     socket: PathBuf,
@@ -112,10 +118,7 @@ impl Session {
             command,
             env,
         };
-        expect(
-            controller.request(open)?.wait(Duration::from_secs(15))?,
-            ResponseKind::Opened,
-        )?;
+        expect_opened(controller.request(open)?.wait(Duration::from_secs(15))?)?;
         self.opened = true;
         Ok(())
     }
@@ -136,17 +139,22 @@ fn default_share_root(directory: &Path) -> PathBuf {
 impl ShellBackend {
     #[cfg(test)]
     pub fn for_test(executable: PathBuf, socket: PathBuf) -> Self {
-        Self::with_root(executable, socket, None, Some(PathBuf::from("/")))
+        Self::with_mode(
+            LaunchMode::Subprocess(executable),
+            socket,
+            None,
+            Some(PathBuf::from("/")),
+        )
     }
 
-    fn with_root(
-        executable: PathBuf,
+    fn with_mode(
+        mode: LaunchMode,
         socket: PathBuf,
         llm_proxy_socket: Option<PathBuf>,
         root: Option<PathBuf>,
     ) -> Self {
         Self {
-            executable,
+            mode,
             root,
             vms: Mutex::new(BTreeMap::new()),
             socket,
@@ -154,19 +162,42 @@ impl ShellBackend {
         }
     }
 
+    #[cfg(test)]
+    fn with_root(
+        executable: PathBuf,
+        socket: PathBuf,
+        llm_proxy_socket: Option<PathBuf>,
+        root: Option<PathBuf>,
+    ) -> Self {
+        Self::with_mode(
+            LaunchMode::Subprocess(executable),
+            socket,
+            llm_proxy_socket,
+            root,
+        )
+    }
+
     pub fn from_environment(
         socket: PathBuf,
         llm_proxy_socket: Option<PathBuf>,
     ) -> io::Result<Option<Arc<Self>>> {
-        let Some(executable) = controller_executable() else {
+        let mode = if let Some(executable) = controller_executable() {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                return Err(io::Error::other(
+                    "the shell VM backend requires macOS or Linux",
+                ));
+            }
+            LaunchMode::Subprocess(executable.canonicalize()?)
+        } else if let Some(config) = crate::vm::vm_launch_config() {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                return Err(io::Error::other(
+                    "the shell VM backend requires macOS or Linux",
+                ));
+            }
+            LaunchMode::InProcessVm(config)
+        } else {
             return Ok(None);
         };
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
-            return Err(io::Error::other(
-                "the shell VM backend requires macOS or Linux",
-            ));
-        }
-        let executable = executable.canonicalize()?;
         let root = match std::env::var_os("ANSI_SHELL_WORKSPACE_ROOT") {
             Some(value) => {
                 let root = PathBuf::from(value).canonicalize()?;
@@ -180,8 +211,8 @@ impl ShellBackend {
             }
             None => None,
         };
-        Ok(Some(Arc::new(Self::with_root(
-            executable,
+        Ok(Some(Arc::new(Self::with_mode(
+            mode,
             socket,
             llm_proxy_socket,
             root,
@@ -243,16 +274,24 @@ impl ShellBackend {
             }
         }
         if !vms.contains_key(&share_root) {
-            let controller = Arc::new(Controller::start(
-                &self.executable,
-                &share_root,
-                &self.socket,
-                self.llm_proxy_socket.as_deref(),
-            )?);
+            let controller = match &self.mode {
+                LaunchMode::Subprocess(executable) => Controller::start_subprocess(
+                    executable,
+                    &share_root,
+                    &self.socket,
+                    self.llm_proxy_socket.as_deref(),
+                )?,
+                LaunchMode::InProcessVm(config) => Controller::start_in_process(
+                    config,
+                    &share_root,
+                    &self.socket,
+                    self.llm_proxy_socket.as_deref(),
+                )?,
+            };
             vms.insert(
                 share_root.clone(),
                 SharedVm {
-                    controller,
+                    controller: Arc::new(controller),
                     sessions: BTreeMap::new(),
                 },
             );
@@ -287,7 +326,13 @@ impl ShellBackend {
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
-            assert!(response.error.is_some(), "{response:?}");
+            assert!(
+                matches!(
+                    response,
+                    Response::Error { .. } | Response::Result { error: Some(_), .. }
+                ),
+                "{response:?}"
+            );
         }
     }
 
@@ -329,7 +374,7 @@ impl ShellBackend {
                 session: session.incarnation.clone(),
             })?
             .wait(Duration::from_secs(15))?;
-        expect(close, ResponseKind::Closed)?;
+        expect_closed(close)?;
         session.lost();
         Ok(())
     }
@@ -385,7 +430,7 @@ impl ShellBackend {
             let response = controller
                 .request(abort_request(&session.incarnation))?
                 .wait(Duration::from_secs(15))?;
-            expect(response, ResponseKind::Aborted)?;
+            expect_aborted(response)?;
             session.lost();
             return Err(error);
         }
@@ -395,7 +440,7 @@ impl ShellBackend {
                 let reason = controller
                     .request(abort_request(&session.incarnation))?
                     .wait(Duration::from_secs(15))?;
-                expect(reason, ResponseKind::Aborted)?;
+                expect_aborted(reason)?;
                 session.lost();
                 interrupted = true;
                 break reply.wait(Duration::from_secs(5))?;
@@ -410,34 +455,53 @@ impl ShellBackend {
                 "shell session aborted; persistent Bash state was lost; next call starts in /workspace",
             ));
         }
-        if response.terminal {
-            let error = response.error.as_deref().unwrap_or("shell terminated");
-            let close = controller
-                .request(Request::Close {
-                    id: String::new(),
-                    session: session.incarnation.clone(),
-                })?
-                .wait(Duration::from_secs(15))?;
-            expect(close, ResponseKind::Closed)?;
-            session.lost();
-            return Ok(CommandOutput {
-                status: -1,
-                stdout: String::new(),
-                stderr: format!(
-                    "{error}; persistent Bash state was lost; next call starts in /workspace"
-                ),
-                timed_out: response.code == Some(ErrorCode::TimedOut),
-                duration_ms: begin.elapsed().as_millis() as u64,
-            });
-        }
-        let response = expect(response, ResponseKind::Result)?;
-        let status = response.exit_code.ok_or_else(|| {
+        let (exit_code, output) = match response {
+            Response::Result {
+                terminal: true,
+                error,
+                code,
+                ..
+            } => {
+                let error = error.as_deref().unwrap_or("shell terminated");
+                let close = controller
+                    .request(Request::Close {
+                        id: String::new(),
+                        session: session.incarnation.clone(),
+                    })?
+                    .wait(Duration::from_secs(15))?;
+                expect_closed(close)?;
+                session.lost();
+                return Ok(CommandOutput {
+                    status: -1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "{error}; persistent Bash state was lost; next call starts in /workspace"
+                    ),
+                    timed_out: code == Some(ErrorCode::TimedOut),
+                    duration_ms: begin.elapsed().as_millis() as u64,
+                });
+            }
+            Response::Result {
+                error: Some(error), ..
+            }
+            | Response::Error { error, .. } => return Err(io::Error::other(error)),
+            Response::Result {
+                exit_code, output, ..
+            } => (exit_code, output),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected shell Result response",
+                ));
+            }
+        };
+        let status = exit_code.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shell result has no exit status",
             )
         })?;
-        let stdout = response.output;
+        let stdout = output;
         let stderr = if session.reset {
             "A fresh Bash session was opened in /workspace; prior variables and working-directory state were lost.\n".to_owned()
         } else {
@@ -454,17 +518,62 @@ impl ShellBackend {
     }
 }
 
-fn expect(response: Response, kind: ResponseKind) -> io::Result<Response> {
-    if let Some(error) = response.error {
-        return Err(io::Error::other(error));
-    }
-    if response.kind != kind {
-        return Err(io::Error::new(
+fn expect_opened(response: Response) -> io::Result<()> {
+    match response {
+        Response::Opened { .. } => Ok(()),
+        Response::Error { error, .. }
+        | Response::Result {
+            error: Some(error), ..
+        } => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("expected shell {kind:?} response"),
-        ));
+            "expected shell Opened response",
+        )),
     }
-    Ok(response)
+}
+
+fn expect_closed(response: Response) -> io::Result<()> {
+    match response {
+        Response::Closed { .. } => Ok(()),
+        Response::Error { error, .. }
+        | Response::Result {
+            error: Some(error), ..
+        } => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected shell Closed response",
+        )),
+    }
+}
+
+fn expect_aborted(response: Response) -> io::Result<()> {
+    match response {
+        Response::Aborted { .. } => Ok(()),
+        Response::Error { error, .. }
+        | Response::Result {
+            error: Some(error), ..
+        } => Err(io::Error::other(error)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected shell Aborted response",
+        )),
+    }
+}
+
+pub(super) fn expect_result(response: Response) -> io::Result<(Option<i32>, String)> {
+    match response {
+        Response::Result {
+            error: Some(error), ..
+        }
+        | Response::Error { error, .. } => Err(io::Error::other(error)),
+        Response::Result {
+            exit_code, output, ..
+        } => Ok((exit_code, output)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected shell Result response",
+        )),
+    }
 }
 
 fn abort_request(session: &str) -> Request {

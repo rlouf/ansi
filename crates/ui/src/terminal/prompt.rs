@@ -1,8 +1,8 @@
-//! Minimal terminal prompt primitives for `ansi init`.
+//! Interactive terminal prompt primitives rendered to `stderr`.
 //!
-//! All interactive UI is rendered to `stderr` so `stdout` stays clean. Uses
-//! `crossterm` raw mode when `stdin` and `stderr` are terminals and `TERM` is
-//! not `"dumb"`, falling back to plain line-oriented prompts otherwise.
+//! Uses `crossterm` raw mode when `stdin` and `stderr` are attached to an
+//! interactive terminal and `TERM` is not `"dumb"`, falling back to plain
+//! line-oriented prompts otherwise so `stdout` stays clean.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 
@@ -15,24 +15,26 @@ const MAX_VISIBLE_ROWS: usize = 10;
 
 /// Result of an interactive terminal prompt.
 #[derive(Debug, Eq, PartialEq)]
-pub(in crate::cli) enum PromptOutcome<T> {
+pub enum PromptOutcome<T> {
     /// User completed the prompt with a value.
     Value(T),
     /// User cancelled with Ctrl-C, Esc, or EOF.
     Cancelled,
 }
 
-/// One selectable item in a list or filterable menu.
+/// One selectable item in a single-choice list or filterable menu.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::cli) struct SelectItem {
+pub struct SelectItem {
     /// Primary label shown on the row.
-    pub(in crate::cli) label: String,
+    pub label: String,
     /// Optional secondary muted description or badge.
-    pub(in crate::cli) detail: Option<String>,
+    pub detail: Option<String>,
 }
 
 impl SelectItem {
-    pub(in crate::cli) fn new(label: impl Into<String>, detail: Option<String>) -> Self {
+    /// Constructs one selectable row with an optional secondary detail.
+    #[must_use]
+    pub fn new(label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             label: label.into(),
             detail,
@@ -40,10 +42,18 @@ impl SelectItem {
     }
 }
 
-pub(in crate::cli) fn is_interactive_tty() -> bool {
+/// Reports whether `stdin` and `stderr` are attached to an interactive terminal.
+#[must_use]
+pub fn is_interactive_tty() -> bool {
     io::stdin().is_terminal()
         && io::stderr().is_terminal()
         && std::env::var("TERM").ok().as_deref() != Some("dumb")
+}
+
+/// Returns the current terminal dimensions as `(columns, rows)`, when known.
+#[must_use]
+pub fn terminal_size() -> Option<(u16, u16)> {
+    terminal::size().ok()
 }
 
 fn use_color() -> bool {
@@ -67,8 +77,12 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Presents a single-choice selector and returns the chosen index.
-pub(super) fn select_option(
+/// Presents a single-choice selector on `stderr` and returns the chosen index.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn select_option(
     title: &str,
     items: &[SelectItem],
     default_index: usize,
@@ -126,12 +140,13 @@ pub(super) fn select_option(
     }
 }
 
-/// Presents a filterable single-choice selector (for large model catalogs),
-/// returning the original index into `items`.
-pub(in crate::cli) fn select_filterable(
-    title: &str,
-    items: &[SelectItem],
-) -> io::Result<PromptOutcome<usize>> {
+/// Presents a filterable single-choice selector on `stderr`, returning the
+/// original index into `items`.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn select_filterable(title: &str, items: &[SelectItem]) -> io::Result<PromptOutcome<usize>> {
     if items.is_empty() {
         return Ok(PromptOutcome::Cancelled);
     }
@@ -204,8 +219,13 @@ pub(in crate::cli) fn select_filterable(
     }
 }
 
-/// Reads a single line of text from the user, returning `default` on empty Enter.
-pub(super) fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutcome<String>> {
+/// Reads a single line of text from `stdin` (prompting on `stderr`), returning
+/// `default` on an empty line.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `stdin` or writing `stderr` fails.
+pub fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutcome<String>> {
     let mut stderr = io::stderr().lock();
     match default {
         Some(value) if !value.is_empty() => write!(stderr, "{label} [{value}]: ")?,
@@ -230,7 +250,11 @@ pub(super) fn prompt_text(label: &str, default: Option<&str>) -> io::Result<Prom
 }
 
 /// Reads a secret string with masked `•` feedback so credentials are never echoed.
-pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
     if !is_interactive_tty() {
         return prompt_text(label, None);
     }
@@ -277,7 +301,11 @@ pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
                 }
                 stderr.flush()?;
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 value.push(ch);
                 write!(stderr, "•")?;
                 stderr.flush()?;
@@ -287,8 +315,12 @@ pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
     }
 }
 
-/// Prompts for a yes/no confirmation with a clear default.
-pub(super) fn prompt_confirm(label: &str, default_yes: bool) -> io::Result<PromptOutcome<bool>> {
+/// Prompts for a yes/no confirmation on `stderr` with an explicit default.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `stdin` or writing `stderr` fails.
+pub fn prompt_confirm(label: &str, default_yes: bool) -> io::Result<PromptOutcome<bool>> {
     let hint = if default_yes { "Y/n" } else { "y/N" };
     loop {
         match prompt_text(&format!("{label} [{hint}]"), None)? {

@@ -170,7 +170,7 @@ fn run_events_tail(args: EventsTailArgs, shared: SharedArgs) -> Result<u8, CliEr
         return Ok(0);
     }
 
-    if let Some(socket) = crate::cli::session::served_socket(&database)? {
+    if let Some(socket) = crate::host::served_socket(&database).map_err(session_backend_error)? {
         let mut client = ansi_ninep::Client::attach(&socket, "").map_err(session_backend_error)?;
         let fid = client
             .open_for_reading("journal/stream")

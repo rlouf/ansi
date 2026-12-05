@@ -317,10 +317,13 @@ async fn persistent_shell_preserves_directory_environment_and_combined_output() 
 async fn detach_does_not_feed_control_commands_to_a_program_reading_stdin() {
     let directory = TestDirectory::create();
     let mut shell = persistent_shell(&directory).await;
-    shell.terminal("attach", &[], 24, 80).await.unwrap();
+    shell
+        .terminal(TerminalAction::Attach, &[], 24, 80)
+        .await
+        .unwrap();
     shell
         .terminal(
-            "poll",
+            TerminalAction::Poll,
             b"read -r ANSWER; printf 'READ:%s\\n' \"$ANSWER\"\n",
             24,
             80,
@@ -328,16 +331,19 @@ async fn detach_does_not_feed_control_commands_to_a_program_reading_stdin() {
         .await
         .unwrap();
     for _attempt in 0..5 {
-        let result = shell.terminal("detach", &[], 24, 80).await.unwrap();
+        let result = shell
+            .terminal(TerminalAction::Detach, &[], 24, 80)
+            .await
+            .unwrap();
         assert_eq!(result.exit_code, 75);
     }
     shell
-        .terminal("poll", b"human-answer\n", 24, 80)
+        .terminal(TerminalAction::Poll, b"human-answer\n", 24, 80)
         .await
         .unwrap();
     for _attempt in 0..100 {
         if shell
-            .terminal("detach", &[], 24, 80)
+            .terminal(TerminalAction::Detach, &[], 24, 80)
             .await
             .unwrap()
             .exit_code
@@ -358,14 +364,25 @@ async fn detach_does_not_feed_control_commands_to_a_program_reading_stdin() {
 async fn detach_waits_for_a_foreground_command_without_cancelling_it() {
     let directory = TestDirectory::create();
     let mut shell = persistent_shell(&directory).await;
-    shell.terminal("attach", &[], 24, 80).await.unwrap();
     shell
-        .terminal("poll", b"sleep 0.4; printf FINISHED\n", 24, 80)
+        .terminal(TerminalAction::Attach, &[], 24, 80)
+        .await
+        .unwrap();
+    shell
+        .terminal(
+            TerminalAction::Poll,
+            b"sleep 0.4; printf FINISHED\n",
+            24,
+            80,
+        )
         .await
         .unwrap();
     let started = std::time::Instant::now();
     loop {
-        let response = shell.terminal("detach", &[], 24, 80).await.unwrap();
+        let response = shell
+            .terminal(TerminalAction::Detach, &[], 24, 80)
+            .await
+            .unwrap();
         if response.exit_code == 0 {
             break;
         }
@@ -390,21 +407,32 @@ async fn terminal_attachment_preserves_shell_state_and_returns_control() {
         )
         .await
         .unwrap();
-    shell.terminal("attach", &[], 30, 100).await.unwrap();
+    shell
+        .terminal(TerminalAction::Attach, &[], 30, 100)
+        .await
+        .unwrap();
     let mut transcript = Vec::new();
     let response = shell
         .terminal(
-            "poll",
+            TerminalAction::Poll,
             b"printf 'state:%s:' \"$LOCAL\"; hello; LOCAL=after; cd /tmp; printf '\\nREADY\\n'\n",
             30,
             100,
         )
         .await
         .unwrap();
-    transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+    transcript.extend(
+        ansi_shell_protocol::decode_bytes(std::str::from_utf8(&response.output).unwrap()).unwrap(),
+    );
     for _attempt in 0..100 {
-        let response = shell.terminal("poll", &[], 30, 100).await.unwrap();
-        transcript.extend(serde_json::from_slice::<Vec<u8>>(&response.output).unwrap());
+        let response = shell
+            .terminal(TerminalAction::Poll, &[], 30, 100)
+            .await
+            .unwrap();
+        transcript.extend(
+            ansi_shell_protocol::decode_bytes(std::str::from_utf8(&response.output).unwrap())
+                .unwrap(),
+        );
         if String::from_utf8_lossy(&transcript).contains("state:before:function") {
             break;
         }
@@ -416,7 +444,7 @@ async fn terminal_attachment_preserves_shell_state_and_returns_control() {
     );
     for attempt in 0..100 {
         if shell
-            .terminal("detach", &[], 30, 100)
+            .terminal(TerminalAction::Detach, &[], 30, 100)
             .await
             .unwrap()
             .exit_code
@@ -626,6 +654,7 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
             "ANTHROPIC_BASE_URL".to_owned(),
             "http://127.0.0.1:4242/anthropic".to_owned(),
         )]),
+        llm_proxy: false,
     };
     let command =
         sandboxed_shell_command_for_oci_with_options(workspace, actor, &[], &options, None)

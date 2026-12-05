@@ -66,7 +66,6 @@ socket.
 | `consumers/{consumer}/cursor` | file | durable checkpoint document `{"consumer":NAME,"cursor":N}` for a stream consumer |
 | `consumers/{consumer}/ctl` | control | `{"cursor":N}` or `N` updates a stream consumer's durable checkpoint |
 | `sessions/index` | file | every session, one document per line, for a picker to read at once |
-| `sessions/incomplete` | file | children whose admission never finished, one per line |
 | `sessions/{session}/` | directory | the session, in the shape of §4.2. A lookup takes an id, a name, or an unambiguous id prefix |
 | `plugins/lease` | control | `{"session":ID,"pid":N}` leases the plugin programs for a person's shell; the reply names the lease and its secret's file |
 | `plugins/release` | control | `{"lease_id":ID}` ends a lease |
@@ -114,10 +113,9 @@ is computed from the journal when it is opened.
 | `status` | file | the session's one summary |
 | `config.json` | file | how the session was admitted |
 | `session.json` | file | the runtime's record of it |
-| `questions` | file | what its runs asked a person, one per line |
 | `events` | stream | the session's journal, one event per line with its cursor. The offset of the first read is the cursor to start after. While open, observations a running turn reports and the journal does not keep are interleaved as lines without a cursor; `{"gap":true}` means some were missed |
 | `progress` | stream | those observations alone, from when the file was opened |
-| `ctl` | control | one `{"op":…}` per line: `send`, `cancel`, `answer`, `claim_input`, `wait_on`, `wait_off`, `history_notice`, and, from a frontend only, `name`, `fork`, `bind`, `command`. A session's first `send`, to its own `ctl`, also names `agent`, `revision_id`, and `context` |
+| `ctl` | control | one `{"op":…}` per line: `send`, `cancel`, and, from a frontend only, `name`, `fork`, `bind`, `command`. A session's first `send`, to its own `ctl`, also names `agent`, `revision_id`, and `context` |
 | `sessions/` | directory | its children, with `help` and `new` as in §4.1 |
 | `turns/{turn}/` | directory | one turn, numbered from 1 |
 | `turns/{turn}/input` | file | the prompt |

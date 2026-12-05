@@ -1,9 +1,12 @@
 //! Implements REPL slash commands handled by [`InteractiveHost`]:
 //! `/model`, `/diff`, `/compact`, `/cost`, and `/show`.
 
-use std::fmt::Write as _;
 use std::process::Command;
 
+use ansi_interpreter::{
+    ActiveModelStatus, CostInspection, DiffInspection, ModelProfileEntry, ModelSwitchedInspection,
+    ModelsInspection,
+};
 use ansi_journal::EventFilter;
 
 use super::*;
@@ -17,62 +20,47 @@ impl InteractiveHost {
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         let Some(profile) = profile else {
-            let mut out = String::new();
             let active_profile = self
                 .agent
                 .model
                 .as_ref()
                 .and_then(ansi_manifest::ModelSpec::profile);
-            match model::selection(self.agent.model.as_ref(), &self.workspace) {
-                Ok(selection) => {
-                    if let Some(name) = active_profile {
-                        let _ = writeln!(
-                            out,
-                            "active model: {name} ({}, {})",
-                            selection.name, selection.api
-                        );
-                    } else {
-                        let _ =
-                            writeln!(out, "active model: {} ({})", selection.name, selection.api);
-                    }
-                }
-                Err(error) => {
-                    let _ = writeln!(out, "active model: unavailable ({error})");
-                }
-            }
-            match model::list_profiles(&self.workspace) {
-                Ok(profiles) if !profiles.is_empty() => {
-                    out.push_str("available profiles:\n");
-                    for entry in profiles {
-                        let default_tag = if entry.default { ", default" } else { "" };
-                        let auth_tag = if entry.auth.ready {
-                            ""
-                        } else {
-                            ", missing auth"
-                        };
-                        let active_tag = if active_profile == Some(entry.name.as_str()) {
-                            " *"
-                        } else {
-                            ""
-                        };
-                        let _ = writeln!(
-                            out,
-                            "  {}{active_tag}: {} ({}) [{}{default_tag}{auth_tag}]",
-                            entry.name, entry.model, entry.api, entry.source
-                        );
-                    }
-                    out.push_str("use /model PROFILE to switch");
-                }
-                Ok(_) => {
-                    out.push_str(
-                        "no model profiles configured (set ANTHROPIC_API_KEY / OPENAI_API_KEY or add [[models]] to ~/.ansi/models.toml)",
-                    );
-                }
-                Err(error) => {
-                    let _ = write!(out, "cannot list model profiles: {error}");
-                }
-            }
-            emit(InterpreterEvent::Notice(out.trim_end().to_owned()));
+            let active = match model::selection(self.agent.model.as_ref(), &self.workspace) {
+                Ok(selection) => ActiveModelStatus::Selected {
+                    profile: active_profile.map(str::to_owned),
+                    model: selection.name,
+                    api: selection.api.as_str().to_owned(),
+                },
+                Err(error) => ActiveModelStatus::Unavailable {
+                    reason: error.to_string(),
+                },
+            };
+            let (profiles, list_error) = match model::list_profiles(&self.workspace) {
+                Ok(entries) => (
+                    entries
+                        .into_iter()
+                        .map(|entry| ModelProfileEntry {
+                            active: active_profile == Some(entry.name.as_str()),
+                            name: entry.name,
+                            model: entry.model,
+                            api: entry.api.as_str().to_owned(),
+                            source: entry.source.to_string(),
+                            default: entry.default,
+                            auth_ready: entry.auth.ready,
+                        })
+                        .collect(),
+                    None,
+                ),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+            self.emit_inspection(
+                InterpreterInspection::Models(Box::new(ModelsInspection {
+                    active,
+                    profiles,
+                    list_error,
+                })),
+                emit,
+            )?;
             return Ok(InterpreterOutcome::Continue);
         };
 
@@ -98,10 +86,14 @@ impl InteractiveHost {
         self.backend.record_revision(&revision)?;
         self.agent = agent;
         self.revision = revision;
-        emit(InterpreterEvent::Notice(format!(
-            "switched model to {profile} ({}, {})",
-            selection.name, selection.api
-        )));
+        self.emit_inspection(
+            InterpreterInspection::ModelSwitched(Box::new(ModelSwitchedInspection {
+                profile,
+                model: selection.name,
+                api: selection.api.as_str().to_owned(),
+            })),
+            emit,
+        )?;
         Ok(InterpreterOutcome::Continue)
     }
 
@@ -130,31 +122,26 @@ impl InteractiveHost {
         let status = run_git(&self.workspace, &["status", "--short"]);
         let stat = run_git(&self.workspace, &["diff", "--stat"]);
         let diff = run_git(&self.workspace, &["diff"]);
-        if status.is_empty() && diff.is_empty() {
-            emit(InterpreterEvent::Notice("working tree is clean".to_owned()));
-            return Ok(InterpreterOutcome::Continue);
-        }
-
-        let mut sections = Vec::new();
-        if !status.is_empty() {
-            sections.push(format!("status:\n{status}"));
-        }
-        if !stat.is_empty() {
-            sections.push(format!("diffstat:\n{stat}"));
-        }
-        if !diff.is_empty() {
+        let (patch, truncated_lines) = if diff.is_empty() {
+            (String::new(), 0)
+        } else {
             let lines: Vec<&str> = diff.lines().collect();
             if lines.len() > MAX_DIFF_LINES {
-                let shown = lines[..MAX_DIFF_LINES].join("\n");
-                let remaining = lines.len() - MAX_DIFF_LINES;
-                sections.push(format!(
-                    "{shown}\n… ({remaining} more lines; run `git diff` for full output)"
-                ));
+                let remaining = u64::try_from(lines.len() - MAX_DIFF_LINES).unwrap_or(u64::MAX);
+                (lines[..MAX_DIFF_LINES].join("\n"), remaining)
             } else {
-                sections.push(diff);
+                (diff, 0)
             }
-        }
-        emit(InterpreterEvent::Notice(sections.join("\n\n")));
+        };
+        self.emit_inspection(
+            InterpreterInspection::Diff(Box::new(DiffInspection {
+                status,
+                stat,
+                patch,
+                truncated_lines,
+            })),
+            emit,
+        )?;
         Ok(InterpreterOutcome::Continue)
     }
 
@@ -183,15 +170,16 @@ impl InteractiveHost {
         let summary = self
             .backend
             .query(move |dispatch| {
-                let turns = Projection::new(dispatch).turns(&session)?.len();
+                let turns = u64::try_from(Projection::new(dispatch).turns(&session)?.len())
+                    .unwrap_or(u64::MAX);
                 let events = dispatch.list_events(&EventFilter {
                     session_id: Some(session),
                     ..EventFilter::default()
                 })?;
                 let mut model_calls = 0_u64;
                 let mut usage_attempts = 0_u64;
-                let mut prompt_tokens = 0_u64;
-                let mut completion_tokens = 0_u64;
+                let mut input_tokens = 0_u64;
+                let mut output_tokens = 0_u64;
                 let mut total_tokens = 0_u64;
                 let mut cache_read_tokens = 0_u64;
                 let mut cache_creation_tokens = 0_u64;
@@ -201,8 +189,8 @@ impl InteractiveHost {
                         model_calls = model_calls.saturating_add(1);
                     } else if let Some(usage) = crate::projection::parse_attempt_usage(&event) {
                         usage_attempts = usage_attempts.saturating_add(1);
-                        prompt_tokens = prompt_tokens.saturating_add(usage.input_tokens);
-                        completion_tokens = completion_tokens.saturating_add(usage.output_tokens);
+                        input_tokens = input_tokens.saturating_add(usage.input_tokens);
+                        output_tokens = output_tokens.saturating_add(usage.output_tokens);
                         total_tokens = total_tokens.saturating_add(usage.total_tokens);
                         cache_read_tokens = cache_read_tokens.saturating_add(usage.cached_tokens);
                         cache_creation_tokens =
@@ -213,8 +201,8 @@ impl InteractiveHost {
                     turns,
                     model_calls,
                     usage_attempts,
-                    prompt_tokens,
-                    completion_tokens,
+                    input_tokens,
+                    output_tokens,
                     total_tokens,
                     cache_read_tokens,
                     cache_creation_tokens,
@@ -222,35 +210,21 @@ impl InteractiveHost {
             })
             .map_err(|error| session_error(error.to_string()))?;
 
-        let model_label = self
-            .model_name()
-            .unwrap_or_else(|| "unconfigured".to_owned());
-        let mut out = format!(
-            "session: {} · model: {model_label}\nturns: {} · model calls: {}",
-            self.session_display_name(),
-            summary.turns,
-            summary.model_calls,
-        );
-        if summary.usage_attempts > 0 {
-            let _ = write!(
-                out,
-                "\ntokens: {} input · {} output · {} total",
-                format_count(summary.prompt_tokens),
-                format_count(summary.completion_tokens),
-                format_count(summary.total_tokens),
-            );
-            if summary.cache_read_tokens > 0 || summary.cache_creation_tokens > 0 {
-                let _ = write!(
-                    out,
-                    " (cache read: {}, cache write: {})",
-                    format_count(summary.cache_read_tokens),
-                    format_count(summary.cache_creation_tokens),
-                );
-            }
-        } else {
-            out.push_str("\ntokens: no provider usage telemetry recorded yet");
-        }
-        emit(InterpreterEvent::Notice(out));
+        self.emit_inspection(
+            InterpreterInspection::Cost(Box::new(CostInspection {
+                session: self.session_display_name().to_owned(),
+                model: self.model_name(),
+                turns: summary.turns,
+                model_calls: summary.model_calls,
+                usage_attempts: summary.usage_attempts,
+                input_tokens: summary.input_tokens,
+                output_tokens: summary.output_tokens,
+                total_tokens: summary.total_tokens,
+                cache_read_tokens: summary.cache_read_tokens,
+                cache_creation_tokens: summary.cache_creation_tokens,
+            })),
+            emit,
+        )?;
         Ok(InterpreterOutcome::Continue)
     }
 
@@ -280,7 +254,7 @@ impl InteractiveHost {
         };
         let (provider, model_name) =
             match model::selection(self.agent.model.as_ref(), &self.workspace) {
-                Ok(selection) => (selection.api, selection.name),
+                Ok(selection) => (selection.api.as_str().to_owned(), selection.name),
                 Err(_) => (String::new(), String::new()),
             };
         let inspection = self.project(move |projection| match target {
@@ -305,11 +279,11 @@ impl InteractiveHost {
 }
 
 struct SessionUsageSummary {
-    turns: usize,
+    turns: u64,
     model_calls: u64,
     usage_attempts: u64,
-    prompt_tokens: u64,
-    completion_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
     total_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
@@ -328,16 +302,4 @@ fn run_git(workspace: &Path, args: &[&str]) -> String {
                 .to_owned()
         })
         .unwrap_or_default()
-}
-
-fn format_count(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().rev().enumerate() {
-        if index > 0 && index % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
 }

@@ -8,7 +8,7 @@ use super::{
     resolve_secret,
 };
 use crate::project::model::{
-    ANTHROPIC_API, ANTHROPIC_API_KEY_ENV, DEFAULT_ANTHROPIC_URL, DEFAULT_ANTHROPIC_VERSION,
+    ANTHROPIC_API_KEY_ENV, DEFAULT_ANTHROPIC_URL, DEFAULT_ANTHROPIC_VERSION, ModelApi,
 };
 
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models?limit=100";
@@ -30,8 +30,8 @@ impl ModelProvider for AnthropicProvider {
         "Claude models via API key"
     }
 
-    fn api(&self) -> &'static str {
-        ANTHROPIC_API
+    fn api(&self) -> ModelApi {
+        ModelApi::AnthropicMessages
     }
 
     fn default_profile_name(&self, _url: Option<&str>) -> String {
@@ -115,7 +115,7 @@ impl ModelProvider for AnthropicProvider {
         ProfileDraft {
             name: profile_name,
             model,
-            api: ANTHROPIC_API.to_owned(),
+            api: ModelApi::AnthropicMessages,
             url: None,
             api_key: creds.api_key.clone(),
             api_key_env: creds.api_key_env.clone(),
@@ -130,7 +130,7 @@ impl ModelProvider for AnthropicProvider {
         Some(ProfileDraft {
             name: "anthropic".to_owned(),
             model: DEFAULT_ANTHROPIC_MODEL.to_owned(),
-            api: ANTHROPIC_API.to_owned(),
+            api: ModelApi::AnthropicMessages,
             url: Some(DEFAULT_ANTHROPIC_URL.to_owned()),
             api_key: None,
             api_key_env: Some(ANTHROPIC_API_KEY_ENV.to_owned()),

@@ -8,9 +8,7 @@ use std::fmt;
 use ansi_agent::IdSource;
 use ansi_dispatch::{Dispatch, DispatchError};
 use ansi_journal::{DraftEvent, Event, EventFilter};
-use ansi_manifest::{
-    AgentSpec, ProjectManifest, ScheduleEntry, scheduled_event_type, verify_project_manifest,
-};
+use ansi_manifest::{AgentSpec, ScheduleEntry, scheduled_event_type};
 use croner::Cron;
 use jiff::fmt::temporal::DateTimePrinter;
 use jiff::tz::{Offset, TimeZone};
@@ -187,15 +185,15 @@ struct CompiledSchedule {
 ///
 /// Construction compiles every enabled calendar declaration before a tick can
 /// write any journal fact. Runtime state remains in Dispatch rather than this
-/// immutable host value.
+/// Compiles every enabled schedule from agent declarations.
 ///
 /// # Examples
 ///
 /// ```
 /// # fn compile(
-/// #     manifest: &ansi_manifest::ProjectManifest,
+/// #     agents: &[ansi_manifest::AgentSpec],
 /// # ) -> Result<(), ansi_host::SchedulerError> {
-/// let scheduler = ansi_host::Scheduler::from_project(manifest)?;
+/// let scheduler = ansi_host::Scheduler::from_agents(agents)?;
 /// let _ = scheduler;
 /// # Ok(())
 /// # }
@@ -206,36 +204,13 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Compiles every enabled schedule in a verified project manifest.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn compile(
-    /// #     project: &ansi_manifest::ProjectManifest,
-    /// # ) -> Result<(), ansi_host::SchedulerError> {
-    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
-    /// let _ = scheduler;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Compiles every enabled schedule from agent declarations.
     ///
     /// # Errors
     ///
-    /// Returns [`SchedulerError`] when manifest verification fails, a cron is
-    /// not exactly five fields, a cron is invalid, or a timezone is unknown.
-    pub fn from_project(project: &ProjectManifest) -> Result<Self, SchedulerError> {
-        verify_project_manifest(project).map_err(|error| {
-            SchedulerError::new(SchedulerErrorKind::InvalidManifest, error.to_string())
-        })?;
-        Self::from_agents(project.agents.values())
-    }
-
-    /// Compiles direct agent declarations for the native Markdown host.
-    ///
-    /// The host retains these declarations in an immutable project revision.
-    /// It has no authored project manifest file.
-    pub(crate) fn from_agents<'a>(
+    /// Returns [`SchedulerError`] when a cron is not exactly five fields, a
+    /// cron is invalid, or a timezone is unknown.
+    pub fn from_agents<'a>(
         agents: impl IntoIterator<Item = &'a AgentSpec>,
     ) -> Result<Self, SchedulerError> {
         let mut schedules = Vec::new();
@@ -278,11 +253,11 @@ impl Scheduler {
     ///
     /// ```
     /// # fn tick(
-    /// #     project: &ansi_manifest::ProjectManifest,
+    /// #     agents: &[ansi_manifest::AgentSpec],
     /// #     dispatch: &mut ansi_dispatch::Dispatch,
     /// #     ids: &mut dyn ansi_agent::IdSource,
     /// # ) -> Result<(), ansi_host::SchedulerError> {
-    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
+    /// let scheduler = ansi_host::Scheduler::from_agents(agents)?;
     /// let inserted = scheduler.tick(dispatch, 1_786_615_633_000, ids)?;
     /// for event in inserted {
     ///     assert_eq!(event.source, "ansi:scheduler");
@@ -375,10 +350,10 @@ impl Scheduler {
     ///
     /// ```
     /// # fn status(
-    /// #     project: &ansi_manifest::ProjectManifest,
+    /// #     agents: &[ansi_manifest::AgentSpec],
     /// #     dispatch: &ansi_dispatch::Dispatch,
     /// # ) -> Result<(), ansi_host::SchedulerError> {
-    /// let scheduler = ansi_host::Scheduler::from_project(project)?;
+    /// let scheduler = ansi_host::Scheduler::from_agents(agents)?;
     /// let rows = scheduler.status(dispatch, 1_786_615_633_000)?;
     /// for row in rows {
     ///     assert!(!row.next_at.is_empty());

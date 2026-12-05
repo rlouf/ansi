@@ -101,7 +101,7 @@ fn format_model_list(profiles: &[ModelProfileSummary]) -> String {
     let model_width = model_labels.iter().map(String::len).max().unwrap_or(0);
     let api_width = profiles
         .iter()
-        .map(|entry| entry.api.len())
+        .map(|entry| entry.api.as_str().len())
         .max()
         .unwrap_or(0);
     let source_width = profiles
@@ -157,7 +157,7 @@ fn format_model_doctor_styled(results: &[ModelDoctorResult], styled: bool) -> St
 
 #[cfg(test)]
 mod tests {
-    use crate::host::model::{ModelAuthStatus, ModelDoctorResult, ModelProfileSummary};
+    use crate::host::model::{ModelApi, ModelAuthStatus, ModelDoctorResult, ModelProfileSummary};
 
     use super::{format_model_doctor, format_model_list};
 
@@ -167,7 +167,7 @@ mod tests {
             ModelProfileSummary {
                 name: "claude".to_owned(),
                 model: "claude-sonnet-4-6".to_owned(),
-                api: "anthropic-messages".to_owned(),
+                api: ModelApi::AnthropicMessages,
                 url: "https://api.anthropic.com/v1/messages".to_owned(),
                 thinking: Some("high".to_owned()),
                 default: true,
@@ -180,7 +180,7 @@ mod tests {
             ModelProfileSummary {
                 name: "codex".to_owned(),
                 model: "gpt-5.3-codex".to_owned(),
-                api: "codex-responses".to_owned(),
+                api: ModelApi::CodexResponses,
                 url: "https://chatgpt.com/backend-api/codex/responses".to_owned(),
                 thinking: None,
                 default: false,
@@ -215,7 +215,7 @@ mod tests {
             ModelDoctorResult {
                 name: "claude".to_owned(),
                 model: "claude-sonnet-4-6".to_owned(),
-                api: "anthropic-messages".to_owned(),
+                api: ModelApi::AnthropicMessages,
                 url: "https://api.anthropic.com/v1/messages".to_owned(),
                 thinking: None,
                 default: true,
@@ -227,7 +227,7 @@ mod tests {
             ModelDoctorResult {
                 name: "codex".to_owned(),
                 model: "gpt-5.3-codex".to_owned(),
-                api: "codex-responses".to_owned(),
+                api: ModelApi::CodexResponses,
                 url: "https://chatgpt.com/backend-api/codex/responses".to_owned(),
                 thinking: None,
                 default: false,

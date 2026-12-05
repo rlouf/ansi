@@ -6,8 +6,8 @@ use crate::namespace::actions::ActionCatalog;
 use ansi_ninep::ActionId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const HELP: &str = "ANSI Plan 9 namespace (/)\n\n\
   /workspace   Project files (read/write; check /workspace/AGENTS.md when present)\n\
@@ -327,41 +327,32 @@ impl Namespace {
             .map(|actor| actor.catalog.list_tool_groups())
             .unwrap_or_default())
     }
-    pub(crate) fn shared(database: &Path) -> io::Result<Arc<Self>> {
-        static NAMESPACES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Namespace>>>> = OnceLock::new();
-        let database = std::path::absolute(database)?;
-        let database = if database.exists() {
-            std::fs::canonicalize(database)?
-        } else {
-            let parent = database
-                .parent()
-                .ok_or_else(|| io::Error::other("database has no parent"))?;
-            let name = database
-                .file_name()
-                .ok_or_else(|| io::Error::other("database has no name"))?;
-            std::fs::canonicalize(parent)?.join(name)
-        };
-        let mut namespaces = NAMESPACES
-            .get_or_init(Mutex::default)
-            .lock()
-            .map_err(poison)?;
-        if let Some(namespace) = namespaces.get(&database).and_then(Weak::upgrade) {
-            return Ok(namespace);
-        }
+    /// Creates a fresh 9P service namespace owned by a single runtime or plugin
+    /// service instance.
+    pub(crate) fn new() -> io::Result<Arc<Self>> {
         let directory = tempfile::Builder::new()
             .prefix("ansi-9p-")
             .tempdir_in("/tmp")?;
         let broker = Arc::new(ActionBroker::new());
-        let namespace = Arc::new(Self {
+        Ok(Arc::new(Self {
             server: ansi_ninep::Server::bind(directory.path().join("view.sock"))?,
             _directory: directory,
             broker,
             actors: Mutex::default(),
             mounts: Mutex::new(None),
             context_backend: Mutex::new(None),
-        });
-        namespaces.insert(database, Arc::downgrade(&namespace));
-        Ok(namespace)
+        }))
+    }
+
+    pub(crate) fn socket(&self) -> &Path {
+        self.server.socket()
+    }
+
+    pub(crate) fn mount_root(&self, entries: Vec<(String, ansi_ninep::Entry)>) -> io::Result<()> {
+        for (name, entry) in entries {
+            self.server.mount_root(&name, entry)?;
+        }
+        Ok(())
     }
 
     /// Serves this namespace on a second socket where a client attaches by

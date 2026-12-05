@@ -273,17 +273,19 @@ impl ActionBroker {
         if let Some(existing) = self.invocation(&ctx.session, spec.id.as_str(), invocation_id) {
             let stored_input_id = match existing.input_id() {
                 Some(stored) => Some(stored.to_owned()),
-                None => Dispatch::open_read_only(&ctx.database)
-                    .map_err(io::Error::other)?
-                    .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
-                    .map_err(io::Error::other)?
-                    .and_then(|event| {
-                        event
-                            .payload
-                            .get("input_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    }),
+                None => read_dispatch(ctx, |dispatch| {
+                    Ok(dispatch
+                        .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
+                        .map_err(io::Error::other)?
+                        .and_then(|event| {
+                            event
+                                .payload
+                                .get("input_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        }))
+                })?
+                .flatten(),
             };
             if stored_input_id
                 .as_deref()
@@ -300,73 +302,129 @@ impl ActionBroker {
             }));
         }
 
-        let dispatch = match Dispatch::open_read_only(&ctx.database) {
-            Ok(dispatch) => dispatch,
-            Err(_) if !ctx.database.exists() => return Ok(None),
-            Err(error) => return Err(io::Error::other(error)),
-        };
-        let Some(admitted) = dispatch
-            .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
-            .map_err(io::Error::other)?
+        enum Recovered {
+            Missing,
+            Conflict,
+            Finished {
+                input: Value,
+                state: String,
+                result: Value,
+            },
+            Interrupted {
+                input: Value,
+            },
+        }
+
+        let Some(recovered) = read_dispatch(ctx, |dispatch| {
+            let Some(admitted) = dispatch
+                .get_event(&format!("{ACTION_ADMITTED}:{invocation_id}"))
+                .map_err(io::Error::other)?
+            else {
+                return Ok(Recovered::Missing);
+            };
+            if admitted.payload.get("input_id").and_then(Value::as_str) != Some(input_id) {
+                return Ok(Recovered::Conflict);
+            }
+            let recovered_input = dispatch
+                .trace_object(input_id)
+                .ok()
+                .flatten()
+                .and_then(|obj| obj.data.get("input").cloned())
+                .unwrap_or(Value::Null);
+            if let Some(finished) = dispatch
+                .get_event(&format!("{ACTION_FINISHED}:{invocation_id}"))
+                .map_err(io::Error::other)?
+            {
+                let state = finished
+                    .payload
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let result = finished
+                    .payload
+                    .get("result_id")
+                    .and_then(Value::as_str)
+                    .and_then(|rid| dispatch.trace_object(rid).ok().flatten())
+                    .and_then(|obj| obj.data.get("result").cloned())
+                    .unwrap_or_else(|| json!({"state": state}));
+                Ok(Recovered::Finished {
+                    input: recovered_input,
+                    state,
+                    result,
+                })
+            } else {
+                Ok(Recovered::Interrupted {
+                    input: recovered_input,
+                })
+            }
+        })?
         else {
             return Ok(None);
         };
-        if admitted.payload.get("input_id").and_then(Value::as_str) != Some(input_id) {
-            return Ok(Some(ActionOutcome::Refused(ActionError::new(
-                ActionErrorCode::KeyConflict,
-                "idempotency key already names a different input",
-            ))));
-        }
 
-        let recovered_input = dispatch
-            .trace_object(input_id)
-            .ok()
-            .flatten()
-            .and_then(|obj| obj.data.get("input").cloned())
-            .unwrap_or(Value::Null);
-        let invocation = Arc::new(
-            Invocation::new(invocation_id.to_owned(), recovered_input).with_input_id(input_id),
-        );
-        if let Some(finished) = dispatch
-            .get_event(&format!("{ACTION_FINISHED}:{invocation_id}"))
-            .map_err(io::Error::other)?
-        {
-            let state = finished
-                .payload
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let result = finished
-                .payload
-                .get("result_id")
-                .and_then(Value::as_str)
-                .and_then(|rid| dispatch.trace_object(rid).ok().flatten())
-                .and_then(|obj| obj.data.get("result").cloned())
-                .unwrap_or_else(|| json!({"state": state}));
-            invocation.finish(result, state);
-        } else {
-            // Interrupted after durable admission: record Unknown, never silently replay.
-            let unknown = failure(
-                "outcome_unknown",
-                &format!(
-                    "Runtime stopped after admitting {}. Invocation was not replayed.",
-                    spec.id
-                ),
-            );
-            let _ = finish_invocation(
-                ctx,
-                spec.id.as_str(),
-                &invocation,
-                unknown,
-                InvocationState::Unknown,
-            );
-        }
+        let invocation = match recovered {
+            Recovered::Missing => return Ok(None),
+            Recovered::Conflict => {
+                return Ok(Some(ActionOutcome::Refused(ActionError::new(
+                    ActionErrorCode::KeyConflict,
+                    "idempotency key already names a different input",
+                ))));
+            }
+            Recovered::Finished {
+                input,
+                state,
+                result,
+            } => {
+                let invocation = Arc::new(
+                    Invocation::new(invocation_id.to_owned(), input).with_input_id(input_id),
+                );
+                invocation.finish(result, &state);
+                invocation
+            }
+            Recovered::Interrupted { input } => {
+                let invocation = Arc::new(
+                    Invocation::new(invocation_id.to_owned(), input).with_input_id(input_id),
+                );
+                // Interrupted after durable admission: record Unknown, never silently replay.
+                let unknown = failure(
+                    "outcome_unknown",
+                    &format!(
+                        "Runtime stopped after admitting {}. Invocation was not replayed.",
+                        spec.id
+                    ),
+                );
+                let _ = finish_invocation(
+                    ctx,
+                    spec.id.as_str(),
+                    &invocation,
+                    unknown,
+                    InvocationState::Unknown,
+                );
+                invocation
+            }
+        };
         self.insert_invocation(&ctx.session, spec.id.as_str(), Arc::clone(&invocation));
         Ok(Some(ActionOutcome::Admitted {
             invocation,
             resource_path: Some(resource_path),
         }))
     }
+}
+
+fn read_dispatch<T>(
+    ctx: &Context,
+    read: impl FnOnce(&Dispatch) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    if let Some(readers) = &ctx.readers {
+        return readers.read(read).map(Some);
+    }
+    let dispatch = match Dispatch::open_read_only(&ctx.database) {
+        Ok(dispatch) => dispatch,
+        Err(_) if !ctx.database.exists() => return Ok(None),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    read(&dispatch).map(Some)
 }
 
 fn build_spec(id: &ActionId, permission: Option<&str>, operation: &dyn Operation) -> ActionSpec {

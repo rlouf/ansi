@@ -339,10 +339,27 @@ impl Dispatch {
                 .map_err(|database| database_error("commit cancelled attempt", database))?;
             return Ok(events);
         }
+        let blocking_effect =
+            super::effects::blocking_unsafe_effect_in(&transaction, &queue_item.id)?;
+        let (error_message, error_code) = match &blocking_effect {
+            Some(effect_key)
+                if failure.error_code
+                    != crate::state::AttemptFailureCode::UnsafeEffectAmbiguous =>
+            {
+                (
+                    format!(
+                        "{} (blocked retry due to unsafe effect {effect_key})",
+                        failure.error
+                    ),
+                    crate::state::AttemptFailureCode::UnsafeEffectAmbiguous,
+                )
+            }
+            _ => (failure.error.clone(), failure.error_code),
+        };
         let failure = AttemptFailureFields {
             finished_at: &failure.finished_at,
-            error: &failure.error,
-            error_code: failure.error_code,
+            error: &error_message,
+            error_code,
             retry_policy: failure.retry_policy,
             now_ms,
         };

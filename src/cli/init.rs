@@ -7,7 +7,6 @@
 //! integrations dynamically through [`ModelProvider`].
 
 mod project;
-pub(super) mod prompt;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
@@ -21,8 +20,7 @@ use crate::host::model::providers::{
     ProviderDetection, all as all_providers, by_id as provider_by_id,
 };
 use crate::host::model::{list_profiles, save_local_profile, verify_draft};
-
-use prompt::{
+use crate::ui::terminal::{
     PromptOutcome, SelectItem, is_interactive_tty, prompt_confirm, prompt_secret, prompt_text,
     select_filterable, select_option,
 };

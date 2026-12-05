@@ -37,7 +37,7 @@ fn build(inserts: &[(usize, &str)]) -> Tree {
 }
 
 fn children(tree: &Tree, node: usize) -> Vec<usize> {
-    match &tree.nodes[node].content {
+    match &tree.node(node).content {
         Content::Directory(children) | Content::Listing { children, .. } => {
             children.values().copied().collect()
         }
@@ -53,7 +53,8 @@ fn every_tree(depth: usize) -> Vec<Tree> {
         let mut next = Vec::new();
         for inserts in &layer {
             let tree = build(inserts);
-            for (parent, node) in tree.nodes.iter().enumerate() {
+            for (parent, slot) in tree.nodes.iter().enumerate() {
+                let Some(node) = slot else { continue };
                 if !matches!(node.content, Content::Directory(_)) {
                     continue;
                 }
@@ -73,12 +74,13 @@ fn every_tree(depth: usize) -> Vec<Tree> {
 #[test]
 fn one_step_never_leaves_an_actor() {
     for tree in every_tree(2) {
-        for (node, entry) in tree.nodes.iter().enumerate() {
+        for (node, slot) in tree.nodes.iter().enumerate() {
+            let Some(entry) = slot else { continue };
             let Some(actor) = entry.actor else { continue };
             let mut steps = vec![tree.walk(node, "."), tree.walk(node, "..")];
             steps.extend(children(&tree, node).into_iter().map(Ok));
             for next in steps.into_iter().flatten() {
-                assert_eq!(tree.nodes[next].actor, Some(actor), "from node {node}");
+                assert_eq!(tree.node(next).actor, Some(actor), "from node {node}");
                 assert_ne!(next, 0);
                 assert!(!tree.host_mounts.contains(&next));
             }
@@ -89,10 +91,11 @@ fn one_step_never_leaves_an_actor() {
 #[test]
 fn only_an_actors_own_directory_names_it() {
     for tree in every_tree(2) {
-        for (node, entry) in tree.nodes.iter().enumerate().skip(1) {
-            assert!(entry.parent < node);
+        for (node, slot) in tree.nodes.iter().enumerate().skip(1) {
+            let Some(entry) = slot else { continue };
+            assert!(tree.node(entry.parent).qid_path < entry.qid_path);
             if entry.actor != Some(node) {
-                assert_eq!(entry.actor, tree.nodes[entry.parent].actor);
+                assert_eq!(entry.actor, tree.node(entry.parent).actor);
             }
         }
     }

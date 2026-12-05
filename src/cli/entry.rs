@@ -22,7 +22,7 @@ use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
-use super::shell::{run_history, run_shell_control, shell_turn_lock};
+use super::shell::{run_history, run_shell_control};
 use super::shim::run_shell_helper;
 use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::{stderr_is_terminal, zsh};
@@ -59,11 +59,7 @@ pub fn run_coding_cli() -> ExitCode {
         return report_result(Err(error));
     }
     let automatic = match &cli.command {
-        None => {
-            cli.session.shell_session.is_none()
-                && !delegates(&cli.session)
-                && env::var_os("ANSI_AGENT_EXECUTION").is_none()
-        }
+        None => !delegates(&cli.session),
         Some(
             Command::Acp(_)
             | Command::Spawn(_)
@@ -134,10 +130,10 @@ pub fn run_coding_cli() -> ExitCode {
                 },
                 _ => &[],
             };
-            let setup = cli.shared.workspace().and_then(|workspace| {
-                super::vm::launch(&workspace, &arguments, extra_runners)?;
-                Ok(())
-            });
+            let setup = cli
+                .shared
+                .workspace()
+                .and_then(|workspace| super::vm::prepare(&workspace, extra_runners));
             if let Err(error) = setup {
                 return report_result(Err(error));
             }
@@ -151,7 +147,7 @@ fn live_daemon_available(shared: &SharedArgs) -> bool {
     let Ok(database) = shared.database() else {
         return false;
     };
-    super::session::served_socket(&database)
+    crate::host::served_socket(&database)
         .ok()
         .flatten()
         .is_some()
@@ -389,7 +385,6 @@ fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     if delegates(&session) {
         return run_delegation(session, shared);
     }
-    let _guard = shell_turn_lock(&session, &shared)?;
     run_session(session, shared)
 }
 
@@ -405,8 +400,7 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 /// Refuses a run option beside a subcommand. Every visible root argument
 /// but the shared ones is a run option, and clap records which ones the
 /// command line set, so an option added to [`CliSessionArgs`] is refused
-/// without being listed here. The hidden `--shell-*` arguments are the
-/// integrated shell's plumbing and ride along with any command.
+/// without being listed here.
 pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
     reject_run_options_except(matches, &[])
 }

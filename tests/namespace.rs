@@ -193,7 +193,7 @@ fn the_served_namespace_matches_its_specification() {
         .list("sessions")
         .unwrap()
         .into_iter()
-        .find(|name| name != "index" && name != "incomplete")
+        .find(|name| name != "index")
         .expect("the prompt must have made a session");
     let version = String::from_utf8(root.read("version").unwrap()).unwrap();
     let served = json!({

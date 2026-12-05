@@ -237,7 +237,10 @@ fn pre_finish_check_rejects_journals_event_feeds_back_and_enforces_retry_cap() {
         ],
         seen_inputs: Vec::new(),
     };
-    let mut executor = ShellExecutor::default();
+    let mut executor = ShellExecutor::new(StubRunner {
+        calls: Vec::new(),
+        stdout: String::new(),
+    });
     let mut observer = NoopObserver;
     let mut recorder = RecordingDrafts(Vec::new());
     let mut ids = SeqIds(0);

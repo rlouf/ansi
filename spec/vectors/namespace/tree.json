@@ -90,10 +90,6 @@
       "directory"
     ],
     [
-      "sessions/incomplete",
-      "file"
-    ],
-    [
       "sessions/index",
       "file"
     ],
@@ -115,10 +111,6 @@
     ],
     [
       "sessions/{session}/progress",
-      "file"
-    ],
-    [
-      "sessions/{session}/questions",
       "file"
     ],
     [
@@ -288,18 +280,6 @@
       "directory"
     ],
     [
-      ".actions/sessions/answer",
-      "directory"
-    ],
-    [
-      ".actions/sessions/answer/action.json",
-      "file"
-    ],
-    [
-      ".actions/sessions/answer/call",
-      "control"
-    ],
-    [
       ".actions/sessions/cancel",
       "directory"
     ],
@@ -436,10 +416,6 @@
       "directory"
     ],
     [
-      "sessions/answer",
-      "file"
-    ],
-    [
       "sessions/cancel",
       "file"
     ],
@@ -469,10 +445,6 @@
     ],
     [
       "sessions/self/progress",
-      "file"
-    ],
-    [
-      "sessions/self/questions",
       "file"
     ],
     [

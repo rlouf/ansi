@@ -40,81 +40,18 @@ fn load_builds_a_stable_revision_and_filters_disabled_agents() {
 }
 
 #[test]
-fn load_resolves_a_scalar_executor_profile() {
+fn load_rejects_an_unknown_executor_provider() {
     let temporary = TempDir::new().expect("temporary directory");
     let agents = temporary.path().join("agents");
     fs::create_dir(&agents).expect("agents directory");
     fs::write(
         agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Runs in one profile.\nexecutor: isolated-code\n---\nWork.\n",
-    )
-    .expect("agent source");
-    fs::write(
-        temporary.path().join(EXECUTOR_PROFILES_FILE),
-        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    reuse: session\n    network: none\n",
-    )
-    .expect("executor profiles");
-
-    let first = ProjectRevision::load(temporary.path()).expect("project loads");
-    assert_eq!(
-        first
-            .executor_profiles()
-            .get("isolated-code")
-            .expect("profile exists")
-            .provider(),
-        "local"
-    );
-    assert_eq!(
-        first
-            .executor_profiles()
-            .get("isolated-code")
-            .expect("profile exists")
-            .reuse(),
-        ExecutorReuse::Session
-    );
-
-    fs::write(
-        temporary.path().join(EXECUTOR_PROFILES_FILE),
-        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    network: restricted\n",
-    )
-    .expect("changed executor profiles");
-    let second = ProjectRevision::load(temporary.path()).expect("project reloads");
-    assert_ne!(first.revision_id(), second.revision_id());
-}
-
-#[test]
-fn load_rejects_an_unknown_executor_reuse_mode() {
-    let temporary = TempDir::new().expect("temporary directory");
-    let agents = temporary.path().join("agents");
-    fs::create_dir(&agents).expect("agents directory");
-    fs::write(
-        agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Runs in one profile.\nexecutor: isolated-code\n---\nWork.\n",
-    )
-    .expect("agent source");
-    fs::write(
-        temporary.path().join(EXECUTOR_PROFILES_FILE),
-        "version: 1\nprofiles:\n  isolated-code:\n    provider: local\n    reuse: forever\n",
-    )
-    .expect("executor profiles");
-
-    let error = ProjectRevision::load(temporary.path()).expect_err("reuse must be known");
-    assert!(error.to_string().contains("reuse"));
-}
-
-#[test]
-fn load_rejects_an_unknown_scalar_executor_profile() {
-    let temporary = TempDir::new().expect("temporary directory");
-    let agents = temporary.path().join("agents");
-    fs::create_dir(&agents).expect("agents directory");
-    fs::write(
-        agents.join("worker.md"),
-        "---\nname: Worker\ndescription: Requires one profile.\nexecutor: missing\n---\nWork.\n",
+        "---\nname: Worker\ndescription: Requires one provider.\nexecutor: missing\n---\nWork.\n",
     )
     .expect("agent source");
 
-    let error = ProjectRevision::load(temporary.path()).expect_err("profile must exist");
-    assert!(error.to_string().contains("unavailable executor profile"));
+    let error = ProjectRevision::load(temporary.path()).expect_err("provider must be local");
+    assert!(error.to_string().contains("unavailable executor provider"));
 }
 
 #[test]

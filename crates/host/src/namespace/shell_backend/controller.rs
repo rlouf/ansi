@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ansi_shell_protocol::{PROTOCOL_VERSION, Request, Response, ResponseKind};
+use ansi_shell_protocol::{PROTOCOL_VERSION, Request, Response};
+
+use crate::vm::{VmLaunchConfig, inputs::VmInputs, session::InProcessVm};
 
 const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
 const MAX_REQUEST: usize = 256 * 1024;
@@ -43,16 +47,50 @@ impl Drop for Reply {
     }
 }
 
+enum ControllerOutput {
+    Pipe(std::process::ChildStdin),
+    Socket(UnixStream),
+}
+
+impl Write for ControllerOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Pipe(stdin) => stdin.write(buf),
+            Self::Socket(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Pipe(stdin) => stdin.flush(),
+            Self::Socket(stream) => stream.flush(),
+        }
+    }
+}
+
+impl ControllerOutput {
+    fn close_write(&mut self) {
+        if let Self::Socket(stream) = self {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    }
+}
+
+enum ControllerLifecycle {
+    Subprocess(Child),
+    InProcessVm(InProcessVm),
+}
+
 pub(super) struct Controller {
-    input: Mutex<ChildStdin>,
-    child: Child,
+    input: Mutex<ControllerOutput>,
+    lifecycle: ControllerLifecycle,
     pending: Pending,
     reader: Option<JoinHandle<()>>,
     failed: Arc<Mutex<Option<String>>>,
 }
 
 impl Controller {
-    pub(super) fn start(
+    pub(super) fn start_subprocess(
         executable: &Path,
         workspace_root: &Path,
         socket: &Path,
@@ -68,10 +106,33 @@ impl Controller {
         if let Some(llm_socket) = llm_proxy_socket {
             command.env("MINIMAL_VM_LLM_PROXY_SOCKET", llm_socket);
         }
-        Self::spawn(command)
+        Self::spawn(command, llm_proxy_socket.is_some())
     }
 
-    fn spawn(mut command: Command) -> io::Result<Self> {
+    pub(super) fn start_in_process(
+        config: &VmLaunchConfig,
+        workspace_root: &Path,
+        socket: &Path,
+        llm_proxy_socket: Option<&Path>,
+    ) -> io::Result<Self> {
+        let inputs = VmInputs::from_launch_config(
+            config,
+            workspace_root.to_path_buf(),
+            socket.to_path_buf(),
+            llm_proxy_socket.map(Path::to_path_buf),
+        )?;
+        let llm_proxy = inputs.llm_proxy_socket.is_some();
+        let (vm, stream) = InProcessVm::start(inputs)?;
+        let reader_stream = stream.try_clone()?;
+        Self::connect(
+            ControllerOutput::Socket(stream),
+            reader_stream,
+            ControllerLifecycle::InProcessVm(vm),
+            llm_proxy,
+        )
+    }
+
+    fn spawn(mut command: Command, llm_proxy: bool) -> io::Result<Self> {
         let mut child = command.spawn()?;
         let input = child
             .stdin
@@ -81,6 +142,20 @@ impl Controller {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("shell controller has no stdout"))?;
+        Self::connect(
+            ControllerOutput::Pipe(input),
+            output,
+            ControllerLifecycle::Subprocess(child),
+            llm_proxy,
+        )
+    }
+
+    fn connect(
+        input: ControllerOutput,
+        output: impl Read + Send + 'static,
+        mut lifecycle: ControllerLifecycle,
+        llm_proxy: bool,
+    ) -> io::Result<Self> {
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let failed = Arc::new(Mutex::new(None));
         let (sender, ready) = mpsc::sync_channel(1);
@@ -110,31 +185,37 @@ impl Controller {
             }) {
             Ok(reader) => reader,
             Err(error) => {
-                let _killed = child.kill();
-                let _waited = child.wait();
+                match &mut lifecycle {
+                    ControllerLifecycle::Subprocess(child) => {
+                        let _killed = child.kill();
+                        let _waited = child.wait();
+                    }
+                    ControllerLifecycle::InProcessVm(vm) => vm.shutdown(),
+                }
                 return Err(error);
             }
         };
         let controller = Self {
             input: Mutex::new(input),
-            child,
+            lifecycle,
             pending,
             reader: Some(reader),
             failed,
         };
         controller.write(&Request::Hello {
             version: PROTOCOL_VERSION,
+            llm_proxy,
         })?;
         let response = ready
             .recv_timeout(Duration::from_secs(190))
             .map_err(io::Error::other)??;
-        if response.kind != ResponseKind::Ready || response.version != Some(PROTOCOL_VERSION) {
-            return Err(io::Error::new(
+        match response {
+            Response::Ready { version, .. } if version == PROTOCOL_VERSION => Ok(controller),
+            _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shell controller did not negotiate protocol v1",
-            ));
+            )),
         }
-        Ok(controller)
     }
 
     fn write(&self, request: &Request) -> io::Result<()> {
@@ -206,7 +287,7 @@ fn read_responses(
             let _sent = ready.send(Ok(response));
             continue;
         }
-        if let Some(id) = &response.id {
+        if let Some(id) = response.id() {
             let sender = pending
                 .lock()
                 .map_err(|error| io::Error::other(error.to_string()))?
@@ -221,21 +302,28 @@ fn read_responses(
 impl Drop for Controller {
     fn drop(&mut self) {
         let _sent = self.write(&Request::Shutdown);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_status)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-                Ok(None) => {
-                    let _killed = self.child.kill();
-                    let _waited = self.child.wait();
-                    break;
+        if let Ok(mut input) = self.input.lock() {
+            input.close_write();
+        }
+        match &mut self.lifecycle {
+            ControllerLifecycle::Subprocess(child) => {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_status)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(25))
+                        }
+                        Ok(None) | Err(_) => {
+                            let _killed = child.kill();
+                            let _waited = child.wait();
+                            break;
+                        }
+                    }
                 }
-                Err(_error) => {
-                    let _killed = self.child.kill();
-                    let _waited = self.child.wait();
-                    break;
-                }
+            }
+            ControllerLifecycle::InProcessVm(vm) => {
+                vm.shutdown();
             }
         }
         if let Some(reader) = self.reader.take() {
@@ -262,7 +350,8 @@ mod tests {
     fn routes_out_of_order_replies_and_handles_disconnect() {
         let script = r#"
 import sys,json
-json.loads(sys.stdin.readline())
+hello = json.loads(sys.stdin.readline())
+assert hello.get("llm_proxy", False) is False
 print(json.dumps({'type':'ready','version':1}),flush=True)
 a=json.loads(sys.stdin.readline()); b=json.loads(sys.stdin.readline())
 for r in [b,a]:
@@ -274,11 +363,17 @@ json.loads(sys.stdin.readline())
             .args(["-u", "-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let controller = Controller::spawn(command).unwrap();
+        let controller = Controller::spawn(command, false).unwrap();
         let a = controller.request(exec("first")).unwrap();
         let b = controller.request(exec("second")).unwrap();
-        assert_eq!(a.wait(Duration::from_secs(3)).unwrap().output, "first");
-        assert_eq!(b.wait(Duration::from_secs(3)).unwrap().output, "second");
+        match a.wait(Duration::from_secs(3)).unwrap() {
+            Response::Result { output, .. } => assert_eq!(output, "first"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        match b.wait(Duration::from_secs(3)).unwrap() {
+            Response::Result { output, .. } => assert_eq!(output, "second"),
+            other => panic!("unexpected response: {other:?}"),
+        }
         let c = controller.request(exec("disconnect")).unwrap();
         assert!(c.wait(Duration::from_secs(3)).is_err());
     }

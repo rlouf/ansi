@@ -474,12 +474,6 @@ impl Sessions {
                 .map(|session| session.session_id().as_str().to_owned())
                 .collect();
             ids.extend(projection.first_turns()?.into_keys());
-            let children = crate::runtime_services::delegations(dispatch)?;
-            for setup in crate::runtime_services::incomplete_delegations(dispatch, &children)? {
-                if let Some(id) = setup.get("id").and_then(Value::as_str) {
-                    ids.insert(id.to_owned());
-                }
-            }
             Ok((ids.into_iter().collect(), projection.session_names()?))
         })
     }
@@ -502,17 +496,6 @@ impl Sessions {
             lines(entries)
         })
     }
-
-    fn incomplete(&self) -> Entry {
-        let state = Arc::clone(&self.state);
-        view(move || {
-            let setups = read(&state, |dispatch| {
-                let children = crate::runtime_services::delegations(dispatch)?;
-                crate::runtime_services::incomplete_delegations(dispatch, &children)
-            })?;
-            Ok(line(&Value::Array(setups)))
-        })
-    }
 }
 
 impl Listing for Sessions {
@@ -526,10 +509,7 @@ impl Listing for Sessions {
                 .map(|session| session.session_id().as_str().to_owned())
                 .collect())
         })?;
-        let mut entries = vec![
-            ("index".to_owned(), self.index()),
-            ("incomplete".to_owned(), self.incomplete()),
-        ];
+        let mut entries = vec![("index".to_owned(), self.index())];
         for id in ids {
             entries.push((id.clone(), self.directories.session(&id)?));
         }
@@ -543,9 +523,6 @@ impl Listing for Sessions {
     fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
         if name == "index" {
             return Ok(Some(self.index()));
-        }
-        if name == "incomplete" {
-            return Ok(Some(self.incomplete()));
         }
         let (ids, names) = self.known()?;
         if ids.iter().any(|id| id == name) {

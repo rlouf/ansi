@@ -132,10 +132,24 @@ impl Dispatch {
             &queue_item.target_agent,
             queue_item.project_revision.as_deref(),
         );
+        let blocking_effect =
+            super::effects::blocking_unsafe_effect_in(&transaction, &queue_item.id)?;
+        let (error_message, error_code) = match &blocking_effect {
+            Some(effect_key) => (
+                format!(
+                    "{ABANDONED_ATTEMPT_ERROR} (blocked retry due to unsafe effect {effect_key})"
+                ),
+                AttemptFailureCode::UnsafeEffectAmbiguous,
+            ),
+            None => (
+                ABANDONED_ATTEMPT_ERROR.to_owned(),
+                AttemptFailureCode::AgentExecutionFailed,
+            ),
+        };
         let failure = AttemptFailureFields {
             finished_at,
-            error: ABANDONED_ATTEMPT_ERROR,
-            error_code: AttemptFailureCode::AgentExecutionFailed,
+            error: &error_message,
+            error_code,
             retry_policy: policy,
             now_ms,
         };

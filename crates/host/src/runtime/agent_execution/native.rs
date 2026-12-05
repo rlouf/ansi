@@ -68,7 +68,11 @@ impl SessionRunner for NativeRunner {
             ));
         };
         let mut gateway = model_gateway(task, &resolved_model)?;
-        let capabilities = vec![ansi_agent::bash_capability_with_max_timeout(86_400.0)];
+        let mut bash = ansi_agent::bash_capability_with_max_timeout(86_400.0);
+        if task.retry_policy.max_attempts() <= 1 {
+            bash.delivery_semantics = None;
+        }
+        let capabilities = vec![bash];
         let mounted_tools = turn
             .environment
             .mounted_tool_groups(&task.session_id)

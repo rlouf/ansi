@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::error::AgentError;
 
-use super::{GREP_POLICY, TOOL_PROTOCOL};
+use super::TOOL_PROTOCOL;
 
 pub(super) fn render_system_prompt(
     base_prompt: Option<&str>,
@@ -20,9 +20,6 @@ pub(super) fn render_system_prompt(
     }
     sections.push(calendar_date_line(calendar_date)?);
     sections.push(TOOL_PROTOCOL.to_owned());
-    if tool_available("grep", tools) {
-        sections.push(format!("Tool policy:\n\n- {GREP_POLICY}"));
-    }
     sections.push(tools_prompt(tools));
     Ok(sections.join("\n\n"))
 }
@@ -54,18 +51,6 @@ fn calendar_date_line(value: &str) -> Result<String, AgentError> {
         jiff::civil::Weekday::Saturday => "Saturday",
     };
     Ok(format!("Today is {value} ({weekday})."))
-}
-
-fn tool_available(name: &str, tools: &[Value]) -> bool {
-    for tool in tools {
-        let Some(function) = tool.get("function").and_then(Value::as_object) else {
-            continue;
-        };
-        if function.get("name").and_then(Value::as_str) == Some(name) {
-            return true;
-        }
-    }
-    false
 }
 
 fn tools_prompt(tools: &[Value]) -> String {

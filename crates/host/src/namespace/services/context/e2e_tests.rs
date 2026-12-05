@@ -170,9 +170,8 @@ fn make_invocation(
         timeline,
         system_prompt: Some("You are a concise assistant.".to_owned()),
         allowed_capabilities: vec!["ansi.bash".parse().unwrap()],
-        runtime_controls: ansi_agent::RuntimeControls::Disabled,
         model_name: Some("test-model".to_owned()),
-        model_api: Some("chat-completions".to_owned()),
+        model_api: Some(ansi_agent::ModelApi::ChatCompletions),
         session_id: Some(session_id.to_owned()),
         run_id: Some(run_id.to_owned()),
         turn_id: Some(turn_id.to_owned()),
@@ -198,7 +197,7 @@ async fn end_to_end_intra_turn_cross_turn_fork_restore_and_session_confinement()
     let revision = ProjectRevision::from_agents(&workspace, agents).unwrap();
     let runtime = Runtime::start_without_agents_for_test(&db, revision).unwrap();
     let sink = runtime.event_sink_for_test();
-    let namespace = Namespace::shared(&db).unwrap();
+    let namespace = Namespace::new().unwrap();
     let readers = Arc::new(SharedReaders::new(db.clone()));
     namespace
         .set_context_backend(ContextBackend {

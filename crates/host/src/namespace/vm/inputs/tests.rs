@@ -12,7 +12,7 @@ impl TestDirectory {
     fn create() -> Self {
         let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "ansi-shell-vm-test-{}-{sequence}",
+            "ansi-host-vm-test-{}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();

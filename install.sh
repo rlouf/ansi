@@ -156,10 +156,6 @@ if [ "$mode" = source ]; then
     installed_binary=$install_root/bin/ansi
     [ -x "$installed_binary" ] || fail "Cargo did not install an executable at $installed_binary"
 
-    cargo install --locked --path "$source_directory/crates/shell" --bin ansi-shell --root "$install_root" --force ||
-        fail 'Cargo installation of ansi-shell failed; shell startup configuration was not changed.'
-    [ -x "$install_root/bin/ansi-shell" ] || fail "Cargo did not install an executable at $install_root/bin/ansi-shell"
-
     candidate_binary=$installed_binary
 else
     command -v curl >/dev/null 2>&1 || fail 'curl is required.'
@@ -202,7 +198,7 @@ else
     fi
     [ "${actual%% *}" = "$expected" ] || fail 'Release checksum mismatch; installation aborted.'
     tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" ansi || fail 'Cannot extract the release binary.'
-    for companion in ansi-shell ansi-shell-guest; do
+    for companion in ansi-shell-guest; do
         if tar -tzf "$temporary_directory/$archive" | grep -Fx "$companion" >/dev/null; then
             tar -xzf "$temporary_directory/$archive" -C "$temporary_directory" "$companion" || fail "Cannot extract $companion."
             [ -f "$temporary_directory/$companion" ] && [ ! -L "$temporary_directory/$companion" ] || fail "Invalid $companion in release."
@@ -230,7 +226,7 @@ if [ "$mode" = release ]; then
     chmod 755 "$binary_temporary"
     mv -f "$binary_temporary" "$installed_binary" || fail 'Cannot install the binary.'
     binary_temporary=
-    for companion in ansi-shell ansi-shell-guest; do
+    for companion in ansi-shell-guest; do
         if [ -f "$temporary_directory/$companion" ]; then
             binary_temporary=$(mktemp "$install_root/bin/.ansi-install.XXXXXX") || fail 'Cannot prepare companion installation.'
             cp "$temporary_directory/$companion" "$binary_temporary"

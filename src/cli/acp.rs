@@ -1,16 +1,15 @@
 //! CLI wiring for `ansi acp`, delegating the ACP v1 stdio server to `ansi-acp`.
 
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use ansi_acp::{AcpConfig, AcpError, RuntimeConnector, serve_stdio};
+use ansi_acp::{AcpConfig, AcpError, serve_stdio};
 use clap::Args;
 
 use crate::host::InteractiveAgent;
 use crate::interpreter::StepBudget;
 
 use super::args::SharedArgs;
-use super::session::served_socket;
 use super::{CliError, io_error, session_backend_error, usage_error};
 
 /// `ansi acp`: run an Agent Client Protocol (ACP v1) server on stdio.
@@ -41,18 +40,6 @@ pub(super) struct AcpArgs {
     pub(super) ephemeral: bool,
 }
 
-struct CliRuntimeConnector;
-
-impl RuntimeConnector for CliRuntimeConnector {
-    fn served_socket(&self, database: &Path) -> Result<Option<PathBuf>, String> {
-        served_socket(database).map_err(|error| error.to_string())
-    }
-
-    fn ensure_runtime(&self, workspace: &Path, database: &Path) -> Result<PathBuf, String> {
-        super::serve::ensure_runtime(workspace, database).map_err(|error| error.to_string())
-    }
-}
-
 /// Runs the ACP JSON-RPC 2.0 server until stdin closes.
 pub(super) fn run_acp(args: AcpArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let default_workspace = shared.workspace()?;
@@ -80,17 +67,14 @@ pub(super) fn run_acp(args: AcpArgs, shared: SharedArgs) -> Result<u8, CliError>
         None => StepBudget::Unlimited,
     };
 
-    serve_stdio(
-        AcpConfig {
-            default_workspace,
-            database,
-            ephemeral: args.ephemeral,
-            agent,
-            model,
-            step_budget,
-        },
-        &CliRuntimeConnector,
-    )
+    serve_stdio(AcpConfig {
+        default_workspace,
+        database,
+        ephemeral: args.ephemeral,
+        agent,
+        model,
+        step_budget,
+    })
     .map_err(|error| match error {
         AcpError::BrokenPipe => CliError::BrokenPipe,
         AcpError::Io(error) => io_error(error),

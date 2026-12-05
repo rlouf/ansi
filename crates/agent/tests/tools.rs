@@ -1,18 +1,19 @@
-//! Shared Python and Rust conformance vectors for the one tool, `bash`.
+//! Shared conformance vectors and behavior tests for the one tool, `bash`.
 
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ansi_agent::{
-    AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, CommandRunner,
-    ShellContext, ShellExecutor, SystemCommandRunner, bash_capability, bounded_output,
+    AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, CommandOutput,
+    CommandRunner, ShellContext, ShellExecutor, bash_capability, bounded_output,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -96,6 +97,57 @@ impl AbortSignal for SharedAbort {
     }
 }
 
+struct LocalBashRunner;
+
+impl CommandRunner for LocalBashRunner {
+    fn run_shell(
+        &mut self,
+        command: &str,
+        base_directory: &Path,
+        context: &ShellContext,
+        _timeout: Duration,
+        abort: &dyn AbortSignal,
+    ) -> io::Result<CommandOutput> {
+        if let Some(reason) = abort.reason() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("tool execution aborted: {reason}"),
+            ));
+        }
+        let started = Instant::now();
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(base_directory)
+            .envs(&context.environment)
+            .output()?;
+        Ok(CommandOutput {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+struct ScriptedRunner {
+    result: Option<io::Result<CommandOutput>>,
+}
+
+impl CommandRunner for ScriptedRunner {
+    fn run_shell(
+        &mut self,
+        _command: &str,
+        _base_directory: &Path,
+        _context: &ShellContext,
+        _timeout: Duration,
+        _abort: &dyn AbortSignal,
+    ) -> io::Result<CommandOutput> {
+        self.result.take().expect("one scripted runner outcome")
+    }
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
     let mut future = pin!(future);
@@ -118,7 +170,7 @@ fn vectors() -> ToolVectors {
 }
 
 fn execute_system(capability: &str, params: Map<String, Value>, workspace: &Path) -> Value {
-    let mut executor = ShellExecutor::default();
+    let mut executor = ShellExecutor::new(LocalBashRunner);
     let invocation = CapabilityInvocation {
         capability_id: capability.parse().unwrap(),
         params,
@@ -233,16 +285,26 @@ fn bash_reports_nonzero_exit_and_bounds_both_output_streams() {
     assert!(text.contains("... 11 characters truncated ..."));
 }
 
-#[cfg(unix)]
 #[test]
-fn bash_timeout_kills_the_descendant_process_group() {
+fn bash_timeout_renders_structured_timeout_error() {
     let workspace = TempWorkspace::new();
-    let command = "(sleep 2; printf survived > descendant.txt) & wait";
-    let result = execute_system(
-        "ansi.bash",
-        object(json!({"command": command, "timeout": 1})),
-        &workspace.path,
-    );
+    let mut executor = ShellExecutor::new(ScriptedRunner {
+        result: Some(Ok(CommandOutput {
+            status: -9,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            duration_ms: 1_000,
+        })),
+    });
+    let invocation = CapabilityInvocation {
+        capability_id: "ansi.bash".parse().unwrap(),
+        params: object(json!({"command": "sleep 2", "timeout": 1})),
+        base_directory: Some(workspace.path.display().to_string()),
+        effect_key: None,
+        event_id: None,
+    };
+    let result = Value::Object(block_on(executor.execute(&invocation, &ActiveAbort)).unwrap());
     assert_eq!(result["ok"], false);
     assert_eq!(result["error"]["code"], "bash-timeout");
     assert_eq!(
@@ -251,67 +313,28 @@ fn bash_timeout_kills_the_descendant_process_group() {
     );
     assert_eq!(result["metadata"]["status"], -9);
     assert_eq!(result["metadata"]["timed_out"], true);
-    std::thread::sleep(Duration::from_millis(1_250));
-    assert!(!workspace.path.join("descendant.txt").exists());
 }
 
-#[cfg(unix)]
 #[test]
-fn bash_cancellation_kills_the_descendant_process_group() {
+fn bash_cancellation_propagates_interrupted_error() {
     let workspace = TempWorkspace::new();
-    let mut executor = ShellExecutor::default();
+    let mut executor = ShellExecutor::new(ScriptedRunner {
+        result: Some(Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "tool execution aborted: cancelled",
+        ))),
+    });
     let invocation = CapabilityInvocation {
         capability_id: "ansi.bash".parse().unwrap(),
-        params: object(json!({
-            "command": "(sleep 1; printf survived > descendant.txt) & wait",
-            "timeout": 5,
-        })),
+        params: object(json!({"command": "sleep 5", "timeout": 5})),
         base_directory: Some(workspace.path.display().to_string()),
         effect_key: None,
         event_id: None,
     };
     let abort = SharedAbort::default();
-    let trigger = abort.clone();
-    let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        trigger.cancel();
-    });
-
+    abort.cancel();
     let error = block_on(executor.execute(&invocation, &abort)).unwrap_err();
-
-    canceller.join().unwrap();
     assert_eq!(error.message, "tool execution aborted: cancelled");
-    std::thread::sleep(Duration::from_millis(1_100));
-    assert!(!workspace.path.join("descendant.txt").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn shell_cancellation_kills_the_descendant_process_group() {
-    let workspace = TempWorkspace::new();
-    let mut runner = SystemCommandRunner;
-    let abort = SharedAbort::default();
-    let trigger = abort.clone();
-    let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        trigger.cancel();
-    });
-
-    let error = match runner.run_shell(
-        "(sleep 1; printf survived > descendant.txt) & wait",
-        &workspace.path,
-        &ShellContext::default(),
-        Duration::from_secs(5),
-        &abort,
-    ) {
-        Ok(_output) => panic!("the cancelled command must stop"),
-        Err(error) => error,
-    };
-
-    canceller.join().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    std::thread::sleep(Duration::from_millis(1_100));
-    assert!(!workspace.path.join("descendant.txt").exists());
 }
 
 fn object(value: Value) -> Map<String, Value> {

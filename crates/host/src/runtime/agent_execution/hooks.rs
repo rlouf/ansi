@@ -67,7 +67,9 @@ impl PreparedBins {
             .configure_bins(session_id, verified.clone())
             .map_err(|error| format!("cannot mount /agent/bin: {error}"))?;
 
-        let (path_prelude, fallback_dir) = if std::env::var_os("ANSI_SHELL_CONTROLLER").is_some() {
+        let (path_prelude, fallback_dir) = if crate::shell_backend::controller_executable()
+            .is_some()
+        {
             let dir = materialize_readonly_bin_dir(&verified)?;
             let fallback = shell_quote(&dir.path().to_string_lossy());
             let prelude = format!(

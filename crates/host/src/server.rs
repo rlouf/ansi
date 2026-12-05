@@ -26,11 +26,16 @@ use ansi_interpreter::StepBudget;
 pub(crate) mod agents;
 pub(crate) mod documents;
 mod http;
+pub mod lifecycle;
 mod listeners;
 mod local;
 mod owned;
 mod root;
 
+pub use lifecycle::{
+    DaemonStatus, StatusReport, ensure_runtime, lease_is_held, probe_runtime, runtime_status,
+    served_socket, status_report, stop_runtime, wait_for_shutdown,
+};
 pub use local::LocalServer;
 pub use owned::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
 
@@ -216,10 +221,9 @@ impl ApplicationState {
             ));
         }
         if crate::runtime::session_read_action(&params) {
-            let executors = self.runtime.executor_views();
-            return self.readers.read_runtime(|dispatch| {
-                crate::runtime::answer_session_read(dispatch, &executors, params)
-            })?;
+            return self
+                .readers
+                .read_runtime(|dispatch| crate::runtime::answer_session_read(dispatch, params))?;
         }
         self.runtime.session_control(params)
     }
@@ -290,12 +294,13 @@ impl ApplicationState {
         }
         let request = crate::plugins::LeaseRequest {
             session_id: session.to_owned(),
-            tool_context: crate::services::Context {
-                session: session.to_owned(),
-                run: "human".into(),
-                database: self.database.clone(),
-                sink: Some(self.runtime.event_sink()),
-            },
+            tool_context: crate::services::Context::with_runtime(
+                session.to_owned(),
+                "human".into(),
+                self.database.clone(),
+                Some(self.runtime.event_sink()),
+                self.runtime.readers(),
+            ),
             source: ansi_plugin::Source::Human,
             source_label: "user".to_owned(),
             grants,
@@ -611,24 +616,27 @@ impl Server {
     ) -> Result<Self, RuntimeError> {
         crate::runtime_services::prepare_socket_dir(paths)
             .map_err(|error| RuntimeError::new(format!("socket directory: {error}")))?;
-        let namespace = crate::environment::serve_namespace(paths.dispatch(), paths.socket())
+        let namespace = state
+            .runtime()
+            .serve_namespace(paths.socket())
             .map_err(|error| {
                 RuntimeError::new(format!("cannot bind {}: {error}", paths.socket().display()))
             })?;
         let (host_shutdown, _initial_receiver) = watch::channel(false);
         let requests = host_shutdown.clone();
-        crate::environment::mount_root(
-            paths.dispatch(),
-            root::entries(
+        state
+            .runtime()
+            .mount_root(root::entries(
                 &state,
                 instance_id,
                 Arc::new(move || {
                     requests.send_replace(true);
                 }),
                 state.runtime().session_directories(),
-            ),
-        )
-        .map_err(|error| RuntimeError::new(format!("cannot mount the namespace root: {error}")))?;
+            ))
+            .map_err(|error| {
+                RuntimeError::new(format!("cannot mount the namespace root: {error}"))
+            })?;
 
         let (listeners, http) = if start_http {
             let installed = state

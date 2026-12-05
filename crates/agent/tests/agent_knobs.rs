@@ -287,7 +287,7 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
         objective: "Say hi".to_owned(),
         system_prompt: Some("Test".to_owned()),
         model_name: Some("test-model".to_owned()),
-        model_api: Some("chat-completions".to_owned()),
+        model_api: Some(ansi_agent::ModelApi::ChatCompletions),
         max_tokens: 512,
         max_model_calls: 4,
         allowed_capabilities: vec![capabilities[0].id.clone()],

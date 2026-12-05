@@ -41,26 +41,6 @@ pub const EXTERNAL_SESSION_BOUND: &str = "ansi.runner.external_session";
 pub const JOB_PREFIX: &str = "ansi.job.";
 /// Recorded with the tree limits admitted for a delegated child.
 pub const JOB_LIMITS: &str = "ansi.job.limits";
-/// Recorded while a delegated child workspace is being prepared.
-pub const JOB_PREPARING: &str = "ansi.job.preparing";
-/// Recorded when delegated child setup fails before execution.
-pub const JOB_SETUP_FAILED: &str = "ansi.job.setup_failed";
-/// Recorded with a history-truncation notice on a delegated child.
-pub const JOB_HISTORY_NOTICE: &str = "ansi.job.history_notice";
-/// Recorded when a delegated child opens an executor lease.
-pub const JOB_EXECUTOR_STARTED: &str = "ansi.job.executor_started";
-/// Recorded when a delegated child closes its executor lease.
-pub const JOB_EXECUTOR_CLOSED: &str = "ansi.job.executor_closed";
-/// Recorded when a delegated child asks the user or parent a question.
-pub const JOB_QUESTION: &str = "ansi.job.question";
-/// Recorded when an answer is supplied to a pending child question.
-pub const JOB_ANSWER: &str = "ansi.job.answer";
-/// Recorded when terminal input is claimed for a child question.
-pub const JOB_INPUT_CLAIMED: &str = "ansi.job.input_claimed";
-/// Recorded when a child question is closed.
-pub const JOB_QUESTION_CLOSED: &str = "ansi.job.question_closed";
-/// Recorded when a delegated child enters a blocked state.
-pub const JOB_BLOCKED: &str = "ansi.job.blocked";
 /// Recorded when a delegated child is interrupted by a restart.
 pub const JOB_INTERRUPTED: &str = "ansi.job.interrupted";
 /// Recorded when a delegated child is cancelled.

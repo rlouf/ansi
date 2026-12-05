@@ -1,8 +1,8 @@
 #![cfg(test)]
+use super::WebSearchConfig;
 use super::web::WebSearch;
 use super::*;
 use crate::broker::{ACTION_ADMITTED, ACTION_FINISHED, make_object, persist_object, record_event};
-use ansi_agent::WebSearchConfig;
 use ansi_dispatch::Dispatch;
 use ansi_journal::Event;
 use ansi_ninep::{ActionErrorCode, ActionId, ActionOutcome, Invocation};
@@ -14,8 +14,7 @@ use std::time::Duration;
 
 #[test]
 fn now_is_read_only_and_refreshes_on_open() {
-    let directory = tempfile::tempdir().unwrap();
-    let namespace = namespace::Namespace::shared(&directory.path().join("ansi.sqlite")).unwrap();
+    let namespace = namespace::Namespace::new().unwrap();
     let binding = namespace.binding("clock-test").unwrap();
     let mut client = ansi_ninep::Client::connect(namespace.server.socket(), &binding).unwrap();
     let before = jiff::Timestamp::now();
@@ -38,12 +37,7 @@ fn now_is_read_only_and_refreshes_on_open() {
 
 fn context(database: PathBuf, port: u16) -> (Context, Arc<dyn Operation>) {
     (
-        Context {
-            session: "session-1".into(),
-            run: "run-1".into(),
-            database,
-            sink: None,
-        },
+        Context::new("session-1".into(), "run-1".into(), database),
         Arc::new(WebSearch::new(
             WebSearchConfig::from_responses_endpoint(
                 &format!("http://127.0.0.1:{port}/responses"),
@@ -290,8 +284,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     use ansi_ninep::Client;
     use serde_json::Map;
 
-    let directory = tempfile::tempdir().unwrap();
-    let namespace = super::namespace::Namespace::shared(&directory.path().join("db")).unwrap();
+    let namespace = super::namespace::Namespace::new().unwrap();
     let actor = namespace.binding("session-events").unwrap();
     let mut client = Client::attach(namespace.server.socket(), "").unwrap();
 

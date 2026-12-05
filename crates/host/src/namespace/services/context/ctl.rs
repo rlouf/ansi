@@ -136,10 +136,6 @@ fn handle_compact(
         json!(prepared.compaction.replaced_object_ids),
     );
     payload.insert(
-        "match_keys".to_owned(),
-        json!(prepared.compaction.match_keys),
-    );
-    payload.insert(
         "summary".to_owned(),
         Value::String(prepared.compaction.summary.clone()),
     );
@@ -302,9 +298,6 @@ fn handle_pin(
     let pin = validate_pin(&snap.components, &resolved_id, reason).map_err(validation_io_error)?;
     let mut payload = serde_json::Map::new();
     payload.insert("object_id".to_owned(), Value::String(pin.object_id.clone()));
-    if let Some(match_key) = &pin.match_key {
-        payload.insert("match_key".to_owned(), Value::String(match_key.clone()));
-    }
     if let Some(reason) = &pin.reason {
         payload.insert("reason".to_owned(), Value::String(reason.clone()));
     }
@@ -319,13 +312,10 @@ fn handle_pin(
     }
 
     let mut guard = inner.lock().map_err(super::super::poison)?;
-    guard.context_state.pins.retain(|existing| {
-        existing.object_id != pin.object_id
-            && pin
-                .match_key
-                .as_deref()
-                .is_none_or(|key| existing.match_key.as_deref() != Some(key))
-    });
+    guard
+        .context_state
+        .pins
+        .retain(|existing| existing.object_id != pin.object_id);
     guard.context_state.pins.push(pin.clone());
     refresh_documents(&mut guard)?;
 
@@ -544,6 +534,7 @@ fn component_from_object(object_id: String, object: Object) -> PromptComponent {
         source_object_id,
         links: object.links,
         object_id: Some(object_id),
+        historical: false,
     }
 }
 

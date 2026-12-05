@@ -19,7 +19,6 @@ mod repl;
 mod run;
 mod serve;
 mod session;
-mod session_control;
 mod shell;
 mod shim;
 mod terminal;
@@ -141,21 +140,8 @@ fn block_on<T>(future: impl Future<Output = Result<T, CliError>>) -> Result<T, C
 fn ensure_runtime_socket(shared: &args::SharedArgs) -> Result<std::path::PathBuf, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    match session::served_socket(&database)? {
+    match crate::host::served_socket(&database).map_err(session_backend_error)? {
         Some(socket) => Ok(socket),
-        None => serve::ensure_runtime(&workspace, &database),
+        None => crate::host::ensure_runtime(&workspace, &database).map_err(session_backend_error),
     }
-}
-
-/// Attaches a [`crate::host::RootClient`] to `database`'s runtime socket when a
-/// runtime currently holds the lease.
-fn attach_served_root(
-    database: &std::path::Path,
-) -> Result<Option<crate::host::RootClient>, CliError> {
-    let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
-    if !serve::lease_is_held(&paths).map_err(session_backend_error)? {
-        return Ok(None);
-    }
-    let client = crate::host::RootClient::attach(paths.socket()).map_err(session_backend_error)?;
-    Ok(Some(client))
 }

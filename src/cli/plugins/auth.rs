@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read as _, Write as _};
 use std::time::Duration;
 
-use ansi_plugin::{AuthKind, OAuthClientSpec, OAuthProvider};
+use ansi_plugin::{AuthSpec, IdentitySpec, OAuthClientSpec, OAuthProvider};
 
 use super::super::{CliError, OutputFormat, block_on, session_backend_error, usage_error};
 use super::inventory::{
@@ -49,12 +49,7 @@ pub(super) fn connect(
             "✓ Saved webhook secret for {} (POST /hooks/{})",
             manifest.name, manifest.name
         );
-        if manifest.auth.is_none()
-            || manifest
-                .auth
-                .as_ref()
-                .is_some_and(|a| a.kind == AuthKind::None)
-        {
+        if matches!(manifest.auth, None | Some(AuthSpec::None)) {
             return Ok(0);
         }
     }
@@ -68,7 +63,7 @@ pub(super) fn connect(
     };
 
     if let Some(auth) = &manifest.auth
-        && matches!(auth.kind, AuthKind::Bearer | AuthKind::Header)
+        && matches!(auth, AuthSpec::Bearer { .. } | AuthSpec::Header { .. })
     {
         if let Some(secret) = provided_token {
             let trimmed = secret.trim();
@@ -89,8 +84,8 @@ pub(super) fn connect(
             return Ok(0);
         }
         if picker::is_interactive_tty() {
-            let label = match (auth.kind, auth.header.as_deref()) {
-                (AuthKind::Header, Some(header)) => {
+            let label = match auth {
+                AuthSpec::Header { header, .. } => {
                     format!("API key for {} ({header}): ", manifest.name)
                 }
                 _ => format!("Bearer token for {}: ", manifest.name),
@@ -118,8 +113,16 @@ pub(super) fn connect(
         )));
     }
 
-    let (Some(mcp_url), Some(auth), Some(key)) =
-        (manifest.mcp_url(), &manifest.auth, key_of(manifest))
+    let (
+        Some(mcp_url),
+        Some(AuthSpec::OAuth2 {
+            provider,
+            scopes: declared_scopes,
+            identity: identity_spec,
+            client: client_spec,
+        }),
+        Some(key),
+    ) = (manifest.mcp_url(), &manifest.auth, key_of(manifest))
     else {
         if let Some(stdio) = manifest.stdio_mcp() {
             println!(
@@ -176,16 +179,16 @@ pub(super) fn connect(
         return Ok(0);
     };
 
-    let provider = auth.provider;
+    let provider = *provider;
     let target = target_account(&key, &store, account)?;
     let existing = match &target {
         Some(account) => store.read(&key, account).map_err(session_backend_error)?,
         None => None,
     };
-    let scopes = scopes_to_request(auth, existing.as_ref());
+    let scopes = scopes_to_request(provider, declared_scopes, existing.as_ref());
     let registration = match provider {
         OAuthProvider::Google => Some(google_registration().map_err(session_backend_error)?),
-        OAuthProvider::Mcp => match &auth.client {
+        OAuthProvider::Mcp => match client_spec {
             Some(client_spec) => Some(resolve_static_oauth_client(client_spec)?),
             None => existing.as_ref().map(|record| record.registration.clone()),
         },
@@ -210,7 +213,14 @@ pub(super) fn connect(
         )
         .await
         .map_err(session_backend_error)?;
-        let identity = learn_identity(manifest, mcp_url, auth, &authorized).await?;
+        let identity = learn_identity(
+            manifest,
+            mcp_url,
+            provider,
+            identity_spec.as_ref(),
+            &authorized,
+        )
+        .await?;
         Ok((authorized, identity))
     })?;
     if let Some(expected) = &target
@@ -304,10 +314,11 @@ fn target_account(
 /// Google's installed-app flow has no incremental consent, plus the
 /// identity scopes Google needs to name the account.
 fn scopes_to_request(
-    auth: &ansi_plugin::AuthSpec,
+    provider: OAuthProvider,
+    declared_scopes: &[String],
     existing: Option<&StoredCredential>,
 ) -> Vec<String> {
-    let mut scopes = auth.scopes.clone();
+    let mut scopes = declared_scopes.to_vec();
     if let Some(record) = existing {
         for scope in record.granted_scopes() {
             if !scopes.contains(&scope) {
@@ -315,7 +326,7 @@ fn scopes_to_request(
             }
         }
     }
-    match auth.provider {
+    match provider {
         OAuthProvider::Google => {
             for scope in GOOGLE_IDENTITY_SCOPES {
                 if !scopes.iter().any(|granted| granted == scope) {
@@ -332,13 +343,14 @@ fn scopes_to_request(
 async fn learn_identity(
     manifest: &ansi_plugin::PluginManifest,
     mcp_url: &str,
-    auth: &ansi_plugin::AuthSpec,
+    provider: OAuthProvider,
+    identity: Option<&IdentitySpec>,
     authorized: &Authorized,
 ) -> Result<String, CliError> {
     let Some(bearer) = authorized.access_token() else {
         return Err(session_backend_error("the flow produced no token"));
     };
-    match (auth.provider, &auth.identity) {
+    match (provider, identity) {
         (OAuthProvider::Google, _) => google_identity(bearer).await.map_err(session_backend_error),
         (OAuthProvider::Mcp, Some(identity)) => {
             let headers: Vec<(String, String)> = manifest
@@ -484,7 +496,7 @@ pub(super) fn disconnect(name: &str, account: Option<&str>) -> Result<u8, CliErr
             .manifest
             .auth
             .as_ref()
-            .is_some_and(|a| matches!(a.kind, AuthKind::Bearer | AuthKind::Header))
+            .is_some_and(|a| matches!(a, AuthSpec::Bearer { .. } | AuthSpec::Header { .. }))
         {
             if store
                 .remove_token(plugin.manifest.name.as_str())

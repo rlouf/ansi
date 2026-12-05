@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read as _};
 
 use ansi_plugin::{
-    AuthKind, AuthSpec, ErrorCode, MANIFEST_VERSION, McpSpec, OAuthClientSpec, OAuthProvider,
-    Permission, PluginName, StdioCwd, StdioMcpSpec,
+    AuthSpec, ErrorCode, MANIFEST_VERSION, McpSpec, OAuthClientSpec, OAuthProvider, Permission,
+    PluginName, StdioCwd, StdioMcpSpec,
 };
 
 use super::super::{CliError, block_on, session_backend_error, usage_error};
@@ -63,42 +63,27 @@ enum TargetMode {
 }
 
 fn auth_spec_none() -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::None,
-        provider: OAuthProvider::Mcp,
-        scopes: Vec::new(),
-        identity: None,
-        client: None,
-        env: None,
-        header: None,
-        prefix: None,
-    }
+    AuthSpec::None
 }
 
 fn auth_spec_bearer(env: Option<String>) -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::Bearer,
-        env,
-        ..auth_spec_none()
-    }
+    AuthSpec::Bearer { env }
 }
 
 fn auth_spec_header(header: String, prefix: Option<String>, env: Option<String>) -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::Header,
-        header: Some(header),
+    AuthSpec::Header {
+        header,
         prefix,
         env,
-        ..auth_spec_none()
     }
 }
 
 fn auth_spec_oauth(scopes: Vec<String>, client: Option<OAuthClientSpec>) -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::Oauth2,
+    AuthSpec::OAuth2 {
+        provider: OAuthProvider::Mcp,
         scopes,
+        identity: None,
         client,
-        ..auth_spec_none()
     }
 }
 
