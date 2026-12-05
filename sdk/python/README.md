@@ -1,0 +1,118 @@
+# ansi Python SDK (experimental)
+
+Run a workspace's existing agent definitions using the same 9P namespace as
+the native frontend. The runtime owns the workspace, model configuration,
+plugin credentials, execution and journal. The SDK has no dependencies at
+runtime and requires Python 3.10+.
+
+## Start a server
+
+On the machine hosting the workspace, configure the models and plugins as
+usual, and start a foreground runtime:
+
+```sh
+cd /path/to/workspace
+ansi runtime serve --listen 127.0.0.1:5640
+```
+
+If a runtime is already running for that workspace, stop it first. To connect
+from another machine without opening an unauthenticated service to a network:
+
+```sh
+ssh -N -L 5640:127.0.0.1:5640 server
+```
+
+The optional listener is a byte-for-byte TCP relay into the existing trusted
+host namespace. There is no new RPC layer. **Every reachable TCP client is
+fully trusted and can access runtime data and use its configured capabilities.
+There is no authentication or encryption.** Do not expose it to untrusted
+clients. Binding a non-loopback address explicitly is only for isolated
+trusted networks.
+
+## Install
+
+From the repository root:
+
+```sh
+python -m pip install ./sdk/python
+```
+
+## Run an agent
+
+```python
+import asyncio
+from ansi import Runtime
+
+async def main():
+    async with Runtime.connect("127.0.0.1:5640") as runtime:
+        print(await runtime.agents())
+        session = await runtime.spawn(agent="researcher")
+        print(await session.run("Summarize recent customer feedback."))
+
+asyncio.run(main())
+```
+
+The agent slug must identify an enabled agent defined on the server.
+One runtime serves one workspace; no local checkout or model credentials are
+needed by the client.
+
+```python
+session = await runtime.spawn(agent="researcher")
+# Save both the session ID and key before sending if recovery matters.
+key = "customer-feedback-2026-12-05"
+turn = await session.send("Analyze feedback.", key=key)
+print(session.id, turn.id)
+
+# Elsewhere, including after process exit:
+session = await runtime.session(session.id)
+turn = await session.turn(turn.id)
+print(await turn.result())
+```
+
+If the first send's reply is lost, reconstruct the handle with
+`runtime.spawn(agent="researcher", session_id=saved_id)` and retry using the
+same key. Never reuse a key for a different logical submission. The client
+does not automatically resubmit failed requests. `spawn` allocates an ID,
+not server resources: admission happens on the first accepted send.
+
+Follow the session's raw JSON records, using the last observed durable cursor
+to reconnect:
+
+```python
+async for record in session.events(after=0):
+    print(record)
+```
+
+This is a live stream, not a finite list. Durable records have a cursor;
+transient observations and gap records need not. Closing the stream or client
+does not cancel accepted work. Use `turn.cancel()` for an explicitly
+submitted turn. The session can also be forked with `session.fork(turn=2)`.
+`turn.result()` raises `TurnFailed` on a failed or cancelled turn.
+
+## Raw namespace
+
+```python
+fs = runtime.namespace
+print(await fs.read("status"))
+print(await fs.list("sessions"))
+async for record in fs.records("journal/stream", after=0):
+    print(record)
+```
+
+`read`, `write`, `list`, `call` and `stream` expose the existing protocol.
+`call` writes one JSON record and reads its response on the same open handle.
+Each operation opens a separate connection; a blocked read does not block a
+control call.
+
+## Scope of this draft
+
+Native TCP listening and the Python SDK are the first slice. Remote CLI/ACP
+and PTY attachment, agent/workspace provisioning, authentication, browser
+transport and multi-tenancy are follow-up work. The native CLI's local
+behavior and the 9P namespace remain canonical.
+
+Run the SDK's mock-wire tests from this directory:
+
+```sh
+python -m unittest discover -s tests
+```
