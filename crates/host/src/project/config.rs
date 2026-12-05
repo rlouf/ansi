@@ -1,11 +1,12 @@
 //! Loads workspace-level configuration sections from `ansi.toml`: optional
-//! `[http]` ingress/SSE bridge settings.
+//! `[http]` ingress/SSE bridge and `[ninep]` remote namespace settings.
 //!
 //! Model profiles (`[[models]]` and `[models.headers]`) remain owned by
 //! `model.rs`; each parser ignores sections belonging to the other so one
 //! `ansi.toml` stays clean and self-contained.
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use super::toml::{
@@ -89,6 +90,8 @@ impl VmConfig {
 pub struct ProjectConfig {
     /// Optional HTTP/SSE and plugin webhook listener settings.
     pub http: Option<HttpConfig>,
+    /// Optional trusted 9P TCP bind address (no authentication or TLS).
+    pub ninep_bind: Option<SocketAddr>,
     /// Optional VM image preset and compute settings.
     pub vm: Option<VmConfig>,
 }
@@ -100,7 +103,7 @@ impl ProjectConfig {
     /// # Errors
     ///
     /// Returns a human-readable error if the file cannot be read or contains
-    /// malformed `[http]` entries.
+    /// malformed workspace configuration entries.
     pub fn load(project_root: &Path) -> Result<Self, String> {
         let path = project_root.join(PROJECT_CONFIG_FILE);
         let source = match fs::read_to_string(&path) {
@@ -120,6 +123,7 @@ impl ProjectConfig {
 enum Section {
     Other,
     Http,
+    Ninep,
     Vm,
 }
 
@@ -133,6 +137,8 @@ struct RawHttp {
 
 pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String> {
     let mut http: Option<RawHttp> = None;
+    let mut ninep_bind = None;
+    let mut ninep_present = false;
     let mut vm: Option<VmConfig> = None;
     let mut section = Section::Other;
 
@@ -146,6 +152,9 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
             if next_section == Section::Http && http.is_none() {
                 http = Some(RawHttp::default());
             }
+            if next_section == Section::Ninep {
+                ninep_present = true;
+            }
             if next_section == Section::Vm && vm.is_none() {
                 vm = Some(VmConfig::default());
             }
@@ -155,6 +164,20 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 
         match section {
             Section::Other => continue,
+            Section::Ninep => {
+                let (key, raw_value) = split_key_value(line, line_number, "[ninep]")?;
+                if key != "bind" {
+                    return Err(format!("line {line_number}: unknown key {key:?} in [ninep]"));
+                }
+                if ninep_bind.is_some() {
+                    return Err(format!("line {line_number}: duplicate ninep.bind"));
+                }
+                let value = parse_string(raw_value, line_number)?;
+                ninep_bind = Some(value.parse::<SocketAddr>().map_err(|error| {
+                    format!("line {line_number}: invalid ninep.bind: {error}")
+                })?);
+                continue;
+            }
             Section::Vm => {
                 let Some(cfg) = vm.as_mut() else {
                     continue;
@@ -304,8 +327,13 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
         }
     };
 
+    if ninep_present && ninep_bind.is_none() {
+        return Err("[ninep] requires a 'bind' address".to_owned());
+    }
+
     Ok(ProjectConfig {
         http: compiled_http,
+        ninep_bind,
         vm,
     })
 }
@@ -317,6 +345,7 @@ fn parse_section_header(line: &str, line_number: usize) -> Result<Option<Section
     Ok(Some(match header {
         TableHeader::ArrayTable(_) => Section::Other,
         TableHeader::Table("http") => Section::Http,
+        TableHeader::Table("ninep") => Section::Ninep,
         TableHeader::Table("vm") => Section::Vm,
         TableHeader::Table(_) => Section::Other,
     }))
