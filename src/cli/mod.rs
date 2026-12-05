@@ -22,7 +22,7 @@ mod session;
 mod shell;
 mod shim;
 mod terminal;
-mod vm;
+use ansi_frontend::setup as vm;
 
 pub use self::entry::run_coding_cli;
 

@@ -61,3 +61,4 @@ pub mod llm_proxy;
 pub mod terminal;
 pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
 pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
+pub mod setup;

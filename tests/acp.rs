@@ -19,8 +19,18 @@ struct AcpClient {
 }
 
 impl AcpClient {
-    fn spawn(home: &std::path::Path, workspace: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ansi"))
+    fn spawn(home: &std::path::Path, workspace: &std::path::Path, standalone: bool) -> Self {
+        let cli = std::path::Path::new(env!("CARGO_BIN_EXE_ansi"));
+        let mut command = if standalone {
+            Command::new(cli.with_file_name("ansi-acp"))
+        } else {
+            Command::new(cli)
+        };
+        command.arg("-C").arg(workspace);
+        if !standalone {
+            command.arg("acp");
+        }
+        let mut child = command
             .env("HOME", home)
             .env("ZDOTDIR", home)
             .env(
@@ -28,9 +38,7 @@ impl AcpClient {
                 env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
             )
             .env_remove("ANSI_SESSION")
-            .arg("-C")
-            .arg(workspace)
-            .args(["acp", "--ephemeral"])
+            .arg("--ephemeral")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -82,6 +90,15 @@ impl AcpClient {
 
 #[test]
 fn acp_lifecycle_streams_thoughts_tools_and_replays_history() {
+    exercise_lifecycle(false);
+}
+
+#[test]
+fn standalone_acp_streams_tools_and_replays_history() {
+    exercise_lifecycle(true);
+}
+
+fn exercise_lifecycle(standalone: bool) {
     let (endpoint, model) = scripted_model(
         vec![
             sse_frames(&[
@@ -108,7 +125,7 @@ fn acp_lifecycle_streams_thoughts_tools_and_replays_history() {
     )
     .expect("write ansi.toml");
 
-    let mut client = AcpClient::spawn(home.path(), &workspace);
+    let mut client = AcpClient::spawn(home.path(), &workspace, standalone);
 
     // 1. initialize
     let (init, _) = client.request(

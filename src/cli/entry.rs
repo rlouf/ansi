@@ -129,10 +129,9 @@ pub fn run_coding_cli() -> ExitCode {
                 },
                 _ => &[],
             };
-            let setup = cli
-                .shared
-                .workspace()
-                .and_then(|workspace| super::vm::prepare(&workspace, extra_runners));
+            let setup = cli.shared.workspace().and_then(|workspace| {
+                super::vm::prepare(&workspace, extra_runners).map_err(CliError::from)
+            });
             if let Err(error) = setup {
                 return report_result(Err(error));
             }

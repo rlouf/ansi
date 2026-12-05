@@ -5,11 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ansi_frontend::project_config::DEFAULT_OCI_IMAGE;
-use ansi_frontend::{ProjectConfig, VmConfig, VmLaunchConfig};
+use crate::project_config::DEFAULT_OCI_IMAGE;
+use crate::{ProjectConfig, VmConfig, VmLaunchConfig};
 use ansi_oci::{ImageReference, OciCache};
-
-use super::CliError;
 
 /// Default dev packages baked once into the default `debian:trixie-slim` rootfs
 /// when a project does not declare a custom `[vm].image`.
@@ -27,7 +25,7 @@ const DEFAULT_DEV_PACKAGES: &[&str] = &[
     "ca-certificates",
 ];
 
-pub(super) fn cache_dir() -> io::Result<PathBuf> {
+pub fn cache_dir() -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
     let home = PathBuf::from(home);
     if cfg!(target_os = "linux") {
@@ -40,7 +38,7 @@ pub(super) fn cache_dir() -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), CliError> {
+pub fn prepare(workspace: &Path, extra_runners: &[&str]) -> io::Result<()> {
     if !cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(
@@ -50,8 +48,7 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
     )) {
         return Err(io::Error::other(
             "VM execution requires Apple Silicon macOS or x86_64/aarch64 Linux",
-        )
-        .into());
+        ));
     }
     let vm_config = ProjectConfig::load(workspace)
         .ok()
@@ -64,7 +61,7 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
         .iter()
         .map(|runner| (*runner).to_owned())
         .collect();
-    if let Ok(revision) = ansi_frontend::ProjectRevision::load(workspace) {
+    if let Ok(revision) = crate::ProjectRevision::load(workspace) {
         for agent in revision.agents().filter(|agent| agent.enabled) {
             let name = agent.runner_kind().as_str();
             if matches!(name, "claude" | "codex") && !required_runners.iter().any(|r| r == name) {
@@ -98,11 +95,13 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
         .arg("ansi-vm-setup")
         .arg(&cache)
         .arg(directory)
-        .arg(env!("CARGO_MANIFEST_DIR"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .arg(output.path())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("VM setup failed; rerun the same command to retry").into());
+        return Err(io::Error::other(
+            "VM setup failed; rerun the same command to retry",
+        ));
     }
     let configuration = fs::read_to_string(output.path())?;
     let mut configuration = configuration.lines();
@@ -142,7 +141,7 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
         None
     };
 
-    ansi_frontend::configure_vm_launch(VmLaunchConfig {
+    crate::configure_vm_launch(VmLaunchConfig {
         executor,
         kernel,
         initrd,
@@ -161,21 +160,19 @@ fn prepare_oci_rootfs(
     image_ref: &str,
     packages: &[String],
     setup: Option<&str>,
-) -> Result<PathBuf, CliError> {
-    let parsed = ImageReference::parse(image_ref).map_err(|error| CliError::Session {
-        message: error.to_string(),
-    })?;
+) -> io::Result<PathBuf> {
+    let parsed = ImageReference::parse(image_ref).map_err(io::Error::other)?;
     let oci_cache = OciCache::new(cache.join("oci"));
     let arch = OciCache::host_linux_arch();
     eprintln!("ansi · resolving OCI image {image_ref} (linux/{arch})");
-    let prepared = super::block_on(async {
-        oci_cache
-            .pull(&parsed, arch)
-            .await
-            .map_err(|error| CliError::Session {
-                message: format!("cannot pull OCI image {image_ref:?}: {error}"),
-            })
-    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let prepared = runtime
+        .block_on(oci_cache.pull(&parsed, arch))
+        .map_err(|error| {
+            io::Error::other(format!("cannot pull OCI image {image_ref:?}: {error}"))
+        })?;
     if prepared.downloaded_layers > 0 {
         eprintln!(
             "ansi · downloaded {} layer(s) for {image_ref}",
@@ -209,7 +206,7 @@ fn prepare_oci_rootfs(
             prepared.staged_dir.clone()
         };
         eprintln!("ansi · building cached read-only ext4 rootfs for {image_ref} (first run only)");
-        let status = ansi_frontend::runtime_command()?
+        let status = crate::runtime_command()?
             .arg("prepare-oci")
             .arg(kernel)
             .arg(initrd)
@@ -218,9 +215,9 @@ fn prepare_oci_rootfs(
             .status()?;
         drop(build_dir_guard);
         if !status.success() {
-            return Err(CliError::Session {
-                message: format!("failed preparing cached OCI rootfs for {image_ref}: {status}"),
-            });
+            return Err(io::Error::other(format!(
+                "failed preparing cached OCI rootfs for {image_ref}: {status}"
+            )));
         }
     }
     Ok(rootfs_raw.canonicalize()?)

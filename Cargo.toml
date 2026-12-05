@@ -71,7 +71,6 @@ yaml_serde = "0.10"
 ansi-acp = { path = "crates/acp", optional = true }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-frontend = { path = "crates/frontend" }
-ansi-oci = { path = "crates/oci" }
 ansi-interpreter = { path = "crates/interpreter" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }

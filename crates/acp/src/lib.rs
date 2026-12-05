@@ -7,6 +7,8 @@
 //! a session opened from an ACP client is inspectable and attachable from the
 //! CLI (including `ansi attach --shell`) and vice versa.
 
+mod args;
+pub use args::AcpArgs;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -48,7 +50,7 @@ pub struct AcpConfig {
     /// Maximum model calls per turn.
     pub step_budget: StepBudget,
     /// Optional explicit `ansi` executable path used to spawn a detached
-    /// durable runtime when none is running (defaults to the current binary).
+    /// durable runtime when none is running (defaults to the sibling `ansi-runtime`).
     pub daemon_executable: Option<PathBuf>,
 }
 

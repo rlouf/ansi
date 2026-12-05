@@ -526,6 +526,39 @@ async fn wait_until_stopped(paths: &RuntimePaths) -> Result<(), String> {
     }
 }
 
+/// Resolves the installed runtime without consulting PATH or the workspace.
+pub fn runtime_executable() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("ansi-runtime"))
+}
+
+/// Creates a runtime command with the selected VM artifacts.
+pub fn runtime_command() -> io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(runtime_executable()?);
+    configure_child(&mut command);
+    Ok(command)
+}
+
+fn configure_child(command: &mut std::process::Command) {
+    command
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN");
+    if let Some(vm) = crate::vm_launch_config() {
+        command
+            .env("MINIMAL_VM_EXECUTOR", &vm.executor)
+            .env("MINIMAL_VM_KERNEL", &vm.kernel)
+            .env("MINIMAL_VM_INITRD", &vm.initrd)
+            .env("MINIMAL_VM_OCI_ROOTFS", &vm.oci_rootfs);
+        if let Some(cpus) = vm.cpus {
+            command.env("ANSI_VM_CPUS", cpus.to_string());
+        }
+        if let Some(memory_mib) = vm.memory_mib {
+            command.env("ANSI_VM_MEMORY_MIB", memory_mib.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,38 +676,5 @@ mod tests {
         assert_eq!(report.status, DaemonStatus::Degraded);
         assert!(report.runtime.is_some());
         assert_eq!(report.detail.as_deref(), Some("schedule refresh failed"));
-    }
-}
-
-/// Resolves the installed runtime without consulting PATH or the workspace.
-pub fn runtime_executable() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("ansi-runtime"))
-}
-
-/// Creates a runtime command with the selected VM artifacts.
-pub fn runtime_command() -> io::Result<std::process::Command> {
-    let mut command = std::process::Command::new(runtime_executable()?);
-    configure_child(&mut command);
-    Ok(command)
-}
-
-fn configure_child(command: &mut std::process::Command) {
-    command
-        .env_remove("ANSI_SESSION")
-        .env_remove("ANSI_AGENT_EXECUTION")
-        .env_remove("ANSI_PLUGIN_SOCKET")
-        .env_remove("ANSI_PLUGIN_TOKEN");
-    if let Some(vm) = crate::vm_launch_config() {
-        command
-            .env("MINIMAL_VM_EXECUTOR", &vm.executor)
-            .env("MINIMAL_VM_KERNEL", &vm.kernel)
-            .env("MINIMAL_VM_INITRD", &vm.initrd)
-            .env("MINIMAL_VM_OCI_ROOTFS", &vm.oci_rootfs);
-        if let Some(cpus) = vm.cpus {
-            command.env("ANSI_VM_CPUS", cpus.to_string());
-        }
-        if let Some(memory_mib) = vm.memory_mib {
-            command.env("ANSI_VM_MEMORY_MIB", memory_mib.to_string());
-        }
     }
 }
