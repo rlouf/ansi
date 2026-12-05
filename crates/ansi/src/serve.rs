@@ -1,4 +1,5 @@
 use super::CliError;
+use super::{io_error, session_backend_error};
 use ansi_host::runtime_services::{RuntimeOwnerMode, RuntimePaths};
 use ansi_host::{
     ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, ProjectConfig,
@@ -6,12 +7,6 @@ use ansi_host::{
 };
 use std::io::{self, Write as _};
 use std::path::PathBuf;
-fn session_backend_error(error: impl std::fmt::Display) -> CliError {
-    error.to_string().into()
-}
-fn io_error(error: impl std::fmt::Display) -> CliError {
-    format!("terminal I/O failed: {error}").into()
-}
 /// Owns the runtime for one state directory until a signal or `ansi runtime stop`.
 pub(super) async fn serve(
     workspace: PathBuf,

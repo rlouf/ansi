@@ -1,4 +1,5 @@
 //! Owns foreground, detached and session-only runtimes.
+mod import;
 mod serve;
 
 use ansi_host::{
@@ -29,6 +30,8 @@ fn run() -> Result<u8, CliError> {
         .enable_all()
         .build()?;
     match (operation.to_str(), args.as_slice()) {
+        (Some("import"), [database]) => import::import_journal(database, None),
+        (Some("import"), [database, input]) => import::import_journal(database, Some(input)),
         (Some("local"), [workspace, database]) => local(workspace, database),
         (Some("prepare-oci"), [kernel, initrd, source, target]) => {
             runtime.block_on(ansi_host::vm::prepare_oci_rootfs(
@@ -83,4 +86,11 @@ fn local(workspace: &Path, database: &Path) -> Result<u8, CliError> {
     io::copy(&mut parent, &mut io::sink())?;
     server.shutdown()?;
     Ok(0)
+}
+
+fn session_backend_error(error: impl std::fmt::Display) -> CliError {
+    error.to_string().into()
+}
+fn io_error(error: impl std::fmt::Display) -> CliError {
+    format!("terminal I/O failed: {error}").into()
 }

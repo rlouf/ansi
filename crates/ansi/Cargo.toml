@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-dispatch = { path = "../dispatch" }
 ansi-host = { path = "../host" }
 ansi-cli = { path = "../..", optional = true }
 ansi-interpreter = { path = "../interpreter" }

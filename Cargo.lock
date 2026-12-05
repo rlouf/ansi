@@ -39,6 +39,7 @@ name = "ansi"
 version = "0.6.1"
 dependencies = [
  "ansi-cli",
+ "ansi-dispatch",
  "ansi-host",
  "ansi-interpreter",
  "ansi-ui",
