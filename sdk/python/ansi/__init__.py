@@ -7,6 +7,7 @@ import json
 import struct
 import uuid
 from typing import AsyncIterator
+from urllib.parse import urlsplit
 
 
 class ProtocolError(RuntimeError):
@@ -135,12 +136,27 @@ class _Connection:
 class Namespace:
     """Read, write and call files using an independent connection per operation."""
 
-    def __init__(self, host: str, port: int, attach: str = ""):
+    def __init__(
+        self, host: str | None = None, port: int | None = None,
+        attach: str = "", *, unix_path: str | None = None,
+    ):
+        if unix_path is not None:
+            if host is not None or port is not None or not unix_path.startswith("/"):
+                raise ValueError("expected an absolute Unix socket path only")
+        elif not host or port is None or not 1 <= port <= 65535:
+            raise ValueError("expected TCP host and port (1–65535)")
         self.host, self.port, self.attach = host, port, attach
+        self.unix_path = unix_path
+
+    def for_session(self, session_id: str) -> Namespace:
+        return Namespace(self.host, self.port, session_id, unix_path=self.unix_path)
 
     @asynccontextmanager
     async def _connection(self):
-        reader, writer = await asyncio.open_connection(self.host, self.port)
+        if self.unix_path is not None:
+            reader, writer = await asyncio.open_unix_connection(self.unix_path)
+        else:
+            reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
             conn = _Connection(reader, writer)
             await conn.attach(self.attach)
@@ -226,15 +242,23 @@ class Namespace:
 
 
 class Runtime:
-    def __init__(self, host: str, port: int):
-        self.namespace = Namespace(host, port)
+    def __init__(
+        self, host: str | None = None, port: int | None = None,
+        *, unix_path: str | None = None,
+    ):
+        self.namespace = Namespace(host, port, unix_path=unix_path)
 
     @classmethod
     def connect(cls, address: str) -> Runtime:
-        host, sep, port = address.rpartition(":")
-        if not sep or not host:
-            raise ValueError("expected HOST:PORT")
-        return cls(host.removeprefix("[").removesuffix("]"), int(port))
+        """Accept HOST:PORT, tcp://HOST:PORT, or unix:///absolute/socket."""
+        if address.startswith("unix://"):
+            return cls(unix_path=address.removeprefix("unix://"))
+        parsed = urlsplit(address if "://" in address else f"tcp://{address}")
+        if (parsed.scheme != "tcp" or parsed.path or parsed.query or parsed.fragment
+                or parsed.username is not None or parsed.password is not None
+                or parsed.hostname is None or parsed.port is None):
+            raise ValueError("expected HOST:PORT, tcp://HOST:PORT, or unix:///absolute/socket")
+        return cls(parsed.hostname, parsed.port)
 
     async def __aenter__(self):
         version = (await self.namespace.read("version")).decode().strip()
@@ -272,7 +296,7 @@ class Session:
     def __init__(self, runtime: Runtime, session_id: str, agent: str | None = None):
         self.runtime, self.id, self.agent = runtime, session_id, agent
         root = runtime.namespace
-        self.namespace = Namespace(root.host, root.port, session_id)
+        self.namespace = root.for_session(session_id)
 
     async def _control(self, record: dict) -> dict:
         return json.loads(await self.namespace.call("sessions/self/ctl", record))
