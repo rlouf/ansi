@@ -67,7 +67,7 @@ pub(super) struct TurnRequest {
 pub(super) enum RuntimeChoice {
     /// Attach to a server when one serves the database, else run locally.
     Automatic,
-    /// Run in this process with a temporary database.
+    /// Run a private runtime with a temporary database.
     Ephemeral,
 }
 

@@ -116,6 +116,7 @@ vt100.workspace = true
 [[bin]]
 name = "ansi"
 path = "src/main.rs"
+doc = false
 required-features = ["tui"]
 
 # The VM shell controller's host-side stand-in, for the tests; the

@@ -1,4 +1,4 @@
-//! Composes the `ansi` binary from the interpreter, the line interface, and the host.
+//! Composes the `ansi` binary from the interpreter, the line interface, and the runtime client.
 //!
 //! Each command owns its argument struct and runner. This module keeps only
 //! the shared error type and the helpers every runner needs.

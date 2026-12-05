@@ -1,7 +1,7 @@
 //! CLI presentation wrapper for `ansi runtime serve`, `status`, `stop`, and `restart`.
 //!
 //! All lease probing, detached startup, health checks, graceful shutdown, and
-//! stale artifact cleanup live in `ansi_host::server::lifecycle`.
+//! stale artifact cleanup live in `ansi_frontend::launcher`.
 
 use clap::Args;
 use std::io::{self, Write as _};
