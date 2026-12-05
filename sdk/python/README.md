@@ -15,7 +15,19 @@ cd /path/to/workspace
 ansi runtime serve --listen 127.0.0.1:5640
 ```
 
-If a runtime is already running for that workspace, stop it first. To connect
+For a persistent deployment, put the address in the workspace's `ansi.toml`:
+
+```toml
+[ninep]
+bind = "127.0.0.1:5640"
+```
+
+Then run `ansi runtime serve` (or let the usual detached runtime start).
+The explicit `--listen` flag overrides `[ninep].bind` for that process;
+without either, TCP listening is disabled. The existing `[http]` listener
+remains independent. A configuration change takes effect at the next
+runtime start. If a runtime is already running, stop it before using an
+explicit override. To connect
 from another machine without opening an unauthenticated service to a network:
 
 ```sh
@@ -36,6 +48,18 @@ From the repository root:
 ```sh
 python -m pip install ./sdk/python
 ```
+
+## Connect
+
+```python
+Runtime.connect("localhost:5640")
+Runtime.connect("tcp://server:5640")
+Runtime.connect("unix:///absolute/path/to/runtime.sock")
+```
+
+The Unix socket is available even when TCP is disabled. Get its path from
+`ansi runtime status` in the workspace. It uses the same protocol and
+session semantics, with no network listener required.
 
 ## Run an agent
 
