@@ -152,14 +152,12 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "jiff",
- "jsonschema",
  "nix",
  "oauth2",
  "reqwest",
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tempfile",
  "tokio",
  "uuid",
@@ -171,7 +169,6 @@ name = "ansi-host"
 version = "0.6.1"
 dependencies = [
  "ansi-agent",
- "ansi-client",
  "ansi-dispatch",
  "ansi-frontend",
  "ansi-interpreter",
@@ -184,7 +181,6 @@ dependencies = [
  "ansi-session",
  "ansi-shell-protocol",
  "ansi-substrate",
- "async-trait",
  "base64 0.22.1",
  "blake3",
  "bytes",
@@ -197,11 +193,9 @@ dependencies = [
  "jiff",
  "jsonschema",
  "nix",
- "oauth2",
  "reqwest",
  "rs9p",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -210,7 +204,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
- "yaml_serde",
 ]
 
 [[package]]
@@ -302,12 +295,8 @@ dependencies = [
  "ansi-journal",
  "ansi-manifest",
  "ansi-substrate",
- "blake3",
- "jiff",
  "serde",
  "serde_json",
- "tempfile",
- "uuid",
 ]
 
 [[package]]

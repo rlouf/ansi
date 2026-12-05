@@ -4,4 +4,4 @@ pub mod config;
 pub mod model;
 pub mod revision;
 pub mod skills;
-pub mod toml;
+pub(crate) mod toml;

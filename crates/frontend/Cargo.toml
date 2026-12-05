@@ -23,14 +23,12 @@ ansi-substrate = { path = "../substrate" }
 base64.workspace = true
 blake3.workspace = true
 jiff.workspace = true
-jsonschema.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
 oauth2.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid.workspace = true

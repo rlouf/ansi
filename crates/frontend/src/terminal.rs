@@ -1,3 +1,4 @@
+//! Resolves the private terminal socket and writes terminal frames.
 use std::{
     io::{self, BufReader, Write},
     os::unix::{

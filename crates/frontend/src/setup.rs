@@ -220,7 +220,7 @@ fn prepare_oci_rootfs(
             )));
         }
     }
-    Ok(rootfs_raw.canonicalize()?)
+    rootfs_raw.canonicalize()
 }
 
 fn oci_build_cache_key(digest_hex: &str, packages: &[String], setup: Option<&str>) -> String {

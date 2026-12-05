@@ -1,3 +1,4 @@
+//! Acquires the runtime lease before binding any public listener.
 use super::CliError;
 use super::{io_error, session_backend_error};
 use ansi_host::runtime_services::{RuntimeOwnerMode, RuntimePaths};

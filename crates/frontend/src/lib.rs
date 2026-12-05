@@ -8,7 +8,13 @@ pub mod fs_util;
 pub mod io_runtime;
 pub mod launcher;
 pub mod lifecycle;
+pub mod llm_proxy;
+mod process;
 pub mod project;
+pub mod setup;
+pub mod terminal;
+mod vm;
+
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use builtin_agent::INTERACTIVE_AGENT;
 pub use client::{backend, interactive, observation, session_control};
@@ -27,6 +33,17 @@ pub mod runtime_services {
 }
 pub use ansi_plugin_client as plugins;
 pub use ansi_plugin_client::mcp::{McpError, McpPluginClient, McpToolDescriptor};
+
+pub use vm::{VmLaunchConfig, configure_vm_launch, vm_launch_config};
+
+pub use process::RuntimeProcess;
+/// Drives sessions with a separate process for ephemeral runtime ownership.
+pub type InteractiveHost = interactive::InteractiveHost<RuntimeProcess>;
+
+pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
+pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
+
+/// Resolves the declared starting directory relative to the project or home.
 pub fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
     let Some(base_directory) = agent.base_dir.as_deref() else {
         return project_root.to_path_buf();
@@ -50,15 +67,3 @@ pub fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
         project_root.join(path)
     }
 }
-mod vm;
-pub use vm::{VmLaunchConfig, configure_vm_launch, vm_launch_config};
-
-mod process;
-pub use process::RuntimeProcess;
-/// Drives sessions with a separate process for ephemeral runtime ownership.
-pub type InteractiveHost = interactive::InteractiveHost<RuntimeProcess>;
-pub mod llm_proxy;
-pub mod terminal;
-pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
-pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
-pub mod setup;

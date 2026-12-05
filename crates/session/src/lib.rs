@@ -11,10 +11,7 @@ pub mod session_request;
 pub mod timeline;
 pub use journal_read::JournalRead;
 pub use projection::Projection;
-pub use session_facts::{
-    ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
-    shell_command_event, validate_session_name,
-};
+pub use session_facts::{ShellCommandRecord, validate_session_name};
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use session_request::{SessionEnvelope, SessionRequest};
 /// Reports one transient observation from an active agent run.

@@ -147,7 +147,7 @@ impl<S: LocalRuntime> InteractiveHost<S> {
     /// Opens or resumes a session on the server listening at `socket`.
     ///
     /// Turns are submitted to the server and followed through its event
-    /// notifications; the journal is read from the shared database directly.
+    /// notifications. Journal reads use the same namespace.
     ///
     /// # Errors
     ///
@@ -799,15 +799,8 @@ fn session_error(message: impl Into<String>) -> InterpreterError {
     SessionError::io(message).into()
 }
 
-/// Lets `?` carry a host failure into the frontend as a session error.
-macro_rules! session_error_from {
-    ($($error:ty),* $(,)?) => {$(
-        impl From<$error> for InterpreterError {
-            fn from(error: $error) -> Self {
-                session_error(error.to_string())
-            }
-        }
-    )*};
+impl From<crate::BackendError> for InterpreterError {
+    fn from(error: crate::BackendError) -> Self {
+        session_error(error.to_string())
+    }
 }
-
-session_error_from!(crate::BackendError,);

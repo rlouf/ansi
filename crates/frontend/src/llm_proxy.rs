@@ -1,3 +1,4 @@
+//! Selects a proxy route without forwarding provider credentials to a guest.
 use std::path::PathBuf;
 pub fn codex_login_exists() -> bool {
     let codex_home = std::env::var_os("CODEX_HOME")
