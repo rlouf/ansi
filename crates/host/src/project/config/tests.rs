@@ -83,3 +83,18 @@ fn parses_and_validates_vm_runners_preset() {
     assert!(parse_project_config("[vm]\nrunners = [\"unknown\"]\n").is_err());
     assert!(parse_project_config("[vm]\nrunners = \"claude\"\n").is_err());
 }
+
+
+#[test]
+fn parses_ninep_and_http_independently() {
+    let config = parse_project_config(
+        "[ninep]\nbind = \"[::1]:5640\"\n[http]\nbind = \"127.0.0.1:8787\"\n",
+    )
+    .unwrap();
+    assert_eq!(config.ninep_bind, Some("[::1]:5640".parse().unwrap()));
+    assert_eq!(config.http.unwrap().bind, "127.0.0.1:8787");
+    assert_eq!(parse_project_config("").unwrap().ninep_bind, None);
+    assert!(parse_project_config("[ninep]\n").is_err());
+    assert!(parse_project_config("[ninep]\nbind = \"invalid\"\n").is_err());
+    assert!(parse_project_config("[ninep]\nunknown = true\n").is_err());
+}
