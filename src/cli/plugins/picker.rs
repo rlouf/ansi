@@ -11,10 +11,10 @@ use ansi_plugin::Permission;
 
 use super::super::{CliError, usage_error};
 use super::cache::{first_line, suggest_permission};
-use crate::host::McpToolDescriptor;
 use crate::ui::terminal::{
     self, BadgeTone, ChecklistCommand, ChecklistRow, PromptOutcome, run_checklist,
 };
+use ansi_frontend::McpToolDescriptor;
 
 /// One selectable MCP tool in the interactive picker.
 #[derive(Clone, Debug)]

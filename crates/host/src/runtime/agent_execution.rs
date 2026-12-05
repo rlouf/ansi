@@ -50,21 +50,7 @@ pub(super) struct AgentTask {
     pub plugins: Option<Arc<LazyPluginService>>,
 }
 
-/// Reports one transient observation from an active agent run.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct AgentProgress {
-    /// Durable queue item that owns this run.
-    pub queue_item_id: String,
-    /// Active agent slug.
-    pub agent_slug: String,
-    /// Resolved durable session.
-    pub session_id: String,
-    /// Active invocation run.
-    pub run_id: String,
-    /// Transient model observation.
-    pub observation: ansi_agent::Observation,
-}
-
+pub use ansi_session::AgentProgress;
 /// Reports one agent-execution failure before Dispatch selects a retry.
 #[derive(Clone, Debug)]
 pub(super) struct AgentExecutionError {
@@ -198,13 +184,18 @@ impl AgentExecutor {
             )));
         }
 
+        let mounted_tools = self
+            .environment
+            .mounted_tool_groups(&task.session_id)
+            .unwrap_or_default();
+        let prompt = invocation::TurnPrompt::prepare(task, &mounted_tools, &skill_catalog);
         let turn = RunnerTurn {
             task,
             readers: &self.readers,
             environment: &self.environment,
             workspace: &base_directory,
             path_prelude: prepared_bins.path_prelude(),
-            skill_catalog: &skill_catalog,
+            prompt: &prompt,
             resolved_model: prepared_turn.resolved_model.as_ref(),
             cancellation,
         };

@@ -7,13 +7,13 @@
 //! The re-exports below are the names the rest of the host and the binary
 //! use, so a service can be split without its callers changing.
 
-mod delegation;
+use ansi_session::delegation;
 pub(crate) use delegation::delegated_session_status;
 pub use delegation::{
     ChildWorkspace, Delegation, TreeLimits, delegation_of, delegations, session_status,
 };
 
-mod lifecycle;
+use ansi_frontend::lifecycle;
 pub use lifecycle::{
     RuntimeLease, RuntimeLifecycleError, RuntimeLifecycleErrorKind, RuntimeMetadata,
     RuntimeOwnerMode, RuntimePaths, RuntimePhase, RuntimeSocketDisposition,

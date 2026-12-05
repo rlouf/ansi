@@ -67,6 +67,8 @@ def main():
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(root)
+            if not args.vm:
+                os.environ.update(HOME=directory, XDG_STATE_HOME=directory)
             os.environ["TERM"] = "xterm-256color"
             os.environ.pop("NO_COLOR", None)
             os.environ.pop("ANSI_SESSION", None)
@@ -96,9 +98,7 @@ def main():
                 pump()
 
         try:
-            until = time.monotonic() + 1
-            while time.monotonic() < until:
-                pump()
+            wait("│", 90)
             os.write(fd, b"first\r")
             wait("FIRST_DONE", 90)
             if args.vm:

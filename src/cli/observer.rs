@@ -1,10 +1,10 @@
 //! Renders accepted session observation batches through the terminal presenter.
 
-use crate::host::JournalRead;
-use crate::host::observation::{Batch, Item, Subscription};
 use crate::interpreter::InterpreterEvent;
 use crate::ui::line::BackgroundObserver;
 use crate::ui::{HumanTurnPresenter, OutputStyle};
+use ansi_frontend::JournalRead;
+use ansi_frontend::observation::{Batch, Item, Subscription};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct Observer {

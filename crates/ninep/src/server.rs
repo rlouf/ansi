@@ -14,8 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rs9p::{FCall, Msg};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -66,8 +66,30 @@ pub(crate) async fn serve_listener(
     }
 }
 
-async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Result<()> {
-    let (mut input, mut output) = stream.into_split();
+pub(crate) async fn serve_tcp(
+    filesystem: ActorFilesystem,
+    listener: TcpListener,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < 128 => {
+                let (stream, _) = accepted?;
+                let filesystem = filesystem.clone();
+                connections.spawn(async move {
+                    let _result = connection(filesystem, stream).await;
+                });
+            }
+            _finished = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+async fn connection<S>(filesystem: ActorFilesystem, stream: S) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut input, mut output) = tokio::io::split(stream);
     let (sender, mut receiver) = mpsc::channel::<io::Result<Vec<u8>>>(32);
     let mut reader = JoinSet::new();
     reader.spawn(async move {
@@ -163,7 +185,7 @@ async fn connection(filesystem: ActorFilesystem, stream: UnixStream) -> io::Resu
 /// Sends one reply in the connection's dialect: a plain client hears an
 /// open as `Ropen`, since the tree answers every open in .L terms.
 async fn send(
-    output: &mut tokio::net::unix::OwnedWriteHalf,
+    output: &mut (impl AsyncWrite + Unpin),
     tag: u16,
     body: FCall,
     dialect: Dialect,

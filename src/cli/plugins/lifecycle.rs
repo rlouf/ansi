@@ -11,7 +11,7 @@ use super::inventory::{
     available_plugin_inventory, credentials, directory, key_of, static_token_env_set, workspace_dir,
 };
 use super::{BUNDLED, cache, picker};
-use crate::host::plugins::{
+use ansi_frontend::plugins::{
     read_plugin,
     store::{HELP_FILE, MANIFEST_FILE},
 };

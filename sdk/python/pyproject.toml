@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ansi-runtime"
+version = "0.1.0"
+description = "Async Python client for the ansi agent runtime"
+requires-python = ">=3.10"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+dependencies = []
+
+[tool.setuptools]
+packages = ["ansi"]

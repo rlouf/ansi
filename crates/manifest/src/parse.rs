@@ -107,6 +107,7 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
     let limits = take_limits(&mut frontmatter)?;
     let runner = take_runner(&mut frontmatter)?;
     let output = take_output(&mut frontmatter)?;
+    let input = take_input(&mut frontmatter)?;
 
     if max_model_calls.is_some() && limits.as_ref().and_then(|l| l.steps).is_some() {
         return Err(invalid_field(
@@ -206,8 +207,35 @@ pub fn parse_agent(slug: &str, source: &[u8]) -> Result<AgentSpec, AgentSpecErro
         limits,
         runner,
         output,
+        input,
         extensions: frontmatter,
     })
+}
+
+fn take_input(
+    values: &mut Map<String, Value>,
+) -> Result<Option<crate::spec::InputSpec>, AgentSpecError> {
+    let Some(value) = values.remove("input") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Value::Object(mut map) = value else {
+        return Err(invalid_field("input", "must be an object"));
+    };
+    reject_unknown_fields(&map, &["schema"], "input")?;
+    let Some(Value::Object(schema)) = map.remove("schema") else {
+        return Err(invalid_field(
+            "input.schema",
+            "must be a JSON Schema object",
+        ));
+    };
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&Value::Object(schema.clone()))
+        .map_err(|error| invalid_field("input.schema", error.to_string()))?;
+    Ok(Some(crate::spec::InputSpec { schema }))
 }
 
 fn take_output(

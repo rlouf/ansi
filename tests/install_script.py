@@ -139,6 +139,8 @@ esac
         with tarfile.open(destination, "w:gz") as archive:
             for name, content in (
                 ("ansi", fake_ansi),
+                ("ansi-runtime", fake_companion),
+                ("ansi-acp", fake_companion),
                 ("ansi-shell-guest", fake_companion),
             ):
                 info = tarfile.TarInfo(name)
@@ -210,7 +212,8 @@ esac
                     FIXTURE_LOG=str(log_path),
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((install_root / "bin" / "ansi").is_file())
+                for name in ("ansi", "ansi-runtime", "ansi-acp"):
+                    self.assertTrue(os.access(install_root / "bin" / name, os.X_OK))
                 self.assertTrue((install_root / "bin" / "ansi-shell-guest").is_file())
                 self.assertEqual(
                     log_path.read_text().splitlines(), ["--version", "runtime restart"]
@@ -363,7 +366,9 @@ chmod 755 "$root_dir/bin/$bin_name"
         self.assertFalse((self.zdotdir / ".zshrc").exists())
 
         invocations = cargo_log.read_text().splitlines()
-        self.assertEqual(len(invocations), 1)
+        self.assertEqual(len(invocations), 3)
+        self.assertIn("--bin ansi-runtime ", invocations[1])
+        self.assertIn("--bin ansi-acp ", invocations[2])
         self.assertIn("--bin ansi ", invocations[0])
         self.assertEqual(
             self.log.read_text().splitlines(), ["--version", "runtime restart"]

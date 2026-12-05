@@ -1,5 +1,6 @@
 [package]
-name = "ansi"
+name = "ansi-cli"
+default-run = "ansi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +9,12 @@ publish = false
 
 [workspace]
 members = ["crates/*"]
+default-members = [".", "crates/ansi", "crates/acp"]
 exclude = ["vendor/rs9p"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -68,7 +70,7 @@ yaml_serde = "0.10"
 [dependencies]
 ansi-acp = { path = "crates/acp", optional = true }
 ansi-dispatch = { path = "crates/dispatch" }
-ansi-host = { path = "crates/host" }
+ansi-frontend = { path = "crates/frontend" }
 ansi-interpreter = { path = "crates/interpreter" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
@@ -90,8 +92,7 @@ uuid.workspace = true
 
 [features]
 default = ["tui"]
-# The terminal frontend: the `ansi` command line, its line editor, and the
-# renderer. Without it the library is the headless host and interpreter.
+# The CLI, its line editor, and the renderer. The embedding library lives in crates/ansi.
 tui = [
     "dep:ansi-acp",
     "dep:ansi-ui",
@@ -102,6 +103,8 @@ tui = [
 ]
 
 [dev-dependencies]
+ansi = { path = "crates/ansi" }
+ansi-host = { path = "crates/host" }
 ansi-agent = { path = "crates/agent" }
 jiff.workspace = true
 rs9p.workspace = true
@@ -113,6 +116,7 @@ vt100.workspace = true
 [[bin]]
 name = "ansi"
 path = "src/main.rs"
+doc = false
 required-features = ["tui"]
 
 # The VM shell controller's host-side stand-in, for the tests; the

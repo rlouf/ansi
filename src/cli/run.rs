@@ -25,7 +25,7 @@ pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
     // Ensure a durable VM-backed runtime serves this database so the terminal
     // socket, 9P namespace, plugin service, and host LLM proxy are live.
     let _runtime_socket = super::ensure_runtime_socket(&shared)?;
-    let terminal_socket = crate::host::terminal::socket_path(&database)?;
+    let terminal_socket = ansi_frontend::terminal::socket_path(&database)?;
 
     let session_id = args
         .session
@@ -55,7 +55,7 @@ pub(super) fn run(args: RunArgs, shared: SharedArgs) -> Result<u8, CliError> {
 }
 
 fn build_runner_instructions(workspace: &Path) -> String {
-    let skills: Vec<(String, String)> = crate::host::discover_skills(workspace)
+    let skills: Vec<(String, String)> = ansi_frontend::discover_skills(workspace)
         .skills
         .into_iter()
         .map(|skill| (skill.name, skill.description))
@@ -65,7 +65,7 @@ fn build_runner_instructions(workspace: &Path) -> String {
 }
 
 fn format_runner_instructions(skills: &[(String, String)], tools: &[(String, String)]) -> String {
-    let mut out = crate::host::PLAN9_RUNNER_GUIDE.to_owned();
+    let mut out = ansi_frontend::PLAN9_RUNNER_GUIDE.to_owned();
     if !skills.is_empty() {
         out.push_str(
             "\n\nSkills available under /skills; read /skills/<name>/SKILL.md before using a skill:\n",
@@ -113,7 +113,7 @@ fn build_interactive_launch(
             ]
         }
         InteractiveRunner::Codex => {
-            let prefix = crate::host::llm_proxy::preferred_codex_proxy_prefix();
+            let prefix = ansi_frontend::llm_proxy::preferred_codex_proxy_prefix();
             env.insert(
                 "OPENAI_BASE_URL".to_owned(),
                 format!("{LLM_PROXY_PLACEHOLDER}{prefix}"),

@@ -8,7 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-host = { path = "../host" }
+ansi-frontend = { path = "../frontend" }
+clap.workspace = true
 ansi-interpreter = { path = "../interpreter" }
 ansi-manifest = { path = "../manifest" }
 serde.workspace = true

@@ -92,6 +92,7 @@ fn complete_agent_matches_python_declaration_behavior() {
         limits,
         runner,
         output,
+        input,
         extensions,
     } = spec;
     assert!(plugins.is_empty());
@@ -103,6 +104,7 @@ fn complete_agent_matches_python_declaration_behavior() {
     assert_eq!(limits, None);
     assert_eq!(runner, None);
     assert_eq!(output, None);
+    assert_eq!(input, None);
 
     assert_eq!(slug, "slack-qa");
     assert_eq!(name, "Slack Q&A");
@@ -833,4 +835,18 @@ fn skill_markdown_rejects_invalid_names_and_missing_descriptions() {
     assert_eq!(missing_description.kind(), ManifestErrorKind::InvalidSkill);
     assert_eq!(missing_description.subject(), Some("code-review"));
     assert_eq!(missing_description.field(), Some("description"));
+}
+
+#[test]
+fn direct_input_contract_is_validated_at_load() {
+    let source = b"---\ninput:\n  schema:\n    type: object\n    properties:\n      number: {type: integer}\n    required: [number]\n---\nReview.\n";
+    let agent = parse_agent("reviewer", source).unwrap();
+    assert_eq!(agent.input.unwrap().schema["required"], json!(["number"]));
+    assert!(
+        parse_agent(
+            "reviewer",
+            b"---\ninput:\n  schema: {type: nonsense}\n---\n"
+        )
+        .is_err()
+    );
 }

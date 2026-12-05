@@ -51,10 +51,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
+      - name: Check independent frontend builds
+        run: |
+          cargo +stable build --locked -p ansi-cli --bin ansi
+          cargo +stable build --locked -p ansi-acp --bin ansi-acp
+          for package in ansi-cli ansi-acp; do
+            graph=$(cargo +stable tree --locked -p "$package" --edges normal,build --prefix none --color never)
+            if grep -q '^ansi-host ' <<< "$graph"; then
+              echo "$package links ansi-host"
+              exit 1
+            fi
+          done
       - name: Run Clippy
         run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Check the headless library, without the terminal frontend
-        run: cargo +stable check --lib --no-default-features --locked
+        run: cargo +stable check -p ansi --lib --no-default-features --locked
       - name: Build documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -79,9 +90,16 @@ jobs:
       - name: Cache the build
         uses: Swatinem/rust-cache@v2
       - name: Run tests
+        env:
+          ANSI_TEST_PYTHON_SDK: "1"
         run: cargo +stable test --workspace --all-targets --locked
+      - name: Test Python SDK
+        working-directory: sdk/python
+        run: python3 -m unittest discover -s tests
       - name: Test VM setup and retry behavior
         run: python3 tests/vm_setup.py
+      - name: Test installation of runtime and frontend binaries
+        run: python3 tests/install_script.py
       - name: Run doctests
         run: cargo +stable test --workspace --doc --locked
 

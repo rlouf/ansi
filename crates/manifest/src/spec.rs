@@ -503,6 +503,14 @@ impl MountSpec {
     }
 }
 
+/// Declares an opt-in structured input contract for direct agent turns.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSpec {
+    /// Draft 2020-12 JSON Schema for the caller's input object.
+    pub schema: Map<String, Value>,
+}
+
 /// Declares an opt-in structured JSON output contract for an agent's final turn.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -599,6 +607,9 @@ pub struct AgentSpec {
     /// Declares an opt-in structured JSON output contract for the final turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputSpec>,
+    /// Optional input contract for direct invocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputSpec>,
     /// Preserves non-core frontmatter for later validation.
     pub extensions: Map<String, Value>,
 }

@@ -2,18 +2,86 @@
 
 use rs9p::{Data, FCall, GetAttrMask, Msg};
 use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Address of a native 9P listener.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Endpoint {
+    /// Local Unix domain socket.
+    Unix(PathBuf),
+    /// Remote TCP listener.
+    Tcp(SocketAddr),
+}
+
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+macro_rules! stream_method {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Stream::Unix(stream) => stream.$method($($arg),*),
+            Stream::Tcp(stream) => stream.$method($($arg),*),
+        }
+    };
+}
+
+impl Stream {
+    fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+        match endpoint {
+            Endpoint::Unix(path) => UnixStream::connect(path).map(Self::Unix),
+            Endpoint::Tcp(address) => TcpStream::connect(address).map(Self::Tcp),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        stream_method!(self, set_read_timeout, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        stream_method!(self, set_write_timeout, timeout)
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Unix(stream) => stream.try_clone().map(Self::Unix),
+            Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+        }
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        stream_method!(self, shutdown, how)
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        stream_method!(self, read, buf)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        stream_method!(self, write, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        stream_method!(self, flush)
+    }
+}
 
 /// Reads and submits service files beneath a host-selected actor root.
 pub struct Client {
-    stream: UnixStream,
+    stream: Stream,
     next: u32,
 }
 
 /// Ends a client's connection from another thread, so a read parked at the
 /// end of a stream returns with an error instead of waiting forever.
-pub struct Interrupter(UnixStream);
+pub struct Interrupter(Stream);
 
 /// A file held open on the connection, for reads that must share one open:
 /// a growing file whose reader remembers where it is.
@@ -60,7 +128,7 @@ impl Client {
     /// Returns socket or protocol errors, and the server's refusal when the
     /// name resolves to nothing.
     pub fn attach(socket: &Path, name: &str) -> io::Result<Self> {
-        Self::attach_inner(socket, name, None)
+        Self::attach_endpoint(&Endpoint::Unix(socket.to_path_buf()), name)
     }
 
     /// Connects to a named socket and attaches at the actor `name` resolves
@@ -75,15 +143,25 @@ impl Client {
         name: &str,
         timeout: std::time::Duration,
     ) -> io::Result<Self> {
-        Self::attach_inner(socket, name, Some(timeout))
+        Self::attach_endpoint_with_timeout(
+            &Endpoint::Unix(socket.to_path_buf()),
+            name,
+            Some(timeout),
+        )
     }
 
-    fn attach_inner(
-        socket: &Path,
+    /// Attaches using the same codec over either transport.
+    pub fn attach_endpoint(endpoint: &Endpoint, name: &str) -> io::Result<Self> {
+        Self::attach_endpoint_with_timeout(endpoint, name, None)
+    }
+
+    /// Attaches with an optional per-reply timeout.
+    pub fn attach_endpoint_with_timeout(
+        endpoint: &Endpoint,
         name: &str,
         timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
-        let mut client = Self::version_with_timeout(socket, timeout)?;
+        let mut client = Self::version_with_timeout(endpoint, timeout)?;
         client.attach_as(name)?;
         client.walk(0, 1, &[])?;
         client.next = 2;
@@ -91,14 +169,14 @@ impl Client {
     }
 
     fn version(socket: &Path) -> io::Result<Self> {
-        Self::version_with_timeout(socket, None)
+        Self::version_with_timeout(&Endpoint::Unix(socket.to_path_buf()), None)
     }
 
     fn version_with_timeout(
-        socket: &Path,
+        endpoint: &Endpoint,
         timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = Stream::connect(endpoint)?;
         if let Some(timeout) = timeout {
             stream.set_read_timeout(Some(timeout))?;
             stream.set_write_timeout(Some(timeout))?;

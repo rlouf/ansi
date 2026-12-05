@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use ansi_plugin::{ErrorCode, PluginError};
 
-use crate::host::plugins::{CredentialStore, InstalledPlugin};
-use crate::host::{McpPluginClient, McpToolDescriptor};
+use ansi_frontend::plugins::{CredentialStore, InstalledPlugin};
+use ansi_frontend::{McpPluginClient, McpToolDescriptor};
 
 /// An active live MCP connection established by a CLI command.
 pub(super) struct LiveConnection {

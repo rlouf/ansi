@@ -10,13 +10,15 @@
 //! from what the runtime serves, then review the diff.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ansi::host::runtime_services::RuntimePaths;
-use ansi_ninep::Client;
+use ansi_ninep::{ActionReply, ActionRequest, Client, Endpoint};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -30,12 +32,34 @@ struct Runtime {
     root: TempDir,
     database: PathBuf,
     server: Child,
+    tcp: Option<SocketAddr>,
 }
 
 impl Runtime {
     fn start() -> Self {
+        Self::start_with_agent(false)
+    }
+
+    fn start_with_agent(authored: bool) -> Self {
+        Self::start_with_options(authored, false)
+    }
+
+    fn start_with_options(authored: bool, tcp: bool) -> Self {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
+        if authored {
+            fs::create_dir(root.path().join("agents")).unwrap();
+            fs::write(
+                root.path().join("agents/researcher.md"),
+                "---\nname: Researcher\ndescription: Test researcher\nmodel: absent\n---\nTest agent.\n",
+            )
+            .unwrap();
+            fs::write(
+                root.path().join("agents/reviewer.md"),
+                "---\nname: Reviewer\nmodel: absent\ninput:\n  schema:\n    type: object\n    properties:\n      number: {type: integer}\n    required: [number]\n    additionalProperties: false\n---\nReview.\n",
+            )
+            .unwrap();
+        }
         // Nothing listens on port 1, so the one turn fails at once.
         fs::write(
             root.path().join("ansi.toml"),
@@ -49,14 +73,32 @@ impl Runtime {
             home,
             root,
             database,
+            tcp: None,
         };
-        runtime.server = runtime
-            .command()
-            .args(["runtime", "serve"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut command = runtime.command();
+        command.args(["runtime", "serve"]).stdout(Stdio::null());
+        if tcp {
+            command
+                .args(["--listen", "127.0.0.1:0"])
+                .stderr(Stdio::piped());
+        } else {
+            command.stderr(Stdio::null());
+        }
+        runtime.server = command.spawn().unwrap();
+        if tcp {
+            let stderr = runtime.server.stderr.take().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(address) = line.strip_prefix("9P listening on ")
+                        && let Ok(address) = address.parse::<SocketAddr>()
+                    {
+                        let _sent = send.send(address);
+                    }
+                }
+            });
+            runtime.tcp = Some(receive.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
         let started = Instant::now();
         while !runtime
             .command()
@@ -216,4 +258,211 @@ fn the_served_namespace_matches_its_specification() {
          and rerun with ANSI_BLESS_NAMESPACE=1. Served:\n{}",
         serde_json::to_string_pretty(&served).unwrap()
     );
+}
+
+#[test]
+fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
+    let runtime = Runtime::start_with_agent(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let record = json!({
+        "op": "send",
+        "agent": "researcher",
+        "text": "test",
+        "key": "same-logical-turn",
+    });
+    let line = format!("{record}\n");
+    let send = |client: &mut Client| -> Value {
+        serde_json::from_slice(&client.call("sessions/self/ctl", line.as_bytes()).unwrap()).unwrap()
+    };
+    let first = send(&mut client);
+    drop(client);
+    // A new connection can retry without knowing whether the first write
+    // was accepted. The retained reply must name the same turn and run.
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let repeated = send(&mut client);
+    assert_eq!(first["queued"], repeated["queued"]);
+    let conflicting = json!({
+        "op": "send",
+        "agent": "researcher",
+        "text": "a different request",
+        "key": "same-logical-turn",
+    });
+    assert!(
+        client
+            .call("sessions/self/ctl", format!("{conflicting}\n").as_bytes())
+            .is_err()
+    );
+    assert_eq!(first["queued"]["turn"], 1);
+    assert_eq!(client.list("sessions/self/turns").unwrap(), vec!["1"]);
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let event_id = first["queued"]["event_id"].as_str().unwrap();
+    let event: Value =
+        serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
+    assert_eq!(event["payload"]["agent_id"], "researcher");
+    assert_eq!(event["payload"]["context"]["mode"], "standalone");
+}
+
+#[test]
+fn typed_inputs_are_validated_and_retained() {
+    let runtime = Runtime::start_with_agent(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let mut record = json!({
+        "op": "send",
+        "agent": "reviewer",
+        "text": "review",
+        "key": "review-42",
+    });
+    let send = |client: &mut Client, record: &Value| {
+        client.call("sessions/self/ctl", format!("{record}\n").as_bytes())
+    };
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": "42"});
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": 42, "extra": true});
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": 42});
+    let reply: Value = serde_json::from_slice(&send(&mut client, &record).unwrap()).unwrap();
+    assert_eq!(reply["queued"]["turn"], 1);
+    let same: Value = serde_json::from_slice(&send(&mut client, &record).unwrap()).unwrap();
+    assert_eq!(reply["queued"], same["queued"]);
+    record["input"] = json!({"number": 43});
+    assert!(send(&mut client, &record).is_err());
+    assert_eq!(client.list("sessions/self/turns").unwrap(), vec!["1"]);
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let event_id = reply["queued"]["event_id"].as_str().unwrap();
+    let event: Value =
+        serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
+    assert_eq!(event["payload"]["input"], json!({"number": 42}));
+    let followup = json!({"op": "send", "text": "Explain your review."});
+    let reply: Value = serde_json::from_slice(&send(&mut client, &followup).unwrap()).unwrap();
+    assert_eq!(reply["queued"]["turn"], 2);
+}
+
+/// Reads the durable intent, not the current worker status (which may race
+/// with a test). Session, run and event identities legitimately differ.
+fn intent(root: &mut Client, session: &str, turn: u64) -> Value {
+    let item: Value = serde_json::from_slice(
+        &root
+            .read(&format!("sessions/{session}/turns/{turn}/item.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let event_id = item["event_id"].as_str().unwrap();
+    let event: Value =
+        serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
+    json!({
+        "event_type": event["type"],
+        "message": event["payload"]["message"],
+        "input": event["payload"]["input"],
+        "agent": item["target_agent"],
+        "revision": item["project_revision"],
+        "context": event["payload"]["context"],
+        "locks": item["lock_keys"],
+    })
+}
+
+#[test]
+fn namespace_transports_and_clients_have_equivalent_effects() {
+    let runtime = Runtime::start_with_options(true, true);
+    let endpoint = Endpoint::Tcp(runtime.tcp.unwrap());
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let mut remote = Client::attach_endpoint(&endpoint, "").unwrap();
+    assert_eq!(
+        root.read("version").unwrap(),
+        remote.read("version").unwrap()
+    );
+
+    let record = json!({
+        "op": "send",
+        "agent": "reviewer",
+        "text": "review",
+        "input": {"number": 42},
+        "key": "same-intent",
+    });
+    let wire = format!("{record}\n");
+    let submit = |client: &mut Client| {
+        let receipt: Value =
+            serde_json::from_slice(&client.call("sessions/self/ctl", wire.as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(receipt["queued"]["turn"], 1);
+    };
+    let mut local_session = Client::attach(&runtime.socket(), "equivalence-local").unwrap();
+    submit(&mut local_session);
+    let mut tcp_session = Client::attach_endpoint(&endpoint, "equivalence-tcp").unwrap();
+    submit(&mut tcp_session);
+    let output = runtime
+        .command()
+        .args([
+            "9p",
+            "--session",
+            "equivalence-cli",
+            "ctl",
+            "sessions/self/ctl",
+            &wire,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let expected = intent(&mut root, "equivalence-local", 1);
+    assert_eq!(expected, intent(&mut root, "equivalence-tcp", 1));
+    assert_eq!(expected, intent(&mut root, "equivalence-cli", 1));
+
+    // The typed command and the raw control file share admission semantics.
+    let followup = json!({"op": "send", "text": "again", "input": {"number": 43}, "key": "next"});
+    local_session
+        .call("sessions/self/ctl", format!("{followup}\n").as_bytes())
+        .unwrap();
+    let reply = tcp_session
+        .invoke_action(
+            ".actions/sessions/send",
+            &ActionRequest {
+                key: Some("next".to_owned()),
+                input: json!({"session": "self", "text": "again", "input": {"number": 43}}),
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, ActionReply::Sync { .. }), "{reply:?}");
+    assert_eq!(
+        intent(&mut root, "equivalence-local", 2),
+        intent(&mut root, "equivalence-tcp", 2)
+    );
+
+    // Cargo's library suite does not require Python; CI opts into the SDK
+    // interoperability test, which uses the real runtime rather than a mock.
+    if std::env::var_os("ANSI_TEST_PYTHON_SDK").is_some() {
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(
+                r#"import asyncio, sys
+from ansi import Runtime
+async def main():
+    async with Runtime.connect(sys.argv[1]) as runtime:
+        session = await runtime.spawn("reviewer", session_id="equivalence-python")
+        turn = await session.send("review", input={"number": 42}, key="same-intent")
+        assert turn.id == 1
+        assert await turn.input() == {"number": 42}
+asyncio.run(main())
+"#,
+            )
+            .arg(runtime.tcp.unwrap().to_string())
+            .env(
+                "PYTHONPATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/sdk/python"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(expected, intent(&mut root, "equivalence-python", 1));
+    }
 }

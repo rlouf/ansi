@@ -1,4 +1,4 @@
-//! Composes the `ansi` binary from the interpreter, the line interface, and the host.
+//! Composes the `ansi` binary from the interpreter, the line interface, and the runtime client.
 //!
 //! Each command owns its argument struct and runner. This module keeps only
 //! the shared error type and the helpers every runner needs.
@@ -22,7 +22,7 @@ mod session;
 mod shell;
 mod shim;
 mod terminal;
-mod vm;
+use ansi_frontend::setup as vm;
 
 pub use self::entry::run_coding_cli;
 
@@ -140,8 +140,8 @@ fn block_on<T>(future: impl Future<Output = Result<T, CliError>>) -> Result<T, C
 fn ensure_runtime_socket(shared: &args::SharedArgs) -> Result<std::path::PathBuf, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    match crate::host::served_socket(&database).map_err(session_backend_error)? {
+    match ansi_frontend::served_socket(&database).map_err(session_backend_error)? {
         Some(socket) => Ok(socket),
-        None => crate::host::ensure_runtime(&workspace, &database).map_err(session_backend_error),
+        None => ansi_frontend::ensure_runtime(&workspace, &database).map_err(session_backend_error),
     }
 }

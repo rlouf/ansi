@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "src/cli/vm_setup.sh"
+SCRIPT = Path(__file__).resolve().parents[1] / "crates/frontend/src/vm_setup.sh"
 
 
 class SetupTests(unittest.TestCase):

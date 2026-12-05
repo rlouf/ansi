@@ -1,0 +1,21 @@
+[package]
+name = "ansi-session"
+description = "Typed namespace projections and interactive clients for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-agent = { path = "../agent" }
+ansi-dispatch = { path = "../dispatch" }
+ansi-interpreter = { path = "../interpreter" }
+ansi-journal = { path = "../journal" }
+ansi-manifest = { path = "../manifest" }
+ansi-substrate = { path = "../substrate" }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

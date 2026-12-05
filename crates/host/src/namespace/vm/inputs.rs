@@ -127,7 +127,7 @@ impl VmInputs {
             )?),
             None => None,
         };
-        let resources = config.resources()?;
+        let resources = super::resources(config)?;
         let agent_uid = AgentUid(nix::unistd::geteuid().as_raw());
         let mut inputs = Self::for_agent(
             config.kernel.clone(),

@@ -70,9 +70,35 @@ pub(super) fn admit_child(
                     "the admission key already names a different objective",
                 ));
             }
+            let first = crate::Projection::new(dispatch)
+                .turns(&child.session_id)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| RuntimeError::new("the admitted child has no turn"))?;
+            let event = dispatch
+                .get_event(first.event_id())?
+                .ok_or_else(|| RuntimeError::new("the admitted child's request is missing"))?;
+            if admission.input.as_ref() != event.payload.get("input").and_then(Value::as_object) {
+                return Err(RuntimeError::new(
+                    "the admission key already names different structured input",
+                ));
+            }
             return delegated_session_status(dispatch, child).map_err(RuntimeError::from);
         }
     }
+    let revision_id = admission.revision_id.as_str();
+    let revision = state
+        .project
+        .archive
+        .load(revision_id)?
+        .ok_or_else(|| RuntimeError::new("the requested project revision is not retained"))?;
+    let agent = admission.agent.as_str();
+    let Some(agent_spec) = revision.agent(agent) else {
+        return Err(RuntimeError::new(
+            "the agent is absent from the selected revision",
+        ));
+    };
+    validate_turn_input(agent_spec, admission.input.as_ref(), true)?;
     let parent_delegation = children.iter().find(|child| child.session_id == parent);
     let root = parent_delegation.map_or(parent, |child| child.root_session.as_str());
     let limits = retained_tree_limits(
@@ -96,18 +122,6 @@ pub(super) fn admit_child(
             limits.max_outstanding
         )));
     }
-    let revision_id = admission.revision_id.as_str();
-    let revision = state
-        .project
-        .archive
-        .load(revision_id)?
-        .ok_or_else(|| RuntimeError::new("the requested project revision is not retained"))?;
-    let agent = admission.agent.as_str();
-    let Some(agent_spec) = revision.agent(agent) else {
-        return Err(RuntimeError::new(
-            "the agent is absent from the selected revision",
-        ));
-    };
     let inherited_cwd;
     let cwd = match admission
         .cwd
@@ -196,6 +210,7 @@ pub(super) fn admit_child(
             .expect("invocation is an object")
             .clone(),
     )
+    .with_input(admission.input.clone())
     .with_idempotency_key(format!("job-admit:{parent}:{key}"))
     .with_lock_keys(
         revision

@@ -1,0 +1,29 @@
+[package]
+name = "ansi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-dispatch = { path = "../dispatch" }
+ansi-host = { path = "../host" }
+ansi-cli = { path = "../..", optional = true }
+ansi-interpreter = { path = "../interpreter" }
+ansi-ui = { path = "../ui", optional = true }
+nix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+uuid.workspace = true
+
+[features]
+default = ["tui"]
+tui = ["dep:ansi-cli", "dep:ansi-ui"]
+
+[[bin]]
+name = "ansi-runtime"
+path = "src/main.rs"
+
+[lints]
+workspace = true

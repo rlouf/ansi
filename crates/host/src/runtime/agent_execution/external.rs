@@ -16,7 +16,7 @@ use ansi_agent::{AbortSignal as _, Observation};
 use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition};
 use ansi_journal::{DraftEvent, EventFilter};
 use ansi_manifest::RunnerKind;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use self::stream::{ProjectedStep, parse_claude_stream, parse_codex_stream};
@@ -29,7 +29,6 @@ use crate::event_types::{
     EXTERNAL_SESSION_BOUND, MODEL_CALL_COMPLETED, TOOL_CALL_COMPLETED, TOOL_CALL_FAILED,
     TOOL_CALL_STARTED,
 };
-use crate::timeline;
 
 const DEFAULT_EXTERNAL_TURN_TIMEOUT_SECONDS: f64 = 600.0;
 
@@ -98,11 +97,11 @@ fn run_external_turn(
     let task = turn.task;
     let previous_external_id =
         lookup_external_session(turn.readers, &task.session_id, kind.as_str());
-    let mounted_tools = turn
-        .environment
-        .mounted_tool_groups(&task.session_id)
-        .unwrap_or_default();
-    let (objective, instructions) = build_turn_prompt(task, &mounted_tools, turn.skill_catalog);
+    let objective = turn.prompt.external_objective();
+    let mut instructions = turn.prompt.instructions.clone();
+    instructions.push_str("\n\n");
+    instructions.push_str(PLAN9_RUNNER_GUIDE);
+    instructions.push_str(&turn.prompt.mounts);
     let command = match kind {
         ExternalKind::Claude => build_claude_command(
             task,
@@ -422,53 +421,7 @@ fn emit_projected_steps(
     Ok(())
 }
 
-/// Builds the turn objective and unified instructions (skills, mounted tools,
-/// and Plan 9 namespace guide) for an external runner turn.
-fn build_turn_prompt(
-    task: &AgentTask,
-    mounted_tools: &[(String, Option<String>)],
-    skill_catalog: &crate::skills::SkillCatalog,
-) -> (String, String) {
-    let objective = match timeline::user_message(&task.event) {
-        Some(message) => message.to_owned(),
-        None => {
-            let event_json = serde_json::to_string_pretty(&json!({
-                "id": task.event.id,
-                "type": task.event.event_type,
-                "source": task.event.source,
-                "payload": task.event.payload,
-            }))
-            .unwrap_or_else(|_| "{}".to_owned());
-            format!(
-                "Handle the event {}.\n\nTriggering event JSON:\n```json\n{}\n```",
-                task.event.event_type, event_json
-            )
-        }
-    };
-    let mut instructions =
-        crate::skills::instructions_with_skill_catalog(&task.agent, skill_catalog);
-    instructions.push_str(&super::invocation::mounted_tools_section(mounted_tools));
-    instructions.push_str("\n\n");
-    instructions.push_str(PLAN9_RUNNER_GUIDE);
-    if !task.agent.mounts.is_empty() {
-        instructions.push_str("\n\nMounted agent resources in your Plan 9 namespace:");
-        for mount in &task.agent.mounts {
-            instructions.push_str(&format!("\n- {} ({})", mount.path(), mount.mode.as_str()));
-        }
-    }
-    (objective, instructions)
-}
-
-/// Shared Plan 9 OS environment summary injected into external runner prompts.
-pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
-- You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\
-- Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
-- Unified tools & MCP plugins: inspect `/tools/help` (and `/tools/<plugin>/help`) and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--describe` for usage).\n\
-- Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
-- Events: inspect `/events/help` and `/events/trigger.json`; run `/events/publish --help` to stage downstream events.\n\
-- Peer agents: inspect `/sessions/help`; run `/sessions/spawn --help` to delegate and read `/sessions/<id>/turns/<n>/answer` to wait.\n\
-- Host UTC clock: read `/now`.";
-
+pub use ansi_session::PLAN9_RUNNER_GUIDE;
 fn build_claude_command(
     task: &AgentTask,
     path_prelude: Option<&str>,

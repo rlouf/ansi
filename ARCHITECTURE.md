@@ -17,15 +17,21 @@ the Agent Client Protocol server (**acp**, `crates/acp`, `src/cli/acp.rs`,
 which connects editors such as Zed, Toad, JetBrains, and Neovim over stdio)
 all drive it the same way, and it has no opinion about terminals.
 
-To run a session the interpreter needs a **host** (`crates/host`), the native
-application: everything that touches the operating system, the database,
-sockets, OCI images, plugins, and the model provider. The interactive frontend
-(`host/client/interactive.rs`) opens a **backend** (`host/client/backend.rs`),
-and here the house's first rule appears: a frontend reaches its runtime only
-through the runtime's namespace, a filesystem served over 9P, whether that
-runtime lives in another process, on another machine, or inside this very
-process behind a **local server** (`host/server/local.rs`). There is one
-client path, and it is the socket.
+The terminal (`ansi-cli`) and editor (`ansi-acp`) binaries use the same
+interactive client in `crates/frontend/src/client`. Its backend reads and
+writes the versioned namespace through `ansi-client`. The `ansi-session`
+crate defines the shared records, session requests, journal reader interface,
+and projections. Both the server and the clients use those definitions.
+
+The sibling `ansi-runtime` executable owns the actor, listeners, plugin
+service, guest bindings, and database writer. The launcher resolves it beside
+the running executable and clears inherited session and plugin credentials.
+Foreground serving replaces the CLI process so signals and exit status reach
+the owner. A detached runtime outlives its clients. For an ephemeral session,
+the frontend passes the initial revision over a private pipe and keeps the
+pipe open until shutdown. EOF releases the child even if the frontend exits
+abruptly. Once ready, the child serves the same 9P files as a detached runtime.
+Rust embedders can still use `ansi_host::InteractiveHost` with `LocalServer`.
 
 ## The socket
 
@@ -135,7 +141,7 @@ plugin webhooks (`server/http/hmac.rs`), cursor checkpoints
 (`consumers/<name>/cursor`), and supervised plugin listeners
 (`server/listeners.rs`) live in the thin `hyper`-based HTTP bridge
 (`server/http.rs`, configured via `[http]` in `ansi.toml`, parsed by
-`host/project/config.rs`), translating directly onto the runtime's 9P root
+`frontend/project/config.rs`), translating directly onto the runtime's 9P root
 socket without entering the VM.
 
 Under the actor sits the **dispatch** crate (`crates/dispatch`), the durable
@@ -160,7 +166,7 @@ either the native agent loop (`agent_execution/native.rs`) or an external
 harness hosted inside the VM (`agent_execution/external.rs`, used by
 `ansi run claude`, `ansi run codex`, and `runner: claude | codex` agents).
 The actor spawns a worker thread carrying the task: the pinned project
-revision (`host/project/revision.rs`, compiled by the **manifest** crate
+revision (`frontend/project/revision.rs`, compiled by the **manifest** crate
 from `agents/<slug>.md` files or `agents/<slug>/AGENT.md` directories, with
 optional `~/.ansi/agents/` fallback, `extends:` inheritance, and
 content-addressed directory assets in `bin/`, `hooks/`, and private `skills/`),
@@ -242,7 +248,7 @@ gaps, which is what transient means.
 The actor's wake after each batch releases the backend's parked read, and
 the lines it gets are the observations the run reported and the events just
 committed, in that order, so a turn never looks finished with progress
-still to come. The **projection** (`host/journal/projection.rs`) turns
+still to come. The **projection** (`session/projection.rs`) turns
 events into the transcript a person reads, one implementation used both
 live and by `ansi show` (and replayed over `ansi acp`), so a replayed turn
 never differs from the turn the person saw. The **ui** (`crates/ui`) draws
@@ -271,21 +277,35 @@ client of it without reading anything of ours but the `help` files.
 
 ## What the story requires of the code
 
-- **Dependencies point down the story.** `interpreter` is the shared
-  vocabulary: `ui` and `host` both depend on it and never on each other;
-  `acp` sits beside `cli` as an editor frontend depending on `host`,
-  `interpreter`, and `manifest`; `cli` is the only module that composes `ui`,
-  `host`, `interpreter`, and `acp`. `host` composes the lower crates (`oci`
-  and `plugin-client` among them, where `plugin-client` depends only on
-  `plugin` and `oci` has no internal dependencies); `agent` depends on
-  `executor`, `journal`, and `substrate` only; `dispatch` on `journal` and
-  `substrate`; `shell` on `ninep` and `shell-protocol`. A module never imports
-  from a later chapter.
-- **One read path, one write path.** Reads use `JournalRead` and
-  `Projection`, on the reader pool when they come over the socket; writes
-  go through the actor's mailbox. A frontend never opens the database, and
-  the actor answers no read for a frontend. What a read needs of the
-  actor's memory, the actor publishes.
+- **The namespace is the API.** Every externally visible runtime operation
+  must be expressible through the versioned 9P namespace. Frontends and
+  protocol adapters translate into that namespace; they do not define a
+  second set of runtime semantics. The CLI, ACP, HTTP bridge, and SDKs may
+  provide idiomatic interfaces, protocol-specific authentication, framing,
+  or presentation, but admission, authorization of runtime actions,
+  lifecycle, persistence, ordering, cancellation, and recovery belong to
+  the runtime. In the other direction, external capabilities enter an
+  agent's namespace as resources or typed actions, not as separate agent
+  execution paths. If an adapter needs a capability that the namespace
+  cannot express, extend the namespace and its contract first, then make
+  the adapter a client of it. Equivalent operations under equivalent
+  authority must have equivalent runtime effects, regardless of frontend
+  or transport. The host-independent `ansi-client` crate owns common
+  namespace transport and streaming; the runtime owns one request boundary
+  for addressed session controls and typed actions, and prepares shared
+  turn inputs before invoking a harness. Live equivalence tests in
+  `tests/namespace.rs` compare admitted journal intent across frontends.
+  Internal implementation protocols (such as the VM shell
+  controller) are not public runtime APIs and are outside this rule.
+- **Keep frontends independently buildable.** CI builds each binary alone
+  and checks the normal and build dependency graphs for `ansi-host`.
+  The CLI integration tests use the host as a development dependency.
+  The `ansi` library in `crates/ansi` preserves the embedding API.
+- **Keep runtime writes with the owner.** Session clients read with
+  `JournalRead` and `Projection` over 9P. Live mutations go through the
+  actor. Offline inspection and export can read a local database directly.
+  Offline import runs in `ansi-runtime` under the exclusive database lease
+  and refuses a database served by another runtime.
 - **Every module opens with why.** The first comment says what the module
   is for and what would go wrong without it. Comments that restate the
   next line are deleted.

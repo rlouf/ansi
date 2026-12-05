@@ -12,9 +12,9 @@ use super::inventory::{
     resolve_provider_key, static_token_env_set,
 };
 use super::{cache, live, picker};
-use crate::host::McpPluginClient;
-use crate::host::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
-use crate::host::plugins::{
+use ansi_frontend::McpPluginClient;
+use ansi_frontend::plugins::authorize::{Authorized, GOOGLE_IDENTITY_SCOPES};
+use ansi_frontend::plugins::{
     CredentialStore, InstalledPlugin, ProviderKey, Registration, StoredCredential, authorize,
     google_identity, google_registration, open_in_browser,
 };

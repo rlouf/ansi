@@ -44,10 +44,10 @@ use crate::{
 };
 use crate::{InvocationContext, timeline};
 
-pub(crate) mod builtin_agent;
+pub(crate) use ansi_frontend::builtin_agent;
 mod completion;
+pub(crate) use ansi_frontend::io_runtime;
 pub use completion::{CompletionHandoffError, CompletionHandoffErrorKind, attempt_completion};
-pub(crate) mod io_runtime;
 pub mod runtime_services;
 
 mod actor;
@@ -181,42 +181,7 @@ pub struct IngressResult {
     pub route_count: usize,
 }
 
-/// Reports durable work that the runtime can observe.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct RuntimeStatus {
-    /// Identifies the latest local wake epoch.
-    pub wake_epoch: u64,
-    /// Counts queue items by durable lifecycle state.
-    pub queue: BTreeMap<String, usize>,
-    /// Counts active agent executions.
-    pub active_agents: usize,
-    /// States the configured agent execution capacity.
-    pub agent_capacity: usize,
-    /// Counts active waits.
-    pub active_waits: usize,
-    /// Counts pending deferred publications.
-    pub pending_publications: usize,
-    /// Contains the next durable maintenance deadline when one exists.
-    pub next_deadline_ms: Option<i64>,
-}
-
-/// Keeps maintenance failures observable when the database cannot answer status queries.
-///
-/// # Examples
-///
-/// ```
-/// let health = ansi_host::runtime::RuntimeHealth::default();
-/// assert!(health.error.is_none());
-/// assert!(health.retry_delay_ms.is_none());
-/// ```
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RuntimeHealth {
-    /// Describes the operation and cause of the unresolved maintenance failure.
-    pub error: Option<String>,
-    /// Reports the delay selected for the pending retry, rather than a countdown.
-    pub retry_delay_ms: Option<u64>,
-}
-
+pub use ansi_session::{RuntimeHealth, RuntimeStatus};
 /// Carries a coalescing local notification after durable work commits.
 #[derive(Clone)]
 pub struct RuntimeWake {

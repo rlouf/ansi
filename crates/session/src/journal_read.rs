@@ -1,0 +1,80 @@
+use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
+use ansi_journal::{Event, EventFilter};
+use ansi_substrate::Object;
+/// The journal reads a frontend needs, independent of where the store lives.
+pub trait JournalRead {
+    /// Lists events matching `filter` in cursor order.
+    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError>;
+    /// Returns one event by id.
+    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError>;
+    /// Lists every queue item.
+    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError>;
+    /// Lists one session's queue items in queue order; an unknown or
+    /// malformed session has none.
+    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError>;
+    /// Returns one queue item by id.
+    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError>;
+    /// Lists every attempt.
+    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError>;
+    /// Lists one queue item's attempts in attempt order.
+    fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
+        let mut attempts: Vec<Attempt> = self
+            .list_attempts()?
+            .into_iter()
+            .filter(|attempt| attempt.queue_item_id() == id)
+            .collect();
+        attempts.sort_by_key(Attempt::attempt_number);
+        Ok(attempts)
+    }
+    /// Lists session projections.
+    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError>;
+    /// Returns one session projection.
+    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError>;
+    /// Returns one retained trace object by address.
+    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError>;
+}
+
+impl JournalRead for Dispatch {
+    fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
+        Dispatch::list_events(self, filter)
+    }
+
+    fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
+        Dispatch::get_event(self, event_id)
+    }
+
+    fn list_queue_items(&self) -> Result<Vec<QueueItem>, DispatchError> {
+        Dispatch::list_queue_items(self)
+    }
+
+    fn session_queue_items(&self, session: &str) -> Result<Vec<QueueItem>, DispatchError> {
+        let Ok(session) = session.parse::<SessionId>() else {
+            return Ok(Vec::new());
+        };
+        Dispatch::list_session_queue_items(self, &session)
+    }
+
+    fn queue_item(&self, id: &QueueItemId) -> Result<Option<QueueItem>, DispatchError> {
+        Dispatch::queue_item(self, id)
+    }
+
+    fn list_attempts(&self) -> Result<Vec<Attempt>, DispatchError> {
+        Dispatch::list_attempts(self)
+    }
+
+    fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
+        Dispatch::list_attempts_for_queue_item(self, id)
+    }
+
+    fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
+        Dispatch::list_sessions(self)
+    }
+
+    fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError> {
+        Dispatch::session_status(self, session_id)
+    }
+
+    fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
+        Dispatch::trace_object(self, identifier)
+    }
+}

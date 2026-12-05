@@ -7,10 +7,10 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use crate::cli::{CliError, io_error, session_backend_error, usage_error};
-use crate::host::ProjectConfig;
 use crate::ui::terminal::{
     PromptOutcome, SelectItem, is_interactive_tty, prompt_text, select_option,
 };
+use ansi_frontend::ProjectConfig;
 
 const PROJECT_CONFIG_FILE: &str = "ansi.toml";
 
@@ -212,7 +212,7 @@ fn validate_generated_project_toml(content: &str) -> Result<(), CliError> {
     let dir = tempfile::tempdir().map_err(io_error)?;
     fs::write(dir.path().join(PROJECT_CONFIG_FILE), content).map_err(io_error)?;
     ProjectConfig::load(dir.path()).map_err(session_backend_error)?;
-    crate::host::model::list_profiles(dir.path()).map_err(session_backend_error)?;
+    ansi_frontend::model::list_profiles(dir.path()).map_err(session_backend_error)?;
     Ok(())
 }
 

@@ -5,18 +5,17 @@
 //! projection the REPL uses, so what `ansi show` prints is what the
 //! person saw in the REPL.
 
-use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write as _};
+use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 use ansi_dispatch::{Dispatch, QueueItem};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::host::{ProjectRevisionStore, Projection, Selection, validate_session_name};
 use crate::interpreter::InterpreterInspection;
 use crate::ui::terminal::{SessionRow, SessionTableRow, format_session_table};
 use crate::ui::{OutputStyle, render_inspection};
+use ansi_frontend::{ProjectRevisionStore, Projection, Selection, validate_session_name};
 
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, io_error, session_backend_error, usage_error};
@@ -148,7 +147,7 @@ pub(super) fn run_ls(list: ListArgs, shared: SharedArgs) -> Result<u8, CliError>
         if all { None } else { Some(&workspace) },
     )?;
     let delegations =
-        crate::host::runtime_services::delegations(&dispatch).map_err(session_backend_error)?;
+        ansi_frontend::runtime_services::delegations(&dispatch).map_err(session_backend_error)?;
     if let Some(parent) = &list.children {
         let mut parents = std::collections::BTreeSet::new();
         for session in &sessions {
@@ -222,7 +221,7 @@ fn list_sessions(
     format: OutputFormat,
 ) -> Result<u8, CliError> {
     let delegations =
-        crate::host::runtime_services::delegations(dispatch).map_err(session_backend_error)?;
+        ansi_frontend::runtime_services::delegations(dispatch).map_err(session_backend_error)?;
     for session in &mut sessions {
         if let Some(delegation) = delegations
             .iter()
@@ -247,7 +246,7 @@ fn list_sessions(
                     "workspace": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.workspace),
                     "objective": session.preview,
                     "parent_session": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.parent_session),
-                    "status": crate::host::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
+                    "status": ansi_frontend::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
                 }));
             }
             println!("{}", serde_json::to_string(&values).map_err(io_error)?);
@@ -262,7 +261,7 @@ fn list_sessions(
             let mut table_rows = Vec::with_capacity(sessions.len());
             for session in sessions {
                 let status =
-                    crate::host::runtime_services::session_status(dispatch, &session.id, None)
+                    ansi_frontend::runtime_services::session_status(dispatch, &session.id, None)
                         .map_err(session_backend_error)?;
                 let parent = delegations
                     .iter()
@@ -290,11 +289,13 @@ fn rename_session(
 ) -> Result<u8, CliError> {
     let session = resolve_session(sessions, &args.session)?;
     let name = validate_session_name(&args.name).map_err(session_backend_error)?;
-    let socket = match crate::host::served_socket(database).map_err(session_backend_error)? {
+    let socket = match ansi_frontend::served_socket(database).map_err(session_backend_error)? {
         Some(socket) => socket,
-        None => crate::host::ensure_runtime(workspace, database).map_err(session_backend_error)?,
+        None => {
+            ansi_frontend::ensure_runtime(workspace, database).map_err(session_backend_error)?
+        }
     };
-    let backend = crate::host::Backend::attach(&socket).map_err(session_backend_error)?;
+    let backend = ansi_frontend::Backend::attach(&socket).map_err(session_backend_error)?;
     backend
         .rename(&session, Some(&name))
         .map_err(|error| usage_error(error.to_string()))?;
@@ -399,62 +400,13 @@ fn export_journal(database: &Path, output: Option<&Path>) -> Result<u8, CliError
 }
 
 fn import_journal(database: &Path, input: Option<&Path>) -> Result<u8, CliError> {
-    use crate::host::runtime_services::{RuntimeLease, RuntimeLifecycleErrorKind, RuntimePaths};
-
-    let paths = RuntimePaths::for_database(database)?;
-    std::fs::create_dir_all(paths.state_dir()).map_err(|error| {
-        io_error(format!(
-            "cannot create runtime directory {}: {error}",
-            paths.state_dir().display()
-        ))
-    })?;
-    let _lease = match RuntimeLease::acquire(paths) {
-        Ok(lease) => lease,
-        Err(error) if error.kind() == RuntimeLifecycleErrorKind::LeaseHeld => {
-            return Err(session_backend_error(format!(
-                "cannot import into {}: a runtime is actively serving this database; run `ansi runtime stop` first",
-                database.display()
-            )));
-        }
-        Err(error) => return Err(session_backend_error(error)),
-    };
-    let from_file = input.filter(|path| path.as_os_str() != "-");
-    let file = match from_file {
-        Some(path) => Some(
-            File::open(path)
-                .map_err(|error| io_error(format!("could not open {}: {error}", path.display())))?,
-        ),
-        None => None,
-    };
-    if let Some(parent) = database.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            io_error(format!(
-                "could not create directory {}: {error}",
-                parent.display()
-            ))
-        })?;
+    use std::os::unix::process::CommandExt;
+    let mut command = ansi_frontend::runtime_command()?;
+    command.arg("import").arg(database);
+    if let Some(path) = input {
+        command.arg(path);
     }
-    let mut dispatch = Dispatch::open(database).map_err(session_backend_error)?;
-    let count = match file {
-        Some(file) => {
-            let mut reader = BufReader::new(file);
-            dispatch
-                .import_journal(&mut reader)
-                .map_err(session_backend_error)?
-        }
-        None => {
-            let stdin = io::stdin();
-            let mut reader = BufReader::new(stdin.lock());
-            dispatch
-                .import_journal(&mut reader)
-                .map_err(session_backend_error)?
-        }
-    };
-    let noun = if count == 1 { "entry" } else { "entries" };
-    eprintln!("imported {count} journal {noun}");
-    Ok(0)
+    Err(command.exec().into())
 }
 
 pub(super) fn run_queue(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
@@ -520,7 +472,7 @@ fn recorded_sessions(
     revisions: &ProjectRevisionStore,
     workspace: Option<&Path>,
 ) -> Result<Vec<SessionRow>, CliError> {
-    let index = crate::host::session_index(projection.journal(), |revision_id| {
+    let index = ansi_frontend::session_index(projection.journal(), |revision_id| {
         revisions
             .load(revision_id)
             .ok()
@@ -553,7 +505,7 @@ fn resolve_session(sessions: &[SessionRow], selector: &str) -> Result<String, Cl
         .iter()
         .map(|session| (session.id.as_str(), session.name.as_deref()));
     let selector = selector.trim();
-    match crate::host::select_session(candidates, selector) {
+    match ansi_frontend::select_session(candidates, selector) {
         Selection::Unique(id) => Ok(id),
         Selection::None => Err(usage_error(format!(
             "session {selector} does not exist in this workspace"
@@ -664,7 +616,7 @@ pub(super) fn pick_workspace_session(
         .iter()
         .map(|session| {
             let status =
-                crate::host::runtime_services::session_status(&dispatch, &session.id, None)
+                ansi_frontend::runtime_services::session_status(&dispatch, &session.id, None)
                     .ok()
                     .and_then(|value| value["status"].as_str().map(ToOwned::to_owned))
                     .unwrap_or_default();

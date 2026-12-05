@@ -3,7 +3,7 @@
 //!
 //! All provider-specific URLs, auth protocols, OAuth handshakes, environment
 //! variables, and `/models` parsers live inside
-//! `crate::host::model::providers`; this module discovers available
+//! `ansi_frontend::model::providers`; this module discovers available
 //! integrations dynamically through [`ModelProvider`].
 
 mod project;
@@ -15,15 +15,15 @@ use clap::Args;
 
 use crate::cli::args::SharedArgs;
 use crate::cli::{CliError, block_on, io_error, session_backend_error, usage_error};
-use crate::host::model::providers::{
-    DetectedEndpoint, ModelFetchError, ModelProvider, ProviderAuthKind, ProviderCredentials,
-    ProviderDetection, all as all_providers, by_id as provider_by_id,
-};
-use crate::host::model::{list_profiles, save_local_profile, verify_draft};
 use crate::ui::terminal::{
     PromptOutcome, SelectItem, is_interactive_tty, prompt_confirm, prompt_secret, prompt_text,
     select_filterable, select_option,
 };
+use ansi_frontend::model::providers::{
+    DetectedEndpoint, ModelFetchError, ModelProvider, ProviderAuthKind, ProviderCredentials,
+    ProviderDetection, all as all_providers, by_id as provider_by_id,
+};
+use ansi_frontend::model::{list_profiles, save_local_profile, verify_draft};
 
 const EXIT_CANCELLED: u8 = 130;
 
@@ -664,7 +664,7 @@ enum ApiKeyAction {
 }
 
 fn pick_remote_model(
-    models: &[crate::host::model::providers::RemoteModel],
+    models: &[ansi_frontend::model::providers::RemoteModel],
     fallback: Option<&str>,
 ) -> Result<PromptOutcome<String>, CliError> {
     let mut items: Vec<SelectItem> = models

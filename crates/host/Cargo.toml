@@ -8,6 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-frontend = { path = "../frontend" }
+ansi-session = { path = "../session" }
 ansi-agent = { path = "../agent" }
 ansi-dispatch = { path = "../dispatch" }
 ansi-interpreter = { path = "../interpreter" }
@@ -19,7 +21,6 @@ ansi-plugin = { path = "../plugin" }
 ansi-plugin-client = { path = "../plugin-client" }
 ansi-shell-protocol = { path = "../shell-protocol" }
 ansi-substrate = { path = "../substrate" }
-async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
@@ -32,9 +33,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 jiff.workspace = true
 jsonschema.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
-oauth2.workspace = true
 reqwest = { workspace = true, features = ["json"] }
-rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -43,7 +42,6 @@ subtle.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid.workspace = true
-yaml_serde.workspace = true
 
 [dev-dependencies]
 rs9p.workspace = true

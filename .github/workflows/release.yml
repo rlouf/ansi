@@ -63,7 +63,10 @@ jobs:
           cp target/${{ matrix.musl_target }}/release/ansi-shell target/${{ matrix.target }}/release/ansi-shell-guest
       - name: Sign ad hoc
         if: runner.os == 'macOS'
-        run: codesign --sign - --force target/${{ matrix.target }}/release/ansi
+        run: |
+          for binary in ansi ansi-runtime ansi-acp; do
+            codesign --sign - --force "target/${{ matrix.target }}/release/$binary"
+          done
       - name: Check the binary runs
         run: target/${{ matrix.target }}/release/ansi --version
       - name: Package
@@ -71,7 +74,7 @@ jobs:
           version="${RELEASE_TAG#v}"
           name="ansi-${version}-${{ matrix.target }}"
           mkdir -p dist
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-shell-guest
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-runtime ansi-acp ansi-shell-guest
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
       - name: Upload
         uses: actions/upload-artifact@v4

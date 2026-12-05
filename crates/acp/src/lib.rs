@@ -7,6 +7,8 @@
 //! a session opened from an ACP client is inspectable and attachable from the
 //! CLI (including `ansi attach --shell`) and vice versa.
 
+mod args;
+pub use args::AcpArgs;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use ansi_host::{
+use ansi_frontend::{
     InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
     RootClient, ensure_runtime, ensure_runtime_with_exe, served_socket,
 };
@@ -48,7 +50,7 @@ pub struct AcpConfig {
     /// Maximum model calls per turn.
     pub step_budget: StepBudget,
     /// Optional explicit `ansi` executable path used to spawn a detached
-    /// durable runtime when none is running (defaults to the current binary).
+    /// durable runtime when none is running (defaults to the sibling `ansi-runtime`).
     pub daemon_executable: Option<PathBuf>,
 }
 
@@ -562,7 +564,7 @@ impl AcpServer {
 
     fn shutdown(&mut self) {
         // Dropping attached hosts disconnects from a shared runtime without
-        // stopping it, while dropping any in-process ephemeral LocalServer.
+        // stopping it, while dropping any ephemeral runtime process.
         self.sessions.clear();
     }
 }

@@ -199,6 +199,73 @@ impl Agents {
         (self.control)(params).map_err(io::Error::other)
     }
 
+    /// One adapter boundary for addressed session operations. Target selection
+    /// and wire spelling are adapter concerns; the actor owns their effects.
+    fn control_session(
+        &self,
+        target: &str,
+        op: &str,
+        record: Map<String, Value>,
+        fallback_key: Option<&str>,
+        trusted: bool,
+    ) -> io::Result<Value> {
+        let own = target == self.session;
+        if !trusted {
+            if self.session != self.root_session {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an agent can control only itself or its direct children",
+                ));
+            }
+            if matches!(op, "name" | "fork" | "bind" | "command") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a fact about a session is stated by its frontend, not by an agent",
+                ));
+            }
+            if op == "send" && own {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an agent can send follow-ups only to its direct children",
+                ));
+            }
+        }
+        let mut params = Map::new();
+        params.insert("action".to_owned(), json!(op));
+        params.insert("id".to_owned(), json!(target));
+        for (field, value) in record {
+            match field.as_str() {
+                "op" | "session" | "id" | "action" | "origin" | "caller_session" => {}
+                "agent" | "revision_id" | "context" if !trusted || !own || op != "send" => {}
+                _passed => {
+                    params.insert(field, value);
+                }
+            }
+        }
+        if op == "send" {
+            if !params.contains_key("key")
+                && let Some(key) = fallback_key
+            {
+                params.insert("key".to_owned(), json!(key));
+            }
+            if params
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "send needs text",
+                ));
+            }
+        }
+        // Deserialize through the same request type used by the actor.
+        let request = crate::session_request::SessionEnvelope::parse(params)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+            .request;
+        self.act_with_trust(request.to_params(), trusted)
+    }
+
     fn directory(self: &Arc<Self>, child: Delegation) -> Entry {
         Entry::Directory(Arc::new(Agent {
             agents: Arc::clone(self),
@@ -275,7 +342,8 @@ impl Directories {
                         "cwd": { "type": "string", "minLength": 1, "description": "Optional working directory (defaults to parent's cwd)" },
                         "revision_id": { "type": "string", "minLength": 1, "description": "Optional project revision id" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" },
-                        "stdin": { "type": "string", "description": "Optional stdin evidence text" }
+                        "stdin": { "type": "string", "description": "Optional stdin evidence text" },
+                        "input": { "type": "object", "description": "Structured input for the first turn" }
                     }
                 }),
                 Arc::clone(&agents),
@@ -290,6 +358,7 @@ impl Directories {
                     "properties": {
                         "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
                         "text": { "type": "string", "minLength": 1, "description": "Prompt text to send" },
+                        "input": { "type": "object", "description": "Structured input for this turn" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" }
                     }
                 }),
@@ -465,6 +534,16 @@ impl New {
             agent,
             cwd: cwd.map(PathBuf::from),
             stdin: named("stdin").map(str::to_owned),
+            input: match record.get("input") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(input)) => Some(input.clone()),
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "input must be an object",
+                    ));
+                }
+            },
         });
         let admitted = self.0.act_with_trust(admission.to_params(), trusted)?;
         let id = admitted
@@ -591,38 +670,11 @@ impl Action for SessionAction {
             Ok(id) => id,
             Err(error) => return Ok(ActionOutcome::Refused(error)),
         };
-        if !trusted && self.agents.session != self.agents.root_session {
-            return Ok(ActionOutcome::Refused(ActionError::new(
-                ActionErrorCode::Refused,
-                "an agent can control only itself or its direct children",
-            )));
-        }
-        if !trusted && self.op == "send" && target_id == self.agents.session {
-            return Ok(ActionOutcome::Refused(ActionError::new(
-                ActionErrorCode::Refused,
-                "an agent can send follow-ups only to its direct children",
-            )));
-        }
-        let mut params = Map::new();
-        params.insert("action".to_owned(), json!(self.op));
-        params.insert("id".to_owned(), json!(target_id));
-        if let Some(obj) = input.as_object() {
-            for (field, value) in obj {
-                if !matches!(
-                    field.as_str(),
-                    "session" | "id" | "action" | "origin" | "caller_session"
-                ) {
-                    params.insert(field.clone(), value.clone());
-                }
-            }
-        }
-        if self.op == "send"
-            && !params.contains_key("key")
-            && let Some(key) = key
+        let record = input.as_object().cloned().unwrap_or_default();
+        match self
+            .agents
+            .control_session(&target_id, self.op, record, key, trusted)
         {
-            params.insert("key".to_owned(), json!(key));
-        }
-        match self.agents.act_with_trust(params, trusted) {
             Ok(reply) => Ok(ActionOutcome::Sync(reply)),
             Err(error) => Ok(ActionOutcome::Refused(ActionError::new(
                 ActionErrorCode::Refused,

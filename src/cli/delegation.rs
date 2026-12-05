@@ -12,13 +12,13 @@ use super::session::{
     resolve_launch,
 };
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
-use crate::host::session_request::Admission;
-use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, SessionRequest};
-use crate::host::{SessionControlClient, SessionReply};
 use crate::interpreter::{
     InterpreterError, SessionErrorKind, SessionHost, StepBudget, TurnOutcome,
 };
 use crate::ui::terminal::background_process;
+use ansi_frontend::session_request::Admission;
+use ansi_frontend::{InteractiveAgent, InteractiveConfig, InteractiveHost, SessionRequest};
+use ansi_frontend::{SessionControlClient, SessionReply};
 
 /// Reports whether a prompt should run as a durable background child:
 /// the process is backgrounded behind a controlling terminal.
@@ -61,6 +61,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
             objective: prompt,
             key: uuid::Uuid::new_v4().to_string(),
             stdin: input,
+            input: None,
             cwd: Some(std::env::current_dir()?),
             revision_id: host.revision_id().to_owned(),
             agent: host.agent_slug().to_owned(),

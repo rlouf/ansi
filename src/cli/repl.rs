@@ -13,7 +13,7 @@ pub(super) fn run_interactive(
     output: &mut CliOutput,
     mut initial: Option<String>,
     received: &std::sync::atomic::AtomicUsize,
-    observation: Option<(Box<dyn crate::host::JournalRead + Send>, &str)>,
+    observation: Option<(Box<dyn ansi_frontend::JournalRead + Send>, &str)>,
 ) -> Result<(), CliError> {
     let mut session = ReplSession::new(header, backend.next_turn());
     let mut terminal = TerminalRepl::with_context(&backend.skill_names(), Some(workspace));
@@ -115,12 +115,12 @@ pub(super) fn attach(
         super::session::attachment_database(shared.session_store.clone(), &session_selector)?;
     let workspace = shared.workspace()?;
     let socket =
-        match crate::host::served_socket(&database).map_err(super::session_backend_error)? {
+        match ansi_frontend::served_socket(&database).map_err(super::session_backend_error)? {
             Some(socket) => socket,
-            None => crate::host::ensure_runtime(&workspace, &database)
+            None => ansi_frontend::ensure_runtime(&workspace, &database)
                 .map_err(super::session_backend_error)?,
         };
-    let mut host = crate::host::InteractiveHost::connect_session(&socket, &session_selector)
+    let mut host = ansi_frontend::InteractiveHost::connect_session(&socket, &session_selector)
         .map_err(super::session_backend_error)?;
     let received = Arc::new(AtomicUsize::new(0));
     let _signals = CancellationSignal::register(

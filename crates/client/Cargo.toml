@@ -1,0 +1,15 @@
+[package]
+name = "ansi-client"
+description = "Host-independent client of the ansi runtime namespace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-ninep = { path = "../ninep" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

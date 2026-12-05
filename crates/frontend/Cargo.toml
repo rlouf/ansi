@@ -1,0 +1,38 @@
+[package]
+name = "ansi-frontend"
+description = "Interactive namespace client, project configuration and launch support for ansi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-oci = { path = "../oci" }
+async-trait.workspace = true
+ansi-session = { path = "../session" }
+ansi-agent = { path = "../agent" }
+ansi-client = { path = "../client" }
+ansi-dispatch = { path = "../dispatch" }
+ansi-interpreter = { path = "../interpreter" }
+ansi-journal = { path = "../journal" }
+ansi-manifest = { path = "../manifest" }
+ansi-ninep = { path = "../ninep" }
+ansi-plugin-client = { path = "../plugin-client" }
+ansi-substrate = { path = "../substrate" }
+base64.workspace = true
+blake3.workspace = true
+jiff.workspace = true
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
+oauth2.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+uuid.workspace = true
+yaml_serde.workspace = true
+
+[lints]
+workspace = true
