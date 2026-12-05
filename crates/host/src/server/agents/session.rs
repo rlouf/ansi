@@ -342,58 +342,10 @@ impl Control for Ctl {
                 )
             })?
             .to_owned();
-        let own = self.session == self.agents.session;
-        if !trusted {
-            if self.agents.session != self.agents.root_session {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "an agent can control only itself or its direct children",
-                ));
-            }
-            if matches!(op.as_str(), "name" | "fork" | "bind" | "command") {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a fact about a session is stated by its frontend, not by an agent",
-                ));
-            }
-            if op == "send" && own {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "an agent can send follow-ups only to its direct children",
-                ));
-            }
-        }
-        let mut params = Map::new();
-        params.insert("action".to_owned(), json!(op));
-        params.insert("id".to_owned(), json!(self.session));
-        // Only a trusted frontend on a session's own ctl names what it runs as:
-        // a first turn its agent, revision, and context, a later one a revision
-        // or context of its own. A child or untrusted guest inherits from its
-        // latest turn.
-        for (field, value) in record {
-            match field.as_str() {
-                "op" | "id" | "action" | "origin" | "caller_session" => {}
-                "key" if op == "send" => {
-                    params.insert("key".to_owned(), value);
-                }
-                "agent" | "revision_id" | "context" if !trusted || !own || op != "send" => {}
-                _passed => {
-                    params.insert(field, value);
-                }
-            }
-        }
-        if op == "send" {
-            let text = params
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty());
-            if text.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "send needs text",
-                ));
-            }
-        }
-        document(&self.agents.act_with_trust(params, trusted)?)
+        document(
+            &self
+                .agents
+                .control_session(&self.session, &op, record, None, trusted)?,
+        )
     }
 }
