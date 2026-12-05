@@ -80,6 +80,16 @@ Global flags accepted before subcommands:
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
 
+`ansi runtime status` reports `degraded` and exits with code 1 when background
+maintenance fails or runtime counters cannot be read. It shows the failure cause
+and the selected retry delay while maintenance retries. With `--json`, `health`
+contains the maintenance error and retry delay; `runtime_error` explains unreadable
+counters, whose `runtime` value is `null`. A responsive runtime can still be stopped
+or restarted while degraded. Successful maintenance clears its error.
+If both an agent result and its fallback failure cannot be saved, health identifies
+the queue item and both errors. The runtime retains the result in memory and
+retries persistence; stopping before it can save the result reports an error.
+
 ## Interactive REPL Commands & Shortcuts
 
 | Input | Purpose |

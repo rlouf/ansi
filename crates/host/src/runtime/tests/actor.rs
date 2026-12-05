@@ -4,6 +4,533 @@
 use super::*;
 
 #[test]
+fn failed_completion_persistence_recovers_without_replaying_the_worker() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let _released = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            completed_agent_execution()
+        }),
+    )
+    .expect("runtime");
+    runtime.ingest(draft(0)).expect("ingress");
+    let item = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_completion BEFORE INSERT ON journal_entries
+         WHEN NEW.event_type = 'runtime.attempt.completed'
+         BEGIN SELECT RAISE(FAIL, 'injected completion failure'); END;
+         CREATE TRIGGER reject_failure BEFORE INSERT ON journal_entries
+         WHEN NEW.event_type = 'runtime.attempt.failed'
+         BEGIN SELECT RAISE(FAIL, 'injected fallback failure'); END;",
+        )
+        .expect("install terminal persistence faults");
+    release.send(()).expect("finish worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let health = loop {
+        let health = runtime.health();
+        if health.retry_delay_ms == Some(2_000) || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let status = runtime.status().expect("status during backoff");
+    let still_degraded = runtime.health();
+    connection
+        .execute_batch("DROP TRIGGER reject_completion; DROP TRIGGER reject_failure;")
+        .expect("repair before assertions");
+
+    let error = health.error.as_deref().unwrap_or_default();
+    assert!(error.contains("injected completion failure"), "{health:?}");
+    assert!(error.contains("injected fallback failure"), "{health:?}");
+    assert!(
+        error.contains(&item),
+        "diagnostic identifies the queue item: {health:?}"
+    );
+    assert_eq!(health.retry_delay_ms, Some(2_000));
+    assert_eq!(
+        still_degraded, health,
+        "status cannot clear an unpersisted result"
+    );
+    assert_eq!(
+        status.active_agents, 1,
+        "retain ownership until the outcome is durable"
+    );
+    wait_for_runtime_health(&runtime, |health| health.error.is_none());
+    runtime.shutdown().expect("shutdown");
+    let dispatch = Dispatch::open_read_only(&database).expect("reader");
+    let item = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.status(), ansi_dispatch::QueueItemStatus::Completed);
+    assert_eq!(item.attempt_count(), 1);
+    assert!(
+        received.try_recv().is_err(),
+        "persistence retry must not execute the agent again"
+    );
+}
+
+#[test]
+fn shutdown_reports_unpersisted_completion_without_waiting_for_database_repair() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let runtime = Arc::new(
+        Runtime::start_with_test_agent_runner(
+            &database,
+            project(temporary.path()),
+            Arc::new(move |_task, _cancellation| {
+                let _sent = started.send(());
+                let _released = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                completed_agent_execution()
+            }),
+        )
+        .expect("runtime"),
+    );
+    runtime.ingest(draft(0)).expect("ingress");
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_terminal BEFORE INSERT ON journal_entries
+         WHEN NEW.event_type IN ('runtime.attempt.completed', 'runtime.attempt.failed')
+         BEGIN SELECT RAISE(FAIL, 'injected terminal failure'); END;",
+        )
+        .expect("install persistence fault");
+    release.send(()).expect("finish worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while runtime.health().error.is_none() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (stopped, stopping) = mpsc::channel();
+    let shutdown = {
+        let runtime = Arc::clone(&runtime);
+        thread::spawn(move || {
+            let _sent = stopped.send(runtime.shutdown());
+        })
+    };
+    let result = stopping.recv_timeout(Duration::from_millis(500));
+    let health = runtime.health();
+    connection
+        .execute_batch("DROP TRIGGER reject_terminal")
+        .expect("repair before assertions");
+    shutdown.join().expect("shutdown thread");
+    let error = result
+        .expect("shutdown responds while persistence is broken")
+        .expect_err("shutdown must report its unpersisted completion");
+    assert!(error.to_string().contains("completion"));
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected terminal failure")
+    );
+    assert_eq!(
+        health.retry_delay_ms, None,
+        "a stopped runtime cannot promise retries"
+    );
+}
+
+#[test]
+fn failed_claim_is_visible_and_retried_without_another_command() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            completed_agent_execution()
+        }),
+    )
+    .expect("runtime");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_claim BEFORE INSERT ON queue_claims
+             BEGIN SELECT RAISE(FAIL, 'injected claim failure'); END;",
+        )
+        .expect("install claim fault");
+
+    runtime.ingest(draft(0)).expect("ingress remains durable");
+    let health = wait_for_runtime_health(&runtime, |health| health.error.is_some());
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("injected claim failure")
+    );
+    assert_eq!(health.retry_delay_ms, Some(1_000));
+    assert!(
+        received.try_recv().is_err(),
+        "failed claim must not execute"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER reject_claim")
+        .expect("repair claim fault");
+    let item = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("accepted work retries without a mailbox command");
+    let health = wait_for_runtime_health(&runtime, |health| health.error.is_none());
+    assert_eq!(health.retry_delay_ms, None);
+    runtime.shutdown().expect("runtime shutdown");
+    assert!(
+        received.try_recv().is_err(),
+        "one accepted item executes once"
+    );
+    let dispatch = Dispatch::open_read_only(&database).expect("journal reader");
+    let item = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.attempt_count(), 1);
+}
+
+#[test]
+fn failed_deadline_lookup_recovers_while_idle() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let runtime = Runtime::start_without_agents_for_test(&database, project(temporary.path()))
+        .expect("runtime");
+    runtime
+        .tick_schedules(current_time_ms().expect("current time"))
+        .expect("finish initial maintenance before injecting the deadline fault");
+    let fault_database = database.clone();
+    runtime
+        .query(move |_dispatch| {
+            rusqlite::Connection::open(fault_database)
+                .expect("fault connection")
+                .execute_batch("ALTER TABLE waits RENAME TO unavailable_waits")
+                .expect("hide deadline table");
+        })
+        .expect("install deadline fault between maintenance passes");
+
+    let health = wait_for_runtime_health(&runtime, |health| health.error.is_some());
+    assert!(health.error.as_deref().unwrap().contains("waits"));
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("read maintenance deadline")
+    );
+    assert_eq!(health.retry_delay_ms, Some(1_000));
+    let health = wait_for_runtime_health(&runtime, |health| health.retry_delay_ms == Some(2_000));
+    assert!(
+        health.error.is_some(),
+        "failed idle retry keeps the error visible"
+    );
+    let (responded, response) = mpsc::channel();
+    runtime
+        .sender
+        .send(RuntimeCommand::Query {
+            query: Box::new(move |_dispatch| {
+                let _sent = responded.send(());
+            }),
+        })
+        .expect("queue a command during the retry delay");
+    response
+        .recv_timeout(Duration::from_millis(500))
+        .expect("commands remain responsive while maintenance waits to retry");
+    assert_eq!(runtime.health().retry_delay_ms, Some(2_000));
+
+    rusqlite::Connection::open(&database)
+        .expect("repair connection")
+        .execute_batch("ALTER TABLE unavailable_waits RENAME TO waits")
+        .expect("restore deadline table");
+    let health = wait_for_runtime_health(&runtime, |health| health.error.is_none());
+    assert_eq!(health.retry_delay_ms, None);
+    runtime.shutdown().expect("runtime shutdown");
+}
+
+#[test]
+fn failed_lease_renewal_cancels_the_worker_without_replaying_it() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Arc::new(Mutex::new(released));
+    let runtime = Runtime::start_with_test_lanes(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, cancellation| {
+            let _sent = started.send((task.queue_item_id, cancellation));
+            let _released = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            completed_agent_execution()
+        }),
+        Lanes::server().with_heartbeat_ms(200),
+    )
+    .expect("runtime");
+    runtime.ingest(draft(0)).expect("ingress");
+    let (item, cancellation) = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_renewal BEFORE UPDATE ON queue_claims
+             BEGIN SELECT RAISE(FAIL, 'injected renewal failure'); END;",
+        )
+        .expect("install renewal fault");
+
+    let health = wait_for_runtime_health(&runtime, |health| health.error.is_some());
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("injected renewal failure")
+    );
+    assert_eq!(health.retry_delay_ms, Some(1_000));
+    assert_eq!(
+        ansi_agent::AbortSignal::reason(&cancellation),
+        Some(ansi_agent::AbortReason::Cancelled),
+        "a worker must stop when the runtime cannot retain its lease"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER reject_renewal")
+        .expect("repair renewal fault");
+    wait_for_runtime_health(&runtime, |health| health.error.is_none());
+    assert!(
+        received.try_recv().is_err(),
+        "the cancelled worker must not be replayed"
+    );
+    let dispatch = Dispatch::open_read_only(&database).expect("journal reader");
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.attempt_count(), 1);
+    assert!(retained.cancellation_requested_event_id().is_some());
+    release.send(()).expect("release worker");
+    runtime.shutdown().expect("runtime shutdown");
+    assert!(
+        received.try_recv().is_err(),
+        "completed cancellation must not retry"
+    );
+}
+
+#[test]
+fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (exited, exiting) = mpsc::channel();
+    let runtime = Runtime::start_with_test_lanes(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while ansi_agent::AbortSignal::reason(&cancellation).is_none()
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _sent = exited.send(());
+            completed_agent_execution()
+        }),
+        Lanes::server().with_heartbeat_ms(200),
+    )
+    .expect("runtime");
+    runtime.ingest(draft(0)).expect("ingress");
+    let item = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_renewal BEFORE UPDATE ON queue_claims
+             BEGIN SELECT RAISE(FAIL, 'injected renewal failure'); END;
+             CREATE TRIGGER reject_cancellation BEFORE INSERT ON journal_entries
+             WHEN NEW.event_type = 'runtime.queue_item.cancel_requested'
+             BEGIN SELECT RAISE(FAIL, 'injected cancellation failure'); END;",
+        )
+        .expect("install lease and cancellation faults");
+    let exited = exiting.recv_timeout(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let health = loop {
+        let health = runtime.health();
+        if health
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected cancellation failure"))
+            || std::time::Instant::now() >= deadline
+        {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let before = connection.query_row(
+        "SELECT status, cancel_requested_event_id FROM queue_items WHERE queue_item_id = ?1",
+        [&item],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    );
+    connection
+        .execute_batch("DROP TRIGGER reject_renewal; DROP TRIGGER reject_cancellation;")
+        .expect("repair lease and cancellation faults");
+
+    exited.expect("worker exits immediately after cancellation");
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected cancellation failure")
+    );
+    assert_eq!(
+        before.expect("retained queue item"),
+        ("claimed".to_owned(), None)
+    );
+    wait_for_runtime_health(&runtime, |health| health.error.is_none());
+    runtime.shutdown().expect("runtime shutdown");
+    let dispatch = Dispatch::open_read_only(&database).expect("journal reader");
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status(), ansi_dispatch::QueueItemStatus::Cancelled);
+    assert_eq!(retained.attempt_count(), 1);
+    assert!(retained.cancellation_requested_event_id().is_some());
+    assert!(
+        received.try_recv().is_err(),
+        "finished worker must not be replayed"
+    );
+}
+
+#[test]
+fn shutdown_reports_unpersisted_cancellation_without_waiting_for_database_repair() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (exited, exiting) = mpsc::channel();
+    let runtime = Arc::new(
+        Runtime::start_with_test_lanes(
+            &database,
+            project(temporary.path()),
+            Arc::new(move |_task, cancellation| {
+                let _sent = started.send(());
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while ansi_agent::AbortSignal::reason(&cancellation).is_none()
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _sent = exited.send(());
+                completed_agent_execution()
+            }),
+            Lanes::server().with_heartbeat_ms(200),
+        )
+        .expect("runtime"),
+    );
+    runtime.ingest(draft(0)).expect("ingress");
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_renewal BEFORE UPDATE ON queue_claims
+         BEGIN SELECT RAISE(FAIL, 'injected renewal failure'); END;
+         CREATE TRIGGER reject_cancellation BEFORE INSERT ON journal_entries
+         WHEN NEW.event_type = 'runtime.queue_item.cancel_requested'
+         BEGIN SELECT RAISE(FAIL, 'injected cancellation failure'); END;",
+        )
+        .expect("install lease and cancellation faults");
+    let exited = exiting.recv_timeout(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let health = loop {
+        let health = runtime.health();
+        if health
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected cancellation failure"))
+            || std::time::Instant::now() >= deadline
+        {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let (stopped, stopping) = mpsc::channel();
+    let shutdown = {
+        let runtime = Arc::clone(&runtime);
+        thread::spawn(move || {
+            let _sent = stopped.send(runtime.shutdown());
+        })
+    };
+    let result = stopping.recv_timeout(Duration::from_millis(500));
+    let stopped_health = runtime.health();
+    connection
+        .execute_batch("DROP TRIGGER reject_renewal; DROP TRIGGER reject_cancellation;")
+        .expect("repair faults before any assertion can unwind");
+    shutdown.join().expect("shutdown thread");
+
+    exited.expect("worker exits after cancellation");
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected cancellation failure")
+    );
+    let error = result
+        .expect("shutdown responds while persistence is broken")
+        .expect_err("shutdown must report the unpersisted cancellation");
+    assert!(error.to_string().contains("cancellation"));
+    assert!(
+        stopped_health.error.is_some(),
+        "shutdown preserves the failure diagnostic"
+    );
+}
+
+fn wait_for_runtime_health(
+    runtime: &Runtime,
+    predicate: impl Fn(&RuntimeHealth) -> bool,
+) -> RuntimeHealth {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let health = runtime.health();
+        if predicate(&health) {
+            return health;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "runtime health did not recover: {health:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn expired_active_turn_is_cancelled_before_it_can_be_reclaimed() {
     let temporary = TempDir::new().unwrap();
     let database = temporary.path().join("ansi.sqlite");

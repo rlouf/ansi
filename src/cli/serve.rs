@@ -127,6 +127,11 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
     if let Some(detail) = &report.detail {
         writeln!(stdout, "Detail: {detail}")?;
     }
+    if let Some(health) = &report.health
+        && let Some(delay) = health.retry_delay_ms
+    {
+        writeln!(stdout, "Retry delay: {delay} ms")?;
+    }
     if report.status == DaemonStatus::Stopped {
         writeln!(stdout, "Next: ansi runtime serve")?;
     }

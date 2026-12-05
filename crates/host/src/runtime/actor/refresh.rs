@@ -13,12 +13,17 @@ pub(in crate::runtime) fn refresh_actor_state(
 ) -> Result<bool, RuntimeError> {
     let recovered = recover_abandoned_attempts(dispatch, state)?;
     let joined = record_child_results(dispatch, state)?;
+    let mut resumed = resume_ansi_waits(dispatch, state)?;
     if state.stopping.is_some() {
-        return Ok(joined || recovered);
+        let routed = route_unrouted(dispatch, &state.project.routes)?;
+        return Ok(joined || recovered || resumed || routed > 0);
     }
     let advanced = advance_actor_state(dispatch, &state.project.routes)?;
+    if advanced {
+        resumed |= resume_ansi_waits(dispatch, state)?;
+    }
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
-    Ok(joined || recovered || advanced || claimed_agents)
+    Ok(joined || recovered || resumed || advanced || claimed_agents)
 }
 
 pub(in crate::runtime) fn advance_actor_state(
@@ -178,6 +183,7 @@ pub(in crate::runtime) fn fill_agent_lane(
                 lane,
                 session,
                 run,
+                lease_failure: None,
             },
         );
     }
@@ -320,9 +326,8 @@ pub(in crate::runtime) fn build_agent_task(
 
 pub(in crate::runtime) fn commit_agent_execution(
     dispatch: &mut Dispatch,
-    routes: &[Route],
     claim: &QueueClaim,
-    execution: AgentExecution,
+    execution: &AgentExecution,
     retry_policy: RetryPolicy,
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
@@ -333,20 +338,16 @@ pub(in crate::runtime) fn commit_agent_execution(
                 identities.push(runtime_identity(now_ms));
             }
             let events =
-                dispatch.complete_claimed_attempt(claim, now_ms, &identities, &completion)?;
-            let mut resumed_ansi = 0_usize;
-            for event in &events {
-                if event.event_type.starts_with("ansi.") {
-                    resumed_ansi = resumed_ansi
-                        .saturating_add(resume_waits_for_event_id(dispatch, &event.id)?);
-                }
-            }
-            let routed = route_unrouted(dispatch, routes)?;
-            Ok(!events.is_empty() || resumed_ansi > 0 || routed > 0)
+                dispatch.complete_claimed_attempt(claim, now_ms, &identities, completion)?;
+            Ok(!events.is_empty())
         }
-        AgentExecution::Failed(error) => {
-            fail_claimed_agent_with_code(dispatch, claim, retry_policy, error.detail, error.code)
-        }
+        AgentExecution::Failed(error) => fail_claimed_agent_with_code(
+            dispatch,
+            claim,
+            retry_policy,
+            error.detail.clone(),
+            error.code,
+        ),
     }
 }
 
@@ -453,40 +454,110 @@ pub(in crate::runtime) fn renew_due_agents(
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
     let mut changed = false;
+    let mut failure = None;
     for active in state.active_agents.values_mut() {
         if active.heartbeat_at_ms > now_ms {
             continue;
         }
-        let renewed = dispatch.renew_claim(&active.claim, AGENT_LEASE_MS, now_ms)?;
-        if renewed {
-            active.heartbeat_at_ms = now_ms.saturating_add(state.lanes.heartbeat_ms);
-            changed = true;
-        } else {
-            let _cancelled = active
-                .cancellation
-                .cancel(ansi_agent::AbortReason::Cancelled);
-            append_child_fact(
-                dispatch,
-                "interrupted",
-                &active.session,
-                &active.session,
-                serde_json::json!({"run": active.run, "reason": "runtime lease expired; inspect before continuing"}),
-                Some(format!("job-interrupted:{}", active.run)),
-            )?;
-            dispatch.cancel_queue_item(
-                active.claim.queue_item_id(),
-                Some(&active.session),
-                Some("runtime lease expired; inspect before continuing"),
-                ansi_dispatch::CancellationIdentities::new(
-                    runtime_identity(now_ms),
-                    runtime_identity(now_ms),
-                ),
-            )?;
-            active.heartbeat_at_ms = now_ms.saturating_add(state.lanes.heartbeat_ms);
-            changed = true;
+        match renew_agent(dispatch, active, now_ms, state.lanes.heartbeat_ms) {
+            Ok(()) => changed = true,
+            Err(error) => {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
         }
     }
-    Ok(changed)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(changed),
+    }
+}
+
+fn renew_agent(
+    dispatch: &mut Dispatch,
+    active: &mut ActiveAgent,
+    now_ms: i64,
+    heartbeat_ms: i64,
+) -> Result<(), RuntimeError> {
+    if active.lease_failure.is_none() {
+        match dispatch.renew_claim(&active.claim, AGENT_LEASE_MS, now_ms) {
+            Ok(true) => {
+                active.heartbeat_at_ms = now_ms.saturating_add(heartbeat_ms);
+                return Ok(());
+            }
+            Ok(false) => {
+                active.lease_failure =
+                    Some("runtime lease expired; inspect before continuing".to_owned());
+            }
+            Err(error) => {
+                active.lease_failure = Some(format!("runtime lease renewal failed: {error}"));
+                let _cancelled = active
+                    .cancellation
+                    .cancel(ansi_agent::AbortReason::Cancelled);
+                return Err(RuntimeError::from(error).context(&format!(
+                    "session {} (queue item {})",
+                    active.session,
+                    active.claim.queue_item_id(),
+                )));
+            }
+        }
+    }
+    let _cancelled = active
+        .cancellation
+        .cancel(ansi_agent::AbortReason::Cancelled);
+    persist_lease_cancellation(dispatch, active, now_ms)?;
+    active.heartbeat_at_ms = now_ms.saturating_add(heartbeat_ms);
+    Ok(())
+}
+
+fn persist_lease_cancellation(
+    dispatch: &mut Dispatch,
+    active: &mut ActiveAgent,
+    now_ms: i64,
+) -> Result<(), RuntimeError> {
+    let Some(reason) = active.lease_failure.as_deref() else {
+        return Ok(());
+    };
+    append_child_fact(
+        dispatch,
+        "interrupted",
+        &active.session,
+        &active.session,
+        serde_json::json!({"run": active.run, "reason": reason}),
+        Some(format!("job-interrupted:{}", active.run)),
+    )?;
+    dispatch.cancel_queue_item(
+        active.claim.queue_item_id(),
+        Some(&active.session),
+        Some(reason),
+        ansi_dispatch::CancellationIdentities::new(
+            runtime_identity(now_ms),
+            runtime_identity(now_ms),
+        ),
+    )?;
+    active.lease_failure = None;
+    Ok(())
+}
+
+/// Keeps post-commit wakeups retryable independently of the completed claim.
+pub(in crate::runtime) fn resume_ansi_waits(
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+) -> Result<bool, RuntimeError> {
+    let events = dispatch.list_events(&EventFilter {
+        after_cursor: Some(state.wait_cursor),
+        event_type_prefix: Some("ansi.".to_owned()),
+        ..EventFilter::default()
+    })?;
+    let mut resumed = false;
+    for event in events {
+        resumed |= resume_waits_for_event_id(dispatch, &event.id)? > 0;
+        if let Some(cursor) = event.cursor {
+            state.wait_cursor = cursor;
+        }
+    }
+    Ok(resumed)
 }
 
 pub(in crate::runtime) fn resume_waits_for_event_id(

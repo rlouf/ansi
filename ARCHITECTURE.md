@@ -99,6 +99,30 @@ observers once. Refreshing means renewing
 leases, recording the results of finished children, advancing due work,
 and filling the lanes with claimable work.
 
+Maintenance failures publish an in-memory health snapshot, independent of
+the database, and a diagnostic on stderr (the runtime log for a daemon).
+The actor retries after one second, doubling the delay up to thirty seconds,
+while continuing to handle commands. It resumes claiming work after the
+maintenance pass succeeds. A failed lease renewal cancels the affected worker;
+its completion waits until the interruption and cancellation are durable.
+If both an agent's outcome and its fallback failure cannot be saved, the actor
+retains the outcome and claim for retry without rerunning the worker. Health
+includes both errors and the queue item. Agent-reported failures retain their
+original detail and failure code while their persistence is retried. After lease
+expiry, a durable cancellation lets abandoned-attempt recovery finish the item
+instead of replaying the result.
+Routing runs separately after completion commits, including during shutdown, so
+a routing failure cannot turn a saved success into a failed completion.
+Matching `ansi.*` events to waits also runs after persistence. Its journal cursor
+advances only after matching succeeds; replay on restart recovers an interrupted
+match without rerunning the producer or duplicating a continuation.
+If shutdown is requested while outcomes or cancellations remain unpersisted,
+exited workers do not block shutdown; the runtime reports the unpersisted outcome
+as an error. Retained outcomes are
+in memory and do not survive shutdown or process failure.
+The root `status` document retains health and identity when counters cannot
+be read, reporting `runtime: null` and `runtime_error` instead of empty counts.
+
 Beside the actor sits **session control** (`runtime/session_control.rs`),
 the dispatcher for everything a client may ask of a session, with one file
 per concern: admitting a child under its tree limits (`admit.rs`), cancelling

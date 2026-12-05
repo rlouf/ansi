@@ -131,7 +131,13 @@ pub(super) fn handle_command(
             claim,
             execution,
             retry_policy,
-        } => agent_finished(dispatch, state, batch, &claim, execution, retry_policy),
+        } => {
+            if state.active_agents.contains_key(claim.token().as_str()) {
+                state
+                    .pending_completions
+                    .push((claim, execution, retry_policy));
+            }
+        }
         RuntimeCommand::PushSteer {
             session_id,
             message,
@@ -188,31 +194,77 @@ fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), Runtime
     }
 }
 
-/// Joins a finished agent's thread and commits what it returned, failing
-/// the claim when the commit itself fails.
-fn agent_finished(
+/// Keeps terminal proposals owned until persistence succeeds, without rerunning workers.
+pub(super) fn finish_pending_agents(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     batch: &mut Batch,
+) -> Result<(), RuntimeError> {
+    if state.pending_completions.is_empty() {
+        return Ok(());
+    }
+    let mut failure = None;
+    for (claim, execution, retry_policy) in std::mem::take(&mut state.pending_completions) {
+        match persist_agent_outcome(dispatch, &claim, &execution, retry_policy) {
+            Ok(changed) => {
+                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
+                    state.steer_inboxes.remove(&active.session);
+                    let _joined = active.thread.join();
+                }
+                batch.refresh = true;
+                batch.wake |= changed;
+            }
+            Err(error) => {
+                if failure.is_none() {
+                    failure = Some(error.context(&format!(
+                        "persist agent outcome for queue item {}",
+                        claim.queue_item_id(),
+                    )));
+                }
+                state
+                    .pending_completions
+                    .push((claim, execution, retry_policy));
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => {
+            batch.wake |= resume_ansi_waits(dispatch, state)
+                .map_err(|error| error.context("resume waits for completed agent events"))?;
+            batch.wake |= route_unrouted(dispatch, &state.project.routes)
+                .map_err(|error| error.context("route completed agent events"))?
+                > 0;
+            Ok(())
+        }
+    }
+}
+
+fn persist_agent_outcome(
+    dispatch: &mut Dispatch,
     claim: &QueueClaim,
-    execution: AgentExecution,
+    execution: &AgentExecution,
     retry_policy: RetryPolicy,
-) {
-    let key = claim.token().as_str().to_owned();
-    let Some(active) = state.active_agents.remove(&key) else {
-        return;
-    };
-    state.steer_inboxes.remove(&active.session);
-    let _joined = active.thread.join();
-    let changed = commit_agent_execution(
-        dispatch,
-        &state.project.routes,
-        claim,
-        execution,
-        retry_policy,
-    )
-    .or_else(|error| fail_claimed_agent(dispatch, claim, retry_policy, error.to_string()))
-    .unwrap_or(false);
-    batch.refresh = true;
-    batch.wake |= changed;
+) -> Result<bool, RuntimeError> {
+    if !dispatch.claim_is_current(claim, current_time_ms()?)? {
+        let item = dispatch.queue_item(claim.queue_item_id())?;
+        if item.is_some_and(|item| item.cancellation_requested_event_id().is_some()) {
+            return Ok(false);
+        }
+    }
+    match commit_agent_execution(dispatch, claim, execution, retry_policy) {
+        Ok(changed) => Ok(changed),
+        Err(error) => match execution {
+            AgentExecution::Failed(_failure) => Err(error),
+            AgentExecution::Completed(_completion) => {
+                fail_claimed_agent(dispatch, claim, retry_policy, error.to_string()).map_err(
+                    |fallback| {
+                        fallback.context(&format!(
+                            "{error}; fallback failure persistence also failed",
+                        ))
+                    },
+                )
+            }
+        },
+    }
 }

@@ -4,6 +4,165 @@
 use super::*;
 
 #[test]
+fn shutdown_routes_publications_from_workers_that_finish_while_stopping() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while ansi_agent::AbortSignal::reason(&cancellation).is_none()
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            AgentExecution::Completed(AttemptCompletion::new(
+                format_timestamp_now(),
+                ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![ansi_dispatch::AttemptControl::publish(
+                    "publication-at-shutdown",
+                    "example.finished",
+                    Map::new(),
+                    None,
+                    0,
+                )],
+            ))
+        }),
+    )
+    .expect("runtime");
+    runtime.ingest(draft(0)).expect("ingress");
+    let item = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+
+    runtime.shutdown().expect("runtime shutdown");
+
+    let dispatch = Dispatch::open_read_only(&database).expect("journal reader");
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status(), ansi_dispatch::QueueItemStatus::Completed);
+    let publications = dispatch
+        .list_events(&EventFilter {
+            event_type: Some("example.finished".to_owned()),
+            ..EventFilter::default()
+        })
+        .expect("published completion controls");
+    assert_eq!(publications.len(), 1);
+    assert!(
+        dispatch.unrouted_ingress_events().unwrap().is_empty(),
+        "shutdown must route committed publications under the current project revision"
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "shutdown must not start downstream work"
+    );
+}
+
+#[test]
+fn expired_claim_with_pending_completion_is_cancelled_without_replaying_work() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Arc::new(Mutex::new(released));
+    let runtime = Runtime::start_with_test_lanes(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let _released = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            completed_agent_execution()
+        }),
+        Lanes::server().with_heartbeat_ms(200),
+    )
+    .expect("runtime");
+    runtime.ingest(draft(0)).expect("ingress");
+    let item = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker");
+    let connection = rusqlite::Connection::open(&database).expect("fault connection");
+    connection
+        .busy_timeout(Duration::from_secs(2))
+        .expect("fault timeout");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_terminal_result BEFORE INSERT ON journal_entries
+             WHEN NEW.event_type IN ('runtime.attempt.completed', 'runtime.attempt.failed')
+             BEGIN SELECT RAISE(FAIL, 'injected terminal persistence failure'); END;",
+        )
+        .expect("reject both completion and fallback failure");
+    release.send(()).expect("finish worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let failure = loop {
+        let health = runtime.health();
+        if health.error.is_some() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    connection
+        .execute(
+            "UPDATE queue_claims SET claimed_until = claimed_at + 1 WHERE queue_item_id = ?1",
+            [&item],
+        )
+        .expect("expire the retained worker's claim before retry");
+    connection
+        .execute_batch("DROP TRIGGER reject_terminal_result")
+        .expect("repair persistence without waking the actor");
+
+    assert!(
+        failure
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected terminal persistence failure"),
+        "both failed terminal writes must remain visible: {failure:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let health = runtime.health();
+        let cancelled = connection
+            .query_row(
+                "SELECT status = 'cancelled' FROM queue_items WHERE queue_item_id = ?1",
+                [&item],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("read retained disposition");
+        if health.error.is_none() && cancelled {
+            assert_eq!(health.retry_delay_ms, None);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a fenced completion must yield to cancellation recovery: {health:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown().expect("runtime shutdown");
+    let dispatch = Dispatch::open_read_only(&database).expect("journal reader");
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status(), ansi_dispatch::QueueItemStatus::Cancelled);
+    assert_eq!(retained.attempt_count(), 1);
+    assert!(retained.cancellation_requested_event_id().is_some());
+    assert!(
+        received.try_recv().is_err(),
+        "finished work must not be replayed"
+    );
+}
+
+#[test]
 fn session_cancellation_preserves_children_and_accepts_followups_after_restart() {
     let (temporary, runtime, request) = child_runtime();
     let parent = runtime

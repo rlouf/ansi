@@ -4,11 +4,13 @@
 //! renews, commits, and reports is in `refresh`.
 
 use super::*;
+use std::io::Write;
+use std::time::Instant;
 
 mod commands;
 mod ingress;
 mod refresh;
-use commands::{ACTOR_BATCH, Batch, handle_command};
+use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
 pub(super) use ingress::*;
 pub(super) use refresh::*;
 
@@ -77,6 +79,10 @@ pub(super) enum RuntimeCommand {
 pub(super) struct ActorState {
     pub(super) project: ServedProject,
     pub(super) active_agents: BTreeMap<String, ActiveAgent>,
+    /// Retains exited workers until their outcome or cancellation is durable.
+    pub(super) pending_completions: Vec<(QueueClaim, AgentExecution, RetryPolicy)>,
+    /// Replays durable ANSI events after restart without repeating matched waits.
+    pub(super) wait_cursor: u64,
     pub(super) steer_inboxes: BTreeMap<String, Vec<ansi_agent::SteerMessage>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
@@ -241,6 +247,7 @@ pub(super) struct ActiveAgent {
     pub(super) lane: QueueLane,
     pub(super) session: String,
     pub(super) run: String,
+    pub(super) lease_failure: Option<String>,
 }
 
 /// What the actor thread starts with: its store, the project it serves, its
@@ -255,6 +262,51 @@ pub(super) struct ActorConfig {
     pub(super) agent_runner: Option<Arc<AgentRunner>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
+    pub(super) health: watch::Sender<RuntimeHealth>,
+}
+
+struct Maintenance {
+    health: watch::Sender<RuntimeHealth>,
+    retry_at: Option<Instant>,
+    retry_delay_ms: u64,
+}
+
+impl Maintenance {
+    fn failed(&mut self, error: &RuntimeError) {
+        self.retry_delay_ms = self.retry_delay_ms.saturating_mul(2).clamp(1_000, 30_000);
+        self.retry_at = Some(Instant::now() + Duration::from_millis(self.retry_delay_ms));
+        let error = error.to_string();
+        if self.health.borrow().error.as_ref() != Some(&error) {
+            let _written = writeln!(
+                std::io::stderr(),
+                "ansi: runtime degraded: {error}; retrying maintenance in {} ms",
+                self.retry_delay_ms,
+            );
+        }
+        self.health.send_replace(RuntimeHealth {
+            error: Some(error),
+            retry_delay_ms: Some(self.retry_delay_ms),
+        });
+    }
+
+    fn recovered(&mut self) {
+        if self.retry_at.take().is_some() {
+            self.retry_delay_ms = 0;
+            self.health.send_replace(RuntimeHealth::default());
+            let _written = writeln!(std::io::stderr(), "ansi: runtime maintenance recovered");
+        }
+    }
+
+    fn ready(&self) -> bool {
+        match self.retry_at {
+            Some(deadline) => Instant::now() >= deadline,
+            None => true,
+        }
+    }
+
+    fn pending_error(&self) -> String {
+        self.health.borrow().error.clone().unwrap_or_default()
+    }
 }
 
 pub(super) fn run_actor(config: ActorConfig) {
@@ -268,38 +320,69 @@ pub(super) fn run_actor(config: ActorConfig) {
         agent_runner,
         lanes,
         plugins,
+        health,
     } = config;
     let mut state = ActorState {
         project,
         active_agents: BTreeMap::new(),
+        pending_completions: Vec::new(),
+        wait_cursor: 0,
         steer_inboxes: BTreeMap::new(),
         lanes,
         index: std::cell::RefCell::default(),
         stopping: None,
         plugins,
     };
-    if refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
-        .unwrap_or(false)
-    {
-        wake.signal();
+    let mut maintenance = Maintenance {
+        health,
+        retry_at: None,
+        retry_delay_ms: 0,
+    };
+    let mut shutdown_error = None;
+    match refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref()) {
+        Ok(true) => {
+            wake.signal();
+        }
+        Ok(false) => {}
+        Err(error) => {
+            maintenance.failed(&error.context("refresh runtime work"));
+            wake.signal();
+        }
     }
     loop {
-        let deadline = next_actor_deadline(&dispatch, &state).ok().flatten();
-        let received = match deadline {
-            Some(deadline) => receive_until(&receiver, deadline),
-            None => receiver
-                .recv()
-                .map(Received::Command)
-                .unwrap_or(Received::Closed),
+        let received = match maintenance.retry_at {
+            Some(deadline) => receive_for(
+                &receiver,
+                deadline.saturating_duration_since(Instant::now()),
+            ),
+            None => match next_actor_deadline(&dispatch, &state) {
+                Ok(Some(deadline)) => receive_until(&receiver, deadline),
+                Ok(None) => match receiver.recv() {
+                    Ok(command) => Received::Command(command),
+                    Err(_closed) => Received::Closed,
+                },
+                Err(error) => {
+                    maintenance.failed(&error.context("read maintenance deadline"));
+                    continue;
+                }
+            },
         };
-        if matches!(received, Received::Closed) {
+        if let Received::Closed = received {
             return;
         }
-        let mut batch = Batch {
-            wake: renew_due_agents(&mut dispatch, &mut state).unwrap_or(false),
-            ..Batch::default()
-        };
-        match received {
+        let mut batch = Batch::default();
+        let mut maintain = maintenance.ready();
+        if maintain {
+            match renew_due_agents(&mut dispatch, &mut state) {
+                Ok(changed) => batch.wake = changed,
+                Err(error) => {
+                    maintenance.failed(&error.context("renew agent leases"));
+                    batch.wake = true;
+                    maintain = false;
+                }
+            }
+        }
+        let commands = match received {
             Received::Command(command) => {
                 let mut commands = vec![command];
                 while commands.len() < ACTOR_BATCH {
@@ -308,36 +391,58 @@ pub(super) fn run_actor(config: ActorConfig) {
                     };
                     commands.push(command);
                 }
-                for command in commands {
-                    handle_command(
-                        command,
-                        &mut dispatch,
-                        &mut state,
-                        &sender,
-                        &wake,
-                        &progress,
-                        &mut batch,
-                    );
-                }
+                commands
             }
             Received::Deadline => {
-                let scheduled = current_time_ms()
-                    .ok()
-                    .filter(|now_ms| *now_ms >= state.project.next_schedule_tick_ms)
-                    .map(|now_ms| tick_schedules(&mut dispatch, &mut state, now_ms))
-                    .transpose()
-                    .map(|count| count.unwrap_or(0) > 0)
-                    .unwrap_or(false);
                 batch.refresh = true;
-                batch.wake |= scheduled;
+                Vec::new()
             }
             Received::Closed => unreachable!("closed receiver returned above"),
+        };
+        let mut commands = commands.into_iter();
+        loop {
+            if maintain
+                && let Err(error) = finish_pending_agents(&mut dispatch, &mut state, &mut batch)
+            {
+                maintenance.failed(&error);
+                batch.wake = true;
+                maintain = false;
+            }
+            let Some(command) = commands.next() else {
+                break;
+            };
+            handle_command(
+                command,
+                &mut dispatch,
+                &mut state,
+                &sender,
+                &wake,
+                &progress,
+                &mut batch,
+            );
         }
-        let refreshed = if batch.refresh {
-            refresh_actor_state(&mut dispatch, &mut state, &sender, agent_runner.as_ref())
-                .map_err(|error| error.to_string())
+        let refreshed = if maintain {
+            match refresh_due_work(
+                &mut dispatch,
+                &mut state,
+                &sender,
+                agent_runner.as_ref(),
+                batch.refresh || maintenance.retry_at.is_some(),
+            ) {
+                Ok(changed) => {
+                    if shutdown_error.is_none() {
+                        maintenance.recovered();
+                    }
+                    Ok(changed)
+                }
+                Err(error) => {
+                    maintenance.failed(&error);
+                    batch.wake = true;
+                    Err(error.to_string())
+                }
+            }
         } else {
-            Ok(false)
+            Err(maintenance.pending_error())
         };
         if refreshed == Ok(true) {
             batch.wake = true;
@@ -350,13 +455,67 @@ pub(super) fn run_actor(config: ActorConfig) {
         for deferred in batch.deferred {
             deferred(&refreshed);
         }
+        if state.stopping.is_some() {
+            for (claim, _execution, _retry_policy) in std::mem::take(&mut state.pending_completions)
+            {
+                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
+                    let _joined = active.thread.join();
+                    state.steer_inboxes.remove(&active.session);
+                    let outcome = match active.lease_failure {
+                        Some(_reason) => "cancellation",
+                        None => "completion",
+                    };
+                    shutdown_error = Some(format!(
+                        "stopped with an unpersisted {outcome} for session {} (queue item {}): {}",
+                        active.session,
+                        claim.queue_item_id(),
+                        maintenance.pending_error(),
+                    ));
+                }
+            }
+        }
         if state.stopping.is_some() && state.active_agents.is_empty() {
             if let Some(reply) = state.stopping.take() {
-                let _sent = reply.send(Ok(()));
+                let result = match shutdown_error {
+                    Some(error) => {
+                        let _written = writeln!(std::io::stderr(), "ansi: {error}");
+                        maintenance.health.send_replace(RuntimeHealth {
+                            error: Some(error.clone()),
+                            retry_delay_ms: None,
+                        });
+                        Err(RuntimeError::new(error))
+                    }
+                    None => Ok(()),
+                };
+                let _sent = reply.send(result);
             }
             return;
         }
     }
+}
+
+fn refresh_due_work(
+    dispatch: &mut Dispatch,
+    state: &mut ActorState,
+    sender: &mpsc::Sender<RuntimeCommand>,
+    agent_runner: Option<&Arc<AgentRunner>>,
+    mut refresh: bool,
+) -> Result<bool, RuntimeError> {
+    let now_ms = current_time_ms().map_err(|error| error.context("read maintenance clock"))?;
+    let mut changed = false;
+    if now_ms >= state.project.next_schedule_tick_ms {
+        changed = tick_schedules(dispatch, state, now_ms)
+            .map_err(|error| error.context("publish scheduled work"))?
+            > 0;
+        refresh = true;
+    }
+    if refresh {
+        changed |= refresh_actor_state(dispatch, state, sender, agent_runner)
+            .map_err(|error| error.context("refresh runtime work"))?;
+        next_actor_deadline(dispatch, state)
+            .map_err(|error| error.context("read maintenance deadline"))?;
+    }
+    Ok(changed)
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -374,7 +533,11 @@ pub(super) fn receive_until(
         return Received::Deadline;
     };
     let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0);
-    match receiver.recv_timeout(Duration::from_millis(remaining_ms as u64)) {
+    receive_for(receiver, Duration::from_millis(remaining_ms as u64))
+}
+
+fn receive_for(receiver: &mpsc::Receiver<RuntimeCommand>, timeout: Duration) -> Received {
+    match receiver.recv_timeout(timeout) {
         Ok(command) => Received::Command(command),
         Err(mpsc::RecvTimeoutError::Timeout) => Received::Deadline,
         Err(mpsc::RecvTimeoutError::Disconnected) => Received::Closed,
@@ -403,4 +566,29 @@ pub(super) fn next_actor_deadline(
     .into_iter()
     .flatten()
     .min())
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_is_capped_and_resets_after_recovery() {
+        let (health, snapshot) = watch::channel(RuntimeHealth::default());
+        let mut maintenance = Maintenance {
+            health,
+            retry_at: None,
+            retry_delay_ms: 0,
+        };
+        for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            maintenance.failed(&RuntimeError::new("database unavailable"));
+            assert_eq!(snapshot.borrow().retry_delay_ms, Some(delay));
+            assert!(!maintenance.ready());
+        }
+        maintenance.recovered();
+        assert_eq!(*snapshot.borrow(), RuntimeHealth::default());
+        assert!(maintenance.ready());
+        maintenance.failed(&RuntimeError::new("another failure"));
+        assert_eq!(snapshot.borrow().retry_delay_ms, Some(1_000));
+    }
 }

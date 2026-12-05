@@ -4,6 +4,556 @@
 use super::*;
 
 #[test]
+fn failed_wait_resumption_retries_without_replaying_completed_work() {
+    check_failed_wait_resumption(false);
+}
+
+#[test]
+fn failed_wait_resumption_recovers_after_runtime_restart() {
+    check_failed_wait_resumption(true);
+}
+
+fn check_failed_wait_resumption(restart: bool) {
+    let temporary = TempDir::new().unwrap();
+    let database = temporary.path().join("ansi.sqlite");
+    let revision = project(temporary.path());
+    let routes = revision.routes().unwrap();
+    let mut dispatch = Dispatch::open(&database).unwrap();
+    ingest_and_route(&mut dispatch, &routes, draft(0)).unwrap();
+    let now = current_time_ms().unwrap();
+    let claim = dispatch
+        .claim_next_queue_item(
+            "worker",
+            ClaimToken::new("wait").unwrap(),
+            AGENT_LEASE_MS,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    dispatch
+        .start_claimed_attempt(
+            &claim,
+            now,
+            runtime_identity(now),
+            runtime_identity(now),
+            &format_timestamp_now(),
+            None,
+        )
+        .unwrap();
+    let waiting = AgentExecution::Completed(AttemptCompletion::new(
+        format_timestamp_now(),
+        ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+        Map::new(),
+        vec![ansi_dispatch::AttemptControl::wait(
+            ansi_dispatch::wait_handle(claim.queue_item_id(), 0).to_string(),
+            "ansi.approval",
+            Map::new(),
+            None,
+            0,
+        )],
+    ));
+    commit_agent_execution(&mut dispatch, &claim, &waiting, RetryPolicy::default()).unwrap();
+    drop(dispatch);
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_wait_resume BEFORE INSERT ON journal_entries
+             WHEN NEW.event_type = 'runtime.wait.matched'
+             BEGIN SELECT RAISE(FAIL, 'injected wait resumption failure'); END;",
+        )
+        .unwrap();
+    let (ran, received) = mpsc::channel();
+    let runner: Arc<AgentRunner> = Arc::new(move |task, _cancellation| {
+        ran.send((task.event.event_type.clone(), task.queue_item_id.clone()))
+            .unwrap();
+        if task.event.event_type != "example.created" {
+            return completed_agent_execution();
+        }
+        let queue: QueueItemId = task.queue_item_id.parse().unwrap();
+        AgentExecution::Completed(AttemptCompletion::new(
+            format_timestamp_now(),
+            ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+            Map::new(),
+            vec![ansi_dispatch::AttemptControl::publish(
+                ansi_dispatch::publish_event_handle(&queue, 0).to_string(),
+                "ansi.approval",
+                Map::new(),
+                None,
+                0,
+            )],
+        ))
+    });
+    let mut runtime =
+        Runtime::start_with_test_agent_runner(&database, revision.clone(), Arc::clone(&runner))
+            .unwrap();
+    runtime.ingest(draft(1)).unwrap();
+    let (event_type, queue) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(event_type, "example.created");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let degraded = loop {
+        let health = runtime.health();
+        if health.error.is_some() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let active = runtime.status().unwrap().active_agents;
+    let mut first_shutdown = None;
+    if restart {
+        first_shutdown = Some(runtime.shutdown());
+    }
+    connection
+        .execute_batch("DROP TRIGGER reject_wait_resume")
+        .unwrap();
+    if restart {
+        runtime = Runtime::start_with_test_agent_runner(&database, revision, runner).unwrap();
+    }
+    let resumed = received.recv_timeout(Duration::from_secs(4));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let recovered = loop {
+        let health = runtime.health();
+        if health.error.is_none() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stopped = runtime.shutdown();
+
+    assert!(
+        degraded
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected wait resumption failure"),
+        "{degraded:?}"
+    );
+    assert_eq!(
+        active, 0,
+        "the committed worker must be retired before resumption"
+    );
+    if let Some(result) = first_shutdown {
+        result.unwrap();
+    }
+    assert_eq!(resumed.unwrap().0, "runtime.wait.matched");
+    assert!(recovered.error.is_none(), "{recovered:?}");
+    stopped.unwrap();
+    assert!(
+        received.try_recv().is_err(),
+        "committed work must not replay"
+    );
+    let dispatch = Dispatch::open_read_only(&database).unwrap();
+    let item = dispatch
+        .queue_item(&queue.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.status(), ansi_dispatch::QueueItemStatus::Completed);
+    assert_eq!(item.attempt_count(), 1);
+    let matches = dispatch
+        .list_events(&EventFilter {
+            event_type: Some("runtime.wait.matched".to_owned()),
+            ..EventFilter::default()
+        })
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+}
+
+#[test]
+fn completion_before_reload_routes_with_the_previous_revision() {
+    let temporary = TempDir::new().unwrap();
+    let database = temporary.path().join("ansi.sqlite");
+    let revision = project(temporary.path());
+    let routes = revision.routes().unwrap();
+    let scheduler = Scheduler::from_agents(revision.agents()).unwrap();
+    let archive = ProjectRevisionStore::new(temporary.path().join("revisions"));
+    archive.record(&revision).unwrap();
+    let mut dispatch = Dispatch::open(&database).unwrap();
+    ingest_and_route(&mut dispatch, &routes, draft(0)).unwrap();
+    let (commands, receiver) = mpsc::channel();
+    let (worker_commands, finished) = mpsc::channel();
+    let (blocked, blocking) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    commands
+        .send(RuntimeCommand::Query {
+            query: Box::new(move |_dispatch| {
+                blocked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            }),
+        })
+        .unwrap();
+    let readers = ansi_ninep::Wake::new();
+    let (wake, _wake_receiver) = RuntimeWake::new(readers.clone());
+    let progress = ProgressSink::new(readers);
+    let (health, _health_receiver) = watch::channel(RuntimeHealth::default());
+    let plugins = Arc::new(LazyPluginService::new(ServiceConfig {
+        plugins_dir: None,
+        credentials: None,
+        runtime_dir: temporary.path().join("run"),
+        shim_executable: std::env::current_exe().unwrap(),
+    }));
+    let actor = thread::spawn(move || {
+        run_actor(ActorConfig {
+            dispatch,
+            project: ServedProject {
+                revision,
+                routes,
+                scheduler,
+                next_schedule_tick_ms: current_time_ms().unwrap() + SCHEDULE_TICK_INTERVAL_MS,
+                archive,
+            },
+            receiver,
+            sender: worker_commands,
+            wake,
+            progress,
+            agent_runner: Some(Arc::new(|_task, _cancellation| {
+                completed_with_publication()
+            })),
+            lanes: Lanes::server(),
+            plugins,
+            health,
+        });
+    });
+    blocking.recv_timeout(Duration::from_secs(5)).unwrap();
+    let completion = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    let RuntimeCommand::AgentFinished {
+        claim: _claim,
+        execution: _execution,
+        retry_policy: _retry_policy,
+    } = &completion
+    else {
+        panic!("the worker must report its completion");
+    };
+    fs::write(
+        temporary.path().join("agents/worker.md"),
+        "---\nname: Worker\ndescription: Routes events.\nsubscribes: [example.created, example.finished]\n---\nWork.\n",
+    )
+    .unwrap();
+    let revision = ProjectRevision::load(temporary.path()).unwrap();
+    let (reload, reloaded) = mpsc::channel();
+    let (shutdown, stopped) = mpsc::channel();
+    commands.send(completion).unwrap();
+    commands
+        .send(RuntimeCommand::Reload {
+            revision,
+            reply: reload,
+        })
+        .unwrap();
+    commands
+        .send(RuntimeCommand::Shutdown { reply: shutdown })
+        .unwrap();
+    release.send(()).unwrap();
+    let reload_result = reloaded.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shutdown_result = stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    actor.join().unwrap();
+    reload_result.unwrap();
+    shutdown_result.unwrap();
+
+    let dispatch = Dispatch::open_read_only(&database).unwrap();
+    let publications = dispatch
+        .list_events(&EventFilter {
+            event_type: Some("example.finished".to_owned()),
+            ..EventFilter::default()
+        })
+        .unwrap();
+    assert_eq!(publications.len(), 1);
+    let items = dispatch.list_queue_items().unwrap();
+    let mut publication = None;
+    for item in &items {
+        if item.event_id() == publications[0].id {
+            publication = Some(item);
+            break;
+        }
+    }
+    let publication = publication.expect("the completed publication has a queue disposition");
+    assert_eq!(
+        publication.status(),
+        ansi_dispatch::QueueItemStatus::Unhandled
+    );
+}
+
+#[test]
+fn failure_persistence_retry_preserves_original_error_and_permanent_code() {
+    let temporary = TempDir::new().unwrap();
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let _released = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            AgentExecution::Failed(AgentExecutionError::new(
+                "the original agent declaration is invalid",
+                AttemptFailureCode::AgentSpecInvalid,
+            ))
+        }),
+    )
+    .unwrap();
+    runtime.ingest(draft(0)).unwrap();
+    let item = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_original_failure BEFORE INSERT ON journal_entries
+         WHEN NEW.event_type = 'runtime.attempt.failed'
+          AND json_extract(CAST(NEW.payload_bytes AS TEXT), '$.error_code') = 'agent_spec_invalid'
+         BEGIN SELECT RAISE(FAIL, 'injected original failure persistence error'); END;",
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let degraded = loop {
+        let health = runtime.health();
+        let failures: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM journal_entries WHERE event_type = 'runtime.attempt.failed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if health.error.is_some() || failures > 0 || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let status = runtime.status();
+    connection
+        .execute_batch("DROP TRIGGER reject_original_failure")
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        let health = runtime.health();
+        if health.error.is_none() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stopped = runtime.shutdown();
+
+    let error = degraded.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("injected original failure persistence error"),
+        "{degraded:?}"
+    );
+    assert!(error.contains(&item), "{degraded:?}");
+    assert_eq!(status.unwrap().active_agents, 1);
+    assert!(recovered.error.is_none(), "{recovered:?}");
+    stopped.unwrap();
+    let dispatch = Dispatch::open_read_only(&database).unwrap();
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained.status(),
+        ansi_dispatch::QueueItemStatus::DeadLettered
+    );
+    assert_eq!(retained.attempt_count(), 1);
+    let mut failures = Vec::new();
+    for event in dispatch.list_events(&EventFilter::default()).unwrap() {
+        if event.event_type == ansi_dispatch::event_types::ATTEMPT_FAILED {
+            failures.push(event);
+        }
+    }
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].payload["error_code"], "agent_spec_invalid");
+    assert_eq!(
+        failures[0].payload["error"],
+        "the original agent declaration is invalid"
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "persistence retry must not replay a permanently failed worker"
+    );
+}
+
+#[test]
+fn persisted_completion_does_not_fail_when_publication_routing_fails() {
+    let temporary = TempDir::new().unwrap();
+    let database = temporary.path().join("ansi.sqlite");
+    let revision = project(temporary.path());
+    let routes = revision.routes().unwrap();
+    let mut dispatch = Dispatch::open(&database).unwrap();
+    ingest_and_route(&mut dispatch, &routes, draft(0)).unwrap();
+    let now = current_time_ms().unwrap();
+    let claim = dispatch
+        .claim_next_queue_item(
+            "worker",
+            ClaimToken::new("claim").unwrap(),
+            AGENT_LEASE_MS,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    dispatch
+        .start_claimed_attempt(
+            &claim,
+            now,
+            runtime_identity(now),
+            runtime_identity(now),
+            &format_timestamp_now(),
+            None,
+        )
+        .unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_publication_routing BEFORE INSERT ON journal_entries
+             WHEN NEW.event_type = 'runtime.queue_item.unhandled'
+             BEGIN SELECT RAISE(FAIL, 'injected publication routing failure'); END;",
+        )
+        .unwrap();
+
+    let committed = commit_agent_execution(
+        &mut dispatch,
+        &claim,
+        &completed_with_publication(),
+        RetryPolicy::default(),
+    );
+    let routed = route_unrouted(&mut dispatch, &routes);
+    connection
+        .execute_batch("DROP TRIGGER reject_publication_routing")
+        .unwrap();
+
+    assert!(
+        committed.is_ok(),
+        "a committed success must not become a failed completion: {committed:?}"
+    );
+    assert!(
+        routed
+            .unwrap_err()
+            .to_string()
+            .contains("injected publication routing failure")
+    );
+    assert_eq!(
+        dispatch
+            .queue_item(claim.queue_item_id())
+            .unwrap()
+            .unwrap()
+            .status(),
+        ansi_dispatch::QueueItemStatus::Completed
+    );
+    assert_eq!(dispatch.unrouted_ingress_events().unwrap().len(), 1);
+}
+
+#[test]
+fn publication_routing_recovers_without_replaying_a_completed_worker() {
+    let temporary = TempDir::new().unwrap();
+    let database = temporary.path().join("ansi.sqlite");
+    let (started, received) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Arc::new(Mutex::new(released));
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let _sent = started.send(task.queue_item_id);
+            let _released = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            completed_with_publication()
+        }),
+    )
+    .unwrap();
+    runtime.ingest(draft(0)).unwrap();
+    let item = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_publication_routing BEFORE INSERT ON journal_entries
+             WHEN NEW.event_type = 'runtime.queue_item.unhandled'
+             BEGIN SELECT RAISE(FAIL, 'injected publication routing failure'); END;",
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let degraded = loop {
+        let health = runtime.health();
+        if health.error.is_some() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let completion_before = connection.query_row(
+        "SELECT event_id FROM journal_entries WHERE event_type = 'runtime.attempt.completed'",
+        [],
+        |row| row.get::<_, String>(0),
+    );
+    connection
+        .execute_batch("DROP TRIGGER reject_publication_routing")
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        let health = runtime.health();
+        if health.error.is_none() || std::time::Instant::now() >= deadline {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stopped = runtime.shutdown();
+
+    assert!(
+        degraded
+            .error
+            .unwrap_or_default()
+            .contains("injected publication routing failure")
+    );
+    assert!(recovered.error.is_none(), "{recovered:?}");
+    stopped.unwrap();
+    let completion_before = completion_before.unwrap();
+    let dispatch = Dispatch::open_read_only(&database).unwrap();
+    let retained = dispatch
+        .queue_item(&item.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status(), ansi_dispatch::QueueItemStatus::Completed);
+    assert_eq!(retained.attempt_count(), 1);
+    assert!(dispatch.unrouted_ingress_events().unwrap().is_empty());
+    let events = dispatch.list_events(&EventFilter::default()).unwrap();
+    let mut completions = Vec::new();
+    let mut failures = 0;
+    let mut publications = 0;
+    for event in events {
+        if event.event_type == ansi_dispatch::event_types::ATTEMPT_COMPLETED {
+            completions.push(event.id);
+        }
+        if event.event_type == ansi_dispatch::event_types::ATTEMPT_FAILED {
+            failures += 1;
+        }
+        if event.event_type == "example.finished" {
+            publications += 1;
+        }
+    }
+    assert_eq!(completions, vec![completion_before]);
+    assert_eq!(failures, 0);
+    assert_eq!(publications, 1);
+    assert!(
+        received.try_recv().is_err(),
+        "routing recovery must not replay the producer"
+    );
+}
+
+fn completed_with_publication() -> AgentExecution {
+    AgentExecution::Completed(AttemptCompletion::new(
+        format_timestamp_now(),
+        ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+        Map::new(),
+        vec![ansi_dispatch::AttemptControl::publish(
+            "publication",
+            "example.finished",
+            Map::new(),
+            None,
+            0,
+        )],
+    ))
+}
+
+#[test]
 fn plugin_grants_follow_the_agent_declaration() {
     let manifest = ansi_plugin::parse_manifest(
         b"name: gmail\nversion: 1\ndescription: Mail.\nmcp: https://s.test/mcp\nauth: {provider: google, scopes: [s]}\ntools:\n  search: read\n",
