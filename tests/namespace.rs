@@ -34,8 +34,20 @@ struct Runtime {
 
 impl Runtime {
     fn start() -> Self {
+        Self::start_with_agent(false)
+    }
+
+    fn start_with_agent(authored: bool) -> Self {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
+        if authored {
+            fs::create_dir(root.path().join("agents")).unwrap();
+            fs::write(
+                root.path().join("agents/researcher.md"),
+                "---\nname: Researcher\ndescription: Test researcher\nmodel: absent\n---\nTest agent.\n",
+            )
+            .unwrap();
+        }
         // Nothing listens on port 1, so the one turn fails at once.
         fs::write(
             root.path().join("ansi.toml"),
@@ -216,4 +228,40 @@ fn the_served_namespace_matches_its_specification() {
          and rerun with ANSI_BLESS_NAMESPACE=1. Served:\n{}",
         serde_json::to_string_pretty(&served).unwrap()
     );
+}
+
+
+#[test]
+fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
+    let runtime = Runtime::start_with_agent(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let record = json!({
+        "op": "send",
+        "agent": "researcher",
+        "text": "test",
+        "key": "same-logical-turn",
+    });
+    let line = format!("{record}\n");
+    let send = |client: &mut Client| -> Value {
+        serde_json::from_slice(
+            &client.call("sessions/self/ctl", line.as_bytes()).unwrap(),
+        ).unwrap()
+    };
+    let first = send(&mut client);
+    drop(client);
+    // A new connection can retry without knowing whether the first write
+    // was accepted. The retained reply must name the same turn and run.
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let repeated = send(&mut client);
+    assert_eq!(first["queued"], repeated["queued"]);
+    assert_eq!(first["queued"]["turn"], 1);
+    assert_eq!(client.list("sessions/self/turns").unwrap(), vec!["1"]);
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let event_id = first["queued"]["event_id"].as_str().unwrap();
+    let event: Value = serde_json::from_slice(
+        &root.read(&format!("journal/events/{event_id}")).unwrap(),
+    ).unwrap();
+    assert_eq!(event["payload"]["agent_id"], "researcher");
+    assert_eq!(event["payload"]["context"]["mode"], "standalone");
 }
