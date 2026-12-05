@@ -102,6 +102,9 @@ pub struct Admission {
     /// Input handed to the child as untrusted evidence.
     #[serde(default)]
     pub stdin: Option<String>,
+    /// Optional structured input to the child's first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Map<String, Value>>,
 }
 
 /// A turn to queue in a session.
@@ -122,6 +125,9 @@ pub struct Message {
     /// The invocation context; the latest turn's otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Map<String, Value>>,
+    /// Caller-supplied structured input to this turn, not inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Map<String, Value>>,
     /// Makes a retried send the same turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

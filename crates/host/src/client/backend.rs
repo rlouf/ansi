@@ -449,6 +449,7 @@ impl Backend {
                 agent: Some(agent.slug.clone()),
                 revision_id: Some(revision_id.to_owned()),
                 context: Some(context),
+                input: None,
                 key: None,
             }),
         )?;

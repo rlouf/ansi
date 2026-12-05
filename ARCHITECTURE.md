@@ -271,6 +271,21 @@ client of it without reading anything of ours but the `help` files.
 
 ## What the story requires of the code
 
+- **The namespace is the API.** Every externally visible runtime operation
+  must be expressible through the versioned 9P namespace. Frontends and
+  protocol adapters translate into that namespace; they do not define a
+  second set of runtime semantics. The CLI, ACP, HTTP bridge, and SDKs may
+  provide idiomatic interfaces, protocol-specific authentication, framing,
+  or presentation, but admission, authorization of runtime actions,
+  lifecycle, persistence, ordering, cancellation, and recovery belong to
+  the runtime. In the other direction, external capabilities enter an
+  agent's namespace as resources or typed actions, not as separate agent
+  execution paths. If an adapter needs a capability that the namespace
+  cannot express, extend the namespace and its contract first, then make
+  the adapter a client of it. Equivalent operations under equivalent
+  authority must have equivalent runtime effects, regardless of frontend
+  or transport. Internal implementation protocols (such as the VM shell
+  controller) are not public runtime APIs and are outside this rule.
 - **Dependencies point down the story.** `interpreter` is the shared
   vocabulary: `ui` and `host` both depend on it and never on each other;
   `acp` sits beside `cli` as an editor frontend depending on `host`,

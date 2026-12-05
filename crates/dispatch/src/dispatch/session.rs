@@ -154,6 +154,7 @@ pub struct SessionMessageRequest {
     pub(crate) run_id: RunId,
     pub(crate) idempotency_key: Option<String>,
     pub(crate) context: Option<Map<String, Value>>,
+    pub(crate) input: Option<Map<String, Value>>,
     pub(crate) lock_keys: Vec<String>,
 }
 
@@ -174,6 +175,7 @@ impl SessionMessageRequest {
             run_id,
             idempotency_key: None,
             context: None,
+            input: None,
             lock_keys: Vec::new(),
         }
     }
@@ -181,6 +183,12 @@ impl SessionMessageRequest {
     /// Pins host-owned execution context to this message across retries.
     pub fn with_context(mut self, context: Map<String, Value>) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    /// Retains caller-supplied structured input separately from the instruction.
+    pub fn with_input(mut self, input: Option<Map<String, Value>>) -> Self {
+        self.input = input;
         self
     }
 

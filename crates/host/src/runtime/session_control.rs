@@ -252,6 +252,7 @@ pub(super) fn session_control(
                 agent,
                 revision_id,
                 context,
+                input,
                 key,
             } = message;
             let id = id.as_str();
@@ -269,6 +270,51 @@ pub(super) fn session_control(
                         "an agent can send follow-ups only to its direct children",
                     ));
                 }
+                let turns = crate::Projection::new(dispatch).turns(id)?;
+                // A retried submission must resolve before allocating a new run,
+                // or applying admission limits to work already admitted.
+                if let Some(key) = key.as_deref().filter(|key| !key.is_empty()) {
+                    let retry_key = format!("job-send:{id}:{key}");
+                    for (index, turn) in turns.iter().enumerate() {
+                        let event = dispatch
+                            .get_event(turn.event_id())?
+                            .ok_or_else(|| RuntimeError::new("the session's request is missing"))?;
+                        if event.idempotency_key.as_deref() != Some(retry_key.as_str()) {
+                            continue;
+                        }
+                        if event.payload.get("message").and_then(Value::as_str)
+                            != Some(text.as_str())
+                            || input.as_ref()
+                                != event.payload.get("input").and_then(Value::as_object)
+                            || agent
+                                .as_deref()
+                                .is_some_and(|agent| agent != turn.target_agent())
+                            || revision_id
+                                .as_deref()
+                                .is_some_and(|revision| Some(revision) != turn.project_revision())
+                            || context.as_ref().is_some_and(|context| {
+                                Some(context)
+                                    != event.payload.get("context").and_then(Value::as_object)
+                            })
+                        {
+                            return Err(RuntimeError::new(
+                                "submission key already names a different request",
+                            ));
+                        }
+                        let run_id = event.run_id.as_deref().ok_or_else(|| {
+                            RuntimeError::new("the retained request has no run id")
+                        })?;
+                        let mut status =
+                            crate::runtime_services::session_status(dispatch, id, delegation)?;
+                        status["queued"] = serde_json::json!({
+                            "turn": index + 1,
+                            "event_id": turn.event_id(),
+                            "queue_item_id": turn.id().as_str(),
+                            "run_id": run_id,
+                        });
+                        return Ok(status);
+                    }
+                }
                 if let Some(delegation) = delegation
                     && tree_outstanding(dispatch, &children, &delegation.root_session)?
                         >= delegation.limits.max_outstanding
@@ -281,7 +327,6 @@ pub(super) fn session_control(
                 // context from its latest turn; a first turn names them, the
                 // way session.start does, and a caller may pin a newer
                 // revision or a fresh context on any turn.
-                let turns = crate::Projection::new(dispatch).turns(id)?;
                 let turn_number = turns.len() + 1;
                 let latest = turns
                     .last()
@@ -300,6 +345,9 @@ pub(super) fn session_control(
                 };
                 let revision_id = match revision_id {
                     Some(revision_id) if !revision_id.is_empty() => revision_id,
+                    None if latest.is_none() && !is_guest => {
+                        state.project.revision.revision_id().to_owned()
+                    }
                     _inherited => latest
                         .as_ref()
                         .and_then(|(turn, _event)| turn.project_revision())
@@ -335,6 +383,18 @@ pub(super) fn session_control(
                 let agent = revision
                     .agent(&agent_slug)
                     .ok_or_else(|| RuntimeError::new("the session's agent is missing"))?;
+                validate_turn_input(agent, input.as_ref(), latest.is_none())?;
+                let context = if latest.is_none() && context.is_empty() && !is_guest {
+                    let invocation = InvocationContext::Standalone {
+                        cwd: super::agent_base_directory(agent, revision.project_root()),
+                    };
+                    serde_json::to_value(invocation)?
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| RuntimeError::new("invalid standalone invocation context"))?
+                } else {
+                    context
+                };
                 let run_id = format!("run-{}", Uuid::new_v4());
                 let request = ansi_dispatch::SessionMessageRequest::new(
                     &text,
@@ -344,6 +404,7 @@ pub(super) fn session_control(
                     run_id.parse::<ansi_dispatch::RunId>()?,
                 )
                 .with_context(context)
+                .with_input(input)
                 .with_lock_keys(agent.locks.clone());
                 let request = match key {
                     Some(key) if !key.is_empty() => {
@@ -360,6 +421,7 @@ pub(super) fn session_control(
                         runtime_identity(now),
                     ),
                 )?;
+                let run_id = queued.run_id().as_str();
                 let mut status = crate::runtime_services::session_status(dispatch, id, delegation)?;
                 status["queued"] = serde_json::json!({
                     "turn": turn_number,
@@ -371,4 +433,27 @@ pub(super) fn session_control(
             }
         }
     }
+}
+
+/// Inputs are data, never execution context. The first direct invocation
+/// must satisfy its pinned declaration; text-only follow-ups remain valid.
+fn validate_turn_input(
+    agent: &ansi_manifest::AgentSpec,
+    input: Option<&Map<String, Value>>,
+    first: bool,
+) -> Result<(), RuntimeError> {
+    let Some(contract) = &agent.input else {
+        return Ok(());
+    };
+    if !first && input.is_none() {
+        return Ok(());
+    }
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&Value::Object(contract.schema.clone()))
+        .map_err(|error| RuntimeError::new(format!("invalid agent input schema: {error}")))?;
+    let value = Value::Object(input.cloned().unwrap_or_default());
+    validator
+        .validate(&value)
+        .map_err(|error| RuntimeError::new(format!("invalid agent input: {error}")))
 }

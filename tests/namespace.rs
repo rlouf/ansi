@@ -34,8 +34,25 @@ struct Runtime {
 
 impl Runtime {
     fn start() -> Self {
+        Self::start_with_agent(false)
+    }
+
+    fn start_with_agent(authored: bool) -> Self {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
+        if authored {
+            fs::create_dir(root.path().join("agents")).unwrap();
+            fs::write(
+                root.path().join("agents/researcher.md"),
+                "---\nname: Researcher\ndescription: Test researcher\nmodel: absent\n---\nTest agent.\n",
+            )
+            .unwrap();
+            fs::write(
+                root.path().join("agents/reviewer.md"),
+                "---\nname: Reviewer\nmodel: absent\ninput:\n  schema:\n    type: object\n    properties:\n      number: {type: integer}\n    required: [number]\n    additionalProperties: false\n---\nReview.\n",
+            )
+            .unwrap();
+        }
         // Nothing listens on port 1, so the one turn fails at once.
         fs::write(
             root.path().join("ansi.toml"),
@@ -216,4 +233,84 @@ fn the_served_namespace_matches_its_specification() {
          and rerun with ANSI_BLESS_NAMESPACE=1. Served:\n{}",
         serde_json::to_string_pretty(&served).unwrap()
     );
+}
+
+#[test]
+fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
+    let runtime = Runtime::start_with_agent(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let record = json!({
+        "op": "send",
+        "agent": "researcher",
+        "text": "test",
+        "key": "same-logical-turn",
+    });
+    let line = format!("{record}\n");
+    let send = |client: &mut Client| -> Value {
+        serde_json::from_slice(&client.call("sessions/self/ctl", line.as_bytes()).unwrap()).unwrap()
+    };
+    let first = send(&mut client);
+    drop(client);
+    // A new connection can retry without knowing whether the first write
+    // was accepted. The retained reply must name the same turn and run.
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let repeated = send(&mut client);
+    assert_eq!(first["queued"], repeated["queued"]);
+    let conflicting = json!({
+        "op": "send",
+        "agent": "researcher",
+        "text": "a different request",
+        "key": "same-logical-turn",
+    });
+    assert!(
+        client
+            .call("sessions/self/ctl", format!("{conflicting}\n").as_bytes())
+            .is_err()
+    );
+    assert_eq!(first["queued"]["turn"], 1);
+    assert_eq!(client.list("sessions/self/turns").unwrap(), vec!["1"]);
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let event_id = first["queued"]["event_id"].as_str().unwrap();
+    let event: Value =
+        serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
+    assert_eq!(event["payload"]["agent_id"], "researcher");
+    assert_eq!(event["payload"]["context"]["mode"], "standalone");
+}
+
+#[test]
+fn typed_inputs_are_validated_and_retained() {
+    let runtime = Runtime::start_with_agent(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::attach(&runtime.socket(), &id).unwrap();
+    let mut record = json!({
+        "op": "send",
+        "agent": "reviewer",
+        "text": "review",
+        "key": "review-42",
+    });
+    let send = |client: &mut Client, record: &Value| {
+        client.call("sessions/self/ctl", format!("{record}\n").as_bytes())
+    };
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": "42"});
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": 42, "extra": true});
+    assert!(send(&mut client, &record).is_err());
+    record["input"] = json!({"number": 42});
+    let reply: Value = serde_json::from_slice(&send(&mut client, &record).unwrap()).unwrap();
+    assert_eq!(reply["queued"]["turn"], 1);
+    let same: Value = serde_json::from_slice(&send(&mut client, &record).unwrap()).unwrap();
+    assert_eq!(reply["queued"], same["queued"]);
+    record["input"] = json!({"number": 43});
+    assert!(send(&mut client, &record).is_err());
+    assert_eq!(client.list("sessions/self/turns").unwrap(), vec!["1"]);
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let event_id = reply["queued"]["event_id"].as_str().unwrap();
+    let event: Value =
+        serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
+    assert_eq!(event["payload"]["input"], json!({"number": 42}));
+    let followup = json!({"op": "send", "text": "Explain your review."});
+    let reply: Value = serde_json::from_slice(&send(&mut client, &followup).unwrap()).unwrap();
+    assert_eq!(reply["queued"]["turn"], 2);
 }

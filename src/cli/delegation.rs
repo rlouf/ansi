@@ -61,6 +61,7 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
             objective: prompt,
             key: uuid::Uuid::new_v4().to_string(),
             stdin: input,
+            input: None,
             cwd: Some(std::env::current_dir()?),
             revision_id: host.revision_id().to_owned(),
             agent: host.agent_slug().to_owned(),

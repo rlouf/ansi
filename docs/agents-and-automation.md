@@ -73,6 +73,7 @@ For one-off instruction overrides without creating a file in `agents/`, pass `--
 | `schedules` | Cron expressions (`- cron: "0 9 * * 1"`, optional `timezone` and `catchup`) |
 | `subscribes` | Event types, shell globs (`github.*`), or `{event, where}` payload filters |
 | `publishes` | Event types this agent is allowed to publish via `/events/publish` |
+| `input` | Optional JSON Schema for the first direct invocation and later explicit structured inputs |
 | `output` | Enforce a JSON Schema on the final answer (and optionally auto-publish it as an `event`) |
 | `session` | `per-event` *(default for event-triggered runs)*, `shared`, or a template |
 | `limits` / `max_model_calls` | Cap steps, timeouts, or hook retries |
@@ -82,6 +83,29 @@ For one-off instruction overrides without creating a file in `agents/`, pass `--
 | `enabled` | Set `false` to pause an agent without deleting it |
 
 Unknown keys are rejected when the workspace loads, so typos are caught early by `ansi doctor`.
+
+## Callable agents with structured inputs
+
+Declare an input contract in an agent's frontmatter:
+
+```yaml
+input:
+  schema:
+    type: object
+    properties:
+      number: {type: integer, minimum: 1}
+    required: [number]
+    additionalProperties: false
+```
+
+A direct turn can supply an input object separately from its instruction.
+For example, the [Python SDK](../sdk/python/README.md) accepts
+`session.run("Review this PR", input={"number": 42})`. The runtime validates
+the first turn and any explicit input on later turns. Ordinary text
+follow-ups are still allowed. Input is retained in the turn's request event,
+readable at `/events/trigger.json` under `payload.input` while the turn runs.
+Child spawn and send actions accept the same object. Event-routed agents
+continue to receive the original event payload.
 
 ## Reusable skills (`skills/`)
 

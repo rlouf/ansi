@@ -35,6 +35,7 @@ fn load_builds_a_stable_revision_and_filters_disabled_agents() {
             description: "Reports current state.".to_owned(),
             schedule_count: 0,
             source_address: revision.agents["zulu"].content_address.to_string(),
+            input: None,
         }]
     );
 }

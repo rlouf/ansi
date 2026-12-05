@@ -429,8 +429,8 @@ fn build_turn_prompt(
     mounted_tools: &[(String, Option<String>)],
     skill_catalog: &crate::skills::SkillCatalog,
 ) -> (String, String) {
-    let objective = match timeline::user_message(&task.event) {
-        Some(message) => message.to_owned(),
+    let objective = match timeline::user_objective(&task.event) {
+        Some(message) => message,
         None => {
             let event_json = serde_json::to_string_pretty(&json!({
                 "id": task.event.id,

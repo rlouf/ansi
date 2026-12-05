@@ -89,8 +89,8 @@ pub(super) fn agent_invocation(
     );
     let context = serde_json::to_string(&Value::Object(timeline_event.clone()))
         .unwrap_or_else(|_error| "{}".to_owned());
-    let (objective, context, timeline) = match timeline::user_message(&task.event) {
-        Some(message) => (message.to_owned(), String::new(), task.timeline.clone()),
+    let (objective, context, timeline) = match timeline::user_objective(&task.event) {
+        Some(message) => (message, String::new(), task.timeline.clone()),
         None => {
             let mut timeline = task.timeline.clone();
             timeline.push(timeline_event);

@@ -115,6 +115,9 @@ pub struct ActiveAgent {
     pub schedule_count: usize,
     /// Identifies the exact loaded Markdown source.
     pub source_address: String,
+    /// The authored input contract, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<ansi_manifest::InputSpec>,
 }
 
 /// Returns a safe public view of the active project revision.
@@ -283,6 +286,7 @@ impl ProjectRevision {
                 description: agent.description.clone(),
                 schedule_count: agent.schedules.len(),
                 source_address: agent.content_address.to_string(),
+                input: agent.input.clone(),
             })
             .collect()
     }

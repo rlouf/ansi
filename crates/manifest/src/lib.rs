@@ -17,7 +17,7 @@ pub use project::{validate_agent, validate_mount_graph};
 pub use runner::{RunnerKind, RunnerSpec};
 pub use spec::{
     AgentMountResource, AgentSpec, BashOutputSpec, BashTruncationSpec, CapabilityId, ContextSpec,
-    DeliverySemantics, EventRegistry, ExecutorSpec, JobsSpec, LimitsSpec, ModelSpec, MountMode,
-    MountSpec, OutputSpec, RetrySpec, ScheduleEntry, SubscriptionSpec, agent_subscribes_to,
-    scheduled_event_type,
+    DeliverySemantics, EventRegistry, ExecutorSpec, InputSpec, JobsSpec, LimitsSpec, ModelSpec,
+    MountMode, MountSpec, OutputSpec, RetrySpec, ScheduleEntry, SubscriptionSpec,
+    agent_subscribes_to, scheduled_event_type,
 };

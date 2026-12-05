@@ -1,12 +1,61 @@
 # ansi
 
-**An agent is a session.**
+**A place for agents to live.**
 
-ansi is a sandboxed terminal coding agent and durable session runtime. Work with an agent interactively or in Unix pipelines, let it run in the background while you keep your terminal, step directly into its Linux shell when you want to take over, and inspect or fork any conversation later.
+ansi is an open-source agent runtime. It provides the environment in which
+agents execute: an isolated Linux
+workspace, authenticated access to external services, durable sessions,
+scheduling, and communication between agents. Applications connect to the
+runtime instead of implementing this infrastructure themselves.
 
-You can use ansi as your primary coding agent **or** run Claude Code and Codex inside ansi's sandboxed micro-VM (`ansi run claude`, `ansi run codex`) with host-managed credentials and shared tools.
+An agent can run in the background, survive its client disconnecting, and be
+resumed, inspected, steered, or forked from another client. Run ansi on your
+laptop or on a server and interact with it through the terminal, an editor,
+the Python SDK, or its native protocol.
+
+ansi includes a terminal coding agent, but the runtime is not tied to coding,
+a particular model, or a particular harness. You can run Claude Code and
+Codex inside it too, with host-managed credentials and access to granted tools.
+
+Inspired by Plan 9, ansi exposes its resources and capabilities through a
+versioned 9P filesystem. Tools are executable commands, session state is
+readable as files, and events are streams. The CLI, SDK, editor integration
+and HTTP bridge are clients or adapters to the same runtime, not independent
+agent implementations.
 
 ## See it work
+
+### As an application backend
+
+Run a configured workspace's agents on a server:
+
+```sh
+ansi runtime serve --listen 127.0.0.1:5640
+```
+
+Connect from Python (install with `python -m pip install ./sdk/python`
+from this checkout):
+
+```python
+import asyncio
+from ansi import Runtime
+
+async def main():
+    async with Runtime.connect("tcp://127.0.0.1:5640") as runtime:
+        session = await runtime.spawn(agent="researcher")
+        print(await session.run("Summarize this week's customer feedback."))
+
+asyncio.run(main())
+```
+
+Here, `researcher` is a declared agent in the server's workspace. The
+application does not need its own model API keys, plugin credentials,
+sandbox or agent loop. The same SDK works locally over a Unix socket.
+See the [Python SDK](sdk/python/README.md) for background execution,
+reconnection and streaming. The experimental TCP listener is unauthenticated;
+use loopback with an SSH tunnel, not a public endpoint.
+
+### As an interactive coding agent
 
 ```console
 $ cd my-project
@@ -19,26 +68,53 @@ Yes. The added regression test exercises them.
 $ git diff
 ```
 
-Or open an interactive session with `ansi`, or hand off longer work in the background:
+Work interactively, run in the background, or take over the agent's live shell:
 
 ```sh
 ansi spawn --name tests 'Fix the failing integration tests'
 ansi attach tests                  # watch conversation & progress live
 ansi send --steer tests 'Skip snapshot tests for now'
-ansi attach --shell tests          # step into the agent's live VM shell (Ctrl-] returns control)
-ansi show request --last           # inspect the exact prompt sent to the model
+ansi attach --shell tests          # take over the live VM shell
+ansi show request --last           # inspect the exact model request
 ```
 
-## Why ansi?
+Prefer an existing coding harness? Run `ansi run claude` or `ansi run codex`.
 
-- **Safe without approval prompts.** Every command runs inside a lightweight Linux micro-VM with only your project mounted at `/workspace` and no direct internet access. Your home directory, SSH keys, and API keys stay on the host — so there are no constant "Allow?" popups and no need for YOLO flags.
-- **Durable sessions you own.** Every turn, command, output, and model request is recorded locally. Close your terminal and resume tomorrow (`ansi --continue`), fork before trying a risky change (`/fork`), run work in the background (`ansi spawn`), or audit any past step (`ansi show`).
-- **One tool: Bash.** The agent works with ordinary Unix commands (`rg`, `git`, `jq`, `cargo`, `pytest`) in a persistent shell rather than a bloated catalog of custom tool schemas. Because it's a real shell, you can take over live with `ansi attach --shell` and hand control right back with `Ctrl-]`.
-- **Zero-bloat plugins (MCP).** Connect any HTTP or local stdio MCP server interactively (`ansi plugins add`) with credentials kept on the host. Granted tools appear inside the VM as executable commands under `/tools/<plugin>/<tool>`, so they don't bloat prompts and large outputs can be filtered with `jq` before entering context.
-- **Bring your own model, harness, or editor.** Works with Anthropic, ChatGPT/Codex, OpenAI, Google Gemini, OpenRouter, Ollama, LM Studio, and vLLM. Already love Claude Code or Codex? Run `ansi run claude` or `ansi run codex` inside ansi's VM. Prefer an editor UI? Connect Zed, Toad, JetBrains, or Neovim via `ansi acp`.
-- **Agents as files that scale to automation.** Define reusable agents (`agents/*.md`), skills (`skills/*/SKILL.md`), hooks, and VM toolchains (`ansi.toml`) right in git. The same agents you run interactively can run on a cron schedule or react to events via `ansi runtime serve`.
+### As an automation runtime
 
-For the full high-level mental model, see **[How ansi Works](docs/how-ansi-thinks.md)**.
+Define agents, their skills, capability grants and schedules in versioned
+workspace files. The same agent can run interactively, on a schedule,
+or in response to a webhook or another agent's event.
+
+```yaml
+# agents/reviewer.md
+---
+name: Reviewer
+model: claude
+plugins:
+  github: [read]
+subscribes:
+  - pr.opened
+---
+
+Review the pull request that triggered this session.
+```
+
+Start the workspace runtime with `ansi runtime serve`. See
+[Agents and automation](docs/agents-and-automation.md) for event routing and
+the optional HTTP webhook bridge.
+
+## What the runtime provides
+
+- **Isolated execution.** Commands run inside a Linux micro-VM, with a persistent shell per session, a mounted workspace and no direct internet access. Host credentials stay outside the VM.
+- **Durable, addressable sessions.** Turns, commands, outputs and model requests are journaled. Disconnect, reconnect, inspect history, or fork a conversation without tying the agent's lifecycle to its client.
+- **Authenticated capabilities.** Connect HTTP or stdio MCP services once on the host. Granted tools appear as executable commands under `/tools/<plugin>/<tool>`. Agents can discover them on demand and compose them with ordinary Unix utilities.
+- **Scheduling and composition.** Agents can spawn child sessions, publish and wait for events, run on schedules, and coordinate through the same namespace. Define reusable agents, skills, hooks and toolchains in git.
+- **Model and harness independence.** Use Anthropic, ChatGPT/Codex, OpenAI, Gemini, OpenRouter, Ollama, LM Studio or vLLM; use the built-in harness or run Claude Code and Codex inside the runtime.
+- **One interface, many clients.** Use the CLI, ACP-compatible editors, Python SDK or 9P directly; integrate external systems through the HTTP bridge. No separate execution semantics for each interface.
+
+For the high-level mental model, see **[How ansi Works](docs/how-ansi-thinks.md)**.
+For the protocol and design invariants, see **[ARCHITECTURE.md](ARCHITECTURE.md)** and **[spec/](spec/README.md)**.
 
 ## Quick start
 
@@ -77,6 +153,7 @@ ansi run claude                   # or run Claude Code inside ansi's sandboxed V
 
 | Guide | What you'll learn |
 |---|---|
+| **[Remote runtime & Python SDK](docs/remote-runtime.md)** | Connect applications to a local or remote runtime; run, observe and resume sessions from Python |
 | **[Quickstart Tour](docs/quickstart.md)** | Guided 10-minute walkthrough from install to interactive chat, pipes, background work, shell handoff, and replay |
 | **[How ansi Works](docs/how-ansi-thinks.md)** | High-level overview of VM isolation, durable sessions, Bash + `/tools`, context management, and why each benefits you |
 | **[Coming from Other Harnesses](docs/coming-from-other-harnesses.md)** | Concept mapping from Claude Code, Codex CLI, and Cursor — plus running `ansi run claude` / `ansi run codex` inside the VM |

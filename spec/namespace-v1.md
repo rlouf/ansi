@@ -51,7 +51,39 @@ parameter keeps the bare flag and the runtime option automatically falls back to
 
 The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.
 
-## 4. Conformance
+## 4. Trusted frontend admission
+
+On a trusted attachment to a session's own `sessions/self/ctl`, the first
+`send` MAY omit the revision and invocation context. The runtime resolves
+the active project revision and derives a standalone invocation context
+from that revision's agent and base directory. The agent slug and text are
+still required on the first send. Later sends inherit the pinned revision
+and context unless a trusted frontend explicitly supplies replacements.
+
+The optional `key` identifies the logical send within this session. A
+repeated key returns the retained queue item, one-based turn number and
+reserved run ID rather than admitting another turn. Clients MUST NOT reuse
+a key for a different logical submission.
+
+## 5. Direct turn inputs
+
+A session `send` record MAY include an `input` JSON object, independently
+of `text`, and the child `spawn` action and `sessions/new` control MAY
+carry the same field. An authored agent may declare `input.schema` (Draft
+2020-12). The runtime validates first direct turns (omission is validated
+as an empty object) and any explicitly supplied follow-up input against
+the pinned agent declaration before admitting work. Text-only follow-ups
+are allowed. Event-routed invocations keep their event payload contract.
+
+The runtime records explicitly supplied input in the immutable
+`session.message.requested` event at `payload.input`. It is available
+from `/events/trigger.json` while that turn runs, and to authorized
+journal readers afterwards. Input is not inherited, and keyed retries
+with different input are refused. The existing `turns/N/input` text file
+retains its meaning. Input contracts are discoverable from the root
+`status` document in `project.agents[].input`.
+
+## 6. Conformance
 
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by

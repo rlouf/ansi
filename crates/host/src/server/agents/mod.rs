@@ -275,7 +275,8 @@ impl Directories {
                         "cwd": { "type": "string", "minLength": 1, "description": "Optional working directory (defaults to parent's cwd)" },
                         "revision_id": { "type": "string", "minLength": 1, "description": "Optional project revision id" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" },
-                        "stdin": { "type": "string", "description": "Optional stdin evidence text" }
+                        "stdin": { "type": "string", "description": "Optional stdin evidence text" },
+                        "input": { "type": "object", "description": "Structured input for the first turn" }
                     }
                 }),
                 Arc::clone(&agents),
@@ -290,6 +291,7 @@ impl Directories {
                     "properties": {
                         "session": { "type": "string", "minLength": 1, "description": "Child name, session id, /sessions/<name>, or 'self'" },
                         "text": { "type": "string", "minLength": 1, "description": "Prompt text to send" },
+                        "input": { "type": "object", "description": "Structured input for this turn" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" }
                     }
                 }),
@@ -465,6 +467,16 @@ impl New {
             agent,
             cwd: cwd.map(PathBuf::from),
             stdin: named("stdin").map(str::to_owned),
+            input: match record.get("input") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(input)) => Some(input.clone()),
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "input must be an object",
+                    ));
+                }
+            },
         });
         let admitted = self.0.act_with_trust(admission.to_params(), trusted)?;
         let id = admitted
