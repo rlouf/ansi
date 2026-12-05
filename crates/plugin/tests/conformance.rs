@@ -1,5 +1,5 @@
 use ansi_plugin::{
-    AuthKind, Decision, ErrorCode, Grants, MANIFEST_VERSION, OAuthClientSpec, OAuthProvider,
+    AuthSpec, Decision, ErrorCode, Grants, MANIFEST_VERSION, OAuthClientSpec, OAuthProvider,
     Permission, Source, StdioCwd, ToolCatalogue, ToolSpec, decide, parse_manifest,
 };
 use serde_json::json;
@@ -17,9 +17,15 @@ tools:
 "#;
     let manifest = parse_manifest(source).unwrap();
     assert_eq!(manifest.mcp_url(), Some("https://example.test/mcp"));
-    let auth = manifest.auth.as_ref().unwrap();
-    assert_eq!(auth.provider, OAuthProvider::Mcp);
-    assert!(auth.scopes.is_empty());
+    assert_eq!(
+        manifest.auth.as_ref(),
+        Some(&AuthSpec::OAuth2 {
+            provider: OAuthProvider::Mcp,
+            scopes: Vec::new(),
+            identity: None,
+            client: None,
+        })
+    );
     assert_eq!(manifest.tools["search"], Permission::Read);
     assert_eq!(manifest.tools["create_item"], Permission::Write);
     assert_eq!(
@@ -43,12 +49,8 @@ tools:
             }),
         },
     );
-    assert!(
-        catalogue
-            .validate("search", &json!({"query": "hi"}))
-            .is_ok()
-    );
-    assert!(catalogue.validate("search", &json!({})).is_err());
+    assert!(catalogue.get("search").is_some());
+    assert_eq!(catalogue.names(), vec!["search"]);
 }
 
 #[test]
@@ -315,7 +317,7 @@ tools:
 "#,
     )
     .unwrap();
-    assert_eq!(no_auth.auth.as_ref().unwrap().kind, AuthKind::None);
+    assert_eq!(no_auth.auth.as_ref(), Some(&AuthSpec::None));
     assert_eq!(
         no_auth.headers.get("x-tenant").map(String::as_str),
         Some("acme")
@@ -335,9 +337,12 @@ tools:
 "#,
     )
     .unwrap();
-    let auth = bearer.auth.as_ref().unwrap();
-    assert_eq!(auth.kind, AuthKind::Bearer);
-    assert_eq!(auth.env.as_deref(), Some("INTERNAL_TOKEN"));
+    assert_eq!(
+        bearer.auth.as_ref(),
+        Some(&AuthSpec::Bearer {
+            env: Some("INTERNAL_TOKEN".to_owned()),
+        })
+    );
 
     let bearer_short = parse_manifest(
         br#"
@@ -351,7 +356,10 @@ tools:
 "#,
     )
     .unwrap();
-    assert_eq!(bearer_short.auth.as_ref().unwrap().kind, AuthKind::Bearer);
+    assert_eq!(
+        bearer_short.auth.as_ref(),
+        Some(&AuthSpec::Bearer { env: None })
+    );
 
     let header_auth = parse_manifest(
         br#"
@@ -369,11 +377,14 @@ tools:
 "#,
     )
     .unwrap();
-    let auth = header_auth.auth.as_ref().unwrap();
-    assert_eq!(auth.kind, AuthKind::Header);
-    assert_eq!(auth.header.as_deref(), Some("x-api-key"));
-    assert_eq!(auth.prefix.as_deref(), Some("Key "));
-    assert_eq!(auth.env.as_deref(), Some("KEYED_API_KEY"));
+    assert_eq!(
+        header_auth.auth.as_ref(),
+        Some(&AuthSpec::Header {
+            header: "x-api-key".to_owned(),
+            prefix: Some("Key ".to_owned()),
+            env: Some("KEYED_API_KEY".to_owned()),
+        })
+    );
 
     let static_oauth = parse_manifest(
         br#"
@@ -392,11 +403,16 @@ tools:
     )
     .unwrap();
     assert_eq!(
-        static_oauth.auth.as_ref().unwrap().client,
-        Some(OAuthClientSpec {
-            client_id: Some("corp-app-123".to_owned()),
-            client_id_env: None,
-            client_secret_env: Some("CORP_CLIENT_SECRET".to_owned()),
+        static_oauth.auth.as_ref(),
+        Some(&AuthSpec::OAuth2 {
+            provider: OAuthProvider::Mcp,
+            scopes: vec!["read".to_owned()],
+            identity: None,
+            client: Some(OAuthClientSpec {
+                client_id: Some("corp-app-123".to_owned()),
+                client_id_env: None,
+                client_secret_env: Some("CORP_CLIENT_SECRET".to_owned()),
+            }),
         })
     );
 
@@ -421,7 +437,7 @@ tools:
     );
     assert_eq!(spec.env, vec!["DATABASE_URL"]);
     assert_eq!(spec.cwd, StdioCwd::Plugin);
-    assert_eq!(stdio.auth.as_ref().unwrap().kind, AuthKind::None);
+    assert_eq!(stdio.auth.as_ref(), Some(&AuthSpec::None));
 
     // Invalid combinations are rejected.
     for (bad, expected) in [

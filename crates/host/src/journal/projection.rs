@@ -552,50 +552,18 @@ pub(crate) fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
     }
     let result = event.payload.get("result")?;
     let usage = result.get("usage").and_then(Value::as_object)?;
-    let input_tokens = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    let cached_tokens = usage
-        .get("cached_tokens")
-        .or_else(|| usage.get("cache_read_input_tokens"))
-        .or_else(|| {
-            usage
-                .get("input_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .or_else(|| {
-            usage
-                .get("prompt_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation_tokens = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let normalized = ansi_agent::NormalizedUsage::from_json(usage).unwrap_or_default();
     let context_window_tokens = result
         .get("context_window_tokens")
         .or_else(|| usage.get("context_window_tokens"))
         .and_then(Value::as_u64)
         .filter(|tokens| *tokens > 0);
     Some(AttemptUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-        cached_tokens,
-        cache_creation_tokens,
+        input_tokens: normalized.input_tokens,
+        output_tokens: normalized.output_tokens,
+        total_tokens: normalized.total_tokens,
+        cached_tokens: normalized.cached_input_tokens,
+        cache_creation_tokens: normalized.cache_creation_input_tokens,
         context_window_tokens,
     })
 }

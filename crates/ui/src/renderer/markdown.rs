@@ -309,16 +309,6 @@ impl MarkdownStreamer {
     }
 }
 
-/// Reports whether a notice body looks like `/diff` or unified diff output.
-pub(super) fn is_diff_notice(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.starts_with("diff --git ")
-            || line.starts_with("@@ ")
-            || line == "diffstat:"
-            || line == "status:"
-    })
-}
-
 /// Applies restrained unified-diff styling to one line, or returns `None` to
 /// leave the line in the terminal's default foreground.
 pub(super) fn style_diff_line(line: &str, style: OutputStyle) -> Option<String> {

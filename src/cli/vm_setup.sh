@@ -40,14 +40,8 @@ if [ -z "${ANSI_SHELL_CONTROLLER:-}" ]; then
     fi
 fi
 
-controller=${ANSI_SHELL_CONTROLLER:-$binary_directory/ansi-shell}
 executor=${MINIMAL_VM_EXECUTOR:-$binary_directory/ansi-shell-guest}
 if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
-    if [ -z "${ANSI_SHELL_CONTROLLER:-}" ]; then
-        progress 'checking VM controller build'
-        cargo build --manifest-path "$source_directory/Cargo.toml" --target-dir "$source_directory/target" -p ansi-shell >&2
-        controller=$source_directory/target/debug/ansi-shell
-    fi
     if [ -z "${MINIMAL_VM_EXECUTOR:-}" ]; then
         rustup target add "$target" >&2
         progress 'checking Linux executor build'
@@ -64,10 +58,9 @@ if [ -f "$source_directory/crates/shell/Cargo.toml" ]; then
         executor=$source_directory/target/$target/release/ansi-shell
     fi
 fi
-[ -x "$controller" ] || fail "VM controller missing beside ANSI; reinstall an ANSI build that includes VM support"
 [ -x "$executor" ] || fail "Linux executor missing beside ANSI; reinstall an ANSI build that includes VM support"
 
-bundle_dir=$cache/microvm-v4
+bundle_dir=$cache/microvm-v5
 kernel=${MINIMAL_VM_KERNEL:-$bundle_dir/vmlinuz}
 initrd=${MINIMAL_VM_INITRD:-$bundle_dir/initramfs.cpio.gz}
 
@@ -96,4 +89,4 @@ elif [ ! -f "$kernel" ] || [ ! -f "$initrd" ]; then
     mv "$temporary/out/initramfs.cpio.gz" "$initrd"
 fi
 
-printf '%s\n' "$controller" "$executor" "$kernel" "$initrd" > "$configuration"
+printf '%s\n' "$executor" "$kernel" "$initrd" > "$configuration"

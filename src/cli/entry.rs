@@ -17,12 +17,12 @@ use super::init::{run_init, run_inline_onboarding};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::new::run_new;
 use super::ninep::run_ninep;
-use super::ops::{run_agents, run_doctor, run_events, run_models};
+use super::ops::{EventsCommand, run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
-use super::shell::{run_history, run_shell_control, shell_turn_lock};
+use super::shell::{run_history, run_shell_control};
 use super::shim::run_shell_helper;
 use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::{stderr_is_terminal, zsh};
@@ -59,25 +59,26 @@ pub fn run_coding_cli() -> ExitCode {
         return report_result(Err(error));
     }
     let automatic = match &cli.command {
-        None => {
-            cli.session.shell_session.is_none()
-                && !delegates(&cli.session)
-                && env::var_os("ANSI_AGENT_EXECUTION").is_none()
-        }
+        None => true,
         Some(
             Command::Acp(_)
             | Command::Spawn(_)
             | Command::Attach(_)
             | Command::Run(_)
+            | Command::Send(_)
+            | Command::Cancel(_)
+            | Command::Wait(_)
+            | Command::Rename(_)
             | Command::Runtime(RuntimeArgs {
                 command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
             }),
         ) => true,
+        Some(Command::Events(args)) => matches!(
+            args.command,
+            Some(EventsCommand::Emit(_) | EventsCommand::Requeue(_))
+        ),
         Some(
             Command::History(_)
-            | Command::Cancel(_)
-            | Command::Send(_)
-            | Command::Wait(_)
             | Command::Completions(_)
             | Command::Runtime(RuntimeArgs {
                 command:
@@ -88,18 +89,18 @@ pub fn run_coding_cli() -> ExitCode {
             })
             | Command::Ls(_)
             | Command::Show(_)
-            | Command::Rename(_)
             | Command::Init(_)
             | Command::New(_)
             | Command::Models(_)
             | Command::Agents(_)
-            | Command::Events(_)
             | Command::Doctor(_)
             | Command::NineP(_)
             | Command::Plugins(_),
         ) => false,
     };
-    if automatic && env::var_os("ANSI_SHELL_CONTROLLER").is_none() {
+    let has_controller_override =
+        env::var_os("ANSI_SHELL_CONTROLLER").is_some_and(|value| !value.is_empty());
+    if automatic && !has_controller_override {
         // A missing --workspace is a usage error whether or not the VM is
         // prepared; check it before setup resolves the path.
         if let Some(workspace) = &cli.shared.workspace
@@ -114,17 +115,11 @@ pub fn run_coding_cli() -> ExitCode {
             Ok(Some(code)) => return ExitCode::from(code),
             Err(error) => return report_result(Err(error)),
         }
-        // Skip VM setup/re-exec when a live VM-enabled daemon already serves
-        // the target database (except `runtime serve`/`runtime restart`/`--ephemeral`,
-        // which launch a runtime of their own).
-        let needs_vm_launch = match &cli.command {
-            Some(Command::Runtime(RuntimeArgs {
-                command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
-            })) => true,
-            Some(Command::Acp(args)) if args.ephemeral => true,
-            _ if cli.session.persistence.ephemeral => true,
-            _ => !live_daemon_available(&cli.shared),
-        };
+        // Skip VM setup when a live VM-enabled daemon already serves the
+        // target database (except `runtime serve`/`runtime restart`/`--ephemeral`,
+        // which launch a runtime of their own), or when a session-targeted
+        // command names a missing session that will fail before starting a daemon.
+        let needs_vm_launch = command_needs_vm_launch(&cli);
         if needs_vm_launch {
             let extra_runners: &[&str] = match &cli.command {
                 Some(Command::Run(args)) => match args.runner {
@@ -134,10 +129,10 @@ pub fn run_coding_cli() -> ExitCode {
                 },
                 _ => &[],
             };
-            let setup = cli.shared.workspace().and_then(|workspace| {
-                super::vm::launch(&workspace, &arguments, extra_runners)?;
-                Ok(())
-            });
+            let setup = cli
+                .shared
+                .workspace()
+                .and_then(|workspace| super::vm::prepare(&workspace, extra_runners));
             if let Err(error) = setup {
                 return report_result(Err(error));
             }
@@ -147,11 +142,46 @@ pub fn run_coding_cli() -> ExitCode {
     report_result(result)
 }
 
+fn command_needs_vm_launch(cli: &Cli) -> bool {
+    match &cli.command {
+        Some(Command::Runtime(RuntimeArgs {
+            command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
+        })) => true,
+        Some(Command::Acp(args)) if args.ephemeral => true,
+        _ if cli.session.persistence.ephemeral => true,
+        Some(Command::Send(args)) => session_store_needs_vm(&cli.shared, &args.session),
+        Some(Command::Cancel(args)) => session_store_needs_vm(&cli.shared, &args.id),
+        Some(Command::Wait(args)) => session_store_needs_vm(&cli.shared, &args.id),
+        Some(Command::Attach(args)) => match args.session.as_deref() {
+            Some(selector) => session_store_needs_vm(&cli.shared, selector),
+            None => {
+                cli.shared.database().is_ok_and(|db| db.exists())
+                    && !live_daemon_available(&cli.shared)
+            }
+        },
+        Some(Command::Rename(_)) => {
+            cli.shared.database().is_ok_and(|db| db.exists()) && !live_daemon_available(&cli.shared)
+        }
+        _ => !live_daemon_available(&cli.shared),
+    }
+}
+
+fn session_store_needs_vm(shared: &SharedArgs, selector: &str) -> bool {
+    let Ok(database) = super::session::attachment_database(shared.session_store.clone(), selector)
+    else {
+        return false;
+    };
+    crate::host::served_socket(&database)
+        .ok()
+        .flatten()
+        .is_none()
+}
+
 fn live_daemon_available(shared: &SharedArgs) -> bool {
     let Ok(database) = shared.database() else {
         return false;
     };
-    super::session::served_socket(&database)
+    crate::host::served_socket(&database)
         .ok()
         .flatten()
         .is_some()
@@ -185,6 +215,7 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
     }
     let workspace = cli.shared.workspace()?;
     if cli.command.is_none()
+        && !delegates(&cli.session)
         && model_name.is_none()
         && agent_slug.is_none()
         && !cli.session.jsonl
@@ -389,7 +420,6 @@ fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
     if delegates(&session) {
         return run_delegation(session, shared);
     }
-    let _guard = shell_turn_lock(&session, &shared)?;
     run_session(session, shared)
 }
 
@@ -405,8 +435,7 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 /// Refuses a run option beside a subcommand. Every visible root argument
 /// but the shared ones is a run option, and clap records which ones the
 /// command line set, so an option added to [`CliSessionArgs`] is refused
-/// without being listed here. The hidden `--shell-*` arguments are the
-/// integrated shell's plumbing and ride along with any command.
+/// without being listed here.
 pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
     reject_run_options_except(matches, &[])
 }

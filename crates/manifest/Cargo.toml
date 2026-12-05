@@ -1,6 +1,6 @@
 [package]
 name = "ansi-manifest"
-description = "Agent declarations, skills, schedules, and project manifests."
+description = "Agent declarations, skills, mounts, and event schemas."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 jsonschema.workspace = true
-minijinja.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true

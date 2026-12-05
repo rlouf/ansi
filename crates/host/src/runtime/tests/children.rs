@@ -1,76 +1,32 @@
-//! Admitting children: tree limits, idempotent admission, questions and
-//! their answers, and setups interrupted before they finished.
+//! Admitting children: tree limits, durable cancellation guards,
+//! idempotent admission, and per-tree concurrent execution bounds.
 
 use super::*;
 
 #[test]
-fn a_question_has_one_live_input_owner_and_one_durable_answer() {
-    let temporary = TempDir::new().unwrap();
-    let revision = project(temporary.path());
-    let runtime =
-        Runtime::start_without_agents_for_test(temporary.path().join("ansi.sqlite"), revision)
-            .unwrap();
-    runtime.mutate(|dispatch| append_child_fact(dispatch, "question", "session", "session",
-        serde_json::json!({"question_id": "question", "run": "run", "text": "Proceed?", "answer": null, "owner": null}), None)).unwrap().unwrap();
-    let call = |params: Value| runtime.session_control(params.as_object().unwrap().clone());
-    let claim = serde_json::json!({"action": "claim_input", "id": "session", "question_id": "question", "pid": std::process::id(), "owner": "first"});
-    call(claim.clone()).unwrap();
-    let mut other = claim;
-    other["owner"] = Value::String("second".to_owned());
-    assert!(
-        call(other)
-            .unwrap_err()
-            .to_string()
-            .contains("another live client")
-    );
-    let answer = serde_json::json!({"action": "answer", "id": "session", "question_id": "question", "owner": "first", "text": ""});
-    assert_eq!(call(answer.clone()).unwrap()["text"], "");
-    call(answer).unwrap();
-    assert_eq!(
-        runtime
-            .query(|dispatch| dispatch.list_events(&EventFilter {
-                event_type: Some("ansi.job.answer".to_owned()),
-                ..EventFilter::default()
-            }))
-            .unwrap()
-            .unwrap()
-            .len(),
-        1
-    );
-    runtime.shutdown().unwrap();
-}
-
-#[test]
 fn admission_observes_durable_cancellation_before_the_worker_receives_its_signal() {
     let temporary = TempDir::new().unwrap();
-    let (opened, received) = mpsc::channel();
+    let revision = project(temporary.path());
+    let (started, received) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = std::sync::Mutex::new(released);
     let runtime = Runtime::start_with_test_agent_runner(
         temporary.path().join("ansi.sqlite"),
-        project(temporary.path()),
+        revision.clone(),
         Arc::new(move |task, _cancellation| {
-            let sink = task.event_sink.unwrap();
-            let lease = sink
-                .executor_open(&task.session_id, &task.run_id, &task.project_root)
-                .unwrap();
-            opened
-                .send((lease.token.clone(), task.queue_item_id))
+            started
+                .send((task.session_id.clone(), task.queue_item_id.clone()))
                 .unwrap();
             let _released = released
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(5));
-            sink.session_control(
-                serde_json::json!({"action": "_executor_close", "lease": lease.token}),
-            )
-            .unwrap();
             completed_agent_execution()
         }),
     )
     .unwrap();
     runtime.ingest(draft(1)).unwrap();
-    let (lease, item) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (parent_session, item) = received.recv_timeout(Duration::from_secs(5)).unwrap();
     runtime
         .mutate(move |dispatch| {
             dispatch.cancel_queue_item(
@@ -85,14 +41,29 @@ fn admission_observes_durable_cancellation_before_the_worker_receives_its_signal
         })
         .unwrap()
         .unwrap();
-    let error = runtime.session_control(serde_json::json!({"action": "admit", "lease": lease, "objective": "must not start", "key": "racing-child"}).as_object().unwrap().clone()).unwrap_err();
+    let error = runtime
+        .session_control(
+            serde_json::json!({
+                "action": "admit",
+                "origin": "namespace",
+                "parent": parent_session,
+                "agent": "worker",
+                "revision_id": revision.revision_id(),
+                "objective": "must not start",
+                "key": "racing-child"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap_err();
     release.send(()).unwrap();
     assert!(error.to_string().contains("durable cancellation request"));
     runtime.shutdown().unwrap();
 }
 
 #[test]
-fn child_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
+fn child_admission_is_idempotent_and_records_delegation_context() {
     let (_temporary, runtime, request) = child_runtime();
     let first = runtime
         .session_control(request.as_object().unwrap().clone())
@@ -125,16 +96,6 @@ fn child_admission_is_idempotent_and_retains_isolated_inputs_before_queueing() {
     assert_eq!(
         messages[0].payload["context"]["delegation"]["workspace"]["directory"],
         first["workspace"]["directory"]
-    );
-    let mut forged = request.as_object().unwrap().clone();
-    forged.insert("key".to_owned(), Value::String("request-2".to_owned()));
-    forged.insert("lease".to_owned(), Value::String("forged".to_owned()));
-    assert!(
-        runtime
-            .session_control(forged)
-            .unwrap_err()
-            .to_string()
-            .contains("lease")
     );
     runtime.shutdown().expect("shutdown");
 }
@@ -183,63 +144,93 @@ fn admission_refuses_depth_and_outstanding_limits() {
         )
         .unwrap();
     assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
-    assert!(list["setups"].as_array().unwrap().is_empty());
     runtime.shutdown().unwrap();
 }
 
 #[test]
-fn interrupted_setup_remains_inspectable_and_the_same_key_cannot_replay_it() {
-    let (temporary, runtime, request) = child_runtime();
-    let failed_id = "session-setup-failed";
-    let directory = temporary.path().join("repository");
+fn tree_max_executing_caps_one_tree_without_blocking_unrelated_trees() {
+    let (temporary, runtime, mut request) = child_runtime();
+    let repository = temporary.path().join("repository");
+    let other_repo = repository.clone();
     runtime
         .mutate(move |dispatch| {
+            dispatch.append_trusted_event(crate::shell_binding_event("other-parent", &other_repo, 2))?;
             append_child_fact(
                 dispatch,
-                "preparing",
-                failed_id,
+                "limits",
                 "parent",
-                serde_json::json!({"id": failed_id, "key": "request-1", "directory": directory}),
-                Some("job-prepare:parent:request-1".to_owned()),
-            )?;
-            append_child_fact(
-                dispatch,
-                "setup_failed",
-                failed_id,
                 "parent",
-                serde_json::json!({"id": failed_id, "error": "interrupted", "directory": directory}),
-                None,
+                serde_json::json!({"limits": {"max_depth": 2, "max_outstanding": 8, "max_executing": 1}}),
+                Some("job-limits:parent".to_owned()),
             )
         })
         .unwrap()
         .unwrap();
+
+    // Two children in the capped tree ("parent"), plus one child in an unrelated tree ("other-parent").
+    request["key"] = Value::String("tree-a-1".to_owned());
+    let first_a = runtime
+        .session_control(request.as_object().unwrap().clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    request["key"] = Value::String("tree-a-2".to_owned());
+    let second_a = runtime
+        .session_control(request.as_object().unwrap().clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    request["parent"] = Value::String("other-parent".to_owned());
+    request["key"] = Value::String("tree-b-1".to_owned());
+    let first_b = runtime
+        .session_control(request.as_object().unwrap().clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    runtime.shutdown().unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_flag = Arc::clone(&released);
+    let revision = project(&repository);
+    let runtime = Runtime::start_interactive_with_test_agent_runner(
+        temporary.path().join("ansi.sqlite"),
+        revision,
+        Arc::new(move |task, _cancellation| {
+            started_tx.send(task.session_id.clone()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !release_flag.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            completed_agent_execution()
+        }),
+    )
+    .unwrap();
+
+    let first_two = [
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+    ];
     assert!(
-        runtime
-            .session_control(request.as_object().unwrap().clone())
-            .unwrap_err()
-            .to_string()
-            .contains("did not finish")
+        first_two.contains(&first_b),
+        "unrelated tree child must run while capped tree is at max_executing=1: {first_two:?}"
     );
-    let list = runtime
-        .session_control(
-            serde_json::json!({"action": "list"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-    assert!(list["sessions"].as_array().unwrap().is_empty());
-    assert_eq!(list["setups"].as_array().unwrap().len(), 1);
-    let setup = &list["setups"][0];
-    assert_eq!(setup["status"], "setup_failed");
-    let shown = runtime
-        .session_control(
-            serde_json::json!({"action": "show", "id": setup["id"]})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-    assert_eq!(shown, *setup);
+    assert!(
+        !(first_two.contains(&first_a) && first_two.contains(&second_a)),
+        "capped tree must not run two children concurrently: {first_two:?}"
+    );
+    assert!(
+        started_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "second child of capped tree must wait until first completes"
+    );
+
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let third = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(third == first_a || third == second_a);
     runtime.shutdown().unwrap();
 }

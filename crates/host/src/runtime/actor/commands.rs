@@ -76,16 +76,6 @@ pub(super) fn handle_command(
     batch: &mut Batch,
 ) {
     match command {
-        #[cfg(test)]
-        RuntimeCommand::ExecutorOpen {
-            session,
-            run,
-            cwd,
-            reply,
-        } => {
-            let result = open_executor(dispatch, state, session, run, cwd);
-            let _sent = reply.send(result);
-        }
         RuntimeCommand::SessionControl { params, reply } => {
             let result = session_control(dispatch, state, params);
             if result.is_ok() {
@@ -193,11 +183,6 @@ fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), Runtime
     state.stopping = Some(reply);
     for active in state.active_agents.values() {
         let _cancelled = active
-            .cancellation
-            .cancel(ansi_agent::AbortReason::Cancelled);
-    }
-    for executor in state.executors.values() {
-        let _cancelled = executor
             .cancellation
             .cancel(ansi_agent::AbortReason::Cancelled);
     }

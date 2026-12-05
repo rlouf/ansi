@@ -1,21 +1,54 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-use ansi::host::{CancellationToken, Scheduler, SystemClock, UuidIdSource};
+use ansi::host::{CancellationToken, ProjectRevision, Scheduler, SystemClock, UuidIdSource};
 use ansi_agent::{
-    AgentError, AgentInvocation, AgentObserver, AgentRunResult, AgentRunner, DraftRecorder,
-    HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelTransportTimeouts,
-    Observation, PromptEnvironment, RunStopReason, ShellExecutor, bash_capability,
+    AbortSignal, AgentError, AgentInvocation, AgentObserver, AgentRunResult, AgentRunner,
+    CommandOutput, CommandRunner, DraftRecorder, HttpModelGateway, HttpModelGatewayConfig,
+    ModelHttpEndpoint, ModelTransportTimeouts, Observation, PromptEnvironment, RunStopReason,
+    ShellContext, ShellExecutor, bash_capability,
 };
 use ansi_dispatch::{Dispatch, QueueItemStatus, RuntimeEventIdentity, route_event};
 use ansi_journal::{DraftEvent, Event, EventFilter};
-use ansi_manifest::{
-    AgentProjectInput, EventRegistry, ExecutorProviderSpec, ImplementationFingerprint,
-    compile_project, parse_agent, project_manifest,
-};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+struct LocalBashRunner;
+
+impl CommandRunner for LocalBashRunner {
+    fn run_shell(
+        &mut self,
+        command: &str,
+        base_directory: &Path,
+        context: &ShellContext,
+        _timeout: Duration,
+        abort: &dyn AbortSignal,
+    ) -> io::Result<CommandOutput> {
+        if let Some(reason) = abort.reason() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("tool execution aborted: {reason}"),
+            ));
+        }
+        let started = Instant::now();
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(base_directory)
+            .envs(&context.environment)
+            .output()?;
+        Ok(CommandOutput {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
 
 mod support;
 use support::{answer_stream, object, scripted_model, tool_call_stream};
@@ -40,7 +73,7 @@ fn invocation(capability_id: &str, base_directory: &Path) -> AgentInvocation {
         objective: "Use the granted capability, then report the result.".to_owned(),
         allowed_capabilities: vec![capability_id],
         model_name: Some("unit-model".to_owned()),
-        model_api: Some("chat-completions".to_owned()),
+        model_api: Some(ansi_agent::ModelApi::ChatCompletions),
         max_tokens: 128,
         base_directory: Some(base_directory.clone()),
         environment: PromptEnvironment {
@@ -78,12 +111,6 @@ fn tool_result_from_request(request: &Value) -> Value {
         return serde_json::from_str(content).expect("the tool message must contain JSON");
     }
     panic!("the follow-up model request must contain a tool result")
-}
-
-fn authored_implementation(byte: u8) -> ImplementationFingerprint {
-    let byte = format!("{byte:02x}");
-    let hash = format!("b3:{}", byte.repeat(32));
-    serde_json::from_value(Value::String(hash)).expect("the test fingerprint must be valid")
 }
 
 #[derive(Default)]
@@ -131,7 +158,7 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     let capabilities = resolved_native("ansi.bash");
     let invocation = invocation("ansi.bash", temp.path());
     let mut gateway = model_gateway(url);
-    let mut executor = ShellExecutor::default();
+    let mut executor = ShellExecutor::new(LocalBashRunner);
     let mut observer = RecordingObserver::default();
     let mut recorder = RecordingDrafts::default();
     let mut ids = UuidIdSource::new("event");
@@ -238,7 +265,7 @@ async fn runner_records_effect_barriers_around_native_write() {
     let mut invocation = invocation("ansi.bash", temp.path());
     invocation.effect_scope = Some("attempt-e2e".to_owned());
     let mut gateway = model_gateway(url);
-    let mut executor = ShellExecutor::default();
+    let mut executor = ShellExecutor::new(LocalBashRunner);
     let mut observer = RecordingObserver::default();
     let mut recorder = TargetExistenceRecorder {
         target: target.clone(),
@@ -305,40 +332,26 @@ async fn runner_records_effect_barriers_around_native_write() {
 
 #[test]
 fn authored_project_routes_use_slug_order_globs_and_where_filters() {
-    let alpha = parse_agent(
-        "alpha",
+    let temp = TempDir::new().unwrap();
+    let agents = temp.path().join("agents");
+    fs::create_dir(&agents).unwrap();
+    fs::write(
+        agents.join("alpha.md"),
         b"---\nname: Alpha\ndescription: Alpha agent.\nsubscribes:\n  - event: work.requested\n    where:\n      priority: [high, urgent]\nsession: shared\nlocks: [repo:ansi]\n---\n",
     )
     .unwrap();
-    let wildcard = parse_agent(
-        "wildcard",
+    fs::write(
+        agents.join("wildcard.md"),
         b"---\nname: Wildcard\ndescription: Glob wildcard agent.\nsubscribes: ['work.*']\n---\n",
     )
     .unwrap();
-    let disabled = parse_agent(
-        "disabled",
+    fs::write(
+        agents.join("disabled.md"),
         b"---\nname: Disabled\ndescription: Disabled agent.\nenabled: false\nsubscribes: [work.requested]\n---\n",
     )
     .unwrap();
-    let mut events = EventRegistry::new();
-    events.register("work.requested", None).unwrap();
-    events.register("work.*", None).unwrap();
-    let project = compile_project(AgentProjectInput {
-        agents: vec![wildcard, disabled, alpha],
-        events,
-        skill_resources: Vec::new(),
-        skill_specs: Vec::new(),
-        capabilities: Vec::new(),
-        executor_providers: vec![ExecutorProviderSpec {
-            id: "local".to_owned(),
-            implementation: authored_implementation(5),
-        }],
-        model: None,
-        runtime_fingerprint: authored_implementation(6),
-    })
-    .unwrap();
-    let manifest = project_manifest(&project).unwrap();
-    let routes = ansi::host::routes_from_project(&manifest).unwrap();
+    let revision = ProjectRevision::load(temp.path()).unwrap();
+    let routes = revision.routes().unwrap();
     let mut agent_ids = Vec::new();
     for route in &routes {
         agent_ids.push(route.agent_id());
@@ -367,10 +380,9 @@ fn authored_project_routes_use_slug_order_globs_and_where_filters() {
     assert_eq!(decisions[0].agent_id(), "alpha");
     assert_eq!(decisions[0].session_id().as_str(), "agent/alpha");
     assert_eq!(decisions[0].lock_keys(), ["repo:ansi"]);
-    let project_revision = manifest.id.to_string();
     assert_eq!(
         decisions[0].project_revision(),
-        Some(project_revision.as_str())
+        Some(revision.revision_id())
     );
     assert_eq!(decisions[1].agent_id(), "wildcard");
 
@@ -395,36 +407,21 @@ fn authored_project_routes_use_slug_order_globs_and_where_filters() {
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].agent_id(), "wildcard");
     assert_eq!(decisions[0].session_id().as_str(), "agent/wildcard/evt_low");
-
-    let mut tampered = manifest.clone();
-    tampered.agents.get_mut("alpha").unwrap().session = "per-event".to_owned();
-    assert!(ansi::host::routes_from_project(&tampered).is_err());
 }
 
 #[test]
 fn authored_schedule_occurrence_uses_ordinary_idempotent_dispatch_ingress() {
-    let digest = parse_agent(
-        "digest",
+    let temp = TempDir::new().unwrap();
+    let agents = temp.path().join("agents");
+    fs::create_dir(&agents).unwrap();
+    fs::write(
+        agents.join("digest.md"),
         b"---\nname: Digest\ndescription: Summarizes.\nschedules:\n  - cron: '0 8 * * *'\n    timezone: Europe/Paris\n---\nSummarize.\n",
     )
     .unwrap();
-    let project = compile_project(AgentProjectInput {
-        agents: vec![digest],
-        events: EventRegistry::new(),
-        skill_resources: Vec::new(),
-        skill_specs: Vec::new(),
-        capabilities: Vec::new(),
-        executor_providers: vec![ExecutorProviderSpec {
-            id: "local".to_owned(),
-            implementation: authored_implementation(7),
-        }],
-        model: None,
-        runtime_fingerprint: authored_implementation(8),
-    })
-    .unwrap();
-    let manifest = project_manifest(&project).unwrap();
-    let routes = ansi::host::routes_from_project(&manifest).unwrap();
-    let scheduler = Scheduler::from_project(&manifest).unwrap();
+    let revision = ProjectRevision::load(temp.path()).unwrap();
+    let routes = revision.routes().unwrap();
+    let scheduler = Scheduler::from_agents(revision.agents()).unwrap();
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     let mut scheduler_ids = UuidIdSource::new("scheduler");
     let now_ms = 1_786_600_830_000;

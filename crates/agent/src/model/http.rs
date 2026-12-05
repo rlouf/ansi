@@ -1,6 +1,6 @@
 //! Drives one configured model endpoint over bounded streaming HTTP.
 
-mod retry;
+pub(super) mod retry;
 #[cfg(test)]
 mod tests;
 
@@ -14,22 +14,19 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName
 use serde_json::{Map, Value};
 
 use self::retry::{
-    classify_retryable_stream_error, compute_backoff, format_delay, is_retryable_status,
-    is_retryable_transport_error, parse_retry_after, sleep_abortable,
+    compute_backoff, format_delay, is_retryable_status, is_retryable_transport_error,
+    parse_retry_after, sleep_abortable,
 };
 
 use super::anthropic::{AnthropicStreamDecoder, anthropic_request};
 use super::chat_completions::{ChatStreamDecoder, chat_completions_request};
 use super::responses::{ResponsesStreamDecoder, responses_request};
 use super::{
-    AbortReason, AbortSignal, AgentObserver, DecodedModelStream, ModelGateway, ModelInput,
-    ModelOutput, ModelRequest, Observation, SseByteDecoder,
+    AbortReason, AbortSignal, AgentObserver, DecodedModelTurn, ModelApi, ModelGateway, ModelInput,
+    ModelOutput, ModelRequest, Observation, SseByteDecoder, StreamFrameError,
 };
 use crate::error::AgentError;
 
-const CHAT_COMPLETIONS_API: &str = "chat-completions";
-const RESPONSES_API: &str = "codex-responses";
-const ANTHROPIC_API: &str = "anthropic-messages";
 const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_MAX_RETRIES: usize = 3;
@@ -244,16 +241,16 @@ impl ModelGateway for HttpModelGateway {
             if let Some(reason) = abort.reason() {
                 return Err(abort_error(reason));
             }
-            let protocol = Protocol::parse(request.api.as_deref())?;
-            let endpoint = self.endpoint(protocol, request.url.as_deref())?;
+            let api = request.api.unwrap_or(ModelApi::ChatCompletions);
+            let endpoint = self.endpoint(api, request.url.as_deref())?;
             let input = resolved_input(input, request);
-            let mut body = match protocol {
-                Protocol::ChatCompletions => chat_completions_request(&input)?,
-                Protocol::Responses => responses_request(&input)?,
-                Protocol::Anthropic => anthropic_request(&input)?,
+            let mut body = match api {
+                ModelApi::ChatCompletions => chat_completions_request(&input)?,
+                ModelApi::CodexResponses => responses_request(&input)?,
+                ModelApi::AnthropicMessages => anthropic_request(&input)?,
             };
             body.insert("stream".to_owned(), Value::Bool(true));
-            let future = self.stream_with_retries(protocol, endpoint, body, observer, abort);
+            let future = self.stream_with_retries(api, endpoint, body, observer, abort);
             match tokio::time::timeout(self.config.timeouts.total, future).await {
                 Ok(result) => result,
                 Err(_) => Err(AgentError::model("model request exceeded total timeout")),
@@ -274,7 +271,7 @@ enum StreamAttemptError {
 impl HttpModelGateway {
     async fn stream_with_retries(
         &self,
-        protocol: Protocol,
+        api: ModelApi,
         endpoint: ModelHttpEndpoint,
         body: Map<String, Value>,
         observer: &mut dyn AgentObserver,
@@ -287,7 +284,7 @@ impl HttpModelGateway {
                 return Err(abort_error(reason));
             }
             match self
-                .stream_once(protocol, &endpoint.url, &headers, &body, observer, abort)
+                .stream_once(api, &endpoint.url, &headers, &body, observer, abort)
                 .await
             {
                 Ok(output) => return Ok(output),
@@ -318,7 +315,7 @@ impl HttpModelGateway {
 
     async fn stream_once(
         &self,
-        protocol: Protocol,
+        api: ModelApi,
         url: &str,
         headers: &HeaderMap,
         body: &Map<String, Value>,
@@ -377,7 +374,7 @@ impl HttpModelGateway {
         }
         let mut stream = response.bytes_stream();
         let mut sse = SseByteDecoder::new(self.config.max_sse_event_bytes);
-        let mut decoder = ProtocolDecoder::new(protocol);
+        let mut decoder = ProtocolDecoder::new(api);
         let mut received_output = false;
         loop {
             let (timeout, phase) = if received_output {
@@ -409,33 +406,35 @@ impl HttpModelGateway {
                 )))
             })?;
             for frame in sse.push(&bytes).map_err(StreamAttemptError::Fatal)? {
-                push_sse_frame(&mut decoder, protocol, &frame, observer)?;
+                push_sse_frame(&mut decoder, &frame, observer)?;
             }
         }
         for frame in sse.finish().map_err(StreamAttemptError::Fatal)? {
-            push_sse_frame(&mut decoder, protocol, &frame, observer)?;
+            push_sse_frame(&mut decoder, &frame, observer)?;
         }
         if let Some(reason) = abort.reason() {
             return Err(StreamAttemptError::Fatal(abort_error(reason)));
         }
         let decoded = decoder.finish().map_err(StreamAttemptError::Fatal)?;
-        model_output(decoded).map_err(StreamAttemptError::Fatal)
+        decoded
+            .into_model_output()
+            .map_err(StreamAttemptError::Fatal)
     }
 
     fn endpoint(
         &self,
-        protocol: Protocol,
+        api: ModelApi,
         selected_url: Option<&str>,
     ) -> Result<ModelHttpEndpoint, AgentError> {
-        let endpoint = match protocol {
-            Protocol::ChatCompletions => self.config.chat_completions.as_ref(),
-            Protocol::Responses => self.config.responses.as_ref(),
-            Protocol::Anthropic => self.config.anthropic.as_ref(),
+        let endpoint = match api {
+            ModelApi::ChatCompletions => self.config.chat_completions.as_ref(),
+            ModelApi::CodexResponses => self.config.responses.as_ref(),
+            ModelApi::AnthropicMessages => self.config.anthropic.as_ref(),
         };
         let Some(endpoint) = endpoint else {
             return Err(AgentError::model(format!(
                 "model request failed: no {} endpoint is configured",
-                protocol.as_str()
+                api.as_str()
             )));
         };
         let mut endpoint = endpoint.clone();
@@ -448,7 +447,6 @@ impl HttpModelGateway {
 
 fn push_sse_frame(
     decoder: &mut ProtocolDecoder,
-    protocol: Protocol,
     frame: &str,
     observer: &mut dyn AgentObserver,
 ) -> Result<(), StreamAttemptError> {
@@ -457,9 +455,9 @@ fn push_sse_frame(
             forward_observations(observations, observer);
             Ok(())
         }
-        Err(error) => {
+        Err(StreamFrameError { error, retryable }) => {
             if !decoder.has_partial_output()
-                && let Some(retryable) = classify_retryable_stream_error(protocol, frame)
+                && let Some(retryable) = retryable
             {
                 return Err(StreamAttemptError::Retryable {
                     error,
@@ -472,34 +470,6 @@ fn push_sse_frame(
     }
 }
 
-#[derive(Clone, Copy)]
-enum Protocol {
-    ChatCompletions,
-    Responses,
-    Anthropic,
-}
-
-impl Protocol {
-    fn parse(value: Option<&str>) -> Result<Self, AgentError> {
-        match value.unwrap_or(CHAT_COMPLETIONS_API) {
-            CHAT_COMPLETIONS_API => Ok(Protocol::ChatCompletions),
-            RESPONSES_API => Ok(Protocol::Responses),
-            ANTHROPIC_API => Ok(Protocol::Anthropic),
-            value => Err(AgentError::model(format!(
-                "model request failed: unsupported model API {value}"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Protocol::ChatCompletions => CHAT_COMPLETIONS_API,
-            Protocol::Responses => RESPONSES_API,
-            Protocol::Anthropic => ANTHROPIC_API,
-        }
-    }
-}
-
 enum ProtocolDecoder {
     ChatCompletions(ChatStreamDecoder),
     Responses(ResponsesStreamDecoder),
@@ -507,17 +477,21 @@ enum ProtocolDecoder {
 }
 
 impl ProtocolDecoder {
-    fn new(protocol: Protocol) -> Self {
-        match protocol {
-            Protocol::ChatCompletions => {
+    fn new(api: ModelApi) -> Self {
+        match api {
+            ModelApi::ChatCompletions => {
                 ProtocolDecoder::ChatCompletions(ChatStreamDecoder::default())
             }
-            Protocol::Responses => ProtocolDecoder::Responses(ResponsesStreamDecoder::default()),
-            Protocol::Anthropic => ProtocolDecoder::Anthropic(AnthropicStreamDecoder::default()),
+            ModelApi::CodexResponses => {
+                ProtocolDecoder::Responses(ResponsesStreamDecoder::default())
+            }
+            ModelApi::AnthropicMessages => {
+                ProtocolDecoder::Anthropic(AnthropicStreamDecoder::default())
+            }
         }
     }
 
-    fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, AgentError> {
+    fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, StreamFrameError> {
         match self {
             ProtocolDecoder::ChatCompletions(decoder) => decoder.push_frame(frame),
             ProtocolDecoder::Responses(decoder) => decoder.push_frame(frame),
@@ -533,7 +507,7 @@ impl ProtocolDecoder {
         }
     }
 
-    fn finish(self) -> Result<DecodedModelStream, AgentError> {
+    fn finish(self) -> Result<DecodedModelTurn, AgentError> {
         match self {
             ProtocolDecoder::ChatCompletions(decoder) => decoder.finish(),
             ProtocolDecoder::Responses(decoder) => decoder.finish(),
@@ -640,66 +614,6 @@ fn forward_observations(observations: Vec<Observation>, observer: &mut dyn Agent
     for observation in observations {
         observer.observe(observation);
     }
-}
-
-fn model_output(decoded: DecodedModelStream) -> Result<ModelOutput, AgentError> {
-    let choices = decoded.response.get("choices").and_then(Value::as_array);
-    let Some(choice) = choices
-        .and_then(|choices| choices.first())
-        .and_then(Value::as_object)
-    else {
-        return Err(AgentError::model(
-            "model stream failed: no completion choice received",
-        ));
-    };
-    match choice.get("finish_reason").and_then(Value::as_str) {
-        Some("stop" | "tool_calls") => {}
-        Some(reason) => {
-            return Err(AgentError::model(format!(
-                "model stream failed: completion ended with {reason}"
-            )));
-        }
-        None => {
-            return Err(AgentError::model(
-                "model stream failed: completion finish reason is missing",
-            ));
-        }
-    }
-    let Some(message) = choice.get("message").and_then(Value::as_object).cloned() else {
-        return Err(AgentError::model(
-            "model stream failed: completion message is invalid",
-        ));
-    };
-    let mut telemetry = Map::new();
-    for key in ["usage", "stop_reason", "model", "id"] {
-        if let Some(value) = decoded.response.get(key) {
-            telemetry.insert(key.to_owned(), value.clone());
-        }
-    }
-    let mut streamed_content = false;
-    for observation in decoded.observations {
-        match observation {
-            Observation::TextDelta { text: _ } => streamed_content = true,
-            Observation::ReasoningDelta { text: _ } => {}
-            Observation::Status { status: _, text: _ } => {}
-            Observation::ToolCallStarted {
-                name: _,
-                capability_id: _,
-                input: _,
-            } => {}
-            Observation::ToolCallFinished {
-                name: _,
-                capability_id: _,
-                status: _,
-                result: _,
-            } => {}
-        }
-    }
-    Ok(ModelOutput {
-        message,
-        telemetry,
-        streamed_content,
-    })
 }
 
 fn abort_error(reason: AbortReason) -> AgentError {

@@ -2,7 +2,7 @@ use std::env;
 use std::path::Path;
 
 use super::{
-    ProfileSource, parse_profiles, resolve_profile_selection, select_profile,
+    ModelApi, ProfileSource, parse_profiles, resolve_profile_selection, select_profile,
     selection_from_profile,
 };
 
@@ -14,7 +14,7 @@ fn parses_the_python_model_profile_shape() {
     .expect("profiles");
     let selection = selection_from_profile(profiles.first().expect("profile")).expect("selection");
     assert_eq!(selection.name, "qwen");
-    assert_eq!(selection.api, "chat-completions");
+    assert_eq!(selection.api, ModelApi::ChatCompletions);
     assert_eq!(selection.bearer_token, None);
     assert!(selection.headers.is_empty());
 }
@@ -129,7 +129,7 @@ fn resolves_anthropic_messages_defaults_headers_and_x_api_key() {
     // Preview selection uses default Anthropic URL without needing ANTHROPIC_API_KEY.
     let preview = selection_from_profile(profile).expect("preview");
     assert_eq!(preview.url, "https://api.anthropic.com/v1/messages");
-    assert_eq!(preview.api, "anthropic-messages");
+    assert_eq!(preview.api, ModelApi::AnthropicMessages);
     assert_eq!(preview.bearer_token, None);
 
     // Fallback to ANTHROPIC_API_KEY when neither api_key nor api_key_env is set.
@@ -356,13 +356,14 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
         api: Some("anthropic-messages".to_owned()),
         ..super::ModelProfile::default()
     };
-    let missing = super::inspect_auth_status(&anthropic, "anthropic-messages", |_| false, || false);
+    let missing =
+        super::inspect_auth_status(&anthropic, ModelApi::AnthropicMessages, |_| false, || false);
     assert!(!missing.ready);
     assert_eq!(missing.detail, "env ANTHROPIC_API_KEY");
 
     let ready = super::inspect_auth_status(
         &anthropic,
-        "anthropic-messages",
+        ModelApi::AnthropicMessages,
         |var| var == "ANTHROPIC_API_KEY",
         || false,
     );
@@ -372,7 +373,7 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
     anthropic.api_key_env = Some("CUSTOM_ANTHROPIC_KEY".to_owned());
     let custom = super::inspect_auth_status(
         &anthropic,
-        "anthropic-messages",
+        ModelApi::AnthropicMessages,
         |var| var == "CUSTOM_ANTHROPIC_KEY",
         || false,
     );
@@ -385,10 +386,12 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
         api: Some("codex-responses".to_owned()),
         ..super::ModelProfile::default()
     };
-    let codex_missing = super::inspect_auth_status(&codex, "codex-responses", |_| false, || false);
+    let codex_missing =
+        super::inspect_auth_status(&codex, ModelApi::CodexResponses, |_| false, || false);
     assert!(!codex_missing.ready);
     assert!(codex_missing.detail.contains("codex login"));
-    let codex_ready = super::inspect_auth_status(&codex, "codex-responses", |_| false, || true);
+    let codex_ready =
+        super::inspect_auth_status(&codex, ModelApi::CodexResponses, |_| false, || true);
     assert!(codex_ready.ready);
     assert_eq!(codex_ready.detail, "~/.codex/auth.json");
 
@@ -399,14 +402,14 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
         ..super::ModelProfile::default()
     };
     let local_ready =
-        super::inspect_auth_status(&local_chat, "chat-completions", |_| false, || false);
+        super::inspect_auth_status(&local_chat, ModelApi::ChatCompletions, |_| false, || false);
     assert!(local_ready.ready);
     assert_eq!(local_ready.detail, "none");
 
     let mut authed_chat = local_chat;
     authed_chat.api_key_env = Some("OPENAI_API_KEY".to_owned());
     let chat_missing =
-        super::inspect_auth_status(&authed_chat, "chat-completions", |_| false, || false);
+        super::inspect_auth_status(&authed_chat, ModelApi::ChatCompletions, |_| false, || false);
     assert!(!chat_missing.ready);
     assert_eq!(chat_missing.detail, "env OPENAI_API_KEY");
 }
@@ -517,7 +520,7 @@ fn config_store_upserts_profiles_atomically_and_preserves_single_default() {
     let first = super::providers::ProfileDraft {
         name: "claude".to_owned(),
         model: "claude-sonnet-4-6".to_owned(),
-        api: "anthropic-messages".to_owned(),
+        api: ModelApi::AnthropicMessages,
         url: None,
         api_key: None,
         api_key_env: Some("ANTHROPIC_API_KEY".to_owned()),
@@ -534,7 +537,7 @@ fn config_store_upserts_profiles_atomically_and_preserves_single_default() {
     let second = super::providers::ProfileDraft {
         name: "gemini".to_owned(),
         model: "gemini-2.5-pro".to_owned(),
-        api: "chat-completions".to_owned(),
+        api: ModelApi::ChatCompletions,
         url: Some(super::DEFAULT_GEMINI_URL.to_owned()),
         api_key: Some("secret-test-key".to_owned()),
         api_key_env: None,

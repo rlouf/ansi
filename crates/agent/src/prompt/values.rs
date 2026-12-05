@@ -12,11 +12,13 @@ pub(super) fn runtime_json_object(value: &Map<String, Value>) -> Result<String, 
             keys.push(priority.to_owned());
         }
     }
-    for key in value.keys() {
-        if !contains_string(&keys, key) {
-            keys.push(key.clone());
-        }
-    }
+    let mut extra: Vec<String> = value
+        .keys()
+        .filter(|key| !contains_string(&keys, key))
+        .cloned()
+        .collect();
+    extra.sort();
+    keys.extend(extra);
     let mut output = String::from("{");
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
@@ -33,7 +35,24 @@ pub(super) fn runtime_json_object(value: &Map<String, Value>) -> Result<String, 
 }
 
 pub(super) fn compact_json(value: &Value) -> Result<String, AgentError> {
-    serde_json::to_string(value).map_err(|error| AgentError::prompt(error.to_string()))
+    let sorted = sort_keys(value);
+    serde_json::to_string(&sorted).map_err(|error| AgentError::prompt(error.to_string()))
+}
+
+fn sort_keys(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (key, val) in entries {
+                sorted.insert(key.clone(), sort_keys(val));
+            }
+            Value::Object(sorted)
+        }
+        other => other.clone(),
+    }
 }
 
 pub(super) fn event_text<'a>(event: &'a Map<String, Value>, key: &str) -> &'a str {

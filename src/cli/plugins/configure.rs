@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ansi_plugin::{AuthKind, McpSpec, OAuthProvider, Permission};
+use ansi_plugin::{AuthSpec, McpSpec, OAuthProvider, Permission};
 
 use super::super::{CliError, block_on, session_backend_error, usage_error};
 use super::ConfigureArgs;
@@ -65,21 +65,15 @@ pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
         }
     }
     if !args.add_scopes.is_empty() {
-        let Some(auth) = manifest.auth.as_mut() else {
+        let Some(AuthSpec::OAuth2 { scopes, .. }) = manifest.auth.as_mut() else {
             return Err(usage_error(format!(
                 "{} does not use OAuth authentication",
                 manifest.name
             )));
         };
-        if auth.kind != AuthKind::Oauth2 {
-            return Err(usage_error(format!(
-                "{} does not use OAuth authentication",
-                manifest.name
-            )));
-        }
         for scope in &args.add_scopes {
-            if !auth.scopes.iter().any(|existing| existing == scope) {
-                auth.scopes.push(scope.clone());
+            if !scopes.iter().any(|existing| existing == scope) {
+                scopes.push(scope.clone());
                 changed = true;
             }
         }
@@ -229,10 +223,12 @@ pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
         .any(|perm| *perm != Permission::Read);
     if has_write_tools
         && let Some(mcp_url) = manifest.mcp_url().map(str::to_owned)
-        && let Some(auth) = manifest.auth.as_mut()
-        && auth.kind == AuthKind::Oauth2
-        && auth.provider == OAuthProvider::Mcp
-        && auth.scopes == vec!["read".to_owned()]
+        && let Some(AuthSpec::OAuth2 {
+            provider: OAuthProvider::Mcp,
+            scopes,
+            ..
+        }) = manifest.auth.as_mut()
+        && *scopes == vec!["read".to_owned()]
         && let Ok(Ok(meta)) = block_on(async { Ok::<_, CliError>(discover(&mcp_url).await) })
         && meta.scopes_supported.iter().any(|s| s == "write")
     {
@@ -245,7 +241,7 @@ pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
             false
         };
         if should_add {
-            auth.scopes.push("write".to_owned());
+            scopes.push("write".to_owned());
             needs_reauth = true;
         }
     }

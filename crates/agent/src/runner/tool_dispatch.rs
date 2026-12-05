@@ -7,26 +7,21 @@ use ansi_journal::DraftEvent;
 use serde_json::{Map, Value, json};
 
 use crate::capability::CapabilityInvocation;
-use crate::control::AgentProposal;
 use crate::error::AgentRunError;
 use crate::invocation::AgentInvocation;
 use crate::model::{AbortSignal, Observation};
 use crate::result::AgentRunResult;
 use crate::trace::TraceBatch;
 
-use super::capabilities::{CapabilitySet, Route, RouteKind};
-use super::context_budget::context_budget_result;
+use super::capabilities::{CapabilitySet, Route};
 use super::records::{
     EffectCompletionContext, EffectRecord, draft_with_invocation_context, effect_identity,
     effect_terminal_status, next_event_id, record_tool_call_trace, record_tool_result_trace,
     tool_draft,
 };
-use super::schema::schema_violation;
 use super::tool_calls::{ParsedToolCall, ToolExecution, ToolOutcome};
-use super::tool_results::{tool_error, tool_result_status, validated_tool_result};
-use super::values::{
-    control_handle, normalize_control_time, object, optional_text_param, text_param,
-};
+use super::tool_results::{tool_result_status, validated_tool_result};
+use super::values::object;
 use super::{AgentRunner, RunAbort, TraceProjection};
 
 impl<'a> AgentRunner<'a> {
@@ -37,7 +32,6 @@ impl<'a> AgentRunner<'a> {
         capabilities: &CapabilitySet,
         tool_call: Value,
         index: usize,
-        position: usize,
         assistant_event_id: Option<&str>,
         model_telemetry: Map<String, Value>,
         meter_line: Option<String>,
@@ -103,7 +97,6 @@ impl<'a> AgentRunner<'a> {
                     validated.route,
                     &parsed,
                     &validated.canonical_params,
-                    position,
                     &call_event_id,
                     result,
                     effect_occurrences,
@@ -208,232 +201,87 @@ impl<'a> AgentRunner<'a> {
         route: &Route,
         parsed: &ParsedToolCall,
         canonical_params: &Map<String, Value>,
-        position: usize,
         call_event_id: &str,
         result: &mut AgentRunResult,
         effect_occurrences: &mut HashMap<String, usize>,
     ) -> Result<ToolExecution, AgentRunError> {
-        match &route.kind {
-            RouteKind::External(capability) => {
-                let capability = capability.as_ref();
-                let effect = effect_identity(
-                    invocation,
+        let capability = route.capability.as_ref();
+        let effect = effect_identity(
+            invocation,
+            capability,
+            parsed,
+            canonical_params,
+            effect_occurrences,
+        )?;
+        if let Some(effect) = &effect {
+            self.record_effect(
+                invocation,
+                result,
+                EffectRecord {
+                    status: "planned",
+                    identity: effect,
                     capability,
-                    parsed,
-                    canonical_params,
-                    effect_occurrences,
-                )?;
-                if let Some(effect) = &effect {
-                    self.record_effect(
-                        invocation,
-                        result,
-                        EffectRecord {
-                            status: "planned",
-                            identity: effect,
-                            capability,
-                            caused_by: call_event_id,
-                            params: canonical_params,
-                            result: None,
-                        },
-                    )?;
-                    self.record_effect(
-                        invocation,
-                        result,
-                        EffectRecord {
-                            status: "started",
-                            identity: effect,
-                            capability,
-                            caused_by: call_event_id,
-                            params: canonical_params,
-                            result: None,
-                        },
-                    )?;
-                }
-                let effect_key = effect.as_ref().map(|effect| effect.key.clone());
-                let tool_invocation = CapabilityInvocation {
-                    capability_id: capability.id.clone(),
-                    params: canonical_params.clone(),
-                    base_directory: invocation.base_directory.clone(),
-                    effect_key: effect_key.clone(),
-                    event_id: Some(call_event_id.to_owned()),
-                };
-                let active_abort = RunAbort {
-                    external: self.abort,
-                    clock: self.clock,
-                    deadline_ms: invocation.deadline_ms,
-                };
-                let tool_result = self
-                    .tool_executor
-                    .execute(&tool_invocation, &active_abort)
-                    .await;
-                let tool_result = match tool_result {
-                    Ok(tool_result) => validated_tool_result(tool_result, capability),
-                    Err(error) => {
-                        let (code, message) = match active_abort.reason() {
-                            Some(reason) => {
-                                ("tool-aborted", format!("tool execution aborted: {reason}"))
-                            }
-                            None => ("tool-crashed", error.to_string()),
-                        };
-                        object(json!({
-                            "ok": false,
-                            "error": {"code": code, "message": message},
-                        }))
-                    }
-                };
-                let stop = tool_result.get("ok") == Some(&Value::Bool(true))
-                    && tool_result.get("stop") == Some(&Value::Bool(true));
-                let effect = effect.map(|identity| EffectCompletionContext {
-                    identity,
-                    capability: capability.clone(),
-                    params: canonical_params.clone(),
-                });
-                Ok(ToolExecution {
-                    capability_id: Some(capability.id.clone()),
-                    tool_result,
-                    stop,
-                    effect,
-                })
-            }
-            RouteKind::Wait => {
-                let Some(queue_item_id) = &invocation.source_queue_item_id else {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error(
-                            "missing-wait-source",
-                            "the run does not have a source queue item",
-                        ),
-                        false,
-                    ));
-                };
-                let handle = control_handle("wait_", queue_item_id, position);
-                let event_type = text_param(canonical_params, "event_type");
-                let fields = canonical_params
-                    .get("fields")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                let deadline = optional_text_param(canonical_params, "deadline");
-                let deadline =
-                    match normalize_control_time(deadline, "deadline", "invalid-wait-deadline") {
-                        Ok(deadline) => deadline,
-                        Err(error) => {
-                            return Ok(ToolExecution::control(&route.id, error, false));
-                        }
-                    };
-                result.proposals.push(AgentProposal::Wait {
-                    handle: handle.clone(),
-                    event_type,
-                    fields,
-                    deadline,
-                    position,
-                });
-                Ok(ToolExecution::control(
-                    &route.id,
-                    object(json!({"ok": true, "handle": handle, "stop": true})),
-                    true,
-                ))
-            }
-            RouteKind::Publish => {
-                let Some(queue_item_id) = &invocation.source_queue_item_id else {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error(
-                            "missing-publish-source",
-                            "the run does not have a source queue item",
-                        ),
-                        false,
-                    ));
-                };
-                let event_type = text_param(canonical_params, "event_type");
-                if !invocation.publishable_events.contains_key(&event_type) {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error(
-                            "undeclared-event-type",
-                            &format!("the agent does not list event '{event_type}' in publishes"),
-                        ),
-                        false,
-                    ));
-                }
-                let payload = canonical_params
-                    .get("payload")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                let schema = &invocation.publishable_events[&event_type];
-                if let Some(schema) = schema.as_object()
-                    && let Some(violation) =
-                        schema_violation(&Value::Object(payload.clone()), schema)
-                {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error("invalid-event-payload", &violation.message),
-                        false,
-                    ));
-                }
-                let at = optional_text_param(canonical_params, "at");
-                let at = match normalize_control_time(at, "at", "invalid-publish-time") {
-                    Ok(at) => at,
-                    Err(error) => {
-                        return Ok(ToolExecution::control(&route.id, error, false));
-                    }
-                };
-                let handle = control_handle("pub_", queue_item_id, position);
-                result.proposals.push(AgentProposal::Publish {
-                    handle: handle.clone(),
-                    event_type,
-                    payload,
-                    at,
-                    position,
-                });
-                Ok(ToolExecution::control(
-                    &route.id,
-                    object(json!({"ok": true, "handle": handle})),
-                    false,
-                ))
-            }
-            RouteKind::Cancel => {
-                let Some(source_agent_id) = &invocation.source_agent_id else {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error(
-                            "missing-cancel-source",
-                            "the run does not have an authored agent session",
-                        ),
-                        false,
-                    ));
-                };
-                let Some(source_session_id) = &invocation.source_session_id else {
-                    return Ok(ToolExecution::control(
-                        &route.id,
-                        tool_error(
-                            "missing-cancel-source",
-                            "the run does not have an authored agent session",
-                        ),
-                        false,
-                    ));
-                };
-                let handle = text_param(canonical_params, "handle");
-                result.proposals.push(AgentProposal::Cancel {
-                    handle: handle.clone(),
-                    reason: optional_text_param(canonical_params, "reason"),
-                    source_agent_id: source_agent_id.clone(),
-                    source_session_id: source_session_id.clone(),
-                    position,
-                });
-                Ok(ToolExecution::control(
-                    &route.id,
-                    object(json!({"ok": true, "handle": handle, "status": "requested"})),
-                    false,
-                ))
-            }
-            RouteKind::QueryContextBudget => Ok(ToolExecution::control(
-                &route.id,
-                context_budget_result(invocation, result)?,
-                false,
-            )),
+                    caused_by: call_event_id,
+                    params: canonical_params,
+                    result: None,
+                },
+            )?;
+            self.record_effect(
+                invocation,
+                result,
+                EffectRecord {
+                    status: "started",
+                    identity: effect,
+                    capability,
+                    caused_by: call_event_id,
+                    params: canonical_params,
+                    result: None,
+                },
+            )?;
         }
+        let effect_key = effect.as_ref().map(|effect| effect.key.clone());
+        let tool_invocation = CapabilityInvocation {
+            capability_id: capability.id.clone(),
+            params: canonical_params.clone(),
+            base_directory: invocation.base_directory.clone(),
+            effect_key: effect_key.clone(),
+            event_id: Some(call_event_id.to_owned()),
+        };
+        let active_abort = RunAbort {
+            external: self.abort,
+            clock: self.clock,
+            deadline_ms: invocation.deadline_ms,
+        };
+        let tool_result = self
+            .tool_executor
+            .execute(&tool_invocation, &active_abort)
+            .await;
+        let tool_result = match tool_result {
+            Ok(tool_result) => validated_tool_result(tool_result, capability),
+            Err(error) => {
+                let (code, message) = match active_abort.reason() {
+                    Some(reason) => ("tool-aborted", format!("tool execution aborted: {reason}")),
+                    None => ("tool-crashed", error.to_string()),
+                };
+                object(json!({
+                    "ok": false,
+                    "error": {"code": code, "message": message},
+                }))
+            }
+        };
+        let stop = tool_result.get("ok") == Some(&Value::Bool(true))
+            && tool_result.get("stop") == Some(&Value::Bool(true));
+        let effect = effect.map(|identity| EffectCompletionContext {
+            identity,
+            capability: capability.clone(),
+            params: canonical_params.clone(),
+        });
+        Ok(ToolExecution {
+            capability_id: Some(capability.id.clone()),
+            tool_result,
+            stop,
+            effect,
+        })
     }
 
     fn record_effect(

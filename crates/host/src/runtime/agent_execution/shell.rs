@@ -94,33 +94,6 @@ impl ansi_agent::CommandRunner for VmShellRunner {
     }
 }
 
-pub(in crate::runtime) fn terminate_shell_session(id: u32) {
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::{Pid, getpgid, getsid};
-    let session = Pid::from_raw(id as i32);
-    let Ok(processes) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid="])
-        .output()
-    else {
-        return;
-    };
-    let mut groups = std::collections::BTreeSet::new();
-    for pid in String::from_utf8_lossy(&processes.stdout).split_whitespace() {
-        let Ok(pid) = pid.parse::<i32>() else {
-            continue;
-        };
-        let pid = Pid::from_raw(pid);
-        if getsid(Some(pid)).ok() == Some(session)
-            && let Ok(group) = getpgid(Some(pid))
-        {
-            groups.insert(group);
-        }
-    }
-    for group in groups {
-        let _killed = killpg(group, Signal::SIGKILL);
-    }
-}
-
 pub(in crate::runtime) fn record_shell_command(
     sink: Option<&AgentEventSink>,
     run: &str,

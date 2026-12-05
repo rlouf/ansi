@@ -105,22 +105,19 @@ fi
     def test_downloads_once_and_reuses_cache(self):
         first = self.run_setup()
         self.assertEqual(first.returncode, 0, first.stderr)
-        bundle = self.cache / "microvm-v4"
+        bundle = self.cache / "microvm-v5"
         self.assertEqual((bundle / "vmlinuz").read_text(), "kernel")
         self.assertEqual((bundle / "initramfs.cpio.gz").read_text(), "initrd")
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\n")
         second = self.run_setup()
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\n")
-        self.assertEqual(len((self.root / "config").read_text().splitlines()), 4)
+        self.assertEqual(len((self.root / "config").read_text().splitlines()), 3)
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_darwin_vfkit_override_and_path_discovery(self):
         if self.platform != "Darwin":
             return
-        controller = self.bin / "ansi-shell"
-        controller.write_text("#!/bin/sh\nexit 0\n")
-        controller.chmod(0o700)
         brew = self.bin / "brew"
         brew.write_text("#!/bin/sh\necho brew-should-not-run >&2\nexit 99\n")
         brew.chmod(0o700)
@@ -143,12 +140,12 @@ fi
         )
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertNotIn("brew-should-not-run", valid.stderr)
-        self.assertEqual((self.cache / "microvm-v4/vmlinuz").read_text(), "kernel")
+        self.assertEqual((self.cache / "microvm-v5/vmlinuz").read_text(), "kernel")
 
     def test_bad_checksum_never_publishes(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 64)
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.cache / "microvm-v4/vmlinuz").exists())
+        self.assertFalse((self.cache / "microvm-v5/vmlinuz").exists())
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_missing_explicit_kernel_or_initrd_fails_without_download(self):

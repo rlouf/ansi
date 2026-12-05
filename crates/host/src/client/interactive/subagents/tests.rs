@@ -18,16 +18,21 @@ fn submit(
         format!("run-{session}").parse().unwrap(),
     );
     if let Some((parent, run)) = parent {
-        request = request.with_context(json!({
-            "mode": "delegated",
-            "delegation": {
-                "session_id": session, "key": session, "parent_session": parent,
-                "root_session": "parent", "parent_run": run, "parent_cursor": 0,
-                "depth": 1, "limits": {}, "objective": "work", "revision_id": "revision",
-                "agent": agent, "history_notice": null, "strict_filter": false,
-                "workspace": {"repository": "/repo", "original_head": "head", "input_snapshot": "head", "branch": "branch", "directory": "/repo", "cwd": "/repo"}
-            }
-        }).as_object().unwrap().clone());
+        request = request.with_context(
+            json!({
+                "mode": "delegated",
+                "delegation": {
+                    "session_id": session, "key": session, "parent_session": parent,
+                    "root_session": "parent", "parent_run": run, "parent_cursor": 0,
+                    "depth": 1, "limits": {}, "objective": "work", "revision_id": "revision",
+                    "agent": agent,
+                    "workspace": {"directory": "/repo", "cwd": "/repo"}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
     }
     let submitted = dispatch
         .submit_session_message(

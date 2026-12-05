@@ -1,8 +1,8 @@
-//! Minimal terminal prompt primitives for `ansi init`.
+//! Interactive terminal prompt primitives rendered to `stderr`.
 //!
-//! All interactive UI is rendered to `stderr` so `stdout` stays clean. Uses
-//! `crossterm` raw mode when `stdin` and `stderr` are terminals and `TERM` is
-//! not `"dumb"`, falling back to plain line-oriented prompts otherwise.
+//! Uses `crossterm` raw mode when `stdin` and `stderr` are attached to an
+//! interactive terminal and `TERM` is not `"dumb"`, falling back to plain
+//! line-oriented prompts otherwise so `stdout` stays clean.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 
@@ -10,65 +10,135 @@ use crossterm::cursor::{Hide, MoveToColumn, MoveUp, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{execute, queue};
+use unicode_width::UnicodeWidthStr as _;
+
+use super::truncate_display_width;
 
 const MAX_VISIBLE_ROWS: usize = 10;
 
 /// Result of an interactive terminal prompt.
 #[derive(Debug, Eq, PartialEq)]
-pub(in crate::cli) enum PromptOutcome<T> {
+pub enum PromptOutcome<T> {
     /// User completed the prompt with a value.
     Value(T),
     /// User cancelled with Ctrl-C, Esc, or EOF.
     Cancelled,
 }
 
-/// One selectable item in a list or filterable menu.
+/// One selectable item in a single-choice list or filterable menu.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::cli) struct SelectItem {
+pub struct SelectItem {
     /// Primary label shown on the row.
-    pub(in crate::cli) label: String,
+    pub label: String,
     /// Optional secondary muted description or badge.
-    pub(in crate::cli) detail: Option<String>,
+    pub detail: Option<String>,
+    /// Keeps this item visible in [`select_filterable`] even when the active
+    /// filter query does not match its label or detail.
+    pub pinned: bool,
 }
 
 impl SelectItem {
-    pub(in crate::cli) fn new(label: impl Into<String>, detail: Option<String>) -> Self {
+    /// Constructs one selectable row with an optional secondary detail.
+    #[must_use]
+    pub fn new(label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             label: label.into(),
             detail,
+            pinned: false,
         }
+    }
+
+    /// Marks this row as pinned so filter queries in [`select_filterable`]
+    /// always keep it available (for example, a custom manual-entry fallback).
+    #[must_use]
+    pub const fn pinned(mut self) -> Self {
+        self.pinned = true;
+        self
     }
 }
 
-pub(in crate::cli) fn is_interactive_tty() -> bool {
+/// Reports whether `stdin` and `stderr` are attached to an interactive terminal.
+#[must_use]
+pub fn is_interactive_tty() -> bool {
     io::stdin().is_terminal()
         && io::stderr().is_terminal()
         && std::env::var("TERM").ok().as_deref() != Some("dumb")
+}
+
+/// Returns the current terminal dimensions as `(columns, rows)`, when known.
+#[must_use]
+pub fn terminal_size() -> Option<(u16, u16)> {
+    terminal::size().ok()
 }
 
 fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|val| val.is_empty()) && is_interactive_tty()
 }
 
-struct RawModeGuard;
+struct RawModeGuard {
+    hide_cursor: bool,
+}
 
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
+        Self::enter_with_cursor(false)
+    }
+
+    fn enter_with_cursor(show_cursor: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let _ = execute!(io::stderr(), Hide);
-        Ok(Self)
+        let hide_cursor = !show_cursor;
+        if hide_cursor {
+            let _ = execute!(io::stderr(), Hide);
+        }
+        Ok(Self { hide_cursor })
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stderr(), Show);
+        if self.hide_cursor {
+            let _ = execute!(io::stderr(), Show);
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
 
-/// Presents a single-choice selector and returns the chosen index.
-pub(super) fn select_option(
+/// Disables terminal echo on `stdin` for line-oriented secret reads when
+/// `stdin` is a TTY even if `stderr` is redirected or `TERM=dumb`.
+struct NoEchoGuard {
+    original: rustix::termios::Termios,
+}
+
+impl NoEchoGuard {
+    fn enter() -> io::Result<Self> {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+        let stdin = io::stdin();
+        let original = tcgetattr(&stdin).map_err(io::Error::from)?;
+        let mut muted = original.clone();
+        muted.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&stdin, OptionalActions::Now, &muted).map_err(io::Error::from)?;
+        Ok(Self { original })
+    }
+}
+
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        let stdin = io::stdin();
+        let _ = rustix::termios::tcsetattr(
+            &stdin,
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
+    }
+}
+
+/// Presents a single-choice selector on `stderr` and returns the chosen index.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn select_option(
     title: &str,
     items: &[SelectItem],
     default_index: usize,
@@ -126,12 +196,13 @@ pub(super) fn select_option(
     }
 }
 
-/// Presents a filterable single-choice selector (for large model catalogs),
-/// returning the original index into `items`.
-pub(in crate::cli) fn select_filterable(
-    title: &str,
-    items: &[SelectItem],
-) -> io::Result<PromptOutcome<usize>> {
+/// Presents a filterable single-choice selector on `stderr`, returning the
+/// original index into `items`.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn select_filterable(title: &str, items: &[SelectItem]) -> io::Result<PromptOutcome<usize>> {
     if items.is_empty() {
         return Ok(PromptOutcome::Cancelled);
     }
@@ -204,8 +275,13 @@ pub(in crate::cli) fn select_filterable(
     }
 }
 
-/// Reads a single line of text from the user, returning `default` on empty Enter.
-pub(super) fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutcome<String>> {
+/// Reads a single line of text from `stdin` (prompting on `stderr`), returning
+/// `default` on an empty line.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `stdin` or writing `stderr` fails.
+pub fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutcome<String>> {
     let mut stderr = io::stderr().lock();
     match default {
         Some(value) if !value.is_empty() => write!(stderr, "{label} [{value}]: ")?,
@@ -230,15 +306,35 @@ pub(super) fn prompt_text(label: &str, default: Option<&str>) -> io::Result<Prom
 }
 
 /// Reads a secret string with masked `•` feedback so credentials are never echoed.
-pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
+///
+/// # Errors
+///
+/// Returns an I/O error if reading terminal input or writing to `stderr` fails.
+pub fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
     if !is_interactive_tty() {
+        if io::stdin().is_terminal() {
+            let mut stderr = io::stderr().lock();
+            write!(stderr, "{label}: ")?;
+            stderr.flush()?;
+            drop(stderr);
+
+            let _no_echo = NoEchoGuard::enter()?;
+            let mut line = String::new();
+            let bytes = io::stdin().lock().read_line(&mut line)?;
+            drop(_no_echo);
+            let _ = writeln!(io::stderr());
+            if bytes == 0 {
+                return Ok(PromptOutcome::Cancelled);
+            }
+            return Ok(PromptOutcome::Value(line.trim().to_owned()));
+        }
         return prompt_text(label, None);
     }
     let mut stderr = io::stderr();
     write!(stderr, "{label}: ")?;
     stderr.flush()?;
 
-    let _guard = RawModeGuard::enter()?;
+    let _guard = RawModeGuard::enter_with_cursor(true)?;
     let mut value = String::new();
     loop {
         let Event::Key(key) = event::read()? else {
@@ -277,7 +373,11 @@ pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
                 }
                 stderr.flush()?;
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 value.push(ch);
                 write!(stderr, "•")?;
                 stderr.flush()?;
@@ -287,8 +387,12 @@ pub(super) fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
     }
 }
 
-/// Prompts for a yes/no confirmation with a clear default.
-pub(super) fn prompt_confirm(label: &str, default_yes: bool) -> io::Result<PromptOutcome<bool>> {
+/// Prompts for a yes/no confirmation on `stderr` with an explicit default.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading `stdin` or writing `stderr` fails.
+pub fn prompt_confirm(label: &str, default_yes: bool) -> io::Result<PromptOutcome<bool>> {
     let hint = if default_yes { "Y/n" } else { "y/N" };
     loop {
         match prompt_text(&format!("{label} [{hint}]"), None)? {
@@ -366,12 +470,10 @@ fn filter_indices(items: &[SelectItem], filter: &str) -> Vec<usize> {
         })
         .map(|(index, _)| index)
         .collect();
-    // Always keep the final "Custom..." fallback visible when present.
-    if let Some(last) = items.len().checked_sub(1)
-        && items[last].label.starts_with("Custom ")
-        && !matched.contains(&last)
-    {
-        matched.push(last);
+    for (index, item) in items.iter().enumerate() {
+        if item.pinned && !matched.contains(&index) {
+            matched.push(index);
+        }
     }
     matched
 }
@@ -391,10 +493,10 @@ fn render_list(
         .map(|(cols, _)| usize::from(cols))
         .unwrap_or(80)
         .saturating_sub(1)
-        .max(20);
+        .max(1);
     let mut lines = 0usize;
 
-    let heading = truncate_line(title, max_cols);
+    let heading = truncate_display_width(title, max_cols);
     if color {
         write!(stderr, "\x1b[1m{heading}\x1b[0m\r\n")?;
     } else {
@@ -404,19 +506,23 @@ fn render_list(
 
     if let Some(query) = filter {
         if color {
-            let prompt_prefix = "Filter (type to search, ↑/↓ move, Enter select): ";
-            let avail = max_cols.saturating_sub(prompt_prefix.chars().count());
-            let shown_query = truncate_line(query, avail);
+            let prompt_prefix = truncate_display_width(
+                "Filter (type to search, ↑/↓ move, Enter select): ",
+                max_cols,
+            );
+            let avail = max_cols.saturating_sub(prompt_prefix.width());
+            let shown_query = truncate_display_width(query, avail);
             write!(stderr, "\x1b[2m{prompt_prefix}\x1b[0m{shown_query}\r\n")?;
         } else {
-            let line = truncate_line(&format!("Filter: {query}"), max_cols);
+            let line = truncate_display_width(&format!("Filter: {query}"), max_cols);
             write!(stderr, "{line}\r\n")?;
         }
         lines += 1;
     }
 
     if items.is_empty() {
-        write!(stderr, "  (no matches)\r\n")?;
+        let line = truncate_display_width("  (no matches)", max_cols);
+        write!(stderr, "{line}\r\n")?;
         lines += 1;
     } else {
         let total = items.len();
@@ -430,9 +536,14 @@ fn render_list(
 
         if start > 0 {
             if color {
-                write!(stderr, "  \x1b[2m↑ {start} more above\x1b[0m\r\n")?;
+                let text = truncate_display_width(
+                    &format!("↑ {start} more above"),
+                    max_cols.saturating_sub(2),
+                );
+                write!(stderr, "  \x1b[2m{text}\x1b[0m\r\n")?;
             } else {
-                write!(stderr, "  ^ {start} more above\r\n")?;
+                let text = truncate_display_width(&format!("  ^ {start} more above"), max_cols);
+                write!(stderr, "{text}\r\n")?;
             }
             lines += 1;
         }
@@ -441,17 +552,16 @@ fn render_list(
             let idx = start + offset;
             let active = idx == selected;
             let prefix = if active { "› " } else { "  " };
-            let prefix_len = 2usize;
-            let label = truncate_line(&item.label, max_cols.saturating_sub(prefix_len));
-            let label_len = label.chars().count();
+            let prefix_len = prefix.width();
+            let label = truncate_display_width(&item.label, max_cols.saturating_sub(prefix_len));
+            let label_len = label.width();
             let detail_sep = if color { "  " } else { "  — " };
-            let remaining =
-                max_cols.saturating_sub(prefix_len + label_len + detail_sep.chars().count());
+            let remaining = max_cols.saturating_sub(prefix_len + label_len + detail_sep.width());
             let detail = item
                 .detail
                 .as_deref()
                 .filter(|_| remaining >= 4)
-                .map(|text| truncate_line(text, remaining));
+                .map(|text| truncate_display_width(text, remaining));
             match (detail, active, color) {
                 (Some(detail), true, true) => {
                     write!(
@@ -484,9 +594,14 @@ fn render_list(
         if end < total {
             let remaining = total - end;
             if color {
-                write!(stderr, "  \x1b[2m↓ {remaining} more below\x1b[0m\r\n")?;
+                let text = truncate_display_width(
+                    &format!("↓ {remaining} more below"),
+                    max_cols.saturating_sub(2),
+                );
+                write!(stderr, "  \x1b[2m{text}\x1b[0m\r\n")?;
             } else {
-                write!(stderr, "  v {remaining} more below\r\n")?;
+                let text = truncate_display_width(&format!("  v {remaining} more below"), max_cols);
+                write!(stderr, "{text}\r\n")?;
             }
             lines += 1;
         }
@@ -494,32 +609,6 @@ fn render_list(
 
     stderr.flush()?;
     Ok(lines)
-}
-
-fn truncate_line(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let clean: String = text
-        .chars()
-        .map(|ch| {
-            if ch == '\n' || ch == '\r' || ch == '\t' {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
-    let count = clean.chars().count();
-    if count <= max_chars {
-        return clean;
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = clean.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }
 
 fn clear_drawn(lines: usize) -> io::Result<()> {
@@ -554,14 +643,15 @@ fn print_confirmed(title: &str, choice: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SelectItem, filter_indices, truncate_line};
+    use super::super::truncate_display_width;
+    use super::{SelectItem, filter_indices};
 
     #[test]
-    fn filter_indices_matches_substring_and_keeps_custom_fallback() {
+    fn filter_indices_matches_substring_and_respects_explicit_pinned_flag() {
         let items = vec![
             SelectItem::new("claude-sonnet-4-6", Some("Claude Sonnet 4.6".to_owned())),
-            SelectItem::new("gpt-5.3-codex", None),
-            SelectItem::new("Custom model ID...", None),
+            SelectItem::new("Custom unpinned entry", None),
+            SelectItem::new("Custom model ID...", None).pinned(),
         ];
         assert_eq!(filter_indices(&items, ""), vec![0, 1, 2]);
         assert_eq!(filter_indices(&items, "sonnet"), vec![0, 2]);
@@ -570,8 +660,8 @@ mod tests {
 
     #[test]
     fn truncate_line_clamps_long_rows_with_ellipsis() {
-        assert_eq!(truncate_line("short", 10), "short");
-        assert_eq!(truncate_line("abcdefghij", 5), "abcd…");
-        assert_eq!(truncate_line("line1\nline2", 20), "line1 line2");
+        assert_eq!(truncate_display_width("short", 10), "short");
+        assert_eq!(truncate_display_width("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate_display_width("line1\nline2", 20), "line1 line2");
     }
 }

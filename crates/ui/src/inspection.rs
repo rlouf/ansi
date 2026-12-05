@@ -4,10 +4,12 @@
 //! this module so the wording of a replayed turn never diverges from the
 //! wording the user saw live.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use ansi_interpreter::{
-    CommandFinished, CommandOutputInspection, InterpreterInspection, RecordedOutput,
+    ActiveModelStatus, CommandFinished, CommandOutputInspection, CostInspection, DiffInspection,
+    InterpreterInspection, ModelSwitchedInspection, ModelsInspection, RecordedOutput,
     RequestInspection, SkillInspection, TurnInspection, TurnSummary, compact_command_result,
 };
 
@@ -30,6 +32,10 @@ pub fn render_inspection(inspection: &InterpreterInspection) -> String {
         InterpreterInspection::CommandOutput(output) => render_command_output(output),
         InterpreterInspection::Skills(skills) => render_skills(skills),
         InterpreterInspection::Request(request) => render_request(request),
+        InterpreterInspection::Models(models) => render_models(models),
+        InterpreterInspection::ModelSwitched(switched) => render_model_switched(switched),
+        InterpreterInspection::Diff(diff) => render_diff(diff),
+        InterpreterInspection::Cost(cost) => render_cost(cost),
     }
 }
 
@@ -195,6 +201,125 @@ fn pretty_json(value: &(impl serde::Serialize + ?Sized)) -> String {
     }
 }
 
+fn render_models(models: &ModelsInspection) -> String {
+    let mut out = String::new();
+    match &models.active {
+        ActiveModelStatus::Selected {
+            profile: Some(name),
+            model,
+            api,
+        } => {
+            let _ = writeln!(out, "active model: {name} ({model}, {api})");
+        }
+        ActiveModelStatus::Selected {
+            profile: None,
+            model,
+            api,
+        } => {
+            let _ = writeln!(out, "active model: {model} ({api})");
+        }
+        ActiveModelStatus::Unavailable { reason } => {
+            let _ = writeln!(out, "active model: unavailable ({reason})");
+        }
+    }
+    if let Some(error) = &models.list_error {
+        let _ = write!(out, "cannot list model profiles: {error}");
+    } else if models.profiles.is_empty() {
+        out.push_str(
+            "no model profiles configured (set ANTHROPIC_API_KEY / OPENAI_API_KEY or add [[models]] to ~/.ansi/models.toml)",
+        );
+    } else {
+        out.push_str("available profiles:\n");
+        for entry in &models.profiles {
+            let default_tag = if entry.default { ", default" } else { "" };
+            let auth_tag = if entry.auth_ready {
+                ""
+            } else {
+                ", missing auth"
+            };
+            let active_tag = if entry.active { " *" } else { "" };
+            let _ = writeln!(
+                out,
+                "  {}{active_tag}: {} ({}) [{}{default_tag}{auth_tag}]",
+                entry.name, entry.model, entry.api, entry.source
+            );
+        }
+        out.push_str("use /model PROFILE to switch");
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_model_switched(switched: &ModelSwitchedInspection) -> String {
+    format!(
+        "switched model to {} ({}, {})",
+        switched.profile, switched.model, switched.api
+    )
+}
+
+fn render_diff(diff: &DiffInspection) -> String {
+    if diff.is_clean() {
+        return "working tree is clean".to_owned();
+    }
+    let mut sections = Vec::new();
+    if !diff.status.is_empty() {
+        sections.push(format!("status:\n{}", diff.status));
+    }
+    if !diff.stat.is_empty() {
+        sections.push(format!("diffstat:\n{}", diff.stat));
+    }
+    if !diff.patch.is_empty() {
+        if diff.truncated_lines > 0 {
+            sections.push(format!(
+                "{}\n… ({} more lines; run `git diff` for full output)",
+                diff.patch, diff.truncated_lines
+            ));
+        } else {
+            sections.push(diff.patch.clone());
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn render_cost(cost: &CostInspection) -> String {
+    let model_label = cost.model.as_deref().unwrap_or("unconfigured");
+    let mut out = format!(
+        "session: {} · model: {model_label}\nturns: {} · model calls: {}",
+        cost.session, cost.turns, cost.model_calls,
+    );
+    if cost.usage_attempts > 0 {
+        let _ = write!(
+            out,
+            "\ntokens: {} input · {} output · {} total",
+            format_count(cost.input_tokens),
+            format_count(cost.output_tokens),
+            format_count(cost.total_tokens),
+        );
+        if cost.cache_read_tokens > 0 || cost.cache_creation_tokens > 0 {
+            let _ = write!(
+                out,
+                " (cache read: {}, cache write: {})",
+                format_count(cost.cache_read_tokens),
+                format_count(cost.cache_creation_tokens),
+            );
+        }
+    } else {
+        out.push_str("\ntokens: no provider usage telemetry recorded yet");
+    }
+    out
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use ansi_interpreter::{ActionSummary, InterpreterInspection, RecordedOutput, TurnInspection};
@@ -222,6 +347,71 @@ mod tests {
         assert_eq!(
             rendered,
             "1 │ Inspect\nreading README.md\nThe workspace has main.rs and README.md.\nDone.\n✓ 1 step"
+        );
+    }
+
+    #[test]
+    fn renders_models_switched_diff_and_cost_inspections() {
+        use ansi_interpreter::{
+            ActiveModelStatus, CostInspection, DiffInspection, ModelProfileEntry,
+            ModelSwitchedInspection, ModelsInspection,
+        };
+
+        let models =
+            render_inspection(&InterpreterInspection::Models(Box::new(ModelsInspection {
+                active: ActiveModelStatus::Selected {
+                    profile: Some("fast".into()),
+                    model: "gpt-5".into(),
+                    api: "codex-responses".into(),
+                },
+                profiles: vec![ModelProfileEntry {
+                    name: "fast".into(),
+                    model: "gpt-5".into(),
+                    api: "codex-responses".into(),
+                    source: "project".into(),
+                    default: true,
+                    auth_ready: true,
+                    active: true,
+                }],
+                list_error: None,
+            })));
+        assert!(models.contains("active model: fast (gpt-5, codex-responses)"));
+        assert!(models.contains("fast *: gpt-5 (codex-responses) [project, default]"));
+
+        let switched = render_inspection(&InterpreterInspection::ModelSwitched(Box::new(
+            ModelSwitchedInspection {
+                profile: "fast".into(),
+                model: "gpt-5".into(),
+                api: "codex-responses".into(),
+            },
+        )));
+        assert_eq!(switched, "switched model to fast (gpt-5, codex-responses)");
+
+        let clean = render_inspection(&InterpreterInspection::Diff(Box::new(DiffInspection {
+            status: String::new(),
+            stat: String::new(),
+            patch: String::new(),
+            truncated_lines: 0,
+        })));
+        assert_eq!(clean, "working tree is clean");
+
+        let cost = render_inspection(&InterpreterInspection::Cost(Box::new(CostInspection {
+            session: "demo".into(),
+            model: Some("gpt-5".into()),
+            turns: 2,
+            model_calls: 3,
+            usage_attempts: 3,
+            input_tokens: 1_250,
+            output_tokens: 400,
+            total_tokens: 1_650,
+            cache_read_tokens: 500,
+            cache_creation_tokens: 0,
+        })));
+        assert!(cost.contains("turns: 2 · model calls: 3"));
+        assert!(
+            cost.contains(
+                "1,250 input · 400 output · 1,650 total (cache read: 500, cache write: 0)"
+            )
         );
     }
 }

@@ -191,24 +191,76 @@ pub struct OAuthClientSpec {
 
 /// How the host authenticates the user to an MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthSpec {
-    /// The authentication kind (`oauth2`, `none`, `bearer`, or `header`).
-    pub kind: AuthKind,
-    /// The identity provider for `oauth2`, which fixes endpoints and registration.
-    pub provider: OAuthProvider,
-    /// The OAuth scopes to request (empty defaults to server-discovered MCP scopes).
-    pub scopes: Vec<String>,
-    /// A tool whose result names the connected account, when the provider
-    /// offers no identity endpoint of its own.
-    pub identity: Option<IdentitySpec>,
-    /// Optional pre-registered OAuth client identifiers for `provider: mcp`.
-    pub client: Option<OAuthClientSpec>,
-    /// Optional host environment variable holding the secret for `bearer` or `header`.
-    pub env: Option<String>,
-    /// Lowercase HTTP header name for `kind: header` (for example `x-api-key`).
-    pub header: Option<String>,
-    /// Optional literal prefix prepended to the secret for `kind: header`.
-    pub prefix: Option<String>,
+pub enum AuthSpec {
+    /// No authentication (local dev HTTP servers, public endpoints, or stdio MCPs).
+    None,
+    /// Static bearer token (`Authorization: Bearer <secret>`), stored in the
+    /// host credential store or read from an optional host environment variable.
+    Bearer {
+        /// Optional host environment variable holding the bearer token.
+        env: Option<String>,
+    },
+    /// Static API key sent in a named HTTP header (`<header>: <prefix><secret>`).
+    Header {
+        /// Lowercase HTTP header name (for example `x-api-key`).
+        header: String,
+        /// Optional literal prefix prepended to the secret.
+        prefix: Option<String>,
+        /// Optional host environment variable holding the secret.
+        env: Option<String>,
+    },
+    /// OAuth 2.0 authorization code with PKCE, run by the host.
+    OAuth2 {
+        /// The identity provider, which fixes endpoints and registration.
+        provider: OAuthProvider,
+        /// The OAuth scopes to request (empty defaults to server-discovered MCP scopes).
+        scopes: Vec<String>,
+        /// A tool whose result names the connected account, when the provider
+        /// offers no identity endpoint of its own.
+        identity: Option<IdentitySpec>,
+        /// Optional pre-registered OAuth client identifiers for `provider: mcp`.
+        client: Option<OAuthClientSpec>,
+    },
+}
+
+impl AuthSpec {
+    /// Returns the coarse [`AuthKind`] discriminant for serialization and reporting.
+    #[must_use]
+    pub const fn kind(&self) -> AuthKind {
+        match self {
+            Self::None => AuthKind::None,
+            Self::Bearer { .. } => AuthKind::Bearer,
+            Self::Header { .. } => AuthKind::Header,
+            Self::OAuth2 { .. } => AuthKind::Oauth2,
+        }
+    }
+
+    /// Returns the optional secret environment variable name for bearer/header auth.
+    #[must_use]
+    pub fn env(&self) -> Option<&str> {
+        match self {
+            Self::Bearer { env } | Self::Header { env, .. } => env.as_deref(),
+            Self::None | Self::OAuth2 { .. } => None,
+        }
+    }
+
+    /// Returns the static header name when using [`AuthSpec::Header`].
+    #[must_use]
+    pub fn header(&self) -> Option<&str> {
+        match self {
+            Self::Header { header, .. } => Some(header.as_str()),
+            Self::None | Self::Bearer { .. } | Self::OAuth2 { .. } => None,
+        }
+    }
+
+    /// Returns the OAuth scopes slice (empty for non-OAuth variants).
+    #[must_use]
+    pub fn scopes(&self) -> &[String] {
+        match self {
+            Self::OAuth2 { scopes, .. } => scopes.as_slice(),
+            Self::None | Self::Bearer { .. } | Self::Header { .. } => &[],
+        }
+    }
 }
 
 /// A tool call that names the account behind a connection.
@@ -454,29 +506,16 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
 }
 
 fn default_oauth_auth() -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::Oauth2,
+    AuthSpec::OAuth2 {
         provider: OAuthProvider::Mcp,
         scopes: Vec::new(),
         identity: None,
         client: None,
-        env: None,
-        header: None,
-        prefix: None,
     }
 }
 
 fn none_auth() -> AuthSpec {
-    AuthSpec {
-        kind: AuthKind::None,
-        provider: OAuthProvider::Mcp,
-        scopes: Vec::new(),
-        identity: None,
-        client: None,
-        env: None,
-        header: None,
-        prefix: None,
-    }
+    AuthSpec::None
 }
 
 fn validate_mcp(doc: McpDocument) -> Result<McpSpec, ManifestError> {
@@ -583,16 +622,7 @@ fn validate_auth(mcp: &McpSpec, entry: AuthEntryDocument) -> Result<AuthSpec, Ma
             if let Some(env_name) = &doc.env {
                 validate_env_name("auth.env", env_name)?;
             }
-            Ok(AuthSpec {
-                kind: AuthKind::Bearer,
-                provider: OAuthProvider::Mcp,
-                scopes: Vec::new(),
-                identity: None,
-                client: None,
-                env: doc.env,
-                header: None,
-                prefix: None,
-            })
+            Ok(AuthSpec::Bearer { env: doc.env })
         }
         AuthKind::Header => {
             if doc.provider.is_some()
@@ -625,15 +655,10 @@ fn validate_auth(mcp: &McpSpec, entry: AuthEntryDocument) -> Result<AuthSpec, Ma
             if let Some(env_name) = &doc.env {
                 validate_env_name("auth.env", env_name)?;
             }
-            Ok(AuthSpec {
-                kind: AuthKind::Header,
-                provider: OAuthProvider::Mcp,
-                scopes: Vec::new(),
-                identity: None,
-                client: None,
-                env: doc.env,
-                header: Some(header),
+            Ok(AuthSpec::Header {
+                header,
                 prefix: doc.prefix,
+                env: doc.env,
             })
         }
         AuthKind::Oauth2 => {
@@ -664,15 +689,11 @@ fn validate_auth(mcp: &McpSpec, entry: AuthEntryDocument) -> Result<AuthSpec, Ma
                 doc.client_id_env,
                 doc.client_secret_env,
             )?;
-            Ok(AuthSpec {
-                kind: AuthKind::Oauth2,
+            Ok(AuthSpec::OAuth2 {
                 provider,
                 scopes: doc.scopes,
                 identity: doc.identity,
                 client,
-                env: None,
-                header: None,
-                prefix: None,
             })
         }
     }
@@ -751,8 +772,8 @@ fn validate_headers(
         }
         if name == "authorization"
             && matches!(
-                auth.map(|a| a.kind),
-                Some(AuthKind::Oauth2 | AuthKind::Bearer)
+                auth,
+                Some(AuthSpec::OAuth2 { .. } | AuthSpec::Bearer { .. })
             )
         {
             return Err(ManifestError::new(
@@ -760,7 +781,7 @@ fn validate_headers(
                 "authorization header conflicts with oauth2/bearer auth; use auth: bearer instead",
             ));
         }
-        if let Some(auth_header) = auth.and_then(|a| a.header.as_deref())
+        if let Some(auth_header) = auth.and_then(AuthSpec::header)
             && name == auth_header
         {
             return Err(ManifestError::new(

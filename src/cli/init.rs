@@ -7,7 +7,6 @@
 //! integrations dynamically through [`ModelProvider`].
 
 mod project;
-pub(super) mod prompt;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
@@ -21,8 +20,7 @@ use crate::host::model::providers::{
     ProviderDetection, all as all_providers, by_id as provider_by_id,
 };
 use crate::host::model::{list_profiles, save_local_profile, verify_draft};
-
-use prompt::{
+use crate::ui::terminal::{
     PromptOutcome, SelectItem, is_interactive_tty, prompt_confirm, prompt_secret, prompt_text,
     select_filterable, select_option,
 };
@@ -474,10 +472,13 @@ fn prompt_endpoint(
             .iter()
             .map(|ep| SelectItem::new(&ep.label, Some(ep.url.clone())))
             .collect();
-        items.push(SelectItem::new(
-            "Custom URL...",
-            Some("Enter any OpenAI-compatible base URL".to_owned()),
-        ));
+        items.push(
+            SelectItem::new(
+                "Custom URL...",
+                Some("Enter any OpenAI-compatible base URL".to_owned()),
+            )
+            .pinned(),
+        );
         match select_option("Endpoint", &items, 0).map_err(io_error)? {
             PromptOutcome::Cancelled => return Ok(PromptOutcome::Cancelled),
             PromptOutcome::Value(idx) if idx < detected.len() => {
@@ -670,10 +671,13 @@ fn pick_remote_model(
         .iter()
         .map(|model| SelectItem::new(&model.id, model.display_name.clone()))
         .collect();
-    items.push(SelectItem::new(
-        "Custom model ID...",
-        Some("Enter a model ID manually".to_owned()),
-    ));
+    items.push(
+        SelectItem::new(
+            "Custom model ID...",
+            Some("Enter a model ID manually".to_owned()),
+        )
+        .pinned(),
+    );
     match select_filterable("Model (newest first)", &items).map_err(io_error)? {
         PromptOutcome::Cancelled => Ok(PromptOutcome::Cancelled),
         PromptOutcome::Value(idx) if idx < models.len() => {

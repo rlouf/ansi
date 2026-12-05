@@ -1,8 +1,8 @@
 //! Coordinates shell handoff effects through a transport-independent connection.
 
 use super::ownership::Event;
-use super::{ShellBackend, expect};
-use ansi_shell_protocol::{Request as WireRequest, ResponseKind};
+use super::{ShellBackend, expect_result};
+use ansi_shell_protocol::Request as WireRequest;
 use std::io;
 use std::time::Duration;
 
@@ -85,12 +85,10 @@ impl ShellBackend {
                     columns: frame.columns,
                     generation,
                 };
-                let response = expect(
-                    controller.request(terminal)?.wait(Duration::from_secs(5))?,
-                    ResponseKind::Result,
-                )?;
-                let bytes = serde_json::from_str(&response.output).map_err(io::Error::other)?;
-                Ok((bytes, response.exit_code == Some(0)))
+                let (exit_code, output) =
+                    expect_result(controller.request(terminal)?.wait(Duration::from_secs(5))?)?;
+                let bytes = ansi_shell_protocol::decode_bytes(&output).map_err(io::Error::other)?;
+                Ok((bytes, exit_code == Some(0)))
             };
             let action = if session.attached {
                 Action::Poll

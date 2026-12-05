@@ -10,11 +10,11 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use ansi_agent::{
-    AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentProposal,
-    AgentRunError, AgentRunResult, AgentRunner, Capability, CapabilityExecutor,
-    CapabilityInvocation, Clock, DeliverySemantics, DraftRecorder, IdSource, ModelGateway,
-    ModelInput, ModelOutput, ModelRequest, Observation, PromptEnvironment, PromptInput,
-    PromptTransform, RunStopReason, StepName, build_prompt,
+    AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentRunError,
+    AgentRunResult, AgentRunner, Capability, CapabilityExecutor, CapabilityInvocation, Clock,
+    DeliverySemantics, DraftRecorder, IdSource, ModelGateway, ModelInput, ModelOutput,
+    ModelRequest, Observation, PromptEnvironment, PromptInput, RunStopReason, StepName,
+    build_prompt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -388,7 +388,7 @@ struct ScriptedRun {
     result: Result<AgentRunResult, AgentRunError>,
     gateway: ScriptedGateway,
     executor: ScriptedExecutor,
-    drafts: RecordingDrafts,
+    _drafts: RecordingDrafts,
     ids: ScriptedIds,
 }
 
@@ -494,7 +494,7 @@ fn scripted_run(
         result,
         gateway,
         executor,
-        drafts,
+        _drafts: drafts,
         ids,
     }
 }
@@ -503,14 +503,18 @@ fn scripted_run(
 fn shared_prompt_vectors_match_python_ground_truth() {
     let vectors: PromptVectors = serde_json::from_value(vectors("prompts.json")).unwrap();
     assert_eq!(vectors.version, 2);
+    let mut refreshed = Vec::new();
     for case in vectors.cases {
-        let actual = build_prompt(&case.input, &vectors.environment).unwrap();
-        assert_eq!(
-            serde_json::to_value(actual).unwrap(),
-            case.expected,
-            "prompt case {}",
-            case.name
-        );
+        let actual =
+            serde_json::to_value(build_prompt(&case.input, &vectors.environment).unwrap()).unwrap();
+        if std::env::var_os("ANSI_UPDATE_AGENT_VECTORS").is_some() {
+            refreshed.push((case.name, actual));
+            continue;
+        }
+        assert_eq!(actual, case.expected, "prompt case {}", case.name);
+    }
+    if !refreshed.is_empty() {
+        write_expected("prompts.json", &refreshed);
     }
 }
 
@@ -523,72 +527,18 @@ fn prompt_input_defaults_match_the_model_request_defaults() {
 }
 
 #[test]
-fn context_budget_uses_latest_provider_telemetry() {
-    let mut invocation = invocation();
-    invocation.max_model_calls = 2;
-    invocation.prompt_transform = PromptTransform::StructuralTrim {
-        max_content_chars: 120_000,
-    };
-    invocation.compaction_threshold_tokens = Some(15_000);
-    invocation
-        .allowed_capabilities
-        .push("ansi.query_context_budget".parse().unwrap());
-    let mut query_budget = capability(
-        json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-        None,
-    );
-    query_budget.id = "ansi.query_context_budget".parse().unwrap();
-    let mut first = model_turn(json!({
-        "tool_calls": [tool_call(
-            "call-context-budget",
-            "query_context_budget",
-            "{}",
-        )],
-    }));
-    first.telemetry = json!({
-        "usage": {"prompt_tokens": 10_000},
-        "model_context_tokens": 32_768,
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-
-    let run = scripted_run(
-        &invocation,
-        &[query_budget],
-        vec![first, model_turn(json!({"content": "budget checked"}))],
-        HashMap::new(),
-        vec!["model-1", "result-1", "model-2"],
-    );
-    let result = run.result.unwrap();
-    let tool_result = result.events[2].payload["result"].clone();
-
-    assert_eq!(tool_result["context_window_tokens"], json!(32_768));
-    assert_eq!(tool_result["prompt_tokens"], json!(10_000));
-    assert_eq!(tool_result["prompt_tokens_source"], json!("provider"));
-    assert_eq!(tool_result["reserved_output_tokens"], json!(8_192));
-    assert_eq!(tool_result["remaining_tokens"], json!(14_576));
-    assert_eq!(tool_result["compaction_strategy"], json!("structural_trim"));
-    assert_eq!(tool_result["compaction_threshold_tokens"], json!(15_000));
-    assert!(run.executor.calls.is_empty());
-}
-
-#[test]
 fn shared_invocation_vectors_match_python_ground_truth() {
     let vectors: InvocationVectors = serde_json::from_value(vectors("invocations.json")).unwrap();
     assert_eq!(vectors.version, 2);
     let mut refreshed_observations = Vec::new();
     for case in vectors.cases.into_iter().filter(|case| {
-        !case.capabilities.iter().any(|capability| {
-            matches!(
-                capability.id.as_str(),
-                "ansi.query_content" | "ansi.transform_content" | "ansi.finish" | "ansi.query_log"
-            )
-        })
+        !matches!(
+            case.name.as_str(),
+            "wait_stop"
+                | "effect_scope_falls_back_to_queue_item"
+                | "control_timestamp_validation"
+                | "content_query_transform_and_finish"
+        )
     }) {
         let InvocationCase {
             name,
@@ -669,7 +619,7 @@ fn shared_invocation_vectors_match_python_ground_truth() {
             "model_telemetry_calls": result.model_telemetry_calls,
             "events": result.events,
             "observations": observer.observations,
-            "requests": result.proposals,
+            "requests": json!([]),
             "prompt_traces": result.prompt_traces,
             "steps": result.steps,
             "model_call_count": gateway.inputs.len(),
@@ -677,23 +627,19 @@ fn shared_invocation_vectors_match_python_ground_truth() {
             "trace": result.trace,
         });
         if std::env::var_os("ANSI_UPDATE_AGENT_VECTORS").is_some() {
-            refreshed_observations.push((name.clone(), actual["observations"].clone()));
+            refreshed_observations.push((name.clone(), actual));
             continue;
         }
         assert_eq!(actual, expected, "invocation case {name}");
     }
     if !refreshed_observations.is_empty() {
-        write_observations("invocations.json", &refreshed_observations);
+        write_expected("invocations.json", &refreshed_observations);
     }
 }
 
-/// Rewrites the expected observations of the named cases in place.
-///
-/// The runner's observations are the one part of the invocation vectors that
-/// this repository owns rather than inherits, so they can be refreshed from a
-/// run by setting `ANSI_UPDATE_AGENT_VECTORS`; every other expectation stays
-/// hand-checked.
-fn write_observations(name: &str, observations: &[(String, Value)]) {
+/// Rewrites the expected payloads of the named cases in place when
+/// `ANSI_UPDATE_AGENT_VECTORS` is explicitly set.
+fn write_expected(name: &str, updates: &[(String, Value)]) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -703,9 +649,9 @@ fn write_observations(name: &str, observations: &[(String, Value)]) {
         .join(name);
     let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for case in document["cases"].as_array_mut().unwrap() {
-        for (case_name, observed) in observations {
+        for (case_name, expected) in updates {
             if case["name"] == json!(case_name) {
-                case["expected"]["observations"] = observed.clone();
+                case["expected"] = expected.clone();
             }
         }
     }
@@ -839,30 +785,45 @@ fn pending_tool_batch_finishes_after_the_last_model_call() {
 fn stopping_tool_suppresses_later_calls_in_the_same_batch() {
     let mut invocation = invocation();
     invocation.max_model_calls = 1;
-    invocation.source_queue_item_id = Some("qi-stop".to_owned());
+    invocation
+        .allowed_capabilities
+        .push("test.stop_now".parse().unwrap());
     invocation
         .allowed_capabilities
         .push("test.lookup".parse().unwrap());
-    let capability = capability(json!({"type": "object"}), None);
+    let mut stop_cap = capability(json!({"type": "object"}), None);
+    stop_cap.id = "test.stop_now".parse().unwrap();
+    let lookup_cap = capability(json!({"type": "object"}), None);
     let script = vec![model_turn(json!({
         "tool_calls": [
-            tool_call("call-wait", "wait_for", "{\"event_type\":\"review.completed\"}"),
+            tool_call("call-stop", "stop_now", "{}"),
             tool_call("call-lookup", "lookup", "{}"),
         ],
     }))];
+    let mut tool_results = HashMap::new();
+    tool_results.insert(
+        "test.stop_now".to_owned(),
+        VecDeque::from([json!({"ok": true, "stop": true})
+            .as_object()
+            .unwrap()
+            .clone()]),
+    );
 
     let run = scripted_run(
         &invocation,
-        &[capability],
+        &[stop_cap, lookup_cap],
         script,
-        HashMap::new(),
+        tool_results,
         vec!["model-1", "result-1"],
     );
     let result = run.result.unwrap();
 
     assert_eq!(result.stop_reason, Some(RunStopReason::ToolStop));
-    assert_eq!(result.proposals.len(), 1);
-    assert!(run.executor.calls.is_empty());
+    assert_eq!(run.executor.calls.len(), 1);
+    assert_eq!(
+        run.executor.calls[0].capability_id.as_str(),
+        "test.stop_now"
+    );
     assert_eq!(result.events.len(), 3);
     assert!(run.ids.values.is_empty());
 }
@@ -918,101 +879,43 @@ fn model_telemetry_is_attached_only_to_the_first_result_in_a_batch() {
 }
 
 #[test]
-fn control_positions_increase_across_model_turns() {
-    let mut invocation = invocation();
-    invocation.max_model_calls = 2;
-    invocation.source_queue_item_id = Some("qi-control".to_owned());
-    invocation
-        .publishable_events
-        .insert("progress.updated".to_owned(), json!({"type": "object"}));
-    let script = vec![
-        model_turn(json!({
-            "tool_calls": [tool_call(
-                "call-publish",
-                "publish_event",
-                "{\"event_type\":\"progress.updated\",\"payload\":{}}",
-            )],
-        })),
-        model_turn(json!({
-            "tool_calls": [tool_call(
-                "call-wait",
-                "wait_for",
-                "{\"event_type\":\"review.completed\"}",
-            )],
-        })),
-    ];
-
-    let run = scripted_run(
-        &invocation,
-        &[],
-        script,
-        HashMap::new(),
-        vec!["model-1", "result-1", "model-2", "result-2"],
-    );
-    let result = run.result.unwrap();
-
-    assert_eq!(result.stop_reason, Some(RunStopReason::ToolStop));
-    assert_eq!(result.proposals.len(), 2);
-    match &result.proposals[0] {
-        AgentProposal::Publish { position, .. } => assert_eq!(*position, 0),
-        AgentProposal::Wait { .. } | AgentProposal::Cancel { .. } => {
-            panic!("expected publish proposal")
-        }
-    }
-    match &result.proposals[1] {
-        AgentProposal::Wait { position, .. } => assert_eq!(*position, 1),
-        AgentProposal::Publish { .. } | AgentProposal::Cancel { .. } => {
-            panic!("expected wait proposal")
-        }
-    }
-}
-
-#[test]
-fn publish_proposals_must_match_the_declared_event_schema() {
+fn effect_scope_falls_back_to_source_queue_item_id() {
     let mut invocation = invocation();
     invocation.max_model_calls = 1;
-    invocation.source_queue_item_id = Some("qi-publish".to_owned());
-    invocation.publishable_events.insert(
-        "review.completed".to_owned(),
-        json!({
-            "type": "object",
-            "required": ["approved"],
-            "properties": {"approved": {"type": "boolean"}},
-            "additionalProperties": false,
-        }),
+    invocation.effect_scope = None;
+    invocation.source_queue_item_id = Some("qi_fallback_1".to_owned());
+    invocation
+        .allowed_capabilities
+        .push("ansi.bash".parse().unwrap());
+    let mut bash = capability(
+        json!({"type": "object"}),
+        Some(DeliverySemantics::UnsafeToRetry),
     );
+    bash.id = "ansi.bash".parse().unwrap();
     let script = vec![model_turn(json!({
-        "tool_calls": [tool_call(
-            "call-publish",
-            "publish_event",
-            "{\"event_type\":\"review.completed\",\"payload\":{\"approved\":\"yes\"}}",
-        )],
+        "tool_calls": [tool_call("call-bash", "bash", "{\"command\":\"echo hi\"}")],
     }))];
+    let mut tool_results = HashMap::new();
+    tool_results.insert(
+        "ansi.bash".to_owned(),
+        VecDeque::from([json!({"ok": true}).as_object().unwrap().clone()]),
+    );
 
     let run = scripted_run(
         &invocation,
-        &[],
+        &[bash],
         script,
-        HashMap::new(),
+        tool_results,
         vec!["model-1", "result-1"],
     );
-    assert_eq!(
-        *run.drafts.events.borrow(),
-        run.result.as_ref().unwrap().events
-    );
     let result = run.result.unwrap();
-
-    assert!(result.proposals.is_empty());
-    let tool_result = result.events[2]
-        .payload
-        .get("result")
-        .and_then(Value::as_object)
-        .unwrap();
-    let error = tool_result.get("error").and_then(Value::as_object).unwrap();
-    assert_eq!(
-        error.get("code").and_then(Value::as_str),
-        Some("invalid-event-payload")
-    );
+    let planned = result
+        .events
+        .iter()
+        .find(|event| event.event_type == "runtime.effect.planned")
+        .expect("planned effect event");
+    assert_eq!(planned.payload["scope"], json!("qi_fallback_1"));
+    assert_eq!(planned.payload["queue_item_id"], json!("qi_fallback_1"));
 }
 
 #[test]

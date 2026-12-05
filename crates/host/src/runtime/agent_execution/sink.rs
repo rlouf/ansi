@@ -1,5 +1,5 @@
 //! Bridges a running agent worker back to the runtime actor: event sink,
-//! draft recorder, transient observer, and pause-aware model gateway.
+//! draft recorder, transient observer, and context state provider.
 
 use super::*;
 
@@ -10,40 +10,6 @@ pub(crate) struct AgentEventSink {
 }
 
 impl AgentEventSink {
-    #[cfg(test)]
-    pub(in crate::runtime) fn executor_open(
-        &self,
-        session: &str,
-        run: &str,
-        cwd: &Path,
-    ) -> Result<ExecutorLease, RuntimeError> {
-        let (reply, receiver) = mpsc::channel();
-        self.sender
-            .send(RuntimeCommand::ExecutorOpen {
-                session: session.to_owned(),
-                run: run.to_owned(),
-                cwd: cwd.to_path_buf(),
-                reply,
-            })
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?;
-        receiver
-            .recv()
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?
-    }
-
-    pub(in crate::runtime) fn session_control(&self, params: Value) -> Result<Value, RuntimeError> {
-        let (reply, receiver) = mpsc::channel();
-        self.sender
-            .send(RuntimeCommand::SessionControl {
-                params: params.as_object().cloned().unwrap_or_default(),
-                reply,
-            })
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?;
-        receiver
-            .recv()
-            .map_err(|_error| RuntimeError::new("the runtime actor stopped"))?
-    }
-
     pub(crate) fn record(
         &self,
         event_id: &str,
@@ -242,50 +208,5 @@ impl ansi_agent::ContextStateProvider for RuntimeContextStateProvider {
         self.environment
             .context_state(&self.session_id)
             .map_err(|error| ansi_agent::AgentError::prompt(error.to_string()))
-    }
-}
-
-pub(in crate::runtime) struct RuntimeModelGateway {
-    pub(super) gateway: ansi_agent::HttpModelGateway,
-    pub(super) sink: Option<AgentEventSink>,
-    pub(super) run: String,
-}
-
-impl ansi_agent::ModelGateway for RuntimeModelGateway {
-    fn generate<'a>(
-        &'a mut self,
-        input: &'a ansi_agent::ModelInput,
-        request: &'a ansi_agent::ModelRequest,
-        observer: &'a mut dyn ansi_agent::AgentObserver,
-        abort: &'a dyn ansi_agent::AbortSignal,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<ansi_agent::ModelOutput, ansi_agent::AgentError>,
-                > + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            if let Some(sink) = &self.sink {
-                loop {
-                    if abort.reason().is_some() {
-                        return Err(ansi_agent::AgentError::model("the turn was cancelled"));
-                    }
-                    let ready = sink
-                        .session_control(Value::Object(
-                            crate::SessionRequest::Resume {
-                                run: self.run.clone(),
-                            }
-                            .to_params(),
-                        ))
-                        .map_err(|error| ansi_agent::AgentError::model(error.to_string()))?;
-                    if ready == Value::Bool(true) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-            self.gateway.generate(input, request, observer, abort).await
-        })
     }
 }

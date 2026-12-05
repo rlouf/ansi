@@ -1,9 +1,12 @@
-//! One binary for both sides of the VM boundary: on the host it is the VM
-//! controller, and inside the Linux guest a mode argument makes it the executor
-//! or the 9P adapter, so host and guest never run mismatched protocol code.
+//! The Linux guest executor binary (`ansi-shell-guest` / `ansi-shell`) running
+//! inside the ANSI micro-VM.
+//!
+//! Inside the Linux guest, a mode flag selects whether it runs as the vsock
+//! executor (`--guest`), the virtio-serial stdio executor (`--guest-stdio`),
+//! the 9P vsock adapter (`--guest-9p-adapter`), the per-sandbox loopback LLM
+//! proxy bridge (`--sandbox-llm-proxy`), or the mounted 9P action helper
+//! (`--invoke` / `ansi-invoke`).
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod controller;
 #[cfg(any(test, target_os = "linux"))]
 mod llm_bridge;
 #[cfg(any(test, target_os = "linux"))]
@@ -11,18 +14,17 @@ mod protocol;
 #[cfg(any(test, target_os = "linux"))]
 mod pty;
 #[cfg(any(test, target_os = "linux"))]
-mod qemu;
-#[cfg(any(test, target_os = "linux"))]
 mod shell;
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
-mod vm;
 
 use std::error::Error;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 use std::io;
 
+#[cfg(target_os = "linux")]
 const EXECUTOR_PORT: u32 = 1024;
+#[cfg(target_os = "linux")]
 const NINE_P_PORT: u32 = 1025;
+#[cfg(target_os = "linux")]
 const LLM_PROXY_PORT: u32 = 1026;
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_BWRAP: &str = "/usr/bin/bwrap";
@@ -32,6 +34,8 @@ const GUEST_OCI_ROOTFS: &str = "/opt/ansi-oci-rootfs";
 const GUEST_EXECUTOR_BIN: &str = "/run/agent-runtime/executor";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_LLM_PROXY_SOCKET: &str = "/run/agent-9p/llm.sock";
+#[cfg(target_os = "linux")]
+const GUEST_LLM_VIRTIO_PORT: &str = "/dev/virtio-ports/ansi-llm";
 #[cfg(any(test, target_os = "linux"))]
 const GUEST_WORKSPACE_ROOT: &str = "/run/agent-workspaces";
 #[cfg(any(test, target_os = "linux"))]
@@ -45,12 +49,6 @@ where
 {
     let (_left_to_right, _right_to_left) = tokio::io::copy_bidirectional(left, right).await?;
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    controller::run().await
 }
 
 #[cfg(target_os = "linux")]
@@ -100,11 +98,12 @@ async fn run_linux(
     use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
     let Some(mode) = mode else {
-        return controller::run().await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: ansi-shell [--guest | --guest-stdio | --guest-9p-adapter PATH | --sandbox-llm-proxy SOCKET -- CMD... | --invoke ...]",
+        )
+        .into());
     };
-    if mode == OsStr::new("prepare-oci") {
-        return controller::run().await;
-    }
     if mode == OsStr::new("--guest-stdio") {
         if arguments.next().is_some() {
             return Err(io::Error::new(
@@ -113,14 +112,29 @@ async fn run_linux(
             )
             .into());
         }
-        protocol::run(
+        let mut llm_adapter: Option<tokio::task::JoinHandle<()>> = None;
+        let result = protocol::run_with_negotiated_hook(
             tokio::io::stdin(),
             tokio::io::stdout(),
             PathBuf::from(GUEST_WORKSPACE_ROOT),
             PathBuf::from(GUEST_ACTOR_ROOT),
             shell::sandboxed_shell_command_with_options,
+            |llm_proxy| {
+                if llm_proxy {
+                    llm_adapter = start_guest_llm_virtio_adapter(
+                        PathBuf::from(GUEST_LLM_VIRTIO_PORT),
+                        PathBuf::from(GUEST_LLM_PROXY_SOCKET),
+                    )?;
+                }
+                Ok(())
+            },
         )
-        .await?;
+        .await;
+        if let Some(handle) = llm_adapter {
+            handle.abort();
+        }
+        let _removed = std::fs::remove_file(GUEST_LLM_PROXY_SOCKET);
+        result?;
         return Ok(());
     }
 
@@ -132,19 +146,26 @@ async fn run_linux(
             )
             .into());
         }
-        let llm_adapter = start_guest_llm_vsock_adapter(PathBuf::from(GUEST_LLM_PROXY_SOCKET))?;
         let address = VsockAddr::new(VMADDR_CID_HOST, EXECUTOR_PORT);
         let stream = VsockStream::connect(address).await?;
         fcntl(&stream, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         let (input, output) = tokio::io::split(stream);
         let workspace_root = PathBuf::from(GUEST_WORKSPACE_ROOT);
         let actor_root = PathBuf::from(GUEST_ACTOR_ROOT);
-        let result = protocol::run(
+        let mut llm_adapter: Option<tokio::task::JoinHandle<()>> = None;
+        let result = protocol::run_with_negotiated_hook(
             input,
             output,
             workspace_root,
             actor_root,
             shell::sandboxed_shell_command_with_options,
+            |llm_proxy| {
+                if llm_proxy {
+                    llm_adapter =
+                        start_guest_llm_vsock_adapter(PathBuf::from(GUEST_LLM_PROXY_SOCKET))?;
+                }
+                Ok(())
+            },
         )
         .await;
         if let Some(handle) = llm_adapter {
@@ -209,7 +230,7 @@ async fn run_linux(
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: ansi-shell [prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw | --guest | --guest-stdio | --guest-9p-adapter PATH | --sandbox-llm-proxy SOCKET -- CMD...]",
+        "usage: ansi-shell [--guest | --guest-stdio | --guest-9p-adapter PATH | --sandbox-llm-proxy SOCKET -- CMD... | --invoke ...]",
     )
     .into())
 }
@@ -223,10 +244,7 @@ fn start_guest_llm_vsock_adapter(
     use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
     let _removed = std::fs::remove_file(&socket_path);
-    let listener = match UnixListener::bind(&socket_path) {
-        Ok(listener) => listener,
-        Err(_) => return Ok(None),
-    };
+    let listener = UnixListener::bind(&socket_path)?;
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut unix, _addr)) = listener.accept().await else {
@@ -246,11 +264,97 @@ fn start_guest_llm_vsock_adapter(
     Ok(Some(handle))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Bridges the local Unix socket (`/run/agent-9p/llm.sock`) over the single
+/// Linux/QEMU `ansi-llm` virtio-serial port using `ansi_shell_protocol::llm_mux`.
+#[cfg(target_os = "linux")]
+fn start_guest_llm_virtio_adapter(
+    port_path: std::path::PathBuf,
+    socket_path: std::path::PathBuf,
+) -> std::io::Result<Option<tokio::task::JoinHandle<()>>> {
+    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    if !port_path.exists() {
+        return Ok(None);
+    }
+    let port = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&port_path)?;
+    let mut port_read = port.try_clone()?;
+    let mut port_write = port;
+
+    let _removed = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)?;
+    let (mux_end, port_end) = tokio::io::duplex(64 * 1024);
+    let (mut duplex_read, mut duplex_write) = tokio::io::split(port_end);
+
+    let (read_tx, mut read_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    std::thread::Builder::new()
+        .name("ansi-llm-virtio-read".into())
+        .spawn(move || {
+            let mut buf = [0_u8; 32 * 1024];
+            loop {
+                match port_read.read(&mut buf) {
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                    Ok(n) => {
+                        if read_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    std::thread::Builder::new()
+        .name("ansi-llm-virtio-write".into())
+        .spawn(move || {
+            while let Some(chunk) = write_rx.blocking_recv() {
+                if port_write.write_all(&chunk).is_err() || port_write.flush().is_err() {
+                    break;
+                }
+            }
+        })?;
+
+    let handle = tokio::spawn(async move {
+        let pump_in = async {
+            while let Some(chunk) = read_rx.recv().await {
+                if duplex_write.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let pump_out = async {
+            let mut buf = [0_u8; 32 * 1024];
+            loop {
+                match duplex_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = ansi_shell_protocol::llm_mux::serve_guest(mux_end, listener) => {}
+            _ = pump_in => {}
+            _ = pump_out => {}
+        }
+    });
+    Ok(Some(handle))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn main() -> Result<(), Box<dyn Error>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the VM controller supports macOS and Linux",
+        "ansi-shell is the Linux guest executor binary; the host VM launcher is built into ansi",
     )
     .into())
 }

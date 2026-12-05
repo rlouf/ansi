@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use ansi_agent::{AgentProposal, AgentRunResult, RunStopReason};
-use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition, AttemptControl};
+use ansi_agent::{AgentRunResult, RunStopReason};
+use ansi_dispatch::{AttemptCompletion, AttemptCompletionDisposition};
 use serde_json::{Map, Value};
 
 /// Classifies a failure while handing an agent result to Dispatch.
@@ -16,8 +16,6 @@ use serde_json::{Map, Value};
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompletionHandoffErrorKind {
-    /// A platform-sized request position does not fit Dispatch's durable type.
-    ControlPositionOverflow,
     /// Agent telemetry carries a non-object usage value.
     MalformedUsage,
 }
@@ -26,22 +24,12 @@ impl CompletionHandoffErrorKind {
     /// Returns a stable machine-readable reason.
     pub fn reason(self) -> &'static str {
         match self {
-            CompletionHandoffErrorKind::ControlPositionOverflow => "control_position_overflow",
             CompletionHandoffErrorKind::MalformedUsage => "malformed_usage",
         }
     }
 }
 
 /// Reports why an agent result cannot become a Dispatch completion.
-///
-/// # Examples
-///
-/// ```
-/// # fn inspect(error: &ansi_host::CompletionHandoffError) {
-/// assert!(!error.detail().is_empty());
-/// let _kind = error.kind();
-/// # }
-/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompletionHandoffError {
     kind: CompletionHandoffErrorKind,
@@ -96,9 +84,7 @@ impl std::error::Error for CompletionHandoffError {}
 ///
 /// # Errors
 ///
-/// Returns [`CompletionHandoffError`] when usage telemetry is not an object, a
-/// control position does not fit Dispatch's durable `u64`, or the result
-/// contains a content-promotion proposal that Dispatch cannot commit atomically.
+/// Returns [`CompletionHandoffError`] when usage telemetry is not an object.
 pub fn attempt_completion(
     finished_at: impl Into<String>,
     result: &AgentRunResult,
@@ -143,73 +129,10 @@ pub fn attempt_completion(
         metadata.insert("context_window_tokens".to_owned(), Value::from(window));
     }
 
-    let mut controls = Vec::new();
-    for proposal in &result.proposals {
-        match proposal {
-            AgentProposal::Publish {
-                handle,
-                event_type,
-                payload,
-                at,
-                position,
-            } => {
-                let position = completion_position(*position)?;
-                controls.push(AttemptControl::publish(
-                    handle,
-                    event_type,
-                    payload.clone(),
-                    at.clone(),
-                    position,
-                ));
-            }
-            AgentProposal::Wait {
-                handle,
-                event_type,
-                fields,
-                deadline,
-                position,
-            } => {
-                let position = completion_position(*position)?;
-                controls.push(AttemptControl::wait(
-                    handle,
-                    event_type,
-                    fields.clone(),
-                    deadline.clone(),
-                    position,
-                ));
-            }
-            AgentProposal::Cancel {
-                handle,
-                reason,
-                source_agent_id,
-                source_session_id,
-                position,
-            } => {
-                let position = completion_position(*position)?;
-                controls.push(AttemptControl::cancel(
-                    handle,
-                    reason.clone(),
-                    source_agent_id,
-                    source_session_id,
-                    position,
-                ));
-            }
-        }
-    }
-
     Ok(AttemptCompletion::new(
         finished_at,
         AttemptCompletionDisposition::Succeeded,
         metadata,
-        controls,
+        Vec::new(),
     ))
-}
-
-fn completion_position(position: usize) -> Result<u64, CompletionHandoffError> {
-    u64::try_from(position).map_err(|_error| {
-        CompletionHandoffError::new(
-            CompletionHandoffErrorKind::ControlPositionOverflow,
-            format!("control position {position} does not fit u64"),
-        )
-    })
 }

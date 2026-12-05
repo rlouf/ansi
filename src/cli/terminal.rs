@@ -19,7 +19,7 @@ impl Drop for Restore {
 }
 
 pub(super) fn terminal_size() -> (u16, u16) {
-    let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (columns, rows) = crate::ui::terminal::terminal_size().unwrap_or((80, 24));
     (rows.max(1), columns.max(1))
 }
 
@@ -54,7 +54,8 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
         },
     };
     let database = super::session::attachment_database(shared.session_store, &session_selector)?;
-    let runtime_socket = super::session::served_socket(&database)?
+    let runtime_socket = crate::host::served_socket(&database)
+        .map_err(super::session_backend_error)?
         .ok_or_else(|| io::Error::other("no runtime serves this session"))?;
     let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &session_selector)
         .map_err(super::session_backend_error)?;

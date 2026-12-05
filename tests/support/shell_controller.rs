@@ -23,9 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ansi_shell_protocol::{
-    ErrorCode, PROTOCOL_VERSION, Request, Response, ResponseKind, TerminalAction,
-};
+use ansi_shell_protocol::{ErrorCode, PROTOCOL_VERSION, Request, Response, TerminalAction};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
@@ -44,18 +42,12 @@ fn send(output: &Output, response: &Response) {
     let _written = output.write_all(&line).and_then(|()| output.flush());
 }
 
-fn reply(kind: ResponseKind, id: Option<String>, session: Option<String>) -> Response {
-    Response {
+fn refusal(id: Option<String>, session: Option<String>, error: impl Into<String>) -> Response {
+    Response::Error {
         id,
         session,
-        ..Response::new(kind)
-    }
-}
-
-fn refusal(id: Option<String>, session: Option<String>, error: impl Into<String>) -> Response {
-    Response {
-        error: Some(error.into()),
-        ..reply(ResponseKind::Error, id, session)
+        error: error.into(),
+        code: None,
     }
 }
 
@@ -227,10 +219,14 @@ fn exec(
         .unwrap_or_else(PoisonError::into_inner)
         .run(command, timeout);
     let response = match result {
-        Ok((status, text)) => Response {
+        Ok((status, text)) => Response::Result {
+            id,
+            session: Some(session),
             exit_code: Some(status),
             output: text,
-            ..reply(ResponseKind::Result, Some(id), Some(session))
+            error: None,
+            code: None,
+            terminal: false,
         },
         Err(lost) => {
             let (error, code) = match lost {
@@ -246,11 +242,14 @@ fn exec(
                 }
                 Lost::Exited => ("shell exited".to_owned(), None),
             };
-            Response {
+            Response::Result {
+                id,
+                session: Some(session),
+                exit_code: None,
+                output: String::new(),
                 error: Some(error),
                 code,
                 terminal: true,
-                ..reply(ResponseKind::Result, Some(id), Some(session))
             }
         }
     };
@@ -290,9 +289,9 @@ fn main() {
         match request {
             Request::Hello { .. } => send(
                 &output,
-                &Response {
-                    version: Some(PROTOCOL_VERSION),
-                    ..Response::new(ResponseKind::Ready)
+                &Response::Ready {
+                    version: PROTOCOL_VERSION,
+                    limits: None,
                 },
             ),
             Request::Open {
@@ -309,10 +308,7 @@ fn main() {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .insert(session.clone(), Arc::new(Session::new(shell)));
-                        send(
-                            &output,
-                            &reply(ResponseKind::Opened, Some(id), Some(session)),
-                        );
+                        send(&output, &Response::Opened { id, session });
                     }
                     Err(error) => send(
                         &output,
@@ -338,17 +334,11 @@ fn main() {
             }
             Request::Abort { id, session } => {
                 remove(&sessions, &session);
-                send(
-                    &output,
-                    &reply(ResponseKind::Aborted, Some(id), Some(session)),
-                );
+                send(&output, &Response::Aborted { id, session });
             }
             Request::Close { id, session } => {
                 remove(&sessions, &session);
-                send(
-                    &output,
-                    &reply(ResponseKind::Closed, Some(id), Some(session)),
-                );
+                send(&output, &Response::Closed { id, session });
             }
             Request::Terminal {
                 id,
@@ -373,7 +363,7 @@ fn main() {
                 for session in all {
                     remove(&sessions, &session);
                 }
-                send(&output, &Response::new(ResponseKind::ShutdownComplete));
+                send(&output, &Response::ShutdownComplete);
                 return;
             }
         }

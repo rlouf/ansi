@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use ansi_executor::CommandOutput;
+use crate::executor::CommandOutput;
 
 use crate::{AbortSignal, AgentError};
 

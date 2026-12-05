@@ -15,100 +15,7 @@ use crate::session_facts::ShellCommandRecord;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SessionRequest {
-    /// Registers the file a human shell's history notice is written to.
-    HistoryNotice {
-        /// The shell's session.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-        /// Where the notice goes; absolute.
-        #[serde(deserialize_with = "nonempty")]
-        path: String,
-    },
-    /// An agent asks its parent a question; requires an executor lease.
-    Ask {
-        /// The question.
-        #[serde(deserialize_with = "nonempty")]
-        text: String,
-    },
-    /// Lists a session's questions.
-    Questions {
-        /// The session.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-    },
-    /// Shows one question; under a lease, the lease's session's.
-    QuestionShow {
-        /// The session, unless a lease names it.
-        #[serde(default)]
-        id: Option<String>,
-        /// The question; the open one when omitted.
-        #[serde(default)]
-        question_id: Option<String>,
-    },
-    /// Claims the live input for a question.
-    ClaimInput {
-        /// The session asking.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-        /// The question; the open one when omitted.
-        #[serde(default)]
-        question_id: Option<String>,
-        /// The claiming client.
-        #[serde(deserialize_with = "nonempty")]
-        owner: String,
-        /// The claiming client's process, so a dead claim can be taken over.
-        #[serde(default)]
-        pid: Option<u64>,
-    },
-    /// Answers a question.
-    Answer {
-        /// The session asking.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-        /// The answer; may be empty.
-        #[serde(default)]
-        text: Option<String>,
-        /// The question; the open one when omitted.
-        #[serde(default)]
-        question_id: Option<String>,
-        /// The client that claimed the input, when one did.
-        #[serde(default)]
-        owner: Option<String>,
-    },
-    /// Closes the executor the envelope's lease names.
-    #[serde(rename = "_executor_close")]
-    ExecutorClose,
-    /// Records the process an executor started.
-    #[serde(rename = "_executor_started")]
-    ExecutorStarted {
-        /// The executor's process.
-        #[serde(default)]
-        pid: Option<u64>,
-    },
-    /// Marks the lease's input source finished.
-    #[serde(rename = "_source_done")]
-    SourceDone,
-    /// Resumes a run parked on its children.
-    #[serde(rename = "_resume")]
-    Resume {
-        /// The run.
-        #[serde(deserialize_with = "nonempty")]
-        run: String,
-    },
-    /// A parent starts waiting on a child.
-    WaitOn {
-        /// The child.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-    },
-    /// A parent stops waiting on a child.
-    WaitOff {
-        /// The child.
-        #[serde(deserialize_with = "nonempty")]
-        id: String,
-    },
-    /// Admits a child under its tree limits. Under a lease the runtime fills
-    /// `parent`, `revision_id`, `agent`, and a default `cwd` from the lease.
+    /// Admits a child under its tree limits.
     Admit(Admission),
     /// Cancels a run, or a session's active turns and optionally its subtree.
     Cancel {
@@ -195,12 +102,6 @@ pub struct Admission {
     /// Input handed to the child as untrusted evidence.
     #[serde(default)]
     pub stdin: Option<String>,
-    /// Where the child's shell writes its history notice.
-    #[serde(default)]
-    pub history_notice: Option<PathBuf>,
-    /// Whether the child is a filter that may not stop to ask.
-    #[serde(default)]
-    pub strict_filter: bool,
 }
 
 /// A turn to queue in a session.
@@ -229,11 +130,11 @@ pub struct Message {
 /// A request as it arrives: the action and, beside it, who is asking.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEnvelope {
-    /// The executor lease of an agent acting through its shell.
-    pub lease: Option<String>,
-    /// `namespace` when the session itself wrote the request to its own
-    /// files; the socket refuses that origin from clients.
+    /// `namespace` or `guest` when the session itself wrote the request to its
+    /// own files; the socket refuses that origin from clients.
     pub origin: Option<String>,
+    /// Authenticated root session ID for untrusted `"guest"` requests.
+    pub caller_session: Option<String>,
     /// What is asked.
     pub request: SessionRequest,
 }
@@ -264,40 +165,21 @@ impl SessionRequest {
     #[must_use]
     pub fn session_id(&self) -> Option<&str> {
         match self {
-            Self::HistoryNotice { id, .. }
-            | Self::Questions { id }
-            | Self::ClaimInput { id, .. }
-            | Self::Answer { id, .. }
-            | Self::WaitOn { id }
-            | Self::WaitOff { id }
-            | Self::Cancel { id, .. }
+            Self::Cancel { id, .. }
             | Self::Show { id }
             | Self::Send(Message { id, .. })
             | Self::Name { id, .. }
             | Self::Fork { id, .. }
             | Self::Bind { id, .. }
             | Self::Command { id, .. } => Some(id),
-            Self::QuestionShow { id, .. } => id.as_deref(),
-            Self::Ask { .. }
-            | Self::ExecutorClose
-            | Self::ExecutorStarted { .. }
-            | Self::SourceDone
-            | Self::Resume { .. }
-            | Self::Admit(_)
-            | Self::List => None,
+            Self::Admit(_) | Self::List => None,
         }
     }
 
-    /// Whether the request only reads: listing or showing sessions, listing
-    /// a session's questions, or showing a question without a lease that
-    /// would make the show a wait-releasing write.
+    /// Whether the request only reads: listing or showing sessions.
     #[must_use]
-    pub fn is_read(&self, lease: Option<&str>) -> bool {
-        match self {
-            Self::List | Self::Show { .. } | Self::Questions { .. } => true,
-            Self::QuestionShow { .. } => lease.is_none(),
-            _write => false,
-        }
+    pub fn is_read(&self) -> bool {
+        matches!(self, Self::List | Self::Show { .. })
     }
 }
 
@@ -308,8 +190,8 @@ impl SessionEnvelope {
     ///
     /// Returns a description of what is missing or malformed.
     pub fn parse(mut params: Map<String, Value>) -> Result<Self, String> {
-        let lease = take_string(&mut params, "lease")?;
         let origin = take_string(&mut params, "origin")?;
+        let caller_session = take_string(&mut params, "caller_session")?;
         let action = params
             .get("action")
             .and_then(Value::as_str)
@@ -319,8 +201,8 @@ impl SessionEnvelope {
         let request = serde_json::from_value(Value::Object(params))
             .map_err(|error| format!("invalid {action} request: {error}"))?;
         Ok(Self {
-            lease,
             origin,
+            caller_session,
             request,
         })
     }
@@ -356,19 +238,17 @@ mod tests {
 
     #[test]
     fn session_envelope_parses_wire_requests_and_refuses_malformed_fields() {
-        let request = SessionRequest::ClaimInput {
+        let request = SessionRequest::Name {
             id: "session-a".into(),
-            question_id: Some("question-1".into()),
-            owner: "terminal".into(),
-            pid: Some(42),
+            name: Some("alpha".into()),
         };
         let parsed = parse(Value::Object(request.to_params())).unwrap();
         assert_eq!(parsed.request, request);
-        assert_eq!(parsed.lease, None);
+        assert_eq!(parsed.origin, None);
 
-        let leased = parse(json!({"action": "_executor_close", "lease": "token"})).unwrap();
-        assert_eq!(leased.request, SessionRequest::ExecutorClose);
-        assert_eq!(leased.lease.as_deref(), Some("token"));
+        let guest = parse(json!({"action": "list", "origin": "guest"})).unwrap();
+        assert_eq!(guest.request, SessionRequest::List);
+        assert_eq!(guest.origin.as_deref(), Some("guest"));
 
         assert!(parse(json!({"action": "send", "id": "session-a"})).is_err());
         assert!(parse(json!({"action": "send", "id": "", "text": "hi"})).is_err());

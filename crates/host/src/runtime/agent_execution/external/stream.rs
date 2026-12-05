@@ -252,7 +252,38 @@ pub(super) fn parse_claude_stream(stdout: &str) -> ParsedStream {
                     parsed.error = Some("claude reported an error".to_owned());
                 }
                 if let Some(usage) = value.get("usage").and_then(Value::as_object) {
-                    parsed.usage = Some(usage.clone());
+                    let mut normalized = usage.clone();
+                    // Claude CLI emits Anthropic-style uncached `input_tokens`;
+                    // sum cache read + creation tokens so downstream NormalizedUsage
+                    // reports total prompt input consistently across runners.
+                    if !normalized.contains_key("prompt_tokens") {
+                        let base = normalized
+                            .get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cache_create = normalized
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cache_read = normalized
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if cache_create > 0 || cache_read > 0 {
+                            let total_input =
+                                base.saturating_add(cache_create).saturating_add(cache_read);
+                            normalized.insert("input_tokens".to_owned(), Value::from(total_input));
+                            if let Some(out) =
+                                normalized.get("output_tokens").and_then(Value::as_u64)
+                            {
+                                normalized.insert(
+                                    "total_tokens".to_owned(),
+                                    Value::from(total_input.saturating_add(out)),
+                                );
+                            }
+                        }
+                    }
+                    parsed.usage = Some(normalized);
                 }
             }
             _ => {}

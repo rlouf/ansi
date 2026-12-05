@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use super::{
-    AbortReason, AbortSignal, AgentObserver, HttpModelGateway, HttpModelGatewayConfig,
+    AbortReason, AbortSignal, AgentObserver, HttpModelGateway, HttpModelGatewayConfig, ModelApi,
     ModelGateway, ModelHttpEndpoint, ModelInput, ModelRequest, ModelTransportTimeouts, Observation,
     SseByteDecoder,
 };
@@ -152,9 +152,9 @@ fn input() -> ModelInput {
     }
 }
 
-fn request(api: &str) -> ModelRequest {
+fn request(api: ModelApi) -> ModelRequest {
     ModelRequest {
-        api: Some(api.to_owned()),
+        api: Some(api),
         model: Some("unit-model".to_owned()),
         url: None,
         thinking: None,
@@ -162,11 +162,11 @@ fn request(api: &str) -> ModelRequest {
     }
 }
 
-fn config(api: &str, url: String, timeouts: ModelTransportTimeouts) -> HttpModelGatewayConfig {
+fn config(api: ModelApi, url: String, timeouts: ModelTransportTimeouts) -> HttpModelGatewayConfig {
     let endpoint = ModelHttpEndpoint::new(url)
         .with_bearer_token("secret-token")
         .with_header("x-vector", "present");
-    if api == "codex-responses" {
+    if api == ModelApi::CodexResponses {
         return HttpModelGatewayConfig::new(None, Some(endpoint)).with_timeouts(timeouts);
     }
     HttpModelGatewayConfig::new(Some(endpoint), None).with_timeouts(timeouts)
@@ -206,13 +206,13 @@ async fn http_gateway_streams_byte_fragmented_chat_completion() {
     ];
     let (url, server) = fake_server(chunks).await;
     let mut gateway =
-        HttpModelGateway::new(config("chat-completions", url, generous_timeouts())).unwrap();
+        HttpModelGateway::new(config(ModelApi::ChatCompletions, url, generous_timeouts())).unwrap();
     let mut observer = RecordingObserver::default();
 
     let output = gateway
         .generate(
             &input(),
-            &request("chat-completions"),
+            &request(ModelApi::ChatCompletions),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -256,13 +256,13 @@ async fn http_gateway_selects_responses_and_normalizes_usage() {
     }];
     let (url, server) = fake_server(chunks).await;
     let mut gateway =
-        HttpModelGateway::new(config("codex-responses", url, generous_timeouts())).unwrap();
+        HttpModelGateway::new(config(ModelApi::CodexResponses, url, generous_timeouts())).unwrap();
     let mut observer = RecordingObserver::default();
 
     let output = gateway
         .generate(
             &input(),
-            &request("codex-responses"),
+            &request(ModelApi::CodexResponses),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -327,12 +327,12 @@ async fn http_gateway_selects_final_answer_without_losing_responses_replay_items
     }])
     .await;
     let mut gateway =
-        HttpModelGateway::new(config("codex-responses", url, generous_timeouts())).unwrap();
+        HttpModelGateway::new(config(ModelApi::CodexResponses, url, generous_timeouts())).unwrap();
     let mut observer = RecordingObserver::default();
     let output = gateway
         .generate(
             &input(),
-            &request("codex-responses"),
+            &request(ModelApi::CodexResponses),
             &mut observer,
             &AtomicAbort::default(),
         )
@@ -368,7 +368,7 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
     let answer = r#"{"outcome":"completed","result":"Done","artifact":"result"}"#;
     let cases = [
         (
-            "chat-completions",
+            ModelApi::ChatCompletions,
             vec![json!({
                 "choices": [{
                     "index": 0,
@@ -379,7 +379,7 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
             "length",
         ),
         (
-            "chat-completions",
+            ModelApi::ChatCompletions,
             vec![json!({
                 "choices": [{
                     "index": 0,
@@ -390,7 +390,7 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
             "content_filter",
         ),
         (
-            "codex-responses",
+            ModelApi::CodexResponses,
             vec![
                 json!({"type": "response.output_text.delta", "delta": answer}),
                 json!({"type": "response.incomplete", "response": {"status": "incomplete"}}),
@@ -398,7 +398,7 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
             "length",
         ),
         (
-            "codex-responses",
+            ModelApi::CodexResponses,
             vec![
                 json!({"type": "response.output_text.delta", "delta": answer}),
                 json!({"type": "response.done", "response": {"status": "cancelled"}}),
@@ -478,8 +478,8 @@ async fn http_gateway_preserves_completed_tool_batches() {
         }],
     })];
     for (api, events) in [
-        ("chat-completions", chat_events),
-        ("codex-responses", response_events),
+        (ModelApi::ChatCompletions, chat_events),
+        (ModelApi::CodexResponses, response_events),
     ] {
         let mut bytes = Vec::new();
         for event in events {
@@ -558,11 +558,12 @@ async fn http_gateway_reports_first_output_idle_and_total_timeouts() {
     ];
     for (chunks, timeouts, expected) in cases {
         let (url, server) = fake_server(chunks).await;
-        let mut gateway = HttpModelGateway::new(config("chat-completions", url, timeouts)).unwrap();
+        let mut gateway =
+            HttpModelGateway::new(config(ModelApi::ChatCompletions, url, timeouts)).unwrap();
         let error = gateway
             .generate(
                 &input(),
-                &request("chat-completions"),
+                &request(ModelApi::ChatCompletions),
                 &mut RecordingObserver::default(),
                 &AtomicAbort::default(),
             )
@@ -590,12 +591,13 @@ async fn http_gateway_first_output_timeout_includes_headers_and_first_body_bytes
         Duration::from_secs(1),
         Duration::from_secs(1),
     );
-    let mut gateway = HttpModelGateway::new(config("chat-completions", url, timeouts)).unwrap();
+    let mut gateway =
+        HttpModelGateway::new(config(ModelApi::ChatCompletions, url, timeouts)).unwrap();
 
     let error = gateway
         .generate(
             &input(),
-            &request("chat-completions"),
+            &request(ModelApi::ChatCompletions),
             &mut RecordingObserver::default(),
             &AtomicAbort::default(),
         )
@@ -624,12 +626,13 @@ async fn http_gateway_total_timeout_bounds_a_streaming_error_body() {
         Duration::from_millis(20),
         Duration::from_millis(15),
     );
-    let mut gateway = HttpModelGateway::new(config("chat-completions", url, timeouts)).unwrap();
+    let mut gateway =
+        HttpModelGateway::new(config(ModelApi::ChatCompletions, url, timeouts)).unwrap();
 
     let error = gateway
         .generate(
             &input(),
-            &request("chat-completions"),
+            &request(ModelApi::ChatCompletions),
             &mut RecordingObserver::default(),
             &AtomicAbort::default(),
         )
@@ -648,7 +651,7 @@ async fn http_gateway_checks_cancellation_while_waiting_for_output() {
     }];
     let (url, server) = fake_server(chunks).await;
     let mut gateway =
-        HttpModelGateway::new(config("chat-completions", url, generous_timeouts())).unwrap();
+        HttpModelGateway::new(config(ModelApi::ChatCompletions, url, generous_timeouts())).unwrap();
     let abort = Arc::new(AtomicAbort::default());
     let cancel = Arc::clone(&abort);
     tokio::spawn(async move {
@@ -659,7 +662,7 @@ async fn http_gateway_checks_cancellation_while_waiting_for_output() {
     let error = gateway
         .generate(
             &input(),
-            &request("chat-completions"),
+            &request(ModelApi::ChatCompletions),
             &mut RecordingObserver::default(),
             abort.as_ref(),
         )

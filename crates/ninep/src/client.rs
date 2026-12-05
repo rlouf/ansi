@@ -60,17 +60,50 @@ impl Client {
     /// Returns socket or protocol errors, and the server's refusal when the
     /// name resolves to nothing.
     pub fn attach(socket: &Path, name: &str) -> io::Result<Self> {
-        let mut client = Self::version(socket)?;
+        Self::attach_inner(socket, name, None)
+    }
+
+    /// Connects to a named socket and attaches at the actor `name` resolves
+    /// to on the server, bounding every socket read and write (including the
+    /// initial `TVersion`, `TAttach`, and `TWalk` handshake) by `timeout`.
+    ///
+    /// # Errors
+    /// Returns socket, timeout, or protocol errors, and the server's refusal
+    /// when the name resolves to nothing.
+    pub fn attach_with_timeout(
+        socket: &Path,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> io::Result<Self> {
+        Self::attach_inner(socket, name, Some(timeout))
+    }
+
+    fn attach_inner(
+        socket: &Path,
+        name: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<Self> {
+        let mut client = Self::version_with_timeout(socket, timeout)?;
         client.attach_as(name)?;
         client.walk(0, 1, &[])?;
         client.next = 2;
         Ok(client)
     }
+
     fn version(socket: &Path) -> io::Result<Self> {
-        let mut client = Self {
-            stream: UnixStream::connect(socket)?,
-            next: 1,
-        };
+        Self::version_with_timeout(socket, None)
+    }
+
+    fn version_with_timeout(
+        socket: &Path,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<Self> {
+        let stream = UnixStream::connect(socket)?;
+        if let Some(timeout) = timeout {
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+        }
+        let mut client = Self { stream, next: 1 };
         client.exchange(FCall::TVersion {
             msize: 65536,
             version: "9P2000.L".into(),
@@ -428,8 +461,10 @@ fn decode_linux_errno(ecode: u32) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
 
-    use super::decode_linux_errno;
+    use super::{Client, decode_linux_errno};
 
     #[test]
     fn linux_wire_errnos_map_to_host_io_error_kinds() {
@@ -439,5 +474,29 @@ mod tests {
             io::ErrorKind::DirectoryNotEmpty
         );
         assert_eq!(decode_linux_errno(95).kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn attach_with_timeout_bounds_unresponsive_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hung.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let _server = std::thread::spawn(move || {
+            let _accepted = listener.accept();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let err = match Client::attach_with_timeout(&socket, "", Duration::from_millis(80)) {
+            Ok(_) => panic!("unresponsive server should time out"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected error kind: {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

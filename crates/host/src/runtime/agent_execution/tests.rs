@@ -32,14 +32,11 @@ impl SessionRunner for FakeExternalRunner {
     }
 
     fn run_turn(&self, turn: &RunnerTurn<'_>) -> Result<RunnerOutcome, AgentExecutionError> {
-        let socket =
-            crate::environment::namespace_socket(&turn.task.project_root.join("ansi.sqlite"))
-                .expect("namespace socket");
-        let actor = crate::environment::namespace_actor(
-            &turn.task.project_root.join("ansi.sqlite"),
-            &turn.task.session_id,
-        )
-        .expect("session actor");
+        let namespace = turn.environment.namespace();
+        let socket = namespace.socket().to_path_buf();
+        let actor = namespace
+            .resolve(&turn.task.session_id)
+            .expect("session actor");
         let mut client = ansi_ninep::Client::connect(&socket, &actor).expect("9p client");
         let root_entries = client.list("").expect("actor root");
 
@@ -151,7 +148,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
 fn non_native_runner_unmounts_context_and_commits_staged_events() {
     let temp = TempDir::new().expect("tempdir");
     let database = temp.path().join("ansi.sqlite");
-    let environment = crate::environment::Environment::for_test(&database);
+    let environment = crate::environment::Environment::for_test();
 
     let mut runners = RunnerRegistry::with_native();
     runners.register(Arc::new(FakeExternalRunner {
@@ -196,7 +193,7 @@ fn non_native_runner_unmounts_context_and_commits_staged_events() {
 fn cancelled_non_native_runner_drops_staged_events() {
     let temp = TempDir::new().expect("tempdir");
     let database = temp.path().join("ansi.sqlite");
-    let environment = crate::environment::Environment::for_test(&database);
+    let environment = crate::environment::Environment::for_test();
 
     let mut runners = RunnerRegistry::with_native();
     runners.register(Arc::new(FakeExternalRunner {
@@ -236,7 +233,7 @@ fn cancelled_non_native_runner_drops_staged_events() {
 fn unregistered_external_runner_fails_explicitly() {
     let temp = TempDir::new().expect("tempdir");
     let database = temp.path().join("ansi.sqlite");
-    let environment = crate::environment::Environment::for_test(&database);
+    let environment = crate::environment::Environment::for_test();
 
     let executor = AgentExecutor {
         _terminal: None,

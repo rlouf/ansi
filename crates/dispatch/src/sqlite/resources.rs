@@ -139,6 +139,59 @@ impl Dispatch {
         Ok(events)
     }
 
+    /// Resumes every active wait matched by one retained external event,
+    /// generating runtime identities on demand via `next_identity`.
+    ///
+    /// Matching compares the exact event type, every authored top-level
+    /// payload field, and requires the wait to have been created before the
+    /// event (`created.cursor < event.cursor`). All matched facts and
+    /// continuation queue items commit in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the input event is missing, an identity
+    /// cannot be generated, or persistence cannot commit the complete batch.
+    pub fn resume_waits_for_event_with<F>(
+        &mut self,
+        event_id: &str,
+        mut next_identity: F,
+    ) -> Result<Vec<Event>, DispatchError>
+    where
+        F: FnMut() -> Result<RuntimeEventIdentity, DispatchError>,
+    {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin wait matching", database))?;
+        let input = entry_by_field(&transaction, "event_id", event_id)?
+            .ok_or_else(|| DispatchError::IngressEventNotFound {
+                event_id: event_id.to_owned(),
+            })?
+            .event;
+        let waits = if input.event_type.starts_with("runtime.") {
+            Vec::new()
+        } else {
+            matching_waits(&transaction, &input)?
+        };
+        let mut identities = Vec::with_capacity(waits.len() * 2);
+        for _ in 0..waits.len() * 2 {
+            identities.push(next_identity()?);
+        }
+        validate_distinct_runtime_identities(&identities)?;
+        let mut events = Vec::with_capacity(identities.len());
+        for (wait, pair) in waits.iter().zip(identities.as_chunks::<2>().0) {
+            let matched = wait_matched_event(&pair[0], wait, &input);
+            let matched = append_runtime_event(&transaction, matched)?.event;
+            let continuation = wait_continuation_event(&pair[1], wait, &matched);
+            let continuation = append_runtime_event(&transaction, continuation)?.event;
+            events.extend([matched, continuation]);
+        }
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit wait matching", database))?;
+        Ok(events)
+    }
+
     /// Resumes every active wait matched by one retained external event.
     ///
     /// Matching compares the exact event type and every authored top-level
@@ -424,14 +477,20 @@ fn matching_waits(connection: &Connection, event: &Event) -> Result<Vec<Wait>, D
          FROM waits AS wait
          JOIN journal_entries AS created
            ON created.event_id = wait.created_event_id
-         WHERE wait.status = 'active' AND wait.event_type = ?1
+         WHERE wait.status = 'active'
+           AND wait.event_type = ?1
+           AND (?2 IS NULL OR created.cursor < ?2)
          ORDER BY created.cursor ASC, wait.handle ASC"
     );
     let mut statement = connection
         .prepare(&sql)
         .map_err(|database| database_error("prepare matching wait read", database))?;
+    let event_cursor = event.cursor.map(|cursor| cursor as i64);
     let rows = statement
-        .query_map(params![&event.event_type], StoredWait::from_row)
+        .query_map(
+            params![&event.event_type, event_cursor],
+            StoredWait::from_row,
+        )
         .map_err(|database| database_error("read matching waits", database))?;
     let mut waits = Vec::new();
     for row in rows {

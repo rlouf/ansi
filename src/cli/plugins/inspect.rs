@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::time::Duration;
 
-use ansi_plugin::{AuthKind, McpSpec};
+use ansi_plugin::{AuthKind, AuthSpec, McpSpec};
 
 use super::super::{CliError, OutputFormat, block_on, session_backend_error};
 use super::inventory::{
@@ -43,7 +43,7 @@ pub(super) fn list(format: OutputFormat) -> Result<u8, CliError> {
                 .filter(|account| accounts.iter().any(|known| known == account)),
             None => None,
         };
-        let auth_kind = plugin.manifest.auth.as_ref().map(|a| a.kind);
+        let auth_kind = plugin.manifest.auth.as_ref().map(AuthSpec::kind);
         let token_configured = matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header))
             && (plugin
                 .manifest
@@ -228,7 +228,7 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
             .filter(|account| accounts.iter().any(|known| known == account)),
         None => None,
     };
-    let auth_kind = manifest.auth.as_ref().map(|a| a.kind);
+    let auth_kind = manifest.auth.as_ref().map(AuthSpec::kind);
     let token_stored = matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header))
         && store
             .read_token(manifest.name.as_str())
@@ -346,7 +346,7 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
             "auth_label": auth_summary.label,
             "headers": manifest.headers.keys().collect::<Vec<_>>(),
             "provider": key.as_ref().map(ProviderKey::as_str),
-            "scopes": manifest.auth.as_ref().map(|a| a.scopes.as_slice()).unwrap_or(&[]),
+            "scopes": manifest.auth.as_ref().map(AuthSpec::scopes).unwrap_or(&[]),
             "help": plugin.help_path(),
             "tools": tools,
             "accounts": accounts,
@@ -394,16 +394,16 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
         writeln!(stdout, "provider  {key}")?;
     }
     if let Some(auth) = &manifest.auth {
-        match auth.kind {
-            AuthKind::Oauth2 => {
-                if !auth.scopes.is_empty() {
-                    writeln!(stdout, "scopes    {}", auth.scopes.join(", "))?;
+        match auth {
+            AuthSpec::OAuth2 { scopes, .. } => {
+                if !scopes.is_empty() {
+                    writeln!(stdout, "scopes    {}", scopes.join(", "))?;
                 }
             }
-            AuthKind::None => writeln!(stdout, "auth      none")?,
-            AuthKind::Bearer | AuthKind::Header => {
-                let kind_desc = match (auth.kind, auth.header.as_deref()) {
-                    (AuthKind::Header, Some(header)) => format!("header ({header})"),
+            AuthSpec::None => writeln!(stdout, "auth      none")?,
+            AuthSpec::Bearer { .. } | AuthSpec::Header { .. } => {
+                let kind_desc = match auth {
+                    AuthSpec::Header { header, .. } => format!("header ({header})"),
                     _ => "bearer".to_owned(),
                 };
                 let state = if let Some(env_name) = &token_env {

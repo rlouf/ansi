@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 pub use crate::broker::ActionBroker;
 use crate::runtime::AgentEventSink;
+pub use web::WebSearchConfig;
 
 /// Identifies a tool invocation's conversation and durable store.
 #[derive(Clone)]
@@ -27,6 +28,7 @@ pub struct Context {
     pub(crate) run: String,
     pub(crate) database: PathBuf,
     pub(crate) sink: Option<AgentEventSink>,
+    pub(crate) readers: Option<Arc<crate::journal_read::SharedReaders>>,
 }
 
 impl Context {
@@ -38,6 +40,23 @@ impl Context {
             run,
             database,
             sink: None,
+            readers: None,
+        }
+    }
+
+    pub(crate) fn with_runtime(
+        session: String,
+        run: String,
+        database: PathBuf,
+        sink: Option<AgentEventSink>,
+        readers: Arc<crate::journal_read::SharedReaders>,
+    ) -> Self {
+        Self {
+            session,
+            run,
+            database,
+            sink,
+            readers: Some(readers),
         }
     }
 }

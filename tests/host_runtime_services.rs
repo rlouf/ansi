@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -11,126 +11,23 @@ use ansi::host::runtime_services::{
     RuntimeSocketDisposition,
 };
 use ansi::host::{
-    CompletionHandoffErrorKind, ExecutorSelection, InvocationInputs, PrepareAgentErrorKind,
-    ScheduleStatus, Scheduler, SchedulerErrorKind, attempt_completion, prepare_agent,
+    CompletionHandoffErrorKind, ScheduleStatus, Scheduler, SchedulerErrorKind, attempt_completion,
 };
-use ansi_agent::{
-    AgentInvocation, AgentProposal, AgentRunResult, IdSource, PromptEnvironment, PromptTransform,
-    RunStopReason,
-};
-use ansi_dispatch::{
-    AttemptControl, ClaimToken, Dispatch, EventPattern, QueueItemStatus, Route,
-    RuntimeEventIdentity, SessionRule, WaitStatus,
-};
-use ansi_journal::{DraftEvent, Event, EventFilter};
-use ansi_manifest::{
-    AgentProjectInput, CapabilitySpec, DeliverySemantics as AuthoredDeliverySemantics,
-    EventRegistry, ExecutionManifest, ExecutorProviderSpec, ImplementationFingerprint,
-    ModelSelectionSpec, ProjectManifest, compile_project, execution_manifest, parse_agent,
-    project_manifest, verify_execution_manifest,
-};
-use serde_json::{Map, Value, json};
+use ansi_agent::{AgentRunResult, IdSource, RunStopReason};
+use ansi_dispatch::Dispatch;
+use ansi_journal::{Event, EventFilter};
+use ansi_manifest::{AgentSpec, parse_agent};
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 mod support;
 use support::object;
 
-fn draft() -> DraftEvent {
-    DraftEvent {
-        event_type: "runtime.effect.started".to_owned(),
-        source: "capability:test.effect".to_owned(),
-        payload: Map::new(),
-        idempotency_key: Some("runtime.effect.started:effect-1".to_owned()),
-        caused_by: Some("call-1".to_owned()),
-        session_id: Some("session-1".to_owned()),
-        run_id: Some("run-1".to_owned()),
-        turn_id: Some("turn-1".to_owned()),
-    }
-}
-
-fn implementation(byte: u8) -> ImplementationFingerprint {
-    let byte = format!("{byte:02x}");
-    let hash = format!("b3:{}", byte.repeat(32));
-    serde_json::from_value(Value::String(hash)).expect("the test fingerprint must be valid")
-}
-
-fn capability(
-    id: &str,
-    name: &str,
-    delivery_semantics: Option<AuthoredDeliverySemantics>,
-) -> CapabilitySpec {
-    capability_with_schema(
-        id,
-        name,
-        delivery_semantics,
-        object(json!({
-            "type": "object",
-            "additionalProperties": false,
-        })),
-    )
-}
-
-fn capability_with_schema(
-    id: &str,
-    name: &str,
-    delivery_semantics: Option<AuthoredDeliverySemantics>,
-    input_schema: Map<String, Value>,
-) -> CapabilitySpec {
-    CapabilitySpec {
-        id: id.parse().expect("the test capability id must be valid"),
-        name: name.to_owned(),
-        description: format!("Runs {name}."),
-        input_schema,
-        delivery_semantics,
-        owner: None,
-        implementation: implementation(3),
-    }
-}
-
-fn selected_model(model: &str, url: &str, api: &str) -> ModelSelectionSpec {
-    ModelSelectionSpec {
-        profile: "test".to_owned(),
-        model: model.to_owned(),
-        url: url.to_owned(),
-        thinking: Some("high".to_owned()),
-        api: api.to_owned(),
-        implementation: implementation(4),
-    }
-}
-
-fn manifest_pair(
-    declarations: &str,
-    events: EventRegistry,
-    capabilities: Vec<CapabilitySpec>,
-    model: Option<ModelSelectionSpec>,
-) -> (ProjectManifest, ExecutionManifest) {
+fn scheduled_agents(declarations: &str) -> Vec<AgentSpec> {
     let source = format!(
-        "---\nname: Worker\ndescription: Routes authored work.\nexecutor:\n  provider: scripted\n  config:\n    mode: fixture\n{declarations}---\nExecute the supplied objective.\n"
+        "---\nname: Worker\ndescription: Routes authored work.\n{declarations}---\nExecute the supplied objective.\n"
     );
-    let agent = parse_agent("worker", source.as_bytes()).expect("the test agent must parse");
-    let project = compile_project(AgentProjectInput {
-        agents: vec![agent],
-        events,
-        skill_resources: Vec::new(),
-        skill_specs: Vec::new(),
-        capabilities,
-        executor_providers: vec![ExecutorProviderSpec {
-            id: "scripted".to_owned(),
-            implementation: implementation(2),
-        }],
-        model,
-        runtime_fingerprint: implementation(1),
-    })
-    .expect("the test project must compile");
-    let project_manifest = project_manifest(&project).expect("the project manifest must build");
-    let execution = execution_manifest(&project, &project_manifest.id, "worker")
-        .expect("the execution manifest must build");
-    (project_manifest, execution)
-}
-
-fn scheduled_manifest(declarations: &str) -> ProjectManifest {
-    let (project, _execution) = manifest_pair(declarations, EventRegistry::new(), Vec::new(), None);
-    project
+    vec![parse_agent("worker", source.as_bytes()).expect("the test agent must parse")]
 }
 
 struct ScriptedIds {
@@ -170,7 +67,7 @@ impl IdSource for CountingIds {
     }
 }
 
-fn scheduling_vector_manifest(case: &Value) -> ProjectManifest {
+fn scheduling_vector_agents(case: &Value) -> Vec<AgentSpec> {
     let agent = case["agent_id"]
         .as_str()
         .expect("the vector agent id must be a string");
@@ -194,32 +91,14 @@ fn scheduling_vector_manifest(case: &Value) -> ProjectManifest {
             serde_json::to_string(catchup).expect("the vector catch-up value must serialize")
         ));
     }
-    let source = format!(
-        "---\nname: Reporter\ndescription: Reports on schedule.\nexecutor:\n  provider: scripted\n  config: {{}}\n{schedule}---\nReport.\n"
-    );
-    let agent = parse_agent(agent, source.as_bytes()).expect("the vector agent must parse");
-    let project = compile_project(AgentProjectInput {
-        agents: vec![agent],
-        events: EventRegistry::new(),
-        skill_resources: Vec::new(),
-        skill_specs: Vec::new(),
-        capabilities: Vec::new(),
-        executor_providers: vec![ExecutorProviderSpec {
-            id: "scripted".to_owned(),
-            implementation: implementation(2),
-        }],
-        model: None,
-        runtime_fingerprint: implementation(1),
-    })
-    .expect("the vector project must compile");
-    project_manifest(&project).expect("the vector project manifest must build")
+    let source =
+        format!("---\nname: Reporter\ndescription: Reports on schedule.\n{schedule}---\nReport.\n");
+    vec![parse_agent(agent, source.as_bytes()).expect("the vector agent must parse")]
 }
 
 fn normalize_scheduler_aliases(value: &mut Value, aliases: &BTreeMap<String, String>) {
     match value {
-        Value::Null => {}
-        Value::Bool(_value) => {}
-        Value::Number(_value) => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
         Value::String(value) => {
             if let Some(alias) = aliases.get(value) {
                 *value = alias.clone();
@@ -238,584 +117,30 @@ fn normalize_scheduler_aliases(value: &mut Value, aliases: &BTreeMap<String, Str
     }
 }
 
-fn invocation_inputs(project_directory: PathBuf) -> InvocationInputs {
-    InvocationInputs {
-        objective: "Deliver the requested work.".to_owned(),
-        timeline: vec![object(json!({
-            "type": "work.requested",
-            "payload": {"text": "hello"},
-        }))],
-        context: "Project context.".to_owned(),
-        project_directory,
-        home_directory: Some(PathBuf::from("/home/remi")),
-        base_directory_override: None,
-        calendar_date: "2026-08-12".to_owned(),
-        model_session_id: Some("model-session-1".to_owned()),
-        max_model_calls: 7,
-        max_tokens: 512,
-        temperature: None,
-        timeline_tail_limit: None,
-        tool_choice: json!({"type": "function", "function": {"name": "deliver"}}),
-        source_queue_item_id: Some("queue-item-1".to_owned()),
-        effect_scope: Some("attempt-1".to_owned()),
-        source_session_id: Some("source-session-1".to_owned()),
-        caused_by: Some("event-1".to_owned()),
-        event_source: "agent:worker".to_owned(),
-        session_id: Some("session-1".to_owned()),
-        run_id: Some("run-1".to_owned()),
-        turn_id: Some("turn-1".to_owned()),
-        prompt_transform: PromptTransform::StructuralTrim {
-            max_content_chars: 4_096,
-        },
-        compaction_threshold_tokens: Some(8_000),
-        deadline_ms: Some(1_800_000_000_000),
-    }
-}
-
 #[test]
-fn attempt_completion_preserves_control_order_and_rejects_malformed_usage() {
-    let result = AgentRunResult {
+fn attempt_completion_records_metadata_and_rejects_malformed_usage() {
+    let mut result = AgentRunResult {
         final_answer: "done".to_owned(),
-        stop_reason: Some(RunStopReason::ToolStop),
-        events: vec![draft()],
-        proposals: vec![
-            AgentProposal::Publish {
-                handle: "pub-first".to_owned(),
-                event_type: "work.first".to_owned(),
-                payload: object(json!({"position": 0})),
-                at: None,
-                position: 0,
-            },
-            AgentProposal::Wait {
-                handle: "wait-middle".to_owned(),
-                event_type: "work.ready".to_owned(),
-                fields: object(json!({"work_id": "42"})),
-                deadline: Some("2030-01-02T03:04:05Z".to_owned()),
-                position: 1,
-            },
-            AgentProposal::Cancel {
-                handle: "wait-old".to_owned(),
-                reason: Some("superseded".to_owned()),
-                source_agent_id: "worker".to_owned(),
-                source_session_id: "agent/worker/session".to_owned(),
-                position: 2,
-            },
-        ],
+        stop_reason: Some(RunStopReason::Finished),
         ..AgentRunResult::default()
     };
-    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
-    assert_eq!(completion.metadata()["stop_reason"], "tool_stop");
-    assert!(!completion.metadata().contains_key("events"));
-    assert!(!completion.metadata().contains_key("publish_event_requests"));
-    assert_eq!(
-        completion.controls(),
-        &[
-            AttemptControl::publish(
-                "pub-first",
-                "work.first",
-                object(json!({"position": 0})),
-                None,
-                0,
-            ),
-            AttemptControl::wait(
-                "wait-middle",
-                "work.ready",
-                object(json!({"work_id": "42"})),
-                Some("2030-01-02T03:04:05Z".to_owned()),
-                1,
-            ),
-            AttemptControl::cancel(
-                "wait-old",
-                Some("superseded".to_owned()),
-                "worker",
-                "agent/worker/session",
-                2,
-            ),
-        ]
+    result.telemetry.insert(
+        "usage".to_owned(),
+        json!({"prompt_tokens": 100, "completion_tokens": 20}),
     );
+    result
+        .telemetry
+        .insert("model_context_tokens".to_owned(), json!(128_000));
+    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
+    assert_eq!(completion.metadata()["final_answer"], "done");
+    assert_eq!(completion.metadata()["stop_reason"], "finished");
+    assert_eq!(completion.metadata()["context_window_tokens"], 128_000);
+    assert!(completion.controls().is_empty());
 
     let mut bad_usage = AgentRunResult::default();
     bad_usage.telemetry.insert("usage".to_owned(), json!(12));
     let error = attempt_completion("2026-08-12T10:00:01Z", &bad_usage).unwrap_err();
     assert_eq!(error.kind(), CompletionHandoffErrorKind::MalformedUsage);
-}
-
-#[test]
-fn agent_result_completion_commits_typed_controls_through_dispatch() {
-    let mut dispatch = Dispatch::open_in_memory().unwrap();
-    let input = Event {
-        id: "evt-host-completion".to_owned(),
-        event_type: "work.requested".to_owned(),
-        source: "test".to_owned(),
-        payload: Map::new(),
-        idempotency_key: Some("ingress:host-completion".to_owned()),
-        caused_by: None,
-        session_id: None,
-        run_id: None,
-        turn_id: Some("turn-host-completion".to_owned()),
-        timestamp_ms: 100,
-        cursor: None,
-    };
-    dispatch.ingest_event(input).unwrap();
-    let route = Route::new(
-        "worker",
-        vec![EventPattern::exact("work.requested")],
-        SessionRule::PerEvent,
-        Vec::new(),
-        Some("revision-1".to_owned()),
-    );
-    dispatch
-        .route_ingress_event(
-            "evt-host-completion",
-            &[route],
-            &[RuntimeEventIdentity::new("host-available", 101).unwrap()],
-        )
-        .unwrap();
-    let claim = dispatch
-        .claim_next_queue_item(
-            "local",
-            ClaimToken::new("host-completion-token").unwrap(),
-            1_000,
-            200,
-        )
-        .unwrap()
-        .unwrap();
-    dispatch
-        .start_claimed_attempt(
-            &claim,
-            201,
-            RuntimeEventIdentity::new("host-claimed", 201).unwrap(),
-            RuntimeEventIdentity::new("host-started", 202).unwrap(),
-            "2026-08-12T10:00:00Z",
-            None,
-        )
-        .unwrap();
-    let result = AgentRunResult {
-        final_answer: "done".to_owned(),
-        stop_reason: Some(RunStopReason::ToolStop),
-        proposals: vec![
-            AgentProposal::Publish {
-                handle: "pub-host".to_owned(),
-                event_type: "work.completed".to_owned(),
-                payload: object(json!({"work_id": "42"})),
-                at: None,
-                position: 0,
-            },
-            AgentProposal::Wait {
-                handle: "wait-host".to_owned(),
-                event_type: "review.completed".to_owned(),
-                fields: object(json!({"work_id": "42"})),
-                deadline: None,
-                position: 1,
-            },
-        ],
-        ..AgentRunResult::default()
-    };
-    let completion = attempt_completion("2026-08-12T10:00:01Z", &result).unwrap();
-
-    let events = dispatch
-        .complete_claimed_attempt(
-            &claim,
-            203,
-            &[
-                RuntimeEventIdentity::new("host-completed", 203).unwrap(),
-                RuntimeEventIdentity::new("host-published", 204).unwrap(),
-                RuntimeEventIdentity::new("host-wait-created", 205).unwrap(),
-                RuntimeEventIdentity::new("host-queue-completed", 206).unwrap(),
-            ],
-            &completion,
-        )
-        .unwrap();
-
-    let mut event_types = Vec::new();
-    for event in &events {
-        event_types.push(event.event_type.as_str());
-    }
-    assert_eq!(
-        event_types,
-        [
-            "runtime.attempt.completed",
-            "work.completed",
-            "runtime.wait.created",
-            "runtime.queue_item.completed",
-        ]
-    );
-    assert_eq!(
-        events[0].payload["result"]["publish_event_requests"][0]["handle"],
-        "pub-host"
-    );
-    assert_eq!(
-        events[0].payload["result"]["wait_requests"][0]["handle"],
-        "wait-host"
-    );
-    assert_eq!(events[0].payload["summary"], "done");
-    assert_eq!(
-        dispatch.list_waits().unwrap()[0].status(),
-        WaitStatus::Active
-    );
-    assert_eq!(
-        dispatch
-            .queue_item(claim.queue_item_id())
-            .unwrap()
-            .unwrap()
-            .status(),
-        QueueItemStatus::Completed
-    );
-}
-
-#[test]
-fn prepared_agent_preserves_the_verified_authored_projection() {
-    let work_schema = object(json!({
-        "type": "object",
-        "required": ["result"],
-        "properties": {"result": {"type": "string"}},
-        "additionalProperties": false,
-    }));
-    let mut events = EventRegistry::new();
-    events
-        .register("work.completed", Some(work_schema.clone()))
-        .expect("the typed publish event must register");
-    events
-        .register("audit.signal", None)
-        .expect("the schema-less publish event must register");
-    let capabilities = vec![
-        capability(
-            "provider.unsafe",
-            "unsafe-call",
-            Some(AuthoredDeliverySemantics::UnsafeToRetry),
-        ),
-        capability(
-            "provider.deduplicated",
-            "deliver",
-            Some(AuthoredDeliverySemantics::ConnectorDeduplicated),
-        ),
-        capability(
-            "provider.idempotent",
-            "retry-safe",
-            Some(AuthoredDeliverySemantics::IdempotentWithKey),
-        ),
-        capability(
-            "provider.at_least_once",
-            "replay",
-            Some(AuthoredDeliverySemantics::AtLeastOnce),
-        ),
-    ];
-    let model = selected_model(
-        "project-model",
-        "https://project.example/v1/responses",
-        "codex-responses",
-    );
-    let declarations =
-        "model: fast\npublishes: [work.completed, audit.signal]\nbase_dir: agent-work\n";
-    let (project, execution) = manifest_pair(declarations, events, capabilities, Some(model));
-
-    verify_execution_manifest(&execution, &project)
-        .expect("the fixture must be a verified project/execution pair");
-    let prepared = prepare_agent(&project, &execution).expect("the verified pair must prepare");
-
-    assert_eq!(prepared.execution_manifest_id(), execution.id);
-    assert_eq!(prepared.project_revision_id(), project.id);
-    assert_eq!(prepared.agent_slug(), "worker");
-    assert_eq!(prepared.agent_description(), "Routes authored work.");
-    let ExecutorSelection {
-        provider_id,
-        implementation: provider_implementation,
-        config,
-    } = prepared.executor_selection();
-    assert_eq!(provider_id, "scripted");
-    assert_eq!(provider_implementation, &implementation(2));
-    assert_eq!(config, &object(json!({"mode": "fixture"})));
-
-    let project_directory = PathBuf::from("/projects/ansi");
-    let invocation = prepared
-        .invocation(invocation_inputs(project_directory.clone()))
-        .expect("the invocation inputs must resolve");
-    let AgentInvocation {
-        objective,
-        timeline,
-        context,
-        system_prompt,
-        allowed_capabilities,
-        runtime_controls,
-        max_model_calls,
-        model_name,
-        model_url,
-        model_api,
-        thinking,
-        temperature,
-        timeline_tail_limit,
-        model_session_id,
-        max_tokens,
-        tool_choice,
-        base_directory,
-        effect_scope,
-        source_queue_item_id,
-        source_agent_id,
-        source_session_id,
-        caused_by,
-        event_source,
-        session_id,
-        run_id,
-        turn_id,
-        environment,
-        prompt_transform,
-        compaction_threshold_tokens,
-        deadline_ms,
-        publishable_events,
-        output_schema: _,
-    } = invocation;
-    assert_eq!(objective, "Deliver the requested work.");
-    assert_eq!(
-        timeline,
-        [object(json!({
-            "type": "work.requested",
-            "payload": {"text": "hello"},
-        }))]
-    );
-    assert_eq!(context, "Project context.");
-    assert_eq!(system_prompt.as_deref(), Some("Routes authored work."));
-    let mut allowed_ids = Vec::new();
-    for id in &allowed_capabilities {
-        allowed_ids.push(id.as_str());
-    }
-    assert_eq!(allowed_ids, ["ansi.bash"]);
-    assert_eq!(runtime_controls, ansi_agent::RuntimeControls::Enabled);
-    assert_eq!(max_model_calls, 7);
-    assert_eq!(temperature, None);
-    assert_eq!(timeline_tail_limit, None);
-    assert_eq!(model_name.as_deref(), Some("project-model"));
-    assert_eq!(
-        model_url.as_deref(),
-        Some("https://project.example/v1/responses")
-    );
-    assert_eq!(model_api.as_deref(), Some("codex-responses"));
-    assert_eq!(thinking.as_deref(), Some("high"));
-    assert_eq!(model_session_id.as_deref(), Some("model-session-1"));
-    assert_eq!(max_tokens, 512);
-    assert_eq!(
-        tool_choice,
-        json!({"type": "function", "function": {"name": "deliver"}})
-    );
-    let expected_directory = project_directory.join("agent-work");
-    let expected_directory = expected_directory.display().to_string();
-    assert_eq!(base_directory.as_deref(), Some(expected_directory.as_str()));
-    assert_eq!(effect_scope.as_deref(), Some("attempt-1"));
-    assert_eq!(source_queue_item_id.as_deref(), Some("queue-item-1"));
-    assert_eq!(source_agent_id.as_deref(), Some("worker"));
-    assert_eq!(source_session_id.as_deref(), Some("source-session-1"));
-    assert_eq!(caused_by.as_deref(), Some("event-1"));
-    assert_eq!(event_source, "agent:worker");
-    assert_eq!(session_id.as_deref(), Some("session-1"));
-    assert_eq!(run_id.as_deref(), Some("run-1"));
-    assert_eq!(turn_id.as_deref(), Some("turn-1"));
-    let PromptEnvironment {
-        working_directory,
-        calendar_date,
-    } = environment;
-    assert_eq!(working_directory, expected_directory);
-    assert_eq!(calendar_date, "2026-08-12");
-    assert_eq!(
-        prompt_transform,
-        PromptTransform::StructuralTrim {
-            max_content_chars: 4_096,
-        }
-    );
-    assert_eq!(compaction_threshold_tokens, Some(8_000));
-    assert_eq!(deadline_ms, Some(1_800_000_000_000));
-    let mut expected_publishable_events = Map::new();
-    expected_publishable_events.insert("work.completed".to_owned(), Value::Object(work_schema));
-    expected_publishable_events.insert("audit.signal".to_owned(), Value::Null);
-    assert_eq!(publishable_events, expected_publishable_events);
-}
-
-#[test]
-fn preparation_rejects_tampered_execution_and_project_manifests() {
-    let (project, execution) = manifest_pair("", EventRegistry::new(), Vec::new(), None);
-    let mut tampered_execution = execution.clone();
-    tampered_execution.agent.description = "Tampered.".to_owned();
-
-    let error = match prepare_agent(&project, &tampered_execution) {
-        Ok(prepared) => panic!(
-            "tampered execution unexpectedly prepared for {}",
-            prepared.agent_slug()
-        ),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), PrepareAgentErrorKind::InvalidManifest);
-
-    let mut tampered_project = project;
-    tampered_project
-        .agents
-        .get_mut("worker")
-        .expect("the worker must be present")
-        .description = "Tampered.".to_owned();
-    let error = match prepare_agent(&tampered_project, &execution) {
-        Ok(prepared) => panic!(
-            "tampered project unexpectedly prepared for {}",
-            prepared.agent_slug()
-        ),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), PrepareAgentErrorKind::InvalidManifest);
-}
-
-#[test]
-fn model_profile_resolves_project_selection_or_native_chat_defaults() {
-    let project_model = selected_model(
-        "project-model",
-        "https://project.example/v1/responses",
-        "codex-responses",
-    );
-    for (declarations, model, expected_name, expected_url, expected_api, expected_thinking) in [
-        (
-            "model: fast\n",
-            Some(project_model.clone()),
-            Some("project-model"),
-            Some("https://project.example/v1/responses"),
-            Some("codex-responses"),
-            Some("high"),
-        ),
-        (
-            "",
-            Some(project_model),
-            Some("project-model"),
-            Some("https://project.example/v1/responses"),
-            Some("codex-responses"),
-            Some("high"),
-        ),
-        (
-            "model: fast\n",
-            None,
-            None,
-            None,
-            Some("chat-completions"),
-            None,
-        ),
-        ("", None, None, None, Some("chat-completions"), None),
-    ] {
-        let (project, execution) =
-            manifest_pair(declarations, EventRegistry::new(), Vec::new(), model);
-        let prepared = prepare_agent(&project, &execution).expect("agent must prepare");
-        let invocation = prepared
-            .invocation(invocation_inputs(PathBuf::from("/projects/model")))
-            .expect("invocation must resolve");
-        assert_eq!(invocation.model_name.as_deref(), expected_name);
-        assert_eq!(invocation.model_url.as_deref(), expected_url);
-        assert_eq!(invocation.model_api.as_deref(), expected_api);
-        assert_eq!(invocation.thinking.as_deref(), expected_thinking);
-    }
-}
-
-#[test]
-fn invocation_resolves_every_authored_directory_branch() {
-    let cases = [
-        (
-            "base_dir: /srv/authored\n",
-            Some("/srv/caller"),
-            Some("/users/remi"),
-            PathBuf::from("/srv/caller"),
-        ),
-        (
-            "base_dir: /srv/authored\n",
-            None,
-            Some("/users/remi"),
-            PathBuf::from("/srv/authored"),
-        ),
-        (
-            "base_dir: '~'\n",
-            None,
-            Some("/users/remi"),
-            PathBuf::from("/users/remi"),
-        ),
-        (
-            "base_dir: ~/vault\n",
-            None,
-            Some("/users/remi"),
-            PathBuf::from("/users/remi/vault"),
-        ),
-        (
-            "base_dir: agents/worker\n",
-            None,
-            Some("/users/remi"),
-            PathBuf::from("/projects/ansi/agents/worker"),
-        ),
-        (
-            "",
-            None,
-            Some("/users/remi"),
-            PathBuf::from("/projects/ansi"),
-        ),
-    ];
-
-    for (declarations, override_directory, home_directory, expected) in cases {
-        let (project, execution) =
-            manifest_pair(declarations, EventRegistry::new(), Vec::new(), None);
-        let prepared = prepare_agent(&project, &execution)
-            .expect("the directory fixture must prepare successfully");
-        let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
-        inputs.base_directory_override = override_directory.map(PathBuf::from);
-        inputs.home_directory = home_directory.map(PathBuf::from);
-
-        let invocation = prepared
-            .invocation(inputs)
-            .expect("the directory must resolve without process state");
-        let expected = expected.display().to_string();
-
-        assert_eq!(
-            invocation.base_directory.as_deref(),
-            Some(expected.as_str()),
-            "{declarations:?}"
-        );
-        assert_eq!(
-            invocation.environment.working_directory, expected,
-            "{declarations:?}"
-        );
-    }
-}
-
-#[test]
-fn home_relative_directory_requires_an_explicit_home() {
-    let (project, execution) = manifest_pair(
-        "base_dir: ~/vault\n",
-        EventRegistry::new(),
-        Vec::new(),
-        None,
-    );
-    let prepared = prepare_agent(&project, &execution).expect("the home path must prepare");
-    let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
-    inputs.home_directory = None;
-
-    let error = match prepared.invocation(inputs) {
-        Ok(invocation) => panic!(
-            "home-relative path unexpectedly resolved as {:?}",
-            invocation.base_directory
-        ),
-        Err(error) => error,
-    };
-
-    assert_eq!(error.kind(), PrepareAgentErrorKind::MissingHomeDirectory);
-}
-
-#[cfg(unix)]
-#[test]
-fn invocation_rejects_a_non_utf8_resolved_directory() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    let (project, execution) = manifest_pair("", EventRegistry::new(), Vec::new(), None);
-    let prepared = prepare_agent(&project, &execution).expect("the default path must prepare");
-    let mut inputs = invocation_inputs(PathBuf::from("/projects/ansi"));
-    inputs.base_directory_override = Some(PathBuf::from(OsString::from_vec(vec![b'/', 0xff])));
-
-    let error = match prepared.invocation(inputs) {
-        Ok(invocation) => panic!(
-            "non-UTF-8 path unexpectedly resolved as {:?}",
-            invocation.base_directory
-        ),
-        Err(error) => error,
-    };
-
-    assert_eq!(error.kind(), PrepareAgentErrorKind::NonUtf8Directory);
 }
 
 #[test]
@@ -839,8 +164,8 @@ fn scheduler_rejects_invalid_calendar_declarations_before_writing() {
     ];
 
     for (declarations, expected_kind, expected_detail) in cases {
-        let manifest = scheduled_manifest(declarations);
-        let error = Scheduler::from_project(&manifest)
+        let agents = scheduled_agents(declarations);
+        let error = Scheduler::from_agents(&agents)
             .expect_err("the invalid calendar declaration must fail before a tick");
 
         assert_eq!(error.kind(), expected_kind);
@@ -851,8 +176,8 @@ fn scheduler_rejects_invalid_calendar_declarations_before_writing() {
 
 #[test]
 fn scheduler_emits_the_current_utc_minute_and_exact_audit_fact() {
-    let manifest = scheduled_manifest("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let agents = scheduled_agents("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     let mut ids = ScriptedIds::new(&["scheduled-current", "decision-current"]);
     let now_ms = 1_786_615_633_000;
@@ -920,10 +245,10 @@ fn scheduler_emits_the_current_utc_minute_and_exact_audit_fact() {
 
 #[test]
 fn latest_schedule_activates_before_publishing() {
-    let manifest = scheduled_manifest(
+    let agents = scheduled_agents(
         "schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n    catchup: latest\n",
     );
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     let mut ids = ScriptedIds::new(&["activation-first", "scheduled-first", "decision-first"]);
 
@@ -970,8 +295,8 @@ fn latest_schedule_activates_before_publishing() {
 
 #[test]
 fn duplicate_scheduler_tick_records_one_skipped_decision() {
-    let manifest = scheduled_manifest("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let agents = scheduled_agents("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     let mut ids = ScriptedIds::new(&[
         "scheduled-first",
@@ -1013,8 +338,8 @@ fn duplicate_scheduler_tick_records_one_skipped_decision() {
 
 #[test]
 fn two_scheduler_handles_resolve_one_occurrence_key() {
-    let manifest = scheduled_manifest("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let agents = scheduled_agents("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let directory = tempdir().expect("the scheduler directory must exist");
     let path = directory.path().join("scheduler-race.sqlite3");
     drop(Dispatch::open(&path).expect("the shared journal must initialize"));
@@ -1075,10 +400,10 @@ fn two_scheduler_handles_resolve_one_occurrence_key() {
 
 #[test]
 fn scheduler_reuses_a_retained_activation_after_interruption() {
-    let manifest = scheduled_manifest(
+    let agents = scheduled_agents(
         "schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n    catchup: latest\n",
     );
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     dispatch
         .append_trusted_event(Event {
@@ -1127,8 +452,8 @@ fn scheduler_reuses_a_retained_activation_after_interruption() {
 
 #[test]
 fn scheduler_repairs_an_occurrence_without_a_decision() {
-    let manifest = scheduled_manifest("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let agents = scheduled_agents("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     dispatch
         .ingest_event(Event {
@@ -1170,8 +495,8 @@ fn scheduler_repairs_an_occurrence_without_a_decision() {
 
 #[test]
 fn scheduler_status_is_derived_from_retained_tick_facts() {
-    let manifest = scheduled_manifest("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
-    let scheduler = Scheduler::from_project(&manifest).expect("the schedule must compile");
+    let agents = scheduled_agents("schedules:\n  - cron: '* * * * *'\n    timezone: UTC\n");
+    let scheduler = Scheduler::from_agents(&agents).expect("the schedule must compile");
     let mut dispatch = Dispatch::open_in_memory().expect("the journal must open");
     let now_ms = 1_786_615_633_000;
 
@@ -1227,8 +552,8 @@ fn scheduler_runtime_vectors_match_the_python_ground_truth() {
         let name = case["name"]
             .as_str()
             .expect("the vector case name must be a string");
-        let manifest = scheduling_vector_manifest(case);
-        let scheduler = Scheduler::from_project(&manifest)
+        let agents = scheduling_vector_agents(case);
+        let scheduler = Scheduler::from_agents(&agents)
             .unwrap_or_else(|error| panic!("scheduler vector {name:?} must compile: {error}"));
         let mut dispatch = Dispatch::open_in_memory().expect("the vector journal must open");
         let mut ids = CountingIds::default();
@@ -1368,36 +693,6 @@ fn runtime_lease_creates_an_owner_only_socket_directory() {
     assert!(metadata.is_dir());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     let _ = fs::remove_dir_all(paths.socket_dir());
-}
-
-#[test]
-fn runtime_lease_sweeps_shell_locks_nobody_holds() {
-    let directory = tempdir().expect("the runtime lease parent must exist");
-    let state_dir = directory.path().join(".ansi");
-    fs::create_dir_all(&state_dir).expect("the state directory must exist");
-    let stale = state_dir.join("shell-stale.lock");
-    let held = state_dir.join("shell-held.lock");
-    let other = state_dir.join("notes.lock");
-    fs::write(&stale, "").expect("the stale lock must exist");
-    fs::write(&other, "").expect("the unrelated file must exist");
-    let holder = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&held)
-        .expect("the held lock must open");
-    holder.try_lock().expect("the test holds its shell lock");
-
-    let lease = RuntimeLease::acquire(RuntimePaths::new(&state_dir)).expect("the owner acquires");
-
-    assert!(!stale.exists(), "a lock nobody holds is removed");
-    assert!(held.exists(), "a lock a live shell holds is kept");
-    assert!(
-        other.exists(),
-        "files outside the shell lock pattern are untouched"
-    );
-    drop(lease);
-    drop(holder);
 }
 
 #[test]

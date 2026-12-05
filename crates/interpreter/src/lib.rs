@@ -15,9 +15,11 @@ mod session_host;
 
 pub use error::InterpreterError;
 pub use event::{
-    ActivityKind, CommandOutputInspection, InterpreterActivity, InterpreterEvent,
-    InterpreterInspection, InterpreterSessionSummary, RequestInspection, SkillInspection,
-    SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary, TurnUsage,
+    ActiveModelStatus, ActivityKind, CommandOutputInspection, CostInspection, DiffInspection,
+    InterpreterActivity, InterpreterEvent, InterpreterInspection, InterpreterSessionSummary,
+    ModelProfileEntry, ModelSwitchedInspection, ModelsInspection, RequestInspection,
+    SkillInspection, SkillSummary, SubagentActivity, TurnInspection, TurnOutcome, TurnSummary,
+    TurnUsage,
 };
 pub use jsonl::{RUNTIME_EVENT_SCHEMA, runtime_event_value};
 pub use output::{

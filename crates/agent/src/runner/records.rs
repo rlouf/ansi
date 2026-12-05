@@ -417,8 +417,80 @@ pub(super) fn effect_terminal_status(
         return "completed";
     }
     if semantics == DeliverySemantics::UnsafeToRetry {
-        "ambiguous"
+        // A shell command that exited cleanly with an observed non-zero status
+        // (e.g. `grep` exit 1 or a failing test) has a known outcome; only
+        // timeouts, crashes, aborts, or missing exit status are ambiguous.
+        let observed_exit = result
+            .get("metadata")
+            .and_then(Value::as_object)
+            .is_some_and(|meta| {
+                meta.get("status")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|status| status >= 0)
+                    && meta.get("timed_out") == Some(&Value::Bool(false))
+            });
+        if observed_exit {
+            "completed"
+        } else {
+            "ambiguous"
+        }
     } else {
         "failed"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_nonzero_bash_exit_records_completed_not_ambiguous() {
+        let clean_nonzero = json!({
+            "ok": false,
+            "metadata": { "status": 1, "timed_out": false }
+        });
+        assert_eq!(
+            effect_terminal_status(
+                DeliverySemantics::UnsafeToRetry,
+                clean_nonzero.as_object().unwrap()
+            ),
+            "completed"
+        );
+
+        let timed_out = json!({
+            "ok": false,
+            "metadata": { "status": 124, "timed_out": true }
+        });
+        assert_eq!(
+            effect_terminal_status(
+                DeliverySemantics::UnsafeToRetry,
+                timed_out.as_object().unwrap()
+            ),
+            "ambiguous"
+        );
+
+        let crashed_without_status = json!({
+            "ok": false,
+            "error": { "code": "execution_failed" }
+        });
+        assert_eq!(
+            effect_terminal_status(
+                DeliverySemantics::UnsafeToRetry,
+                crashed_without_status.as_object().unwrap()
+            ),
+            "ambiguous"
+        );
+
+        let killed_shell = json!({
+            "ok": false,
+            "metadata": { "status": -1, "timed_out": false }
+        });
+        assert_eq!(
+            effect_terminal_status(
+                DeliverySemantics::UnsafeToRetry,
+                killed_shell.as_object().unwrap()
+            ),
+            "ambiguous"
+        );
     }
 }

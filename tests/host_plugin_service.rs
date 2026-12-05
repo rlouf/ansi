@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -12,7 +13,6 @@ use ansi::host::plugins::{
     CredentialStore, LazyPluginService, LeaseRequest, PluginJournal, PluginService, ProviderKey,
     Registration, ServiceConfig, StoredCredential,
 };
-use ansi_agent::{AbortReason, AbortSignal, CommandRunner, ShellContext, SystemCommandRunner};
 use ansi_journal::DraftEvent;
 use ansi_plugin::{Grants, OAuthProvider, Permission, Source};
 use serde_json::{Value, json};
@@ -20,14 +20,6 @@ use serde_json::{Value, json};
 mod support;
 use support::mcp::{FakeMcpServer, Reply, initialize_result};
 use support::now;
-
-struct Active;
-
-impl AbortSignal for Active {
-    fn reason(&self) -> Option<AbortReason> {
-        None
-    }
-}
 
 /// A fake MCP server and attachment endpoint on one port, which accepts
 /// only the fresh access token.
@@ -127,7 +119,7 @@ struct Fixture {
     journal: Arc<MemoryJournal>,
     config: ServiceConfig,
     store: CredentialStore,
-    web_search: Option<ansi_agent::WebSearchConfig>,
+    web_search: Option<ansi_host::WebSearchConfig>,
 }
 
 impl Fixture {
@@ -228,23 +220,19 @@ impl Fixture {
         command: &str,
     ) -> (i32, String, String) {
         let lease = service.lease(request).expect("a lease");
-        let context = ShellContext {
-            event_id: Some("tool_call:bash-1".to_owned()),
-            environment: lease.environment.clone(),
-            explicit_timeout: false,
-        };
-        let mut runner = SystemCommandRunner;
-        let output = runner
-            .run_shell(
-                command,
-                &self.workspace,
-                &context,
-                Duration::from_secs(30),
-                &Active,
-            )
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&self.workspace)
+            .envs(&lease.environment)
+            .output()
             .expect("the shell runs");
         service.release(&lease.token);
-        (output.status, output.stdout, output.stderr)
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 }
 
@@ -316,8 +304,8 @@ fn shim_dir(lease: &ansi::host::plugins::ShellLease) -> PathBuf {
     PathBuf::from(path.split(':').next().expect("a shim directory"))
 }
 
-fn web_config(endpoint: &str) -> ansi_agent::WebSearchConfig {
-    ansi_agent::WebSearchConfig::from_responses_endpoint(endpoint, "test-model", "session-1")
+fn web_config(endpoint: &str) -> ansi_host::WebSearchConfig {
+    ansi_host::WebSearchConfig::from_responses_endpoint(endpoint, "test-model", "session-1")
         .unwrap()
 }
 

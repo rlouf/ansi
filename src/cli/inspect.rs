@@ -149,8 +149,6 @@ pub(super) fn run_ls(list: ListArgs, shared: SharedArgs) -> Result<u8, CliError>
     )?;
     let delegations =
         crate::host::runtime_services::delegations(&dispatch).map_err(session_backend_error)?;
-    let mut setups = crate::host::runtime_services::incomplete_delegations(&dispatch, &delegations)
-        .map_err(session_backend_error)?;
     if let Some(parent) = &list.children {
         let mut parents = std::collections::BTreeSet::new();
         for session in &sessions {
@@ -185,26 +183,15 @@ pub(super) fn run_ls(list: ListArgs, shared: SharedArgs) -> Result<u8, CliError>
             }
             selected.ok_or_else(|| usage_error(format!("unknown parent session {parent:?}")))?
         };
-        setups.retain(|setup| setup["parent_session"] == parent);
         sessions.retain(|session| {
             delegations.iter().any(|delegation| {
                 delegation.session_id == session.id && delegation.parent_session == parent
             })
         });
     }
-    if !all {
-        let bindings = projection.shell_bindings().map_err(session_backend_error)?;
-        setups.retain(|setup| {
-            setup["parent_session"].as_str().is_some_and(|parent| {
-                sessions.iter().any(|session| session.id == parent)
-                    || bindings.get(parent) == Some(&workspace)
-            })
-        });
-    }
     list_sessions(
         &dispatch,
         sessions,
-        setups,
         &workspace,
         OutputFormat::from_json_flag(list.json),
     )
@@ -231,7 +218,6 @@ pub(super) fn run_show(show: ShowArgs, shared: SharedArgs) -> Result<u8, CliErro
 fn list_sessions(
     dispatch: &Dispatch,
     mut sessions: Vec<SessionRow>,
-    setups: Vec<Value>,
     workspace: &Path,
     format: OutputFormat,
 ) -> Result<u8, CliError> {
@@ -264,29 +250,15 @@ fn list_sessions(
                     "status": crate::host::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
                 }));
             }
-            values.extend(setups);
             println!("{}", serde_json::to_string(&values).map_err(io_error)?);
         }
         OutputFormat::Text => {
-            if sessions.is_empty() && setups.is_empty() {
+            if sessions.is_empty() {
                 println!("no sessions in {}", workspace.display());
                 return Ok(0);
             }
             let styled = OutputStyle::detect(&io::stdout()) == OutputStyle::Ansi;
             let mut stdout = io::stdout().lock();
-            for setup in setups {
-                let badge = if styled {
-                    "\x1b[31msetup_failed\x1b[0m"
-                } else {
-                    "setup_failed"
-                };
-                writeln!(
-                    stdout,
-                    "{}  {badge}  {}",
-                    setup["id"].as_str().unwrap_or_default(),
-                    setup["directory"].as_str().unwrap_or_default()
-                )?;
-            }
             let mut table_rows = Vec::with_capacity(sessions.len());
             for session in sessions {
                 let status =
@@ -318,9 +290,9 @@ fn rename_session(
 ) -> Result<u8, CliError> {
     let session = resolve_session(sessions, &args.session)?;
     let name = validate_session_name(&args.name).map_err(session_backend_error)?;
-    let socket = match super::session::served_socket(database)? {
+    let socket = match crate::host::served_socket(database).map_err(session_backend_error)? {
         Some(socket) => socket,
-        None => super::serve::ensure_runtime(workspace, database)?,
+        None => crate::host::ensure_runtime(workspace, database).map_err(session_backend_error)?,
     };
     let backend = crate::host::Backend::attach(&socket).map_err(session_backend_error)?;
     backend
@@ -661,7 +633,7 @@ pub(super) fn pick_workspace_session(
     shared: &SharedArgs,
     title: &str,
 ) -> Result<Option<String>, CliError> {
-    use super::init::prompt::{PromptOutcome, SelectItem, is_interactive_tty, select_filterable};
+    use crate::ui::terminal::{PromptOutcome, SelectItem, is_interactive_tty, select_filterable};
 
     if !is_interactive_tty() {
         return Err(usage_error(

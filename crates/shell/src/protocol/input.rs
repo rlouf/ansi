@@ -19,7 +19,7 @@ pub(super) enum InputLine {
 }
 
 pub(super) enum Negotiation {
-    Accepted,
+    Accepted { llm_proxy: bool },
     Rejected,
 }
 
@@ -134,11 +134,10 @@ where
         }
     };
     match request {
-        CommandRequest::Hello { version } if version == PROTOCOL_VERSION => {
-            send_response(responses, CommandResponse::ready(limits)).await?;
-            Ok(Negotiation::Accepted)
+        CommandRequest::Hello { version, llm_proxy } if version == PROTOCOL_VERSION => {
+            Ok(Negotiation::Accepted { llm_proxy })
         }
-        CommandRequest::Hello { version } => {
+        CommandRequest::Hello { version, .. } => {
             send_response(
                 responses,
                 CommandResponse::request_error(

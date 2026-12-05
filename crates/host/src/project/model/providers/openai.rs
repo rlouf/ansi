@@ -4,7 +4,7 @@ use super::{
     ModelFetchError, ModelProvider, ProfileDraft, ProviderAuthKind, ProviderCredentials,
     ProviderDetection, RemoteModel, env_var_present, fetch_bearer_models, resolve_secret,
 };
-use crate::project::model::{CHAT_API, DEFAULT_OPENAI_URL, OPENAI_API_KEY_ENV};
+use crate::project::model::{DEFAULT_OPENAI_URL, ModelApi, OPENAI_API_KEY_ENV};
 
 const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1";
@@ -25,8 +25,8 @@ impl ModelProvider for OpenAiProvider {
         "OpenAI API via API key"
     }
 
-    fn api(&self) -> &'static str {
-        CHAT_API
+    fn api(&self) -> ModelApi {
+        ModelApi::ChatCompletions
     }
 
     fn fallback_model(&self) -> Option<&'static str> {
@@ -81,7 +81,7 @@ impl ModelProvider for OpenAiProvider {
         ProfileDraft {
             name: profile_name,
             model,
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: Some(DEFAULT_OPENAI_URL.to_owned()),
             api_key: creds.api_key.clone(),
             api_key_env: creds.api_key_env.clone(),
@@ -96,7 +96,7 @@ impl ModelProvider for OpenAiProvider {
         Some(ProfileDraft {
             name: "openai".to_owned(),
             model: DEFAULT_OPENAI_MODEL.to_owned(),
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: Some(DEFAULT_OPENAI_URL.to_owned()),
             api_key: None,
             api_key_env: Some(OPENAI_API_KEY_ENV.to_owned()),

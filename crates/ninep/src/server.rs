@@ -227,13 +227,19 @@ async fn dispatch(
         if afid != u32::MAX {
             return Err(rs9p::Error::No(rs9p::errno::EACCES));
         }
-        let mut handles = handles.lock().await;
-        if handles.contains_key(&fid) || handles.len() >= 8192 {
+        {
+            let map = handles.lock().await;
+            if map.contains_key(&fid) || map.len() >= 8192 {
+                return Err(rs9p::Error::No(rs9p::errno::EBUSY));
+            }
+        }
+        let handle = fs.new_handle();
+        let response = fs.rattach(&handle, None, &uname, &aname, n_uname).await?;
+        let mut map = handles.lock().await;
+        if map.contains_key(&fid) || map.len() >= 8192 {
             return Err(rs9p::Error::No(rs9p::errno::EBUSY));
         }
-        let handle = Arc::new(Handle::default());
-        let response = fs.rattach(&handle, None, &uname, &aname, n_uname).await?;
-        handles.insert(fid, handle);
+        map.insert(fid, handle);
         return Ok(response);
     }
     if let FCall::TWalk {
@@ -242,17 +248,29 @@ async fn dispatch(
         wnames,
     } = body
     {
-        let mut handles = handles.lock().await;
-        if (fid != newfid && handles.contains_key(&newfid)) || handles.len() >= 8192 {
+        let handle = {
+            let map = handles.lock().await;
+            if (fid != newfid && map.contains_key(&newfid)) || map.len() >= 8192 {
+                return Err(rs9p::Error::No(rs9p::errno::EBUSY));
+            }
+            map.get(&fid)
+                .cloned()
+                .ok_or(rs9p::Error::No(rs9p::errno::EBADF))?
+        };
+        let new = fs.new_handle();
+        let response = fs.rwalk(&handle, &new, &wnames).await?;
+        let mut map = handles.lock().await;
+        if fid == newfid {
+            if !map
+                .get(&fid)
+                .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            {
+                return Err(rs9p::Error::No(rs9p::errno::EBADF));
+            }
+        } else if map.contains_key(&newfid) || map.len() >= 8192 {
             return Err(rs9p::Error::No(rs9p::errno::EBUSY));
         }
-        let handle = handles
-            .get(&fid)
-            .cloned()
-            .ok_or(rs9p::Error::No(rs9p::errno::EBADF))?;
-        let new = Arc::new(Handle::default());
-        let response = fs.rwalk(&handle, &new, &wnames).await?;
-        handles.insert(newfid, new);
+        map.insert(newfid, new);
         return Ok(response);
     }
     if let FCall::TlOpen { fid, flags } = body {

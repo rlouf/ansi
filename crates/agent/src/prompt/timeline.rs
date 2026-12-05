@@ -8,13 +8,10 @@ use serde_json::{Map, Value, json};
 use crate::error::AgentError;
 
 use super::PromptComponent;
-use super::values::{
-    compact_json, contains_string, event_text, nonempty_event_text, object, runtime_json_object,
-};
+use super::values::{compact_json, event_text, nonempty_event_text, object, runtime_json_object};
 
 #[derive(Clone)]
 struct MessageEntry {
-    event_index: usize,
     event: Map<String, Value>,
     message: Map<String, Value>,
 }
@@ -35,7 +32,7 @@ pub(super) fn project_timeline(
     let entries = answered_entries(entries);
     let mut components = Vec::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
-    for (message_index, entry) in entries.into_iter().enumerate() {
+    for entry in entries {
         let role = event_text(&entry.message, "role");
         let kind = if role == "tool" {
             "tool_result"
@@ -46,8 +43,7 @@ pub(super) fn project_timeline(
         };
         let tool_call_id = event_text(&entry.event, "tool_call_id");
         let tool_name = tool_names.get(tool_call_id).cloned().unwrap_or_default();
-        let data = timeline_component_data(message_index, &entry, &tool_name, historical);
-        let links = timeline_component_links(&entry.event);
+        let data = timeline_component_data(&entry, &tool_name);
         record_tool_names(&entry.message, &mut tool_names);
         components.push(PromptComponent {
             kind: kind.to_owned(),
@@ -55,8 +51,9 @@ pub(super) fn project_timeline(
             message: Some(entry.message),
             representation: "full".to_owned(),
             source_object_id: None,
-            links,
+            links: Vec::new(),
             object_id: None,
+            historical,
         });
     }
     Ok(components)
@@ -70,7 +67,6 @@ fn message_entries(events: &[Map<String, Value>]) -> Result<Vec<MessageEntry>, A
         let Some(message) = message else { continue };
         record_call_ids(&message, &mut tool_call_ids);
         entries.push(MessageEntry {
-            event_index: index,
             event: event.clone(),
             message,
         });
@@ -320,22 +316,12 @@ fn record_tool_names(message: &Map<String, Value>, names: &mut HashMap<String, S
     }
 }
 
-fn timeline_component_data(
-    message_index: usize,
-    entry: &MessageEntry,
-    tool_name: &str,
-    historical: bool,
-) -> Map<String, Value> {
+fn timeline_component_data(entry: &MessageEntry, tool_name: &str) -> Map<String, Value> {
     let mut data = object(json!({
-        "index": message_index,
-        "event_index": entry.event_index,
         "message": entry.message,
         "source_event_type": event_text(&entry.event, "type"),
         "source_event_role": event_text(&entry.event, "role"),
     }));
-    if historical {
-        data.insert("historical".to_owned(), Value::Bool(true));
-    }
     if !tool_name.is_empty() {
         data.insert(
             "source_tool_name".to_owned(),
@@ -354,18 +340,6 @@ fn timeline_component_data(
                 Value::Object(result.clone()),
             );
         }
-        copy_source_id(
-            &entry.event,
-            &mut data,
-            "tool_result_object_id",
-            "source_tool_result_object_id",
-        );
-        copy_source_id(
-            &entry.event,
-            &mut data,
-            "tool_call_object_id",
-            "source_tool_call_object_id",
-        );
     } else if event_type == "tool_call" {
         let call_id = nonempty_event_text(&entry.event, "tool_call_id")
             .or_else(|| nonempty_event_text(&entry.event, "id"))
@@ -382,66 +356,15 @@ fn timeline_component_data(
             .cloned()
             .unwrap_or_default();
         data.insert("source_tool_input".to_owned(), Value::Object(input));
-        copy_source_id(
-            &entry.event,
-            &mut data,
-            "tool_call_object_id",
-            "source_tool_call_object_id",
+    } else if event_type == "model"
+        && let Some(tool_calls) = entry.event.get("tool_calls").and_then(Value::as_array)
+    {
+        data.insert(
+            "source_model_tool_calls".to_owned(),
+            Value::Array(tool_calls.clone()),
         );
-    } else if event_type == "model" {
-        if let Some(tool_calls) = entry.event.get("tool_calls").and_then(Value::as_array) {
-            data.insert(
-                "source_model_tool_calls".to_owned(),
-                Value::Array(tool_calls.clone()),
-            );
-        }
-        if let Some(assistant_id) = entry
-            .event
-            .get("prompt_trace")
-            .and_then(Value::as_object)
-            .and_then(|trace| trace.get("assistant_message_object_id"))
-            .and_then(Value::as_str)
-        {
-            data.insert(
-                "source_assistant_message_object_id".to_owned(),
-                Value::String(assistant_id.to_owned()),
-            );
-        }
     }
     data
-}
-
-fn copy_source_id(
-    event: &Map<String, Value>,
-    data: &mut Map<String, Value>,
-    source: &str,
-    destination: &str,
-) {
-    if let Some(value) = event.get(source) {
-        data.insert(destination.to_owned(), value.clone());
-    }
-}
-
-fn timeline_component_links(event: &Map<String, Value>) -> Vec<String> {
-    let mut links = Vec::new();
-    if let Some(assistant_id) = event
-        .get("prompt_trace")
-        .and_then(Value::as_object)
-        .and_then(|trace| trace.get("assistant_message_object_id"))
-        .and_then(Value::as_str)
-        && !assistant_id.is_empty()
-    {
-        links.push(assistant_id.to_owned());
-    }
-    for field in ["tool_result_object_id", "tool_call_object_id"] {
-        let Some(id) = event.get(field).and_then(Value::as_str) else {
-            continue;
-        };
-        if !id.is_empty() && !contains_string(&links, id) {
-            links.push(id.to_owned());
-        }
-    }
-    links
 }
 
 pub(super) fn component_messages(components: &[PromptComponent]) -> Vec<Map<String, Value>> {

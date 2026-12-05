@@ -9,7 +9,7 @@ use super::{
     ProviderDetection, RemoteModel, discovery_client,
 };
 use crate::project::model::{
-    CODEX_API, DEFAULT_CODEX_URL, codex_auth, codex_auth_file_present, codex_headers,
+    DEFAULT_CODEX_URL, ModelApi, codex_auth, codex_auth_file_present, codex_headers,
 };
 
 const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models?client_version=0.1.0";
@@ -31,8 +31,8 @@ impl ModelProvider for CodexProvider {
         "Browser login (ChatGPT Plus / Pro / Team)"
     }
 
-    fn api(&self) -> &'static str {
-        CODEX_API
+    fn api(&self) -> ModelApi {
+        ModelApi::CodexResponses
     }
 
     fn fallback_model(&self) -> Option<&'static str> {
@@ -113,7 +113,7 @@ impl ModelProvider for CodexProvider {
         ProfileDraft {
             name: profile_name,
             model,
-            api: CODEX_API.to_owned(),
+            api: ModelApi::CodexResponses,
             url: None,
             api_key: None,
             api_key_env: None,
@@ -128,7 +128,7 @@ impl ModelProvider for CodexProvider {
         Some(ProfileDraft {
             name: "codex".to_owned(),
             model: DEFAULT_CODEX_MODEL.to_owned(),
-            api: CODEX_API.to_owned(),
+            api: ModelApi::CodexResponses,
             url: Some(DEFAULT_CODEX_URL.to_owned()),
             api_key: None,
             api_key_env: None,

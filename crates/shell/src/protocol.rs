@@ -27,8 +27,8 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 use wire::{
-    CommandRequest, CommandResponse, ErrorCode, ProtocolLimits, ResponseKind, Responses,
-    SESSION_START_TIMEOUT, send_response, write_responses,
+    CommandRequest, CommandResponse, ErrorCode, ProtocolLimits, Responses, SESSION_START_TIMEOUT,
+    send_response, write_responses,
 };
 
 enum ProtocolEnd {
@@ -58,6 +58,7 @@ struct OpenRequest {
     workspace: String,
     command: Vec<String>,
     env: BTreeMap<String, String>,
+    llm_proxy: bool,
 }
 
 async fn handle_open<F>(
@@ -79,6 +80,7 @@ where
         workspace,
         command,
         env,
+        llm_proxy,
     } = req;
     let session = match SessionId::parse(&session) {
         Ok(session) => session,
@@ -175,7 +177,11 @@ where
         )
         .await;
     }
-    let options = LaunchOptions { command, env };
+    let options = LaunchOptions {
+        command,
+        env,
+        llm_proxy,
+    };
     let mode = if options.is_direct_pty() {
         ShellMode::DirectPty
     } else {
@@ -247,11 +253,7 @@ where
             state: SessionState::Active,
         },
     );
-    send_response(
-        responses,
-        CommandResponse::success(ResponseKind::Opened, id, &session),
-    )
-    .await
+    send_response(responses, CommandResponse::opened(id, &session)).await
 }
 
 async fn handle_exec(
@@ -458,12 +460,17 @@ async fn handle_abort(
     }
 }
 
+struct RequestEnv<'a> {
+    workspace_root: &'a Path,
+    actor_root: &'a Path,
+    llm_proxy: bool,
+    limits: ProtocolLimits,
+}
+
 async fn run_requests<R, F>(
     input: &mut R,
-    workspace_root: &Path,
-    actor_root: &Path,
+    env: RequestEnv<'_>,
     command_factory: &F,
-    limits: ProtocolLimits,
     responses: &mpsc::Sender<CommandResponse>,
     sessions: &mut Sessions,
 ) -> io::Result<ProtocolEnd>
@@ -471,6 +478,12 @@ where
     R: AsyncBufRead + Unpin,
     F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
 {
+    let RequestEnv {
+        workspace_root,
+        actor_root,
+        llm_proxy,
+        limits,
+    } = env;
     loop {
         enum Event {
             Input(io::Result<Option<InputLine>>),
@@ -513,7 +526,7 @@ where
             }
         };
         match request {
-            CommandRequest::Hello { version: _ } => {
+            CommandRequest::Hello { .. } => {
                 send_request_error(
                     responses,
                     None,
@@ -540,6 +553,7 @@ where
                         workspace,
                         command,
                         env,
+                        llm_proxy,
                     },
                     workspace_root,
                     actor_root,
@@ -660,18 +674,20 @@ fn combine(primary: io::Result<()>, cleanup: io::Result<()>) -> io::Result<()> {
     }
 }
 
-async fn run_with_limits<R, W, F>(
+async fn run_with_limits<R, W, F, H>(
     input: R,
     output: W,
     workspace_root: PathBuf,
     actor_root: PathBuf,
     command_factory: F,
     limits: ProtocolLimits,
+    on_negotiated: H,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
     F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
+    H: FnOnce(bool) -> io::Result<()>,
 {
     if limits.max_sessions == 0
         || limits.session_queue_capacity == 0
@@ -692,18 +708,37 @@ where
     let mut input = BufReader::new(input);
     let negotiation = negotiate(&mut input, limits, &responses).await;
     let operation = match negotiation {
-        Ok(Negotiation::Accepted) => {
-            run_requests(
-                &mut input,
-                &workspace_root,
-                &actor_root,
-                &command_factory,
-                limits,
-                &responses,
-                &mut sessions,
-            )
-            .await
-        }
+        Ok(Negotiation::Accepted { llm_proxy }) => match on_negotiated(llm_proxy) {
+            Ok(()) => {
+                send_response(&responses, CommandResponse::ready(limits)).await?;
+                run_requests(
+                    &mut input,
+                    RequestEnv {
+                        workspace_root: &workspace_root,
+                        actor_root: &actor_root,
+                        llm_proxy,
+                        limits,
+                    },
+                    &command_factory,
+                    &responses,
+                    &mut sessions,
+                )
+                .await
+            }
+            Err(error) => {
+                let _ = send_response(
+                    &responses,
+                    CommandResponse::request_error(
+                        None,
+                        None,
+                        ErrorCode::Internal,
+                        format!("guest initialization failed: {error}"),
+                    ),
+                )
+                .await;
+                Err(error)
+            }
+        },
         Ok(Negotiation::Rejected) => Ok(ProtocolEnd::ProtocolError),
         Err(error) => Err(error),
     };
@@ -737,17 +772,20 @@ where
     )
 }
 
-pub(crate) async fn run<R, W, F>(
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_with_negotiated_hook<R, W, F, H>(
     input: R,
     output: W,
     workspace_root: PathBuf,
     actor_root: PathBuf,
     command_factory: F,
+    on_negotiated: H,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
     F: Fn(&Path, &Path, &LaunchOptions) -> io::Result<Command>,
+    H: FnOnce(bool) -> io::Result<()>,
 {
     run_with_limits(
         input,
@@ -756,6 +794,7 @@ where
         actor_root,
         command_factory,
         ProtocolLimits::default(),
+        on_negotiated,
     )
     .await
 }

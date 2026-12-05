@@ -4,7 +4,7 @@ mod tests;
 
 use crate::services::{Context, Operation, namespace::Namespace};
 use crate::shell_backend::ShellBackend;
-use ansi_executor::{AbortSignal, CommandOutput};
+use ansi_agent::{AbortSignal, CommandOutput};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -112,13 +112,14 @@ impl Environment {
         self.namespace.clear_events(id)
     }
 
-    pub(crate) fn from_environment(database: &Path) -> io::Result<Arc<Self>> {
-        if crate::shell_backend::controller_executable().is_none() {
+    pub(crate) fn from_environment(namespace: Arc<Namespace>) -> io::Result<Arc<Self>> {
+        if crate::shell_backend::controller_executable().is_none()
+            && crate::vm::vm_launch_config().is_none()
+        {
             return Err(io::Error::other(
                 "VM execution is required; start ANSI through the CLI to prepare the VM",
             ));
         }
-        let namespace = Namespace::shared(database)?;
         let llm_config = crate::llm_proxy::LlmProxyConfig::from_environment();
         let llm_proxy = if llm_config.is_empty() {
             None
@@ -141,8 +142,8 @@ impl Environment {
         }))
     }
     #[cfg(test)]
-    pub(crate) fn for_test(database: &Path) -> Arc<Self> {
-        let namespace = Namespace::shared(database).unwrap();
+    pub(crate) fn for_test() -> Arc<Self> {
+        let namespace = Namespace::new().unwrap();
         let shell = Arc::new(ShellBackend::for_test(
             "/nonexistent-ansi-test-controller".into(),
             namespace.server.socket().to_owned(),
@@ -153,6 +154,10 @@ impl Environment {
             _llm_proxy: None,
             direct_session_preparer: Mutex::new(None),
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn namespace(&self) -> &Arc<Namespace> {
+        &self.namespace
     }
     /// Gives every session's actor the entries `mounts` names, such as `/agents`.
     pub(crate) fn mount_for_sessions(
@@ -265,47 +270,4 @@ impl Environment {
             started,
         )
     }
-}
-
-/// The Unix socket serving this database's 9P namespace, for a client in
-/// this process that wants the same view a session's shell has.
-///
-/// # Errors
-///
-/// Returns an error when the namespace cannot be opened.
-pub fn namespace_socket(database: &Path) -> io::Result<std::path::PathBuf> {
-    Ok(Namespace::shared(database)?.server.socket().to_path_buf())
-}
-
-/// Serves this database's namespace at `path` for clients that attach by
-/// session id; the socket lives as long as the returned listener.
-///
-/// # Errors
-///
-/// Returns an error when the namespace cannot be opened or the socket bound.
-pub fn serve_namespace(database: &Path, path: &Path) -> io::Result<ansi_ninep::Listener> {
-    Namespace::shared(database)?.serve(path)
-}
-
-/// Mounts `entries` at the root of this database's namespace, for clients
-/// attached through the named socket; a mount of the same name is replaced.
-///
-/// # Errors
-///
-/// Returns an error when the namespace cannot be opened or a name is invalid.
-pub fn mount_root(database: &Path, entries: Vec<(String, ansi_ninep::Entry)>) -> io::Result<()> {
-    let namespace = Namespace::shared(database)?;
-    for (name, entry) in entries {
-        namespace.server.mount_root(&name, entry)?;
-    }
-    Ok(())
-}
-
-/// The actor name a session attaches as in this database's 9P namespace.
-///
-/// # Errors
-///
-/// Returns an error when the session has no shell in this runtime.
-pub fn namespace_actor(database: &Path, session: &str) -> io::Result<String> {
-    Namespace::shared(database)?.resolve(session)
 }

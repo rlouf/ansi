@@ -9,56 +9,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static NEXT_TEST_SOCKET: AtomicU64 = AtomicU64::new(0);
 
-#[test]
-fn invocation_accepts_run_or_one_exact_preparation_command() {
-    assert_eq!(
-        parse_invocation(Vec::<OsString>::new()).unwrap(),
-        Invocation::Run
-    );
-    assert_eq!(
-        parse_invocation([
-            OsString::from("prepare-oci"),
-            OsString::from("vmlinuz"),
-            OsString::from("initramfs.cpio.gz"),
-            OsString::from("staged-oci"),
-            OsString::from("rootfs.raw"),
-        ])
-        .unwrap(),
-        Invocation::PrepareOci {
-            kernel: PathBuf::from("vmlinuz"),
-            initrd: PathBuf::from("initramfs.cpio.gz"),
-            oci_dir: PathBuf::from("staged-oci"),
-            destination: PathBuf::from("rootfs.raw"),
-        }
-    );
-
-    for arguments in [
-        vec![OsString::from("unknown")],
-        vec![OsString::from("prepare-oci")],
-        vec![OsString::from("prepare-oci"), OsString::from("vmlinuz")],
-        vec![
-            OsString::from("prepare-oci"),
-            OsString::from("vmlinuz"),
-            OsString::from("initramfs.cpio.gz"),
-            OsString::from("staged-oci"),
-            OsString::from("rootfs.raw"),
-            OsString::from("extra"),
-        ],
-    ] {
-        assert_eq!(
-            parse_invocation(arguments).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-}
-
 struct TestSocket(PathBuf);
 
 impl TestSocket {
     fn create() -> Self {
         let sequence = NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "ansi-shell-macos-test-{}-{sequence}.sock",
+            "ansi-host-vm-session-test-{}-{sequence}.sock",
             std::process::id()
         ));
         Self(path)
@@ -78,7 +35,7 @@ impl Drop for TestSocket {
 #[tokio::test]
 async fn relay_copies_requests_and_responses_without_interpreting_them() {
     let request = b"{\"type\":\"hello\",\"version\":1}";
-    let response = b"{\"type\":\"ready\",\"version\":1,\"limits\":{}}\n";
+    let response = b"{\"type\":\"ready\",\"version\":1}\n";
     let (host, mut guest) = tokio::io::duplex(4096);
     let mut output = Vec::new();
     let host_side = relay(request.as_slice(), &mut output, host);
@@ -194,8 +151,9 @@ async fn executor_startup_reports_an_early_vm_exit() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let (_stop_tx, mut stop_rx) = oneshot::channel();
 
-    let error = wait_for_executor(listener, &mut child, bridge)
+    let error = wait_for_executor(listener, &mut child, bridge, &mut stop_rx)
         .await
         .unwrap_err();
 

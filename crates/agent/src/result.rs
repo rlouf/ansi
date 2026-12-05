@@ -4,7 +4,6 @@ use ansi_journal::DraftEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::control::AgentProposal;
 use crate::trace::{PromptTrace, TraceBatch};
 
 /// Names why an ordinary run stopped.
@@ -63,9 +62,6 @@ pub struct AgentRunResult {
     pub model_telemetry_calls: Vec<Map<String, Value>>,
     /// Carries durable event proposals in execution order.
     pub events: Vec<DraftEvent>,
-    /// Carries ordered control proposals for the caller to commit.
-    #[serde(rename = "requests")]
-    pub proposals: Vec<AgentProposal>,
     /// Links every model request to its traced response.
     pub prompt_traces: Vec<PromptTrace>,
     /// Preserves the state-machine path taken by the run.

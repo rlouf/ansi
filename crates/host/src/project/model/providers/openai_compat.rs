@@ -8,7 +8,7 @@ use super::{
     ProviderCredentials, ProviderDetection, RemoteModel, env_var_present, fetch_bearer_models,
     resolve_secret,
 };
-use crate::project::model::{CHAT_API, DEFAULT_OPENROUTER_URL, OPENROUTER_API_KEY_ENV};
+use crate::project::model::{DEFAULT_OPENROUTER_URL, ModelApi, OPENROUTER_API_KEY_ENV};
 
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4.5";
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -50,8 +50,8 @@ impl ModelProvider for OpenAiCompatProvider {
         "OpenRouter, Ollama, LM Studio, vLLM, custom URL"
     }
 
-    fn api(&self) -> &'static str {
-        CHAT_API
+    fn api(&self) -> ModelApi {
+        ModelApi::ChatCompletions
     }
 
     fn needs_endpoint(&self) -> bool {
@@ -164,7 +164,7 @@ impl ModelProvider for OpenAiCompatProvider {
         ProfileDraft {
             name: profile_name,
             model,
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: creds.url.clone(),
             api_key: creds.api_key.clone(),
             api_key_env: creds.api_key_env.clone(),
@@ -179,7 +179,7 @@ impl ModelProvider for OpenAiCompatProvider {
         Some(ProfileDraft {
             name: "openrouter".to_owned(),
             model: DEFAULT_OPENROUTER_MODEL.to_owned(),
-            api: CHAT_API.to_owned(),
+            api: ModelApi::ChatCompletions,
             url: Some(DEFAULT_OPENROUTER_URL.to_owned()),
             api_key: None,
             api_key_env: Some(OPENROUTER_API_KEY_ENV.to_owned()),

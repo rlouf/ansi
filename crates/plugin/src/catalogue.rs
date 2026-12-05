@@ -31,8 +31,8 @@ pub struct ToolSpec {
 ///     description: String::new(),
 ///     input_schema: json!({"type": "object", "required": ["threadId"]}),
 /// });
-/// assert!(catalogue.validate("get_thread", &json!({"threadId": "18c4"})).is_ok());
-/// assert!(catalogue.validate("get_thread", &json!({})).is_err());
+/// assert!(catalogue.get("get_thread").is_some());
+/// assert_eq!(catalogue.names(), vec!["get_thread"]);
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCatalogue {
@@ -57,38 +57,6 @@ impl ToolCatalogue {
             names.push(name.as_str());
         }
         names
-    }
-
-    /// Checks an input object against the tool's schema.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorCode::ToolUnavailable`] when the server lists no such
-    /// tool, and [`ErrorCode::InvalidArguments`] when the input does not
-    /// satisfy its schema.
-    pub fn validate(&self, tool: &str, input: &Value) -> Result<(), PluginError> {
-        let Some(spec) = self.tools.get(tool) else {
-            return Err(PluginError::new(
-                ErrorCode::ToolUnavailable,
-                format!("the connected server lists no tool named {tool}"),
-            ));
-        };
-        let validator = jsonschema::options()
-            .with_draft(jsonschema::Draft::Draft202012)
-            .build(&spec.input_schema)
-            .map_err(|error| {
-                PluginError::new(
-                    ErrorCode::ConnectorUnavailable,
-                    format!("the schema of {tool} is not valid: {error}"),
-                )
-            })?;
-        if let Err(error) = validator.validate(input) {
-            return Err(PluginError::new(
-                ErrorCode::InvalidArguments,
-                format!("{tool}: {error}"),
-            ));
-        }
-        Ok(())
     }
 
     /// Checks that every tool the manifest maps onto is listed.

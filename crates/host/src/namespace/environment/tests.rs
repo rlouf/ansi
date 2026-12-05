@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::services::{Context, web::WebSearch};
-use ansi_executor::AbortReason;
+use ansi_agent::AbortReason;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -54,22 +54,43 @@ impl crate::services::Operation for HelperOperation {
 }
 
 #[test]
-#[ignore = "requires macOS, vfkit, prepared image, and the Linux guest executable"]
+#[ignore = "requires macOS/Linux VM hypervisor, prepared image, and the Linux guest executable"]
 fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
-    let executable =
-        PathBuf::from(std::env::var_os("ANSI_SHELL_CONTROLLER").expect("ANSI_SHELL_CONTROLLER"));
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let root_path = root.path().canonicalize().unwrap();
     let a = root_path.join("nested/My project");
     let b = root_path.join("beta");
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
-    let namespace = Namespace::shared(&root_path.join("tools.sqlite")).unwrap();
-    let backend = Arc::new(Environment {
-        shell: Arc::new(ShellBackend::for_test(
-            executable,
+    let namespace = Namespace::new().unwrap();
+    let shell = match std::env::var_os("ANSI_SHELL_CONTROLLER").filter(|value| !value.is_empty()) {
+        Some(executable) => ShellBackend::for_test(
+            PathBuf::from(executable),
             namespace.server.socket().to_owned(),
-        )),
+        ),
+        None => {
+            let env_path = |name: &str| {
+                PathBuf::from(
+                    std::env::var_os(name)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| panic!("{name}")),
+                )
+            };
+            ShellBackend::for_test_vm(
+                crate::vm::VmLaunchConfig {
+                    executor: env_path("MINIMAL_VM_EXECUTOR"),
+                    kernel: env_path("MINIMAL_VM_KERNEL"),
+                    initrd: env_path("MINIMAL_VM_INITRD"),
+                    oci_rootfs: env_path("MINIMAL_VM_OCI_ROOTFS"),
+                    cpus: None,
+                    memory_mib: None,
+                },
+                namespace.server.socket().to_owned(),
+            )
+        }
+    };
+    let backend = Arc::new(Environment {
+        shell: Arc::new(shell),
         namespace,
         _llm_proxy: None,
         direct_session_preparer: Mutex::new(None),
@@ -93,15 +114,12 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .configure_tool(
             "web",
             "search",
-            Context {
-                session: "first".into(),
-                run: "run-1".into(),
-                database: database.clone(),
-                sink: None,
-            },
+            Context::new("first".into(), "run-1".into(), database.clone()),
             Some(Arc::new(WebSearch::new(
-                ansi_agent::WebSearchConfig::from_responses_endpoint(&endpoint, "test", "first")
-                    .unwrap(),
+                crate::services::WebSearchConfig::from_responses_endpoint(
+                    &endpoint, "test", "first",
+                )
+                .unwrap(),
             ))),
         )
         .unwrap();
@@ -109,12 +127,7 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
         .configure_tool(
             "test",
             "echo",
-            Context {
-                session: "first".into(),
-                run: "run-1".into(),
-                database: database.clone(),
-                sink: None,
-            },
+            Context::new("first".into(), "run-1".into(), database.clone()),
             Some(Arc::new(HelperOperation)),
         )
         .unwrap();
@@ -653,11 +666,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
 fn mcp_mounts_are_scoped_and_revoked_cleanly() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let database = directory.path().join("journal.sqlite");
-    let namespace = Namespace::shared(&database).unwrap();
-    assert!(Arc::ptr_eq(
-        &namespace,
-        &Namespace::shared(&database).unwrap()
-    ));
+    let namespace = Namespace::new().unwrap();
     let environment = Environment {
         shell: Arc::new(ShellBackend::for_test(
             "/unused-controller".into(),
@@ -667,12 +676,7 @@ fn mcp_mounts_are_scoped_and_revoked_cleanly() {
         _llm_proxy: None,
         direct_session_preparer: Mutex::new(None),
     };
-    let context = Context {
-        session: "first".into(),
-        run: "run".into(),
-        database,
-        sink: None,
-    };
+    let context = Context::new("first".into(), "run".into(), database);
     environment
         .configure_mcp(
             context.clone(),

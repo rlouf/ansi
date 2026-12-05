@@ -10,9 +10,9 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use ansi_substrate::{Derivation, canonical_json, hash_bytes};
+use ansi_substrate::{Derivation, canonical_json};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::error::AgentError;
 use crate::trace::TraceBatch;
@@ -91,7 +91,7 @@ pub enum PromptTransform {
     /// Preserves every projected component.
     #[default]
     None,
-    /// Replaces large historical read, grep, and bash results with trace-linked stubs.
+    /// Replaces large historical tool results with trace-linked stubs.
     StructuralTrim {
         /// Trims content whose character count exceeds this boundary.
         #[serde(default = "default_structural_trim_chars")]
@@ -124,10 +124,6 @@ pub struct ContextCompaction {
     pub object_id: String,
     /// Replaced `b3:...` component object IDs in prompt order at compaction time.
     pub replaced_object_ids: Vec<String>,
-    /// Position-independent content fingerprints parallel to `replaced_object_ids`
-    /// so mid-turn compactions keep matching once those events enter `timeline`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub match_keys: Vec<String>,
     /// Agent-authored summary text.
     pub summary: String,
     /// Preserved `tool_call_id` when replacing a single standalone `role: "tool"` result.
@@ -138,11 +134,8 @@ pub struct ContextCompaction {
 /// One active agent-authored pin protecting a component from automatic transforms.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ContextPin {
-    /// Component `b3:...` object ID as pinned.
+    /// Stable component `b3:...` object ID as pinned.
     pub object_id: String,
-    /// Position-independent content fingerprint so pins follow a component across turns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub match_key: Option<String>,
     /// Optional short reason supplied by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -198,7 +191,7 @@ pub(super) fn apply(
     trace: &mut TraceBatch,
 ) -> Result<Vec<PromptComponent>, AgentError> {
     let components = agent::apply_agent_compactions(components, &context_state.compactions, trace)?;
-    let pinned_ids = resolve_pinned_object_ids(&components, context_state)?;
+    let pinned_ids = resolve_pinned_object_ids(&components, context_state);
     let producer = automatic::transform_producer(transform);
     let mut components = automatic::apply_automatic_transform(components, transform, &pinned_ids)?;
     for component in &mut components {
@@ -278,79 +271,18 @@ pub fn validate_b3_object_id(id: &str) -> Result<(), AgentError> {
     Ok(())
 }
 
-/// Computes a position-independent content fingerprint for matching a component across
-/// intra-turn (`current_events`) and cross-turn (`timeline`) prompt projections.
-///
-/// Tool calls and results carry unique `tool_call_id`s; plain messages hash their
-/// canonical `(kind, message)` pair as a fallback only when an exact `object_id`
-/// match is unavailable after a turn boundary shift.
-///
-/// # Errors
-///
-/// Returns [`AgentError`] when the component cannot be canonically encoded.
-pub fn component_match_key(component: &PromptComponent) -> Result<String, AgentError> {
-    if component.kind == "compacted_context"
-        && let Some(object_id) = &component.object_id
-    {
-        return Ok(object_id.clone());
-    }
-    if component.kind == "tool_result"
-        && let Some(call_id) = component
-            .data
-            .get("source_tool_call_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        && let Some(result) = component.data.get("source_tool_result")
-    {
-        // Canonical JSON sorts nested object keys so a tool result from
-        // `current_events` matches the same event after SQLite journal storage.
-        let bytes = canonical_json(&json!({
-            "kind": "tool_result",
-            "tool_call_id": call_id,
-            "result": result,
-        }))
-        .map_err(|error| AgentError::prompt(error.to_string()))?;
-        return Ok(hash_bytes(&bytes).to_string());
-    }
-    if let Some(message) = &component.message {
-        let bytes = canonical_json(&json!({
-            "kind": component.kind,
-            "message": message,
-        }))
-        .map_err(|error| AgentError::prompt(error.to_string()))?;
-        return Ok(hash_bytes(&bytes).to_string());
-    }
-    if let Some(object_id) = &component.object_id {
-        return Ok(object_id.clone());
-    }
-    let bytes = canonical_json(&json!({
-        "kind": component.kind,
-        "data": component.data,
-    }))
-    .map_err(|error| AgentError::prompt(error.to_string()))?;
-    Ok(hash_bytes(&bytes).to_string())
-}
-
 /// Resolves every component `object_id` in `components` protected by either a
 /// harness pin or an active agent-authored pin.
-///
-/// # Errors
-///
-/// Returns [`AgentError`] if any component fingerprint cannot be computed.
+#[must_use]
 pub fn resolve_pinned_object_ids(
     components: &[PromptComponent],
     state: &ContextState,
-) -> Result<HashSet<String>, AgentError> {
+) -> HashSet<String> {
     let mut pinned = HashSet::new();
     let agent_ids: HashSet<&str> = state
         .pins
         .iter()
         .map(|pin| pin.object_id.as_str())
-        .collect();
-    let agent_keys: HashSet<&str> = state
-        .pins
-        .iter()
-        .filter_map(|pin| pin.match_key.as_deref())
         .collect();
     for component in components {
         let Some(object_id) = component.object_id.as_deref() else {
@@ -358,43 +290,19 @@ pub fn resolve_pinned_object_ids(
         };
         if is_harness_pinned(component) || agent_ids.contains(object_id) {
             pinned.insert(object_id.to_owned());
-            continue;
-        }
-        if !agent_keys.is_empty() {
-            let key = component_match_key(component)?;
-            if agent_keys.contains(key.as_str()) {
-                pinned.insert(object_id.to_owned());
-            }
         }
     }
-    Ok(pinned)
+    pinned
 }
 
 /// Finds the active agent pin matching `component`, if any.
-///
-/// # Errors
-///
-/// Returns [`AgentError`] if the component fingerprint cannot be computed.
+#[must_use]
 pub fn matching_agent_pin<'a>(
     component: &PromptComponent,
     state: &'a ContextState,
-) -> Result<Option<&'a ContextPin>, AgentError> {
-    if let Some(object_id) = component.object_id.as_deref()
-        && let Some(pin) = state.pins.iter().find(|pin| pin.object_id == object_id)
-    {
-        return Ok(Some(pin));
-    }
-    if state.pins.iter().any(|pin| pin.match_key.is_some()) {
-        let key = component_match_key(component)?;
-        if let Some(pin) = state
-            .pins
-            .iter()
-            .find(|pin| pin.match_key.as_deref() == Some(key.as_str()))
-        {
-            return Ok(Some(pin));
-        }
-    }
-    Ok(None)
+) -> Option<&'a ContextPin> {
+    let object_id = component.object_id.as_deref()?;
+    state.pins.iter().find(|pin| pin.object_id == object_id)
 }
 
 /// Estimates the approximate token cost of one prompt component deterministically.

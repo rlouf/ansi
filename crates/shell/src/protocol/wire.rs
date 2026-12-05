@@ -37,7 +37,7 @@ impl Default for ProtocolLimits {
 
 pub(super) use ansi_shell_protocol::{
     ErrorCode, PROTOCOL_VERSION, Request as CommandRequest, Response as CommandResponse,
-    ResponseKind, TerminalAction, WireLimits,
+    TerminalAction, WireLimits,
 };
 
 fn wire_limits(limits: ProtocolLimits) -> WireLimits {
@@ -55,7 +55,9 @@ fn wire_limits(limits: ProtocolLimits) -> WireLimits {
 pub(super) trait Responses: Sized {
     fn ready(limits: ProtocolLimits) -> Self;
     fn shutdown_complete() -> Self;
-    fn success(kind: ResponseKind, id: String, session: &SessionId) -> Self;
+    fn opened(id: String, session: &SessionId) -> Self;
+    fn closed(id: String, session: &SessionId) -> Self;
+    fn aborted(id: String, session: &SessionId) -> Self;
     fn execution(id: String, session: &SessionId, output: ShellOutput) -> Self;
     fn request_error(
         id: Option<String>,
@@ -69,63 +71,47 @@ pub(super) trait Responses: Sized {
 
 impl Responses for CommandResponse {
     fn ready(limits: ProtocolLimits) -> Self {
-        Self {
-            kind: ResponseKind::Ready,
-            id: None,
-            session: None,
-            exit_code: None,
-            output: String::new(),
-            error: None,
-            code: None,
-            terminal: false,
-            version: Some(PROTOCOL_VERSION),
+        Self::Ready {
+            version: PROTOCOL_VERSION,
             limits: Some(wire_limits(limits)),
         }
     }
 
     fn shutdown_complete() -> Self {
-        Self {
-            kind: ResponseKind::ShutdownComplete,
-            id: None,
-            session: None,
-            exit_code: None,
-            output: String::new(),
-            error: None,
-            code: None,
-            terminal: false,
-            version: None,
-            limits: None,
+        Self::ShutdownComplete
+    }
+
+    fn opened(id: String, session: &SessionId) -> Self {
+        Self::Opened {
+            id,
+            session: session.0.clone(),
         }
     }
 
-    fn success(kind: ResponseKind, id: String, session: &SessionId) -> Self {
-        Self {
-            kind,
-            id: Some(id),
-            session: Some(session.0.clone()),
-            exit_code: None,
-            output: String::new(),
-            error: None,
-            code: None,
-            terminal: false,
-            version: None,
-            limits: None,
+    fn closed(id: String, session: &SessionId) -> Self {
+        Self::Closed {
+            id,
+            session: session.0.clone(),
+        }
+    }
+
+    fn aborted(id: String, session: &SessionId) -> Self {
+        Self::Aborted {
+            id,
+            session: session.0.clone(),
         }
     }
 
     fn execution(id: String, session: &SessionId, output: ShellOutput) -> Self {
         let ShellOutput { exit_code, output } = output;
-        Self {
-            kind: ResponseKind::Result,
-            id: Some(id),
+        Self::Result {
+            id,
             session: Some(session.0.clone()),
             exit_code: Some(exit_code),
             output: String::from_utf8_lossy(&output).into_owned(),
             error: None,
             code: None,
             terminal: false,
-            version: None,
-            limits: None,
         }
     }
 
@@ -135,17 +121,11 @@ impl Responses for CommandResponse {
         code: ErrorCode,
         error: impl Into<String>,
     ) -> Self {
-        Self {
-            kind: ResponseKind::Error,
+        Self::Error {
             id,
             session,
-            exit_code: None,
-            output: String::new(),
-            error: Some(error.into()),
+            error: error.into(),
             code: Some(code),
-            terminal: false,
-            version: None,
-            limits: None,
         }
     }
 
@@ -153,24 +133,26 @@ impl Responses for CommandResponse {
     /// when a deadline ended it, so the host need not read the message.
     fn execution_error(id: String, session: &SessionId, error: &io::Error) -> Self {
         let code = (error.kind() == io::ErrorKind::TimedOut).then_some(ErrorCode::TimedOut);
-        Self {
+        Self::Result {
+            id,
+            session: Some(session.0.clone()),
+            exit_code: None,
+            output: String::new(),
+            error: Some(error.to_string()),
             code,
-            ..Self::execution_lost(id, session, error.to_string())
+            terminal: true,
         }
     }
 
     fn execution_lost(id: String, session: &SessionId, error: impl Into<String>) -> Self {
-        Self {
-            kind: ResponseKind::Result,
-            id: Some(id),
+        Self::Result {
+            id,
             session: Some(session.0.clone()),
             exit_code: None,
             output: String::new(),
             error: Some(error.into()),
             code: None,
             terminal: true,
-            version: None,
-            limits: None,
         }
     }
 }

@@ -259,13 +259,6 @@ pub(super) fn take_subscribes(
     Ok(subscriptions)
 }
 
-pub(crate) fn validate_where_filter(filter: &BTreeMap<String, Value>) -> Result<(), String> {
-    for (path, matcher) in filter {
-        validate_where_entry(path, matcher)?;
-    }
-    Ok(())
-}
-
 fn validate_where_entry(path: &str, matcher: &Value) -> Result<(), String> {
     if path.is_empty() || path.split('.').any(|segment| segment.is_empty()) {
         return Err(format!(

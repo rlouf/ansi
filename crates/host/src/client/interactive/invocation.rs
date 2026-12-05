@@ -37,9 +37,6 @@ pub enum InvocationContext {
     Shell {
         /// Preserves the invoking shell's directory independently of the project.
         cwd: PathBuf,
-        /// Keeps strict pipeline filters from waiting for a human decision.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        strict_filter: bool,
         /// Delegates command execution to the connected client.
         #[serde(
             default,
@@ -105,15 +102,6 @@ impl InvocationContext {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn strict_filter(&self) -> bool {
-        match self {
-            Self::Shell { strict_filter, .. } => *strict_filter,
-            Self::Delegated { child, .. } => child.strict_filter,
-            Self::Standalone { .. } => false,
-        }
-    }
-
     pub(crate) fn from_value(value: Option<&Value>) -> Result<Option<Self>, String> {
         let Some(value) = value else {
             return Ok(None);
@@ -121,6 +109,7 @@ impl InvocationContext {
         let mut value = value.clone();
         if let Value::Object(fields) = &mut value {
             fields.remove("frontend_id");
+            fields.remove("strict_filter");
         }
         let context: Self = serde_json::from_value(value)
             .map_err(|error| format!("invalid invocation context: {error}"))?;
@@ -128,5 +117,38 @@ impl InvocationContext {
             return Err("invocation cwd must be absolute".to_owned());
         }
         Ok(Some(context))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn from_value_ignores_legacy_strict_filter_and_frontend_id() {
+        let legacy = json!({
+            "mode": "shell",
+            "cwd": "/tmp",
+            "strict_filter": true,
+            "frontend_id": "legacy-frontend"
+        });
+        let parsed = InvocationContext::from_value(Some(&legacy))
+            .expect("legacy shell invocation context must deserialize")
+            .expect("value present");
+        assert_eq!(
+            parsed,
+            InvocationContext::Shell {
+                cwd: PathBuf::from("/tmp"),
+                external_execution: None,
+            }
+        );
+
+        let unknown = json!({
+            "mode": "shell",
+            "cwd": "/tmp",
+            "unexpected_field": 1
+        });
+        assert!(InvocationContext::from_value(Some(&unknown)).is_err());
     }
 }

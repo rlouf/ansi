@@ -1,12 +1,13 @@
 # ANSI shell execution backend
 
-`ansi-shell` is the VM every agent session runs its Bash in: one small Linux
-VM per runtime on Apple Silicon macOS or Linux with KVM, one persistent Bash
-per session inside it, each in its own Bubblewrap namespace. The host is the
-controller; it exchanges newline-delimited JSON with the guest executor over a
-vsock channel and serves each session's 9P actor view over a second one. The
-same binary is the host controller on macOS and Linux and the Linux guest
-executor when invoked with a guest-mode argument.
+`ansi-shell` is the Linux guest executor run inside the micro-VM every agent
+session executes its Bash in: one small Linux VM per runtime on Apple Silicon
+macOS or Linux with KVM, one persistent Bash per session inside it, each in its
+own Bubblewrap namespace. The host VM controller lives in-process inside
+`ansi` (`crates/host/src/namespace/vm`); it exchanges newline-delimited JSON
+with this Linux guest executor over a vsock or virtio-serial channel and serves
+each session's 9P actor view over a second one. Release archives bundle the
+static musl build as `ansi-shell-guest` beside `ansi`.
 
 See [Linux setup](LINUX.md) for QEMU/KVM prerequisites; the sections below
 describe the macOS vfkit backend.
@@ -50,7 +51,6 @@ nothing below is needed for ordinary use. From the repository root:
 
 ```sh
 cargo test -p ansi-shell
-cargo build -p ansi-shell --release
 cargo zigbuild -p ansi-shell --release --target aarch64-unknown-linux-musl
 ```
 
@@ -105,9 +105,9 @@ channel, and starts the executor with an empty environment, `no_new_privs`, and
 every capability set cleared as the invoking host user's numeric UID.
 Opening another session does not boot another VM.
 
-`ansi-shell prepare-oci KERNEL INITRD OCI_DIR ROOTFS.raw` boots the micro-VM in
-`ansi.mode=prepare-oci`, extracts the staged OCI layers (applying whiteouts)
-into a fresh ext4 image, optionally installs `[vm].packages` and runs
+During first-run OCI rootfs preparation, the host VM launcher boots the
+micro-VM in `ansi.mode=prepare-oci`, extracts the staged OCI layers (applying
+whiteouts) into a fresh ext4 image, optionally installs `[vm].packages` and runs
 `[vm].setup` when network is enabled, writes Plan 9 symlinks and minimal
 `/etc/{passwd,group,hosts}`, and powers off cleanly.
 
@@ -255,7 +255,7 @@ its shell state.
 `output` combines stdout and stderr. Its 4 MiB limit applies before JSON
 encoding. Invalid UTF-8 bytes are replaced with U+FFFD in protocol v1.
 
-For a finite batch:
+For a finite batch against the guest executor over stdio:
 
 ```console
 printf '%s\n' \
@@ -263,10 +263,11 @@ printf '%s\n' \
   '{"type":"open","id":"1","session":"agent-a","actor":"p-42","workspace":"agent_a"}' \
   '{"type":"exec","id":"2","session":"agent-a","command":"pwd; ls /workspace"}' \
   '{"type":"close","id":"3","session":"agent-a"}' |
-  /path/to/ansi/target/release/ansi-shell
+  ansi-shell --guest-stdio
 ```
 
-SIGINT and SIGTERM also clean up the VM and its private disk clone.
+In-process host sessions clean up the VM and its temporary state on shutdown or
+process exit.
 
 ## Isolation boundary
 
@@ -377,11 +378,12 @@ The controller also relays `terminal` requests for an open session:
 
 ```json
 {"type":"terminal","id":"attach-1","session":"s1","generation":1,"action":"attach","rows":24,"columns":80}
-{"type":"terminal","id":"poll-1","session":"s1","generation":1,"action":"poll","data":[112,119,100,13],"rows":24,"columns":80}
+{"type":"terminal","id":"poll-1","session":"s1","generation":1,"action":"poll","data":"cHdkDQ==","rows":24,"columns":80}
 {"type":"terminal","id":"detach-1","session":"s1","generation":1,"action":"detach","rows":24,"columns":80}
 ```
 
-These return ordinary `result` responses whose `output` is a JSON byte array.
+These return ordinary `result` responses whose `output` is base64-encoded
+terminal bytes (legacy JSON byte arrays are still accepted on decode).
 Polling returns available terminal bytes, waiting at most 20 ms for output;
 input is limited to 8192 bytes per request. Attach enables editing on the same
 Bash PTY. Detach returns exit status 75 while waiting for a prompt boundary; the

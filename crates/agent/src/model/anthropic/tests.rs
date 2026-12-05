@@ -11,11 +11,11 @@ use crate::capability::{
     Capability, CapabilityExecutor, CapabilityFuture, CapabilityInvocation, DraftRecorder, IdSource,
 };
 use crate::error::AgentError;
-use crate::invocation::{AgentInvocation, PromptEnvironment, RuntimeControls};
+use crate::invocation::{AgentInvocation, PromptEnvironment};
 use crate::model::{
     AbortReason, AbortSignal, AgentObserver, Clock, HttpModelGateway, HttpModelGatewayConfig,
-    ModelGateway, ModelHttpEndpoint, ModelInput, ModelOutput, ModelRequest, ModelTransportTimeouts,
-    Observation, chat_completions_request,
+    ModelApi, ModelGateway, ModelHttpEndpoint, ModelInput, ModelOutput, ModelRequest,
+    ModelTransportTimeouts, Observation, chat_completions_request,
 };
 use crate::runner::AgentRunner;
 
@@ -406,14 +406,13 @@ async fn runner_preserves_signed_thinking_blocks_across_multi_step_tool_calls() 
         objective: "Check pwd".to_owned(),
         system_prompt: Some("You are terse.".to_owned()),
         allowed_capabilities: vec!["ansi.bash".parse().expect("id")],
-        runtime_controls: RuntimeControls::Disabled,
         environment: PromptEnvironment {
             working_directory: "/workspace".to_owned(),
             calendar_date: "2026-11-25".to_owned(),
         },
         max_tokens: 4096,
         max_model_calls: 4,
-        model_api: Some("anthropic-messages".to_owned()),
+        model_api: Some(ModelApi::AnthropicMessages),
         model_name: Some("claude-sonnet-4-5".to_owned()),
         thinking: Some("low".to_owned()),
         model_session_id: Some("session-1".to_owned()),
@@ -498,7 +497,7 @@ async fn http_gateway_streams_anthropic_messages_and_populates_telemetry() {
     .expect("gateway");
     let mut obs = Obs(Vec::new());
     let req = ModelRequest {
-        api: Some("anthropic-messages".into()),
+        api: Some(ModelApi::AnthropicMessages),
         model: Some("claude-sonnet-4-5".into()),
         url: None,
         thinking: None,

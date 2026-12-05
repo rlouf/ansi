@@ -1,9 +1,9 @@
 //! Launches the Linux micro-VM with KVM, direct kernel+initrd boot, and
 //! private virtio-serial channels.
 
-use crate::vm::VmResources;
+use super::inputs::VmResources;
 #[cfg(target_os = "linux")]
-use crate::vm::{AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs};
+use super::inputs::{AgentUid, OciPreparationInputs, OciPreparationPaths, SessionPaths, VmInputs};
 use std::{ffi::OsString, io, path::Path};
 #[cfg(target_os = "linux")]
 use std::{fs, process::Stdio};
@@ -147,7 +147,10 @@ pub(crate) async fn session_command(
     paths: &SessionPaths,
 ) -> io::Result<Command> {
     let AgentUid(uid) = inputs.agent_uid;
-    let cmdline = format!("console={} rdinit=/init ansi.uid={uid}", console_device());
+    let mut cmdline = format!("console={} rdinit=/init ansi.uid={uid}", console_device());
+    if paths.llm_proxy_socket.is_some() {
+        cmdline.push_str(" ansi.llm=1");
+    }
     let mut arguments = base_arguments(&BootSpec {
         architecture: std::env::consts::ARCH,
         root: &paths.root,

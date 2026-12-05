@@ -151,13 +151,13 @@ fn bearer(store: &CredentialStore, manifest: &PluginManifest) -> Result<String, 
         .build()
         .unwrap();
     runtime.block_on(async {
-        let auth = manifest.auth.as_ref().unwrap();
+        let ansi_plugin::AuthSpec::OAuth2 { provider, .. } = manifest.auth.as_ref().unwrap() else {
+            panic!("expected oauth2 auth");
+        };
         let mcp_url = manifest.mcp_url().unwrap();
-        let key = ProviderKey::of(auth.provider, mcp_url);
+        let key = ProviderKey::of(*provider, mcp_url);
         let account = store.resolve_account(manifest, &key, None)?;
-        let manager = store
-            .manager(auth.provider, &key, &account, mcp_url)
-            .await?;
+        let manager = store.manager(*provider, &key, &account, mcp_url).await?;
         manager
             .get_access_token()
             .await

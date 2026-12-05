@@ -27,9 +27,9 @@ use invocation::execution_failed;
 pub(super) use plugins::*;
 pub(super) use runner::RunnerRegistry;
 use runner::{ExtraTool, RunnerTurn};
-pub(super) use shell::*;
+#[cfg(test)]
+pub(super) use shell::VmShellRunner;
 pub(crate) use sink::AgentEventSink;
-pub(super) use sink::RuntimeModelGateway;
 
 /// Carries one claimed agent invocation outside the Dispatch actor.
 #[derive(Clone, Debug)]
@@ -264,12 +264,13 @@ impl AgentExecutor {
         task: &AgentTask,
         extra_tools: Vec<ExtraTool>,
     ) -> Result<(), AgentExecutionError> {
-        let context = crate::services::Context {
-            session: task.session_id.clone(),
-            run: task.run_id.clone(),
-            database: self.database.clone(),
-            sink: task.event_sink.clone(),
-        };
+        let context = crate::services::Context::with_runtime(
+            task.session_id.clone(),
+            task.run_id.clone(),
+            self.database.clone(),
+            task.event_sink.clone(),
+            Arc::clone(&self.readers),
+        );
         self.environment
             .configure_mcp(context.clone(), Vec::new())
             .and_then(|()| {
@@ -368,11 +369,12 @@ fn attach_staged_controls(
 pub(super) fn built_in_agent_runner(
     database: &Path,
     readers: Arc<crate::journal_read::SharedReaders>,
+    namespace: Arc<crate::services::namespace::Namespace>,
 ) -> Result<(Arc<AgentRunner>, Arc<crate::environment::Environment>), RuntimeError> {
     let database = std::path::absolute(database).map_err(|error| {
         RuntimeError::new(format!("cannot resolve the runtime database: {error}"))
     })?;
-    let environment = crate::environment::Environment::from_environment(&database)
+    let environment = crate::environment::Environment::from_environment(namespace)
         .map_err(|error| RuntimeError::new(format!("cannot configure shell backend: {error}")))?;
     let terminal = Arc::new(crate::terminal::Server::start(
         Arc::downgrade(&environment),

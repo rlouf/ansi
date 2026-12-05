@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ansi_plugin::{AuthKind, PluginName};
+use ansi_plugin::{AuthSpec, PluginName};
 
 use super::super::{CliError, session_backend_error, usage_error};
 use super::auth::connect;
@@ -33,8 +33,8 @@ pub(super) fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> 
         AfterInstall::Stop => return Ok(0),
         AfterInstall::Connect => {}
     }
-    match plugin.manifest.auth.as_ref().map(|a| a.kind) {
-        None | Some(AuthKind::None) => {
+    match &plugin.manifest.auth {
+        None | Some(AuthSpec::None) => {
             if let Some(stdio) = plugin.manifest.stdio_mcp() {
                 let missing: Vec<&str> = stdio
                     .env
@@ -54,9 +54,8 @@ pub(super) fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> 
             }
             return Ok(0);
         }
-        Some(AuthKind::Bearer | AuthKind::Header) => {
+        Some(auth @ (AuthSpec::Bearer { .. } | AuthSpec::Header { .. })) => {
             let store = credentials()?;
-            let auth = plugin.manifest.auth.as_ref().expect("checked");
             if let Some(env_name) = static_token_env_set(auth) {
                 println!("already configured via ${env_name}");
             } else if store
@@ -67,14 +66,14 @@ pub(super) fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> 
                 println!("already has a stored token");
             } else if picker::is_interactive_tty() {
                 return connect(&name, None, None, false, None, false);
-            } else if let Some(env_name) = &auth.env {
+            } else if let Some(env_name) = auth.env() {
                 println!("set {env_name} or run: ansi plugins connect {name} --token <TOKEN>");
             } else {
                 println!("run: ansi plugins connect {name} --token <TOKEN>");
             }
             return Ok(0);
         }
-        Some(AuthKind::Oauth2) => {}
+        Some(AuthSpec::OAuth2 { .. }) => {}
     }
     match existing_coverage(&plugin.manifest)? {
         Coverage::Covered(account) => {
@@ -199,7 +198,7 @@ fn existing_coverage(manifest: &ansi_plugin::PluginManifest) -> Result<Coverage,
     };
     let granted = record.granted_scopes();
     let mut covered = true;
-    for scope in &auth.scopes {
+    for scope in auth.scopes() {
         if !granted.contains(scope) {
             covered = false;
             break;

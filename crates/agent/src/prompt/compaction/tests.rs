@@ -1,3 +1,5 @@
+use serde_json::json;
+
 use super::*;
 use crate::prompt::values::object;
 use crate::{PromptEnvironment, PromptInput, PromptTransform, build_prompt};
@@ -672,4 +674,99 @@ fn validates_bounds_and_malformed_inputs() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn duplicate_messages_get_distinct_cross_turn_object_ids_and_compact_independently() {
+    let timeline = vec![
+        object(json!({"type": "user_message", "content": "continue"})),
+        object(json!({"type": "model", "content": "first reply"})),
+        object(json!({"type": "user_message", "content": "continue"})),
+        object(json!({"type": "model", "content": "second reply"})),
+    ];
+    let turn3 = build_prompt(
+        &PromptInput {
+            objective: "final turn".to_owned(),
+            timeline: timeline.clone(),
+            ..PromptInput::default()
+        },
+        &env(),
+    )
+    .unwrap();
+    let user_ids: Vec<String> = turn3
+        .components
+        .iter()
+        .filter(|c| {
+            c.kind == "user_message"
+                && c.message
+                    .as_ref()
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    == Some("continue")
+        })
+        .map(|c| c.object_id.clone().unwrap())
+        .collect();
+    assert_eq!(user_ids.len(), 2);
+    assert_ne!(
+        user_ids[0], user_ids[1],
+        "identical user messages must have distinct object_ids"
+    );
+
+    // Compact only the second "continue" and its reply; verify the first stays intact.
+    let second_reply_id = turn3
+        .components
+        .iter()
+        .find(|c| {
+            c.message
+                .as_ref()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                == Some("second reply")
+        })
+        .unwrap()
+        .object_id
+        .clone()
+        .unwrap();
+    let compaction = prepare_compaction(
+        &turn3.components,
+        &ContextState::default(),
+        &[user_ids[1].clone(), second_reply_id],
+        "summarized turn 2",
+    )
+    .unwrap();
+    let compacted = build_prompt(
+        &PromptInput {
+            objective: "final turn".to_owned(),
+            timeline,
+            context_state: ContextState {
+                compactions: vec![compaction.compaction],
+                pins: Vec::new(),
+            },
+            ..PromptInput::default()
+        },
+        &env(),
+    )
+    .unwrap();
+    let contents: Vec<&str> = compacted
+        .model_input
+        .messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .collect();
+    assert!(contents.contains(&"continue"));
+    assert!(contents.contains(&"first reply"));
+    assert!(!contents.contains(&"second reply"));
+    assert!(
+        contents
+            .iter()
+            .any(|text| text.contains("summarized turn 2")),
+        "expected turn-2 summary in {contents:?}"
+    );
+    // Compacted historical components remain historical so DropOldest can evict them.
+    let summary_comp = compacted
+        .components
+        .iter()
+        .find(|c| c.kind == "compacted_context")
+        .unwrap();
+    assert!(summary_comp.historical);
 }

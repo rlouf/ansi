@@ -117,6 +117,7 @@ pub(super) async fn run_protocol_exact(
         actor_root,
         test_shell_command,
         limits,
+        |_| Ok(()),
     );
     let client = async {
         request_writer.write_all(requests).await.unwrap();
@@ -156,9 +157,42 @@ pub(super) async fn run_protocol_with_defaults(
 
 pub(super) fn response<'a>(responses: &'a [CommandResponse], id: &str) -> &'a CommandResponse {
     for response in responses {
-        if response.id.as_deref() == Some(id) {
+        if response.id() == Some(id) {
             return response;
         }
     }
     panic!("response {id} was not found");
+}
+
+pub(super) fn result_output(resp: &CommandResponse) -> &str {
+    match resp {
+        CommandResponse::Result { output, .. } => output.as_str(),
+        other => panic!("expected Result, got {other:?}"),
+    }
+}
+
+pub(super) fn result_exit_code(resp: &CommandResponse) -> Option<i32> {
+    match resp {
+        CommandResponse::Result { exit_code, .. } => *exit_code,
+        other => panic!("expected Result, got {other:?}"),
+    }
+}
+
+pub(super) fn response_code(resp: &CommandResponse) -> Option<super::super::ErrorCode> {
+    match resp {
+        CommandResponse::Error { code, .. } | CommandResponse::Result { code, .. } => *code,
+        _ => None,
+    }
+}
+
+pub(super) fn response_error(resp: &CommandResponse) -> Option<&str> {
+    match resp {
+        CommandResponse::Error { error, .. } => Some(error.as_str()),
+        CommandResponse::Result { error, .. } => error.as_deref(),
+        _ => None,
+    }
+}
+
+pub(super) fn is_terminal_result(resp: &CommandResponse) -> bool {
+    matches!(resp, CommandResponse::Result { terminal: true, .. })
 }

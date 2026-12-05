@@ -52,7 +52,6 @@ pub(crate) fn session_context_state(
                 if replaced_object_ids.is_empty() {
                     return;
                 }
-                let match_keys = string_array(event.payload.get("match_keys"));
                 let tool_call_id = event
                     .payload
                     .get("tool_call_id")
@@ -64,7 +63,6 @@ pub(crate) fn session_context_state(
                 state.compactions.push(ContextCompaction {
                     object_id: object_id.to_owned(),
                     replaced_object_ids,
-                    match_keys,
                     summary: summary.to_owned(),
                     tool_call_id,
                 });
@@ -80,25 +78,16 @@ pub(crate) fn session_context_state(
                 let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
                     return;
                 };
-                let match_key = event
-                    .payload
-                    .get("match_key")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
                 let reason = event
                     .payload
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                state.pins.retain(|existing| {
-                    existing.object_id != object_id
-                        && match_key
-                            .as_deref()
-                            .is_none_or(|key| existing.match_key.as_deref() != Some(key))
-                });
+                state
+                    .pins
+                    .retain(|existing| existing.object_id != object_id);
                 state.pins.push(ContextPin {
                     object_id: object_id.to_owned(),
-                    match_key,
                     reason,
                 });
             }

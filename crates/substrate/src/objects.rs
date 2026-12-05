@@ -1,7 +1,6 @@
 //! Immutable substrate values and their canonical JSON identity.
 //!
-//! Objects are Merkle-DAG values, derivations are provenance edges, and refs
-//! are named pointers whose conditional updates leave immutable values alone.
+//! Objects are Merkle-DAG values and derivations are provenance edges.
 //! Identity-bearing JSON uses the shared compact, sorted-key encoding. The same
 //! value therefore produces the same address in every implementation.
 
@@ -15,9 +14,6 @@ use crate::hash::Hash;
 
 /// Identifies one immutable substrate object.
 pub type ObjectId = String;
-
-/// Names one mutable substrate pointer.
-pub type RefName = String;
 
 /// Reports why a JSON value has no canonical substrate encoding.
 ///
@@ -232,76 +228,6 @@ impl Derivation {
         let bytes = self.canonical_bytes()?;
         Ok(derive(Domain::Derivation, &bytes))
     }
-}
-
-/// Points one stable name at an immutable object.
-///
-/// # Examples
-///
-/// ```
-/// let reference = ansi_substrate::Ref {
-///     name: "session/head".to_owned(),
-///     object_id: ansi_substrate::hash_bytes(b"head").to_string(),
-/// };
-/// assert_eq!(reference.name, "session/head");
-/// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Ref {
-    /// Carries the stable pointer name.
-    pub name: RefName,
-    /// Identifies the current target.
-    pub object_id: ObjectId,
-}
-
-/// Reports the result of one conditional ref move.
-///
-/// # Examples
-///
-/// ```
-/// let update = ansi_substrate::RefUpdate {
-///     name: "session/head".to_owned(),
-///     old_object_id: None,
-///     new_object_id: ansi_substrate::hash_bytes(b"head").to_string(),
-///     updated: true,
-/// };
-/// assert!(update.updated);
-/// ```
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct RefUpdate {
-    /// Carries the stable pointer name.
-    pub name: RefName,
-    /// Reports the target observed before the move.
-    pub old_object_id: Option<ObjectId>,
-    /// Identifies the requested target.
-    pub new_object_id: ObjectId,
-    /// Reports whether the conditional move succeeded.
-    pub updated: bool,
-}
-
-/// Returns the derived identifier of a JSON value's canonical bytes in one domain.
-///
-/// This is how a runtime mints an identity for a structured value that is
-/// not itself a stored object: the value is canonicalized exactly like object
-/// data, then hashed under the caller's domain.
-///
-/// # Examples
-///
-/// ```
-/// use serde_json::json;
-/// use ansi_substrate::{derive_value, Domain};
-///
-/// let forward = derive_value(Domain::Chain, &json!({"a": 1, "b": 2})).unwrap();
-/// let backward = derive_value(Domain::Chain, &json!({"b": 2, "a": 1})).unwrap();
-/// assert_eq!(forward, backward);
-/// ```
-///
-/// # Errors
-///
-/// Returns [`CanonicalJsonError`] when an identity-bearing number falls
-/// outside the canonical integer or finite binary64 range.
-pub fn derive_value(domain: Domain, value: &Value) -> Result<Hash, CanonicalJsonError> {
-    let bytes = canonical_json(value)?;
-    Ok(derive(domain, &bytes))
 }
 
 /// Encodes a JSON value with the substrate's canonical byte representation.

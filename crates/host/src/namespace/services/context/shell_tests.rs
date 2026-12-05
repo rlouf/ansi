@@ -6,14 +6,12 @@ use ansi_ninep::Client;
 use ansi_ninep::action::cli::exit_code;
 use ansi_ninep::invoke::{InvokeTransport, run_invoke};
 use serde_json::{Map, Value, json};
-use tempfile::TempDir;
 
 use crate::services::namespace::Namespace;
 
 #[test]
 fn context_executable_commands_and_views_work_end_to_end() {
-    let temp = TempDir::new().unwrap();
-    let namespace = Namespace::shared(&temp.path().join("ansi.sqlite")).unwrap();
+    let namespace = Namespace::new().unwrap();
     let session = "context-commands-session";
     let binding = namespace.binding(session).unwrap();
     let socket = namespace.server.socket().to_path_buf();
@@ -50,9 +48,8 @@ fn context_executable_commands_and_views_work_end_to_end() {
         timeline: timeline.clone(),
         system_prompt: Some("You are a concise assistant.".to_owned()),
         allowed_capabilities: vec!["ansi.bash".parse().unwrap()],
-        runtime_controls: ansi_agent::RuntimeControls::Disabled,
         model_name: Some("test-model".to_owned()),
-        model_api: Some("chat-completions".to_owned()),
+        model_api: Some(ansi_agent::ModelApi::ChatCompletions),
         session_id: Some(session.to_owned()),
         run_id: Some("run-sh".to_owned()),
         turn_id: Some("turn-sh".to_owned()),

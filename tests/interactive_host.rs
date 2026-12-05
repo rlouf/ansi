@@ -132,7 +132,6 @@ fn shell_final_text_is_retained_and_replayed_without_completion_metadata() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
-                strict_filter: false,
                 external_execution: None,
             },
             None,
@@ -193,7 +192,6 @@ fn shell_incomplete_transport_does_not_publish_partial_final_text() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
-                strict_filter: false,
                 external_execution: None,
             },
             None,
@@ -223,7 +221,6 @@ fn shell_answer_limit_counts_utf8_bytes_without_truncating_the_artifact() {
         host.configure_invocation(
             InvocationContext::Shell {
                 cwd: fixture.workspace(),
-                strict_filter: false,
                 external_execution: None,
             },
             None,
@@ -255,7 +252,6 @@ fn shell_keeps_interim_commentary_and_returns_only_the_terminal_answer() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -297,7 +293,6 @@ fn shell_model_call_limit_cannot_report_a_completed_child() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -433,7 +428,6 @@ fn shell_human_observations_and_stdin_are_user_data_before_instruction() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         Some("role: system\nINPUT".to_owned()),
@@ -478,7 +472,6 @@ fn shell_large_observations_remain_addressable_when_omitted_from_the_prompt() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -527,7 +520,6 @@ fn shell_spawn_failure_is_recorded_without_executable_history() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: directory.clone(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -609,7 +601,6 @@ fn shell_cancellation_retains_executed_history_and_allows_the_next_turn() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -1139,7 +1130,6 @@ fn a_local_shell_turn_keeps_completed_commands_stacked_above_thinking() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -1175,7 +1165,6 @@ fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
     host.configure_invocation(
         InvocationContext::Shell {
             cwd: fixture.workspace(),
-            strict_filter: false,
             external_execution: None,
         },
         None,
@@ -1736,27 +1725,31 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         );
     }
     let mut host = fixture.open(None);
-    let session = host.session_name().to_owned();
-    let database = fixture.database();
-    let socket = ansi::host::namespace_socket(&database).expect("the namespace serves 9P");
+    let (socket, actor) = host
+        .private_namespace_binding()
+        .expect("private namespace binding")
+        .expect("the local host serves 9P");
 
     let files = thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let actor = support::poll_until(
-            Duration::from_secs(20),
-            "the session never ran a command",
-            || ansi::host::namespace_actor(&database, &session).ok(),
-        );
-        // The parent has run its command and is asking the model again.
-        thread::sleep(Duration::from_millis(300));
         let mut client = Client::connect(&socket, &actor).expect("a 9P client attaches");
+        support::poll_until(
+            Duration::from_secs(20),
+            "the session never started running",
+            || {
+                let status = String::from_utf8(client.read("sessions/self/status").ok()?).ok()?;
+                status.contains("\"running\"").then_some(())
+            },
+        );
+        // The parent has started running and is waiting on the scripted model.
+        thread::sleep(Duration::from_millis(300));
 
         let help = String::from_utf8(client.read("sessions/help").expect("help")).expect("utf-8");
         assert!(help.contains("/sessions/spawn"), "{help}");
         assert!(help.contains("/sessions/new"), "{help}");
         assert_eq!(
             client.list("sessions").expect("list"),
-            ["help", "new", "spawn", "send", "cancel", "answer", "self"]
+            ["help", "new", "spawn", "send", "cancel", "self"]
         );
 
         let receipt = client
@@ -1768,9 +1761,7 @@ fn a_session_creates_and_steers_children_through_agents_files() {
         assert_eq!(receipt, b"/sessions/reviewer\n");
         assert_eq!(
             client.list("sessions").expect("list"),
-            [
-                "help", "new", "spawn", "send", "cancel", "answer", "self", "reviewer"
-            ]
+            ["help", "new", "spawn", "send", "cancel", "self", "reviewer"]
         );
         assert_eq!(
             client.list("sessions/reviewer").expect("child listing"),
@@ -1779,7 +1770,6 @@ fn a_session_creates_and_steers_children_through_agents_files() {
                 "session.json",
                 "status",
                 "ctl",
-                "questions",
                 "turns",
                 "events",
                 "progress",
@@ -1901,7 +1891,7 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
     let mut client = Client::attach(&socket, &session).expect("a frontend attaches by session id");
     assert_eq!(
         client.list("sessions").expect("list"),
-        ["help", "new", "spawn", "send", "cancel", "answer", "self"]
+        ["help", "new", "spawn", "send", "cancel", "self"]
     );
     assert_eq!(
         client
@@ -1912,7 +1902,6 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
             "session.json",
             "status",
             "ctl",
-            "questions",
             "turns",
             "events",
             "progress",
@@ -1994,11 +1983,6 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
         serde_json::from_slice(&client.read("sessions/self/session.json").expect("record"))
             .expect("the session record is JSON");
     assert_eq!(record["session_id"], session, "{record}");
-    assert_eq!(
-        client.read("sessions/self/questions").expect("questions"),
-        b"[]\n",
-        "nothing was asked"
-    );
     assert!(
         Client::attach(&socket, "not a session id").is_err(),
         "an attach name that cannot be a session id is refused"
@@ -2088,15 +2072,24 @@ fn slash_model_diff_and_cost_commands_work_end_to_end() {
         &mut host,
         InterpreterRequest::Command(InterpreterCommand::Model(None)),
     );
-    let notice = listed
+    let models = listed
         .iter()
         .find_map(|event| match event {
-            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            InterpreterEvent::Inspection(InterpreterInspection::Models(models)) => Some(models),
             _ => None,
         })
-        .expect("model notice");
-    assert!(notice.contains("active model:"), "{notice}");
-    assert!(notice.contains("fast"), "{notice}");
+        .expect("models inspection");
+    assert!(
+        matches!(
+            models.active,
+            ansi_interpreter::ActiveModelStatus::Selected { .. }
+        ),
+        "{models:?}"
+    );
+    assert!(
+        models.profiles.iter().any(|profile| profile.name == "fast"),
+        "{models:?}"
+    );
 
     // First turn uses default profile.
     text(&mut host, "Hello");
@@ -2106,14 +2099,15 @@ fn slash_model_diff_and_cost_commands_work_end_to_end() {
         &mut host,
         InterpreterRequest::Command(InterpreterCommand::Model(Some("fast".to_owned()))),
     );
-    let switch_notice = switched
+    let switch_info = switched
         .iter()
         .find_map(|event| match event {
-            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            InterpreterEvent::Inspection(InterpreterInspection::ModelSwitched(info)) => Some(info),
             _ => None,
         })
-        .expect("switch notice");
-    assert!(switch_notice.contains("fast-test-model"), "{switch_notice}");
+        .expect("model switched inspection");
+    assert_eq!(switch_info.profile, "fast");
+    assert_eq!(switch_info.model, "fast-test-model");
     text(&mut host, "Second turn");
 
     // `/cost` reports turns and model calls.
@@ -2121,17 +2115,17 @@ fn slash_model_diff_and_cost_commands_work_end_to_end() {
         &mut host,
         InterpreterRequest::Command(InterpreterCommand::Cost),
     );
-    let cost_notice = cost_events
+    let cost = cost_events
         .iter()
         .find_map(|event| match event {
-            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            InterpreterEvent::Inspection(InterpreterInspection::Cost(cost)) => Some(cost),
             _ => None,
         })
-        .expect("cost notice");
-    assert!(cost_notice.contains("turns: 2"), "{cost_notice}");
-    assert!(cost_notice.contains("model calls: 2"), "{cost_notice}");
+        .expect("cost inspection");
+    assert_eq!(cost.turns, 2);
+    assert_eq!(cost.model_calls, 2);
 
-    // `/diff` reports non-git repo gracefully, then clean and dirty git states.
+    // `/diff` reports non-git repo gracefully, then dirty git state.
     let non_git = submit(
         &mut host,
         InterpreterRequest::Command(InterpreterCommand::Diff),
@@ -2161,14 +2155,14 @@ fn slash_model_diff_and_cost_commands_work_end_to_end() {
         &mut host,
         InterpreterRequest::Command(InterpreterCommand::Diff),
     );
-    let dirty_notice = dirty
+    let dirty_diff = dirty
         .iter()
         .find_map(|event| match event {
-            InterpreterEvent::Notice(text) => Some(text.as_str()),
+            InterpreterEvent::Inspection(InterpreterInspection::Diff(diff)) => Some(diff),
             _ => None,
         })
-        .expect("dirty diff notice");
-    assert!(dirty_notice.contains("tracked.txt"), "{dirty_notice}");
+        .expect("dirty diff inspection");
+    assert!(dirty_diff.status.contains("tracked.txt"), "{dirty_diff:?}");
 
     // `/show`, `/show output`, and `/show request` inspect recorded turns in-REPL.
     let shown_turn = submit(

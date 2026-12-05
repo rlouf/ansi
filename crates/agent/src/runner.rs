@@ -10,13 +10,14 @@ use crate::hooks::{
     PRE_FINISH_REJECTED_EVENT, PreFinishCheck, PreFinishDecision, SESSION_STEERED_EVENT, SteerInbox,
 };
 use crate::invocation::AgentInvocation;
-use crate::model::{AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest};
+use crate::model::{
+    AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest, NormalizedUsage,
+};
 use crate::prompt::{ContextState, ContextStateProvider, PromptBuild, PromptInput, build_prompt};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
 use crate::trace::{PromptTrace, TraceBatch};
 
 mod capabilities;
-mod context_budget;
 mod records;
 mod schema;
 mod tool_calls;
@@ -187,8 +188,6 @@ impl<'a> AgentRunner<'a> {
                     caused_by: state.next_model_caused_by.clone(),
                 });
             }
-            let position = state.next_tool_position;
-            state.next_tool_position += 1;
             let call_id = tool_call_id(&tool_call, index);
             if terminal_tool_result(&result.events, &call_id).is_some() {
                 result.steps.push(StepName::RecordCapabilityResult);
@@ -218,7 +217,6 @@ impl<'a> AgentRunner<'a> {
                     capabilities,
                     tool_call,
                     index,
-                    position,
                     assistant_event_id.as_deref(),
                     telemetry,
                     meter_line,
@@ -305,7 +303,7 @@ impl<'a> AgentRunner<'a> {
             .generate(
                 &model_input,
                 &ModelRequest {
-                    api: invocation.model_api.clone(),
+                    api: invocation.model_api,
                     model: invocation.model_name.clone(),
                     url: invocation.model_url.clone(),
                     thinking: invocation.thinking.clone(),
@@ -581,7 +579,6 @@ struct RunState {
     model_calls: usize,
     pre_finish_rejections: usize,
     output_schema_rejections: usize,
-    next_tool_position: usize,
     started_ms: i64,
     meter: UsageMeter,
     projection: TraceProjection,
@@ -602,36 +599,19 @@ impl UsageMeter {
             .get("usage")
             .and_then(Value::as_object)
             .unwrap_or(telemetry);
-        let input = usage
-            .get("input_tokens")
-            .or_else(|| usage.get("prompt_tokens"))
-            .and_then(Value::as_u64);
-        let cached = usage
-            .get("cached_tokens")
-            .or_else(|| usage.get("cache_read_input_tokens"))
-            .or_else(|| {
-                usage
-                    .get("input_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .or_else(|| {
-                usage
-                    .get("prompt_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-            })
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output = usage
-            .get("output_tokens")
-            .or_else(|| usage.get("completion_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if let Some(input_tokens) = input {
-            self.latest_context_tokens = Some(input_tokens);
-            self.total_input_tokens = self.total_input_tokens.saturating_add(input_tokens);
+        let Some(parsed) = NormalizedUsage::from_json(usage) else {
+            return;
+        };
+        if parsed.input_tokens > 0 {
+            self.latest_context_tokens = Some(parsed.input_tokens);
+            self.total_input_tokens = self.total_input_tokens.saturating_add(parsed.input_tokens);
         }
-        self.total_cached_tokens = self.total_cached_tokens.saturating_add(cached);
-        self.total_output_tokens = self.total_output_tokens.saturating_add(output);
+        self.total_cached_tokens = self
+            .total_cached_tokens
+            .saturating_add(parsed.cached_input_tokens);
+        self.total_output_tokens = self
+            .total_output_tokens
+            .saturating_add(parsed.output_tokens);
     }
 
     fn format_line(&self, step: usize, elapsed_ms: i64) -> String {

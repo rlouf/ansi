@@ -116,7 +116,7 @@
             "source": "ansi",
             "payload": {
               "content": "Hello.",
-              "prompt_object_id": "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926",
+              "prompt_object_id": "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-stream-1",
@@ -139,8 +139,8 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926",
-            "assistant_message_object_id": "b3:518bb89a9d547cfa28aaee1824c2484a0e6b1b8fa0e9bf5a252dd95d820814b8"
+            "prompt_object_id": "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009",
+            "assistant_message_object_id": "b3:4f2d0b1e907e89941f7fe97a0aa92ee544e6b03c15e86723d9413539cef46d5a"
           }
         ],
         "steps": [
@@ -171,23 +171,20 @@
               "links": []
             },
             {
-              "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "kind": "system_prompt",
-              "schema": "ansi.prompt_component.v2",
+              "id": "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
               "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-                "base_prompt": "Answer plainly.",
-                "allowed_tools": [],
-                "message": {
-                  "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-                },
-                "representation": "full"
+                "payload_address": "b3:8647c6cf026ce11af31726a9b2d0a9ea24edf60f6a6ded92e68a9181eb73f7e6"
               },
-              "links": []
+              "links": [
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+                "b3:052ffcb4bdd9d998a8aaa8c854a57a05a9e077826f4e32959f8b1ede2bde3aeb"
+              ]
             },
             {
-              "id": "b3:518bb89a9d547cfa28aaee1824c2484a0e6b1b8fa0e9bf5a252dd95d820814b8",
+              "id": "b3:4f2d0b1e907e89941f7fe97a0aa92ee544e6b03c15e86723d9413539cef46d5a",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -201,7 +198,7 @@
                 }
               },
               "links": [
-                "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926"
+                "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009"
               ]
             },
             {
@@ -216,35 +213,38 @@
               "links": []
             },
             {
-              "id": "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
+              "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "kind": "system_prompt",
+              "schema": "ansi.prompt_component.v2",
               "data": {
-                "payload_address": "b3:d81c7fc8e5ea1cc5adf59ad2f15f10c2fcb994ae7ec6e7bad8fac42cf7b186b3"
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+                "base_prompt": "Answer plainly.",
+                "allowed_tools": [],
+                "message": {
+                  "role": "system",
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+                },
+                "representation": "full"
               },
-              "links": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-                "b3:052ffcb4bdd9d998a8aaa8c854a57a05a9e077826f4e32959f8b1ede2bde3aeb"
-              ]
+              "links": []
             }
           ],
           "derivations": [
             {
-              "id": "b3:4462f715029647a022b77afd21359c6c94edab7c924cf2b91fce19a8b527e1d9",
+              "id": "b3:56177e845704b75dd14b1827e23002c1460d24f7ee20dd5c3d06adda773e3cf9",
               "producer": "ModelResponse",
-              "output_id": "b3:518bb89a9d547cfa28aaee1824c2484a0e6b1b8fa0e9bf5a252dd95d820814b8",
+              "output_id": "b3:4f2d0b1e907e89941f7fe97a0aa92ee544e6b03c15e86723d9413539cef46d5a",
               "input_ids": [
-                "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926"
+                "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009"
               ],
               "params": {}
             },
             {
-              "id": "b3:993386187c9697f4a0b1e82514038fde6d043940acb2595f16389513b19fbbff",
+              "id": "b3:78669dbabcb99e254aa3268b37b92750b098c4732fa73a68b8de310a835e95f7",
               "producer": "PromptBuilder",
-              "output_id": "b3:fea36e8527a36b8f3885aa06bae93c59d31d46ee8d02b9cff08e53daa10c9926",
+              "output_id": "b3:3ad4bcb78160de35d66aa649114b8a7ee8ee36014f728c6f82d561672afa8009",
               "input_ids": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
                 "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
                 "b3:052ffcb4bdd9d998a8aaa8c854a57a05a9e077826f4e32959f8b1ede2bde3aeb"
               ],
@@ -386,7 +386,7 @@
                   }
                 }
               ],
-              "prompt_object_id": "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16",
+              "prompt_object_id": "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-tool-1",
@@ -453,7 +453,7 @@
             "source": "ansi",
             "payload": {
               "content": "Version 1.0.",
-              "prompt_object_id": "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996",
+              "prompt_object_id": "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-tool-2",
@@ -494,12 +494,12 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16",
-            "assistant_message_object_id": "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff"
+            "prompt_object_id": "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c",
+            "assistant_message_object_id": "b3:415841b321e864a2e5d041df203a1e1716970b8de765ed78bb1aad5638c34710"
           },
           {
-            "prompt_object_id": "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996",
-            "assistant_message_object_id": "b3:892da2cc5bfe4277d383829be0ba2f77b81131abdd87be305bf13add3c75bd50"
+            "prompt_object_id": "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1",
+            "assistant_message_object_id": "b3:4fe1192000c35a8e062f61a83327ae0b6f5541ff803fea5bc05c2591d8355e65"
           }
         ],
         "steps": [
@@ -558,20 +558,6 @@
               "links": []
             },
             {
-              "id": "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:a10c76d60edc26b2d7a7d15e95c6d427ca56d0737e16985c55a14c8566b125b3"
-              },
-              "links": [
-                "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f"
-              ]
-            },
-            {
               "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
               "kind": "tool_descriptor_set",
               "schema": "ansi.prompt_component.v2",
@@ -605,40 +591,13 @@
               "links": []
             },
             {
-              "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-              "kind": "system_prompt",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-                "base_prompt": "Answer plainly.",
-                "allowed_tools": [
-                  "test.lookup"
-                ],
-                "message": {
-                  "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
-                },
-                "representation": "full"
-              },
-              "links": []
-            },
-            {
-              "id": "b3:339f9c55775a05b1b116ed16a6cace1ad8e1860811afbc2c34f25cc6635470f7",
+              "id": "b3:370562fd2eff1f30c24e444b9385dbdf6be9534a52bc75735213704dbf3714de",
               "kind": "tool_result",
-              "schema": "ansi.prompt_component.v2",
+              "schema": "ansi.tool_result.v1",
               "data": {
-                "index": 1,
-                "event_index": 2,
-                "message": {
-                  "role": "tool",
-                  "tool_call_id": "call-lookup-1",
-                  "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"1.0\"}],\"metadata\":{\"key\":\"version\"}}"
-                },
-                "source_event_type": "tool_result",
-                "source_event_role": "",
-                "source_tool_name": "lookup",
-                "source_tool_call_id": "call-lookup-1",
-                "source_tool_result": {
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup",
+                "result": {
                   "ok": true,
                   "content": [
                     {
@@ -650,17 +609,18 @@
                     "key": "version"
                   }
                 },
-                "source_tool_result_object_id": "b3:e52727afa2c0649f7d444d6c7113ac4d9bd26d0328fbbab9990bad44d61f2214",
-                "source_tool_call_object_id": "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92",
-                "representation": "full"
+                "model_telemetry": {
+                  "usage": {
+                    "prompt_tokens": 5
+                  }
+                }
               },
               "links": [
-                "b3:e52727afa2c0649f7d444d6c7113ac4d9bd26d0328fbbab9990bad44d61f2214",
-                "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92"
+                "b3:b9b985ea1f98aa84923dc1d2343e89c42086cadde31ba01a28945a5ee48adc8c"
               ]
             },
             {
-              "id": "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff",
+              "id": "b3:415841b321e864a2e5d041df203a1e1716970b8de765ed78bb1aad5638c34710",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -692,11 +652,11 @@
                 }
               },
               "links": [
-                "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16"
+                "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c"
               ]
             },
             {
-              "id": "b3:892da2cc5bfe4277d383829be0ba2f77b81131abdd87be305bf13add3c75bd50",
+              "id": "b3:4fe1192000c35a8e062f61a83327ae0b6f5541ff803fea5bc05c2591d8355e65",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -710,16 +670,90 @@
                 }
               },
               "links": [
-                "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996"
+                "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1"
               ]
             },
             {
-              "id": "b3:8a430750d2b05323bb9a61d1434ea5ab35048dbb0faaebc35093d40751d35fd7",
+              "id": "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:b5cc07e3c2dec448cf7f002f7fa13c5804d9d83a8f5078f632de96325b442616"
+              },
+              "links": [
+                "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f",
+                "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+                "b3:8722942fb7c88ef836cd70d003c36fb63ad3f25984ec6b1bf2ff5607602ba349"
+              ]
+            },
+            {
+              "id": "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:25f402ef0b8e1799c34e0e806d101a56ea8c63b6ffaf81e34a27bd03bbf9549b"
+              },
+              "links": [
+                "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f"
+              ]
+            },
+            {
+              "id": "b3:8722942fb7c88ef836cd70d003c36fb63ad3f25984ec6b1bf2ff5607602ba349",
+              "kind": "tool_result",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "message": {
+                  "role": "tool",
+                  "tool_call_id": "call-lookup-1",
+                  "content": "{\"ok\":true,\"content\":[{\"text\":\"1.0\",\"type\":\"text\"}],\"metadata\":{\"key\":\"version\"}}"
+                },
+                "source_event_type": "tool_result",
+                "source_event_role": "",
+                "source_tool_name": "lookup",
+                "source_tool_call_id": "call-lookup-1",
+                "source_tool_result": {
+                  "ok": true,
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "1.0"
+                    }
+                  ],
+                  "metadata": {
+                    "key": "version"
+                  }
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:b9b985ea1f98aa84923dc1d2343e89c42086cadde31ba01a28945a5ee48adc8c",
+              "kind": "tool_call",
+              "schema": "ansi.tool_call.v1",
+              "data": {
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup",
+                "input": {
+                  "key": "version"
+                },
+                "arguments": "{\"key\":\"version\"}"
+              },
+              "links": [
+                "b3:415841b321e864a2e5d041df203a1e1716970b8de765ed78bb1aad5638c34710"
+              ]
+            },
+            {
+              "id": "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
               "kind": "assistant_message",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 0,
-                "event_index": 0,
                 "message": {
                   "role": "assistant",
                   "content": null,
@@ -746,115 +780,84 @@
                     }
                   }
                 ],
-                "source_assistant_message_object_id": "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff",
                 "representation": "full"
               },
-              "links": [
-                "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff"
-              ]
+              "links": []
             },
             {
-              "id": "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92",
-              "kind": "tool_call",
-              "schema": "ansi.tool_call.v1",
+              "id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+              "kind": "system_prompt",
+              "schema": "ansi.prompt_component.v2",
               "data": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup",
-                "input": {
-                  "key": "version"
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+                "base_prompt": "Answer plainly.",
+                "allowed_tools": [
+                  "test.lookup"
+                ],
+                "message": {
+                  "role": "system",
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
                 },
-                "arguments": "{\"key\":\"version\"}"
+                "representation": "full"
               },
-              "links": [
-                "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff"
-              ]
-            },
-            {
-              "id": "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:bd8543aae70fddb4af587e9e6cfdc63ae2bfce7c2065c5a1f52730de9e0e9845"
-              },
-              "links": [
-                "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f",
-                "b3:8a430750d2b05323bb9a61d1434ea5ab35048dbb0faaebc35093d40751d35fd7",
-                "b3:339f9c55775a05b1b116ed16a6cace1ad8e1860811afbc2c34f25cc6635470f7"
-              ]
-            },
-            {
-              "id": "b3:e52727afa2c0649f7d444d6c7113ac4d9bd26d0328fbbab9990bad44d61f2214",
-              "kind": "tool_result",
-              "schema": "ansi.tool_result.v1",
-              "data": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup",
-                "result": {
-                  "ok": true,
-                  "content": [
-                    {
-                      "type": "text",
-                      "text": "1.0"
-                    }
-                  ],
-                  "metadata": {
-                    "key": "version"
-                  }
-                },
-                "model_telemetry": {
-                  "usage": {
-                    "prompt_tokens": 5
-                  }
-                }
-              },
-              "links": [
-                "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92"
-              ]
+              "links": []
             }
           ],
           "derivations": [
             {
-              "id": "b3:22a589e244849b0888e1c6d7a4c27c1e8d9630e2c6f576d86e53500e8294174b",
-              "producer": "ToolCallProjection",
-              "output_id": "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92",
-              "input_ids": [
-                "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff"
-              ],
-              "params": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup"
-              }
-            },
-            {
-              "id": "b3:2fee2a3d6314d3dbd722223c0a3dd24df8ca78c216696f5c12aff69b0deb2b6d",
-              "producer": "ToolExecution",
-              "output_id": "b3:e52727afa2c0649f7d444d6c7113ac4d9bd26d0328fbbab9990bad44d61f2214",
-              "input_ids": [
-                "b3:a20092967caddccc2d9ec6a1b6e8d9b0252962549c36fceba66460fe7877fb92"
-              ],
-              "params": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup"
-              }
-            },
-            {
-              "id": "b3:d50b5248bff70d4a7d3fb6a036a73a736ba1224ea301a3c7259728591d33e259",
+              "id": "b3:296412abd8c95ff8e77382df9c6324e1434915d268cadf0023580a45acead82b",
               "producer": "ModelResponse",
-              "output_id": "b3:892da2cc5bfe4277d383829be0ba2f77b81131abdd87be305bf13add3c75bd50",
+              "output_id": "b3:415841b321e864a2e5d041df203a1e1716970b8de765ed78bb1aad5638c34710",
               "input_ids": [
-                "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996"
+                "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c"
               ],
               "params": {}
             },
             {
-              "id": "b3:e1d8f464af6b8393909995b8d6851bb9dd023070ef4caa27ab120aa70775f9b6",
+              "id": "b3:430937c74e57a8d3f5629c6fec75c3cad82b87e35e41dfea52f943026f8c0af1",
               "producer": "PromptBuilder",
-              "output_id": "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16",
+              "output_id": "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1",
               "input_ids": [
-                "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+                "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f",
+                "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+                "b3:8722942fb7c88ef836cd70d003c36fb63ad3f25984ec6b1bf2ff5607602ba349"
+              ],
+              "params": {
+                "max_tokens": 8192,
+                "selected_model": "unit-model",
+                "thinking": null
+              }
+            },
+            {
+              "id": "b3:47b0fdc2a553dad9a7b1a27e0d6caa3e672dd03cfbf659fd401b280feccae05f",
+              "producer": "ModelResponse",
+              "output_id": "b3:4fe1192000c35a8e062f61a83327ae0b6f5541ff803fea5bc05c2591d8355e65",
+              "input_ids": [
+                "b3:5d6558fff556259af64432c3cabcb777cf3201fdfcc5c78cb9f2773c8df2d5c1"
+              ],
+              "params": {}
+            },
+            {
+              "id": "b3:649c8016d2fa3b2d06e922c1055a0941b427cf26a2e5af66b0992802d7d0c98e",
+              "producer": "ToolExecution",
+              "output_id": "b3:370562fd2eff1f30c24e444b9385dbdf6be9534a52bc75735213704dbf3714de",
+              "input_ids": [
+                "b3:b9b985ea1f98aa84923dc1d2343e89c42086cadde31ba01a28945a5ee48adc8c"
+              ],
+              "params": {
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup"
+              }
+            },
+            {
+              "id": "b3:92e46817bc8819fdc32b2cbc1df7427614cfcf3c14c9b3ce50f747890c0efb83",
+              "producer": "PromptBuilder",
+              "output_id": "b3:637ddd94d4500f0463b7cb5619df1f66aab8fe1dd1fc1c5e7e9c3a0750778c6c",
+              "input_ids": [
+                "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
                 "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
                 "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
                 "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f"
@@ -866,31 +869,16 @@
               }
             },
             {
-              "id": "b3:e2b12c0139911ae77e750e2225459d9291d4c3eb359de2fb1c46c14c93950099",
-              "producer": "PromptBuilder",
-              "output_id": "b3:c13f83639a050877f22f7462fb7271adb4946350c024edf640b0cfc80d4c0996",
+              "id": "b3:d25477abc0cd5969509b279eb6ada0c2ef86d1cf5d02922e1093c7af67fcb262",
+              "producer": "ToolCallProjection",
+              "output_id": "b3:b9b985ea1f98aa84923dc1d2343e89c42086cadde31ba01a28945a5ee48adc8c",
               "input_ids": [
-                "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-                "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-                "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-                "b3:183243282ce4ec7ceb82a1b3fd38bb09dc21b9a479268f8489e7611ee62d3f9f",
-                "b3:8a430750d2b05323bb9a61d1434ea5ab35048dbb0faaebc35093d40751d35fd7",
-                "b3:339f9c55775a05b1b116ed16a6cace1ad8e1860811afbc2c34f25cc6635470f7"
+                "b3:415841b321e864a2e5d041df203a1e1716970b8de765ed78bb1aad5638c34710"
               ],
               "params": {
-                "max_tokens": 8192,
-                "selected_model": "unit-model",
-                "thinking": null
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup"
               }
-            },
-            {
-              "id": "b3:e33e1d304bdbd37105e4c8e74129025c48a270a5cd4d10fa4449abb2d3ef487c",
-              "producer": "ModelResponse",
-              "output_id": "b3:350f04dbe81b85f2a625991860164a4b4fc0e3f22c07f393e1225055c13771ff",
-              "input_ids": [
-                "b3:18727d539b2e21f262628c41db9468f2e6dc63b17fcb94cbae7f9415a7d60e16"
-              ],
-              "params": {}
             }
           ]
         }
@@ -984,7 +972,7 @@
                   }
                 }
               ],
-              "prompt_object_id": "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261",
+              "prompt_object_id": "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-refused-1",
@@ -1039,7 +1027,7 @@
             "source": "ansi",
             "payload": {
               "content": "Lookup was refused.",
-              "prompt_object_id": "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb",
+              "prompt_object_id": "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-refused-2",
@@ -1073,12 +1061,12 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261",
-            "assistant_message_object_id": "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073"
+            "prompt_object_id": "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806",
+            "assistant_message_object_id": "b3:bfad22c54bd463689024506e32f339d52dea7b560109d8147d8e6da3ac9b5916"
           },
           {
-            "prompt_object_id": "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb",
-            "assistant_message_object_id": "b3:2245877cdcd7b0fc8fdfdb8ab4a87077232247ab4e4b5f2c90e8f249ba683f36"
+            "prompt_object_id": "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6",
+            "assistant_message_object_id": "b3:caced096d9432898c14f89c6ac50045d0ab91f99fd2371852d745bd31ef7de01"
           }
         ],
         "steps": [
@@ -1101,56 +1089,97 @@
         "trace": {
           "objects": [
             {
-              "id": "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
+              "id": "b3:485de4585910fcd5d2d0d888bd477183bf4e4dc5a4275db240f11b3a18c1f6fe",
+              "kind": "tool_result",
+              "schema": "ansi.tool_result.v1",
               "data": {
-                "payload_address": "b3:63aea11af9cfff36da628207e0c94175c9a113d64a97be895696b58810c25eef"
-              },
-              "links": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
-                "b3:94d29ca995303703ee251df68f43b9abfe5d083f51812eed343fc6a164dfe10d",
-                "b3:ae5e2ce8cd9e721923defc1d97ae5f3fc77c9f9edaabe4f136a2167b6c00423f"
-              ]
-            },
-            {
-              "id": "b3:2245877cdcd7b0fc8fdfdb8ab4a87077232247ab4e4b5f2c90e8f249ba683f36",
-              "kind": "assistant_message",
-              "schema": "ansi.model_output.v1",
-              "data": {
-                "message": {
-                  "content": "Lookup was refused."
-                },
-                "model_output": {
-                  "message": {
-                    "content": "Lookup was refused."
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup",
+                "result": {
+                  "ok": false,
+                  "error": {
+                    "code": "disallowed-tool",
+                    "message": "tool is not allowed for this run: lookup"
                   }
                 }
               },
               "links": [
-                "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb"
+                "b3:c78ffecbf1759662e3fca1f6576b2d7753cd9b0a63a39cd4ea6c7a855520c0e5"
               ]
             },
             {
-              "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "kind": "system_prompt",
+              "id": "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
+              "kind": "user_message",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-                "base_prompt": "Answer plainly.",
-                "allowed_tools": [],
+                "objective": "Try the lookup.",
+                "expanded_objective": "Try the lookup.",
+                "context": "",
                 "message": {
-                  "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+                  "role": "user",
+                  "content": "Try the lookup.\n\ncwd:\n/workspace/ansi"
                 },
                 "representation": "full"
               },
               "links": []
             },
             {
-              "id": "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073",
+              "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "kind": "tool_descriptor_set",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "allowed_tools": [],
+                "tools": [],
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:f552ad24b627c8c47183513e22c764563dc714a904a09d07e993f9a8bae36ab5"
+              },
+              "links": [
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
+                "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+                "b3:f9770008e4314e853479de64faadd820442a39d9c3ea8d9e37dd4f6afccf41d2"
+              ]
+            },
+            {
+              "id": "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:975bc4970c964fcf52e909fb98e056ca10fd245a5929c6940c4aa5c9541f9a59"
+              },
+              "links": [
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11"
+              ]
+            },
+            {
+              "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "kind": "system_prompt",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+                "base_prompt": "Answer plainly.",
+                "allowed_tools": [],
+                "message": {
+                  "role": "system",
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:bfad22c54bd463689024506e32f339d52dea7b560109d8147d8e6da3ac9b5916",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -1182,11 +1211,11 @@
                 }
               },
               "links": [
-                "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261"
+                "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806"
               ]
             },
             {
-              "id": "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e",
+              "id": "b3:c78ffecbf1759662e3fca1f6576b2d7753cd9b0a63a39cd4ea6c7a855520c0e5",
               "kind": "tool_call",
               "schema": "ansi.tool_call.v1",
               "data": {
@@ -1198,56 +1227,32 @@
                 "arguments": "{\"key\":\"version\"}"
               },
               "links": [
-                "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073"
+                "b3:bfad22c54bd463689024506e32f339d52dea7b560109d8147d8e6da3ac9b5916"
               ]
             },
             {
-              "id": "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
+              "id": "b3:caced096d9432898c14f89c6ac50045d0ab91f99fd2371852d745bd31ef7de01",
+              "kind": "assistant_message",
+              "schema": "ansi.model_output.v1",
               "data": {
-                "payload_address": "b3:0f5cbb8f21a8d58d80394d9a2cec3cef0cac9018b2ce07355d359100f2537afd"
+                "message": {
+                  "content": "Lookup was refused."
+                },
+                "model_output": {
+                  "message": {
+                    "content": "Lookup was refused."
+                  }
+                }
               },
               "links": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11"
+                "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6"
               ]
             },
             {
-              "id": "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
-              "kind": "user_message",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "objective": "Try the lookup.",
-                "expanded_objective": "Try the lookup.",
-                "context": "",
-                "message": {
-                  "role": "user",
-                  "content": "Try the lookup.\n\ncwd:\n/workspace/ansi"
-                },
-                "representation": "full"
-              },
-              "links": []
-            },
-            {
-              "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-              "kind": "tool_descriptor_set",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "allowed_tools": [],
-                "tools": [],
-                "representation": "full"
-              },
-              "links": []
-            },
-            {
-              "id": "b3:94d29ca995303703ee251df68f43b9abfe5d083f51812eed343fc6a164dfe10d",
+              "id": "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
               "kind": "assistant_message",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 0,
-                "event_index": 0,
                 "message": {
                   "role": "assistant",
                   "content": null,
@@ -1274,20 +1279,15 @@
                     }
                   }
                 ],
-                "source_assistant_message_object_id": "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073",
                 "representation": "full"
               },
-              "links": [
-                "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073"
-              ]
+              "links": []
             },
             {
-              "id": "b3:ae5e2ce8cd9e721923defc1d97ae5f3fc77c9f9edaabe4f136a2167b6c00423f",
+              "id": "b3:f9770008e4314e853479de64faadd820442a39d9c3ea8d9e37dd4f6afccf41d2",
               "kind": "tool_result",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 1,
-                "event_index": 2,
                 "message": {
                   "role": "tool",
                   "tool_call_id": "call-lookup-1",
@@ -1304,42 +1304,35 @@
                     "message": "tool is not allowed for this run: lookup"
                   }
                 },
-                "source_tool_result_object_id": "b3:afcb9f8f0f3cb5e901fbebb8fa65570add64dc0e4c8c9999a8f9facfb8b32b50",
-                "source_tool_call_object_id": "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e",
                 "representation": "full"
               },
-              "links": [
-                "b3:afcb9f8f0f3cb5e901fbebb8fa65570add64dc0e4c8c9999a8f9facfb8b32b50",
-                "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e"
-              ]
-            },
-            {
-              "id": "b3:afcb9f8f0f3cb5e901fbebb8fa65570add64dc0e4c8c9999a8f9facfb8b32b50",
-              "kind": "tool_result",
-              "schema": "ansi.tool_result.v1",
-              "data": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup",
-                "result": {
-                  "ok": false,
-                  "error": {
-                    "code": "disallowed-tool",
-                    "message": "tool is not allowed for this run: lookup"
-                  }
-                }
-              },
-              "links": [
-                "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e"
-              ]
+              "links": []
             }
           ],
           "derivations": [
             {
-              "id": "b3:26b148bdb639fa60364ec228d167f1d9207facff766dd10813cbe526f602ef53",
+              "id": "b3:0a65ab2649c8b9eb9257164eb5e43df007fc0fcd57ef5038c68535c3b339121a",
               "producer": "PromptBuilder",
-              "output_id": "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261",
+              "output_id": "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6",
               "input_ids": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
+                "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+                "b3:f9770008e4314e853479de64faadd820442a39d9c3ea8d9e37dd4f6afccf41d2"
+              ],
+              "params": {
+                "max_tokens": 8192,
+                "selected_model": "unit-model",
+                "thinking": null
+              }
+            },
+            {
+              "id": "b3:3e7d0c112face50f85d603f337e0d7d105aed88cb9386af4b29115da3c8bd028",
+              "producer": "PromptBuilder",
+              "output_id": "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806",
+              "input_ids": [
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
                 "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
                 "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11"
               ],
@@ -1350,49 +1343,11 @@
               }
             },
             {
-              "id": "b3:2da7d06b60e1d7947d3889376ffcb7c23fa9f4dc0c54070d907d5195443a38fb",
-              "producer": "PromptBuilder",
-              "output_id": "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb",
-              "input_ids": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-                "b3:855190ca4919ffba633b919902aa420c8137841cae94d9bc74f4f949df028a11",
-                "b3:94d29ca995303703ee251df68f43b9abfe5d083f51812eed343fc6a164dfe10d",
-                "b3:ae5e2ce8cd9e721923defc1d97ae5f3fc77c9f9edaabe4f136a2167b6c00423f"
-              ],
-              "params": {
-                "max_tokens": 8192,
-                "selected_model": "unit-model",
-                "thinking": null
-              }
-            },
-            {
-              "id": "b3:3d257ea7a3681fe0935f700e21b1224e0a6e9008870006a726bfec6831adf6a8",
-              "producer": "ModelResponse",
-              "output_id": "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073",
-              "input_ids": [
-                "b3:8524d041b3293d5088e59549b0b80f1097774d428f047d8740b232ce87d03261"
-              ],
-              "params": {}
-            },
-            {
-              "id": "b3:3dca1f62b79c36e1294cd760527e2037dc2d9d77a84222a953dfde2661c0e58e",
-              "producer": "ToolCallProjection",
-              "output_id": "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e",
-              "input_ids": [
-                "b3:5ba861013c6b78e9d191bc859ad1b0e9f7e091128c1525ad81faef34c322c073"
-              ],
-              "params": {
-                "tool_call_id": "call-lookup-1",
-                "name": "lookup"
-              }
-            },
-            {
-              "id": "b3:4bc4f029067f990236f11b57748312fb68b5bc72080de98d5dd41f48c49db263",
+              "id": "b3:54f72cf0cf2505a13aa11ebd4fe323d7ccb67886b237645b12741dd21dc5b2a5",
               "producer": "ToolExecution",
-              "output_id": "b3:afcb9f8f0f3cb5e901fbebb8fa65570add64dc0e4c8c9999a8f9facfb8b32b50",
+              "output_id": "b3:485de4585910fcd5d2d0d888bd477183bf4e4dc5a4275db240f11b3a18c1f6fe",
               "input_ids": [
-                "b3:782f8aca87bec76d9dcc9a56f5c1ea1c6f5af53ebaf471d7291c140f52bd892e"
+                "b3:c78ffecbf1759662e3fca1f6576b2d7753cd9b0a63a39cd4ea6c7a855520c0e5"
               ],
               "params": {
                 "tool_call_id": "call-lookup-1",
@@ -1400,13 +1355,34 @@
               }
             },
             {
-              "id": "b3:8c8f655a3039b01cc9d817e63fc068da7c64c3f2578c8427277005e324e82010",
+              "id": "b3:643f107a68da02e6715342120b5879c302ce083adb051ef14142e010a70ce557",
               "producer": "ModelResponse",
-              "output_id": "b3:2245877cdcd7b0fc8fdfdb8ab4a87077232247ab4e4b5f2c90e8f249ba683f36",
+              "output_id": "b3:bfad22c54bd463689024506e32f339d52dea7b560109d8147d8e6da3ac9b5916",
               "input_ids": [
-                "b3:06f0fed250ca69fdf5e95159fdb73149b683a7340bb57a675c9bf764703823bb"
+                "b3:965880840b8ffff31932064abc0b2a906e8aa71bad2558a6c9f0c32fb44b2806"
               ],
               "params": {}
+            },
+            {
+              "id": "b3:ad2d72d5d6b45637d08c331809ce5b99d4aa8e5b53ce47b6a71039c62ebcdac4",
+              "producer": "ModelResponse",
+              "output_id": "b3:caced096d9432898c14f89c6ac50045d0ab91f99fd2371852d745bd31ef7de01",
+              "input_ids": [
+                "b3:8c83d5680d571525522730d00400618b28cc59251d46008a204e6536a243b9d6"
+              ],
+              "params": {}
+            },
+            {
+              "id": "b3:e0b2053751838b1826b6841b30e44523f6ad0a75bd117032b492fd29e2a9c57a",
+              "producer": "ToolCallProjection",
+              "output_id": "b3:c78ffecbf1759662e3fca1f6576b2d7753cd9b0a63a39cd4ea6c7a855520c0e5",
+              "input_ids": [
+                "b3:bfad22c54bd463689024506e32f339d52dea7b560109d8147d8e6da3ac9b5916"
+              ],
+              "params": {
+                "tool_call_id": "call-lookup-1",
+                "name": "lookup"
+              }
             }
           ]
         }
@@ -2000,7 +1976,7 @@
                   }
                 }
               ],
-              "prompt_object_id": "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927",
+              "prompt_object_id": "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-malformed-1",
@@ -2094,7 +2070,7 @@
             "source": "ansi",
             "payload": {
               "content": "Invalid arguments were rejected.",
-              "prompt_object_id": "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a",
+              "prompt_object_id": "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-malformed-2",
@@ -2145,12 +2121,12 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927",
-            "assistant_message_object_id": "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
+            "prompt_object_id": "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d",
+            "assistant_message_object_id": "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a"
           },
           {
-            "prompt_object_id": "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a",
-            "assistant_message_object_id": "b3:1ea85ccb98823f366f0f632d14f48642810ab0fe3b17153ebef93ef2392402a8"
+            "prompt_object_id": "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9",
+            "assistant_message_object_id": "b3:69cc0f967b1dfb5063d78a16f24a54c2e5ed52f2e1d4b3c80101b3318b33c0f7"
           }
         ],
         "steps": [
@@ -2177,77 +2153,16 @@
         "trace": {
           "objects": [
             {
-              "id": "b3:1ea85ccb98823f366f0f632d14f48642810ab0fe3b17153ebef93ef2392402a8",
-              "kind": "assistant_message",
-              "schema": "ansi.model_output.v1",
+              "id": "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
               "data": {
-                "message": {
-                  "content": "Invalid arguments were rejected."
-                },
-                "model_output": {
-                  "message": {
-                    "content": "Invalid arguments were rejected."
-                  }
-                }
+                "payload_address": "b3:8eaf35fb4591b61e55057b4c043ac788557ddb67c6430477bb10602d4049f728"
               },
               "links": [
-                "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a"
-              ]
-            },
-            {
-              "id": "b3:2bdff10827cd9f55b2d7babb3e53a410d74831de99a276489a5d35f1d75ef942",
-              "kind": "assistant_message",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "index": 0,
-                "event_index": 0,
-                "message": {
-                  "role": "assistant",
-                  "content": null,
-                  "tool_calls": [
-                    {
-                      "id": "call-malformed-1",
-                      "type": "function",
-                      "function": {
-                        "name": "lookup",
-                        "arguments": "{\"truncated_arguments\": \"{\\\"key\\\":\"}"
-                      }
-                    },
-                    {
-                      "id": "call-canonical-1",
-                      "type": "function",
-                      "function": {
-                        "name": "bash",
-                        "arguments": "{\"command\":\"pytest\"}"
-                      }
-                    }
-                  ]
-                },
-                "source_event_type": "model",
-                "source_event_role": "",
-                "source_model_tool_calls": [
-                  {
-                    "id": "call-malformed-1",
-                    "type": "function",
-                    "function": {
-                      "name": "lookup",
-                      "arguments": "{\"key\":"
-                    }
-                  },
-                  {
-                    "id": "call-canonical-1",
-                    "type": "function",
-                    "function": {
-                      "name": "bash",
-                      "arguments": "{\"command\":\"pytest\"}"
-                    }
-                  }
-                ],
-                "source_assistant_message_object_id": "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275",
-                "representation": "full"
-              },
-              "links": [
-                "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
+                "b3:dda9f6ed7b57f6bb7dc006f08d83875a9d72055e2dff89d11a65eaf38d1ac547",
+                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
+                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5"
               ]
             },
             {
@@ -2308,7 +2223,76 @@
               "links": []
             },
             {
-              "id": "b3:60611a225f5abf62130d54fcdf4ebded5b0fa81effb428e3c9f491c87aa8fc7d",
+              "id": "b3:4f849f96f78fda0682bed154877c5d7645d69e5de968b9176136dcb91901b32c",
+              "kind": "assistant_message",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call-malformed-1",
+                      "type": "function",
+                      "function": {
+                        "name": "lookup",
+                        "arguments": "{\"truncated_arguments\": \"{\\\"key\\\":\"}"
+                      }
+                    },
+                    {
+                      "id": "call-canonical-1",
+                      "type": "function",
+                      "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"pytest\"}"
+                      }
+                    }
+                  ]
+                },
+                "source_event_type": "model",
+                "source_event_role": "",
+                "source_model_tool_calls": [
+                  {
+                    "id": "call-malformed-1",
+                    "type": "function",
+                    "function": {
+                      "name": "lookup",
+                      "arguments": "{\"key\":"
+                    }
+                  },
+                  {
+                    "id": "call-canonical-1",
+                    "type": "function",
+                    "function": {
+                      "name": "bash",
+                      "arguments": "{\"command\":\"pytest\"}"
+                    }
+                  }
+                ],
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:69cc0f967b1dfb5063d78a16f24a54c2e5ed52f2e1d4b3c80101b3318b33c0f7",
+              "kind": "assistant_message",
+              "schema": "ansi.model_output.v1",
+              "data": {
+                "message": {
+                  "content": "Invalid arguments were rejected."
+                },
+                "model_output": {
+                  "message": {
+                    "content": "Invalid arguments were rejected."
+                  }
+                }
+              },
+              "links": [
+                "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9"
+              ]
+            },
+            {
+              "id": "b3:73b35196f7f30ee320e39f6c31914697085c15b3dd9455a6aeed01acd336c6f6",
               "kind": "tool_result",
               "schema": "ansi.tool_result.v1",
               "data": {
@@ -2323,11 +2307,101 @@
                 }
               },
               "links": [
-                "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0"
+                "b3:c86f43bb2c17c3dbc3923a21fd01aed3ec2a2a54fadce7eb0067e6a7f7fa40b5"
               ]
             },
             {
-              "id": "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275",
+              "id": "b3:77faa4b0ae8d621257760f6df6f90394b2eb8120780c5eb9474ae652e2876d50",
+              "kind": "tool_result",
+              "schema": "ansi.tool_result.v1",
+              "data": {
+                "tool_call_id": "call-canonical-1",
+                "name": "bash",
+                "result": {
+                  "ok": false,
+                  "error": {
+                    "code": "invalid-tool-args",
+                    "message": "model arguments: 'timeout' is a required property"
+                  }
+                }
+              },
+              "links": [
+                "b3:c980858399bb58b635bd07348901c162311902df271bb824c40b73ef218cedba"
+              ]
+            },
+            {
+              "id": "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
+              "kind": "user_message",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "objective": "Try invalid tool arguments.",
+                "expanded_objective": "Try invalid tool arguments.",
+                "context": "",
+                "message": {
+                  "role": "user",
+                  "content": "Try invalid tool arguments.\n\ncwd:\n/workspace/ansi"
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:b8e034c3ca7fb5ec19b706ab4b242a8ea57898c3281bf893ca532a01451993cf"
+              },
+              "links": [
+                "b3:dda9f6ed7b57f6bb7dc006f08d83875a9d72055e2dff89d11a65eaf38d1ac547",
+                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
+                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
+                "b3:4f849f96f78fda0682bed154877c5d7645d69e5de968b9176136dcb91901b32c",
+                "b3:a0dac066a2ed1ed4b98e972d1ea389caf4525dd6a06d6d41abd08e842401071c",
+                "b3:de46b060d18c2178bab09a056e1cfa566e8ca5c3fe686c80a6a329774969c0e3"
+              ]
+            },
+            {
+              "id": "b3:a0dac066a2ed1ed4b98e972d1ea389caf4525dd6a06d6d41abd08e842401071c",
+              "kind": "tool_result",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "message": {
+                  "role": "tool",
+                  "tool_call_id": "call-malformed-1",
+                  "content": "{\"ok\":false,\"error\":{\"code\":\"invalid-json-args\",\"message\":\"Expecting value: line 1 column 8 (char 7)\"}}"
+                },
+                "source_event_type": "tool_result",
+                "source_event_role": "",
+                "source_tool_name": "lookup",
+                "source_tool_call_id": "call-malformed-1",
+                "source_tool_result": {
+                  "ok": false,
+                  "error": {
+                    "code": "invalid-json-args",
+                    "message": "Expecting value: line 1 column 8 (char 7)"
+                  }
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:c86f43bb2c17c3dbc3923a21fd01aed3ec2a2a54fadce7eb0067e6a7f7fa40b5",
+              "kind": "tool_call",
+              "schema": "ansi.tool_call.v1",
+              "data": {
+                "tool_call_id": "call-malformed-1",
+                "name": "lookup",
+                "input": {},
+                "arguments": "{\"key\":"
+              },
+              "links": [
+                "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a"
+              ]
+            },
+            {
+              "id": "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -2375,89 +2449,11 @@
                 }
               },
               "links": [
-                "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927"
+                "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d"
               ]
             },
             {
-              "id": "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:79c4e82853530445940ca8c425b4159970520710f6ddf9146169aef35066a20e"
-              },
-              "links": [
-                "b3:e2b79db9ba71707d7722631578854c5ec5af7c16e92b28d391fdbdce6243fd7a",
-                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
-                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5"
-              ]
-            },
-            {
-              "id": "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
-              "kind": "user_message",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "objective": "Try invalid tool arguments.",
-                "expanded_objective": "Try invalid tool arguments.",
-                "context": "",
-                "message": {
-                  "role": "user",
-                  "content": "Try invalid tool arguments.\n\ncwd:\n/workspace/ansi"
-                },
-                "representation": "full"
-              },
-              "links": []
-            },
-            {
-              "id": "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:050d0ef4e6a1e91b3e3f3cefbe8dccc2f5e2118b901fbd43959070adfdfe1828"
-              },
-              "links": [
-                "b3:e2b79db9ba71707d7722631578854c5ec5af7c16e92b28d391fdbdce6243fd7a",
-                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
-                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
-                "b3:2bdff10827cd9f55b2d7babb3e53a410d74831de99a276489a5d35f1d75ef942",
-                "b3:f114e185c7bfa089833f7e6ab186d305d4c7c09252e1fc9b085cec2f4c29f319",
-                "b3:e4e232d3a6e9bf4fdbf7e5117f040b7b1c9e61af26b5efc255639281a1b52ab6"
-              ]
-            },
-            {
-              "id": "b3:b31059fef8e48bc5d31160bad37937f5c0e7dccd683e2f9398c54b9b072c8021",
-              "kind": "tool_result",
-              "schema": "ansi.tool_result.v1",
-              "data": {
-                "tool_call_id": "call-canonical-1",
-                "name": "bash",
-                "result": {
-                  "ok": false,
-                  "error": {
-                    "code": "invalid-tool-args",
-                    "message": "model arguments: 'timeout' is a required property"
-                  }
-                }
-              },
-              "links": [
-                "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35"
-              ]
-            },
-            {
-              "id": "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0",
-              "kind": "tool_call",
-              "schema": "ansi.tool_call.v1",
-              "data": {
-                "tool_call_id": "call-malformed-1",
-                "name": "lookup",
-                "input": {},
-                "arguments": "{\"key\":"
-              },
-              "links": [
-                "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
-              ]
-            },
-            {
-              "id": "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35",
+              "id": "b3:c980858399bb58b635bd07348901c162311902df271bb824c40b73ef218cedba",
               "kind": "tool_call",
               "schema": "ansi.tool_call.v1",
               "data": {
@@ -2469,15 +2465,15 @@
                 "arguments": "{\"command\":\"pytest\"}"
               },
               "links": [
-                "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
+                "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a"
               ]
             },
             {
-              "id": "b3:e2b79db9ba71707d7722631578854c5ec5af7c16e92b28d391fdbdce6243fd7a",
+              "id": "b3:dda9f6ed7b57f6bb7dc006f08d83875a9d72055e2dff89d11a65eaf38d1ac547",
               "kind": "system_prompt",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.\n- bash(command, timeout): Execute a shell command.",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.\n- bash(command, timeout): Execute a shell command.",
                 "base_prompt": "Answer plainly.",
                 "allowed_tools": [
                   "test.lookup",
@@ -2485,19 +2481,17 @@
                 ],
                 "message": {
                   "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.\n- bash(command, timeout): Execute a shell command."
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.\n- bash(command, timeout): Execute a shell command."
                 },
                 "representation": "full"
               },
               "links": []
             },
             {
-              "id": "b3:e4e232d3a6e9bf4fdbf7e5117f040b7b1c9e61af26b5efc255639281a1b52ab6",
+              "id": "b3:de46b060d18c2178bab09a056e1cfa566e8ca5c3fe686c80a6a329774969c0e3",
               "kind": "tool_result",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 2,
-                "event_index": 4,
                 "message": {
                   "role": "tool",
                   "tool_call_id": "call-canonical-1",
@@ -2514,85 +2508,18 @@
                     "message": "model arguments: 'timeout' is a required property"
                   }
                 },
-                "source_tool_result_object_id": "b3:b31059fef8e48bc5d31160bad37937f5c0e7dccd683e2f9398c54b9b072c8021",
-                "source_tool_call_object_id": "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35",
                 "representation": "full"
               },
-              "links": [
-                "b3:b31059fef8e48bc5d31160bad37937f5c0e7dccd683e2f9398c54b9b072c8021",
-                "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35"
-              ]
-            },
-            {
-              "id": "b3:f114e185c7bfa089833f7e6ab186d305d4c7c09252e1fc9b085cec2f4c29f319",
-              "kind": "tool_result",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "index": 1,
-                "event_index": 2,
-                "message": {
-                  "role": "tool",
-                  "tool_call_id": "call-malformed-1",
-                  "content": "{\"ok\":false,\"error\":{\"code\":\"invalid-json-args\",\"message\":\"Expecting value: line 1 column 8 (char 7)\"}}"
-                },
-                "source_event_type": "tool_result",
-                "source_event_role": "",
-                "source_tool_name": "lookup",
-                "source_tool_call_id": "call-malformed-1",
-                "source_tool_result": {
-                  "ok": false,
-                  "error": {
-                    "code": "invalid-json-args",
-                    "message": "Expecting value: line 1 column 8 (char 7)"
-                  }
-                },
-                "source_tool_result_object_id": "b3:60611a225f5abf62130d54fcdf4ebded5b0fa81effb428e3c9f491c87aa8fc7d",
-                "source_tool_call_object_id": "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0",
-                "representation": "full"
-              },
-              "links": [
-                "b3:60611a225f5abf62130d54fcdf4ebded5b0fa81effb428e3c9f491c87aa8fc7d",
-                "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0"
-              ]
+              "links": []
             }
           ],
           "derivations": [
             {
-              "id": "b3:23d5bd3bec9cd8bb148dd1ee0daee18ce1665c5e5618473ebf463ce504f47274",
-              "producer": "ToolExecution",
-              "output_id": "b3:60611a225f5abf62130d54fcdf4ebded5b0fa81effb428e3c9f491c87aa8fc7d",
-              "input_ids": [
-                "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0"
-              ],
-              "params": {
-                "tool_call_id": "call-malformed-1",
-                "name": "lookup"
-              }
-            },
-            {
-              "id": "b3:2d6bb696218f56af69a79dbddd59c384074f0418d6be1ffc79cdc2ac0fcbbae5",
+              "id": "b3:212db076ed5b3b704c2bef234f6fccf7a221ddd63c4c87fb3789b443a5eaf8e8",
               "producer": "PromptBuilder",
-              "output_id": "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a",
+              "output_id": "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d",
               "input_ids": [
-                "b3:e2b79db9ba71707d7722631578854c5ec5af7c16e92b28d391fdbdce6243fd7a",
-                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
-                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
-                "b3:2bdff10827cd9f55b2d7babb3e53a410d74831de99a276489a5d35f1d75ef942",
-                "b3:f114e185c7bfa089833f7e6ab186d305d4c7c09252e1fc9b085cec2f4c29f319",
-                "b3:e4e232d3a6e9bf4fdbf7e5117f040b7b1c9e61af26b5efc255639281a1b52ab6"
-              ],
-              "params": {
-                "max_tokens": 8192,
-                "selected_model": "unit-model",
-                "thinking": null
-              }
-            },
-            {
-              "id": "b3:33b2cc22fb9ff28e3bd82045148c4f8f2d33f7394332fff22101856e2b8ac631",
-              "producer": "PromptBuilder",
-              "output_id": "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927",
-              "input_ids": [
-                "b3:e2b79db9ba71707d7722631578854c5ec5af7c16e92b28d391fdbdce6243fd7a",
+                "b3:dda9f6ed7b57f6bb7dc006f08d83875a9d72055e2dff89d11a65eaf38d1ac547",
                 "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
                 "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5"
               ],
@@ -2603,11 +2530,38 @@
               }
             },
             {
-              "id": "b3:35e9138a125a7662bc0e484c1c8da796f5c9973143a6dfa01d85972ede9c6f86",
-              "producer": "ToolCallProjection",
-              "output_id": "b3:c425e2d48502b2dcbe6de52220a1d128e7def10e1e3c58c0a8a27cf6f4d1d9e0",
+              "id": "b3:5dff9da842898e806b76ef23227e4643df2abd02a118bcc030c6aa1093f829f0",
+              "producer": "PromptBuilder",
+              "output_id": "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9",
               "input_ids": [
-                "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
+                "b3:dda9f6ed7b57f6bb7dc006f08d83875a9d72055e2dff89d11a65eaf38d1ac547",
+                "b3:4368f87c22be891fa8c145219aec854a2f05f90351027c7e93262b85ce71e564",
+                "b3:949e0623c24371666f17c7ed07c5c6fecb4671015f2c2a0c3d7257bf1a4530d5",
+                "b3:4f849f96f78fda0682bed154877c5d7645d69e5de968b9176136dcb91901b32c",
+                "b3:a0dac066a2ed1ed4b98e972d1ea389caf4525dd6a06d6d41abd08e842401071c",
+                "b3:de46b060d18c2178bab09a056e1cfa566e8ca5c3fe686c80a6a329774969c0e3"
+              ],
+              "params": {
+                "max_tokens": 8192,
+                "selected_model": "unit-model",
+                "thinking": null
+              }
+            },
+            {
+              "id": "b3:77f10fd790a70c474c83f479a926878b50c6d2a65d22a13bcca5ea6b8763931f",
+              "producer": "ModelResponse",
+              "output_id": "b3:69cc0f967b1dfb5063d78a16f24a54c2e5ed52f2e1d4b3c80101b3318b33c0f7",
+              "input_ids": [
+                "b3:9bec68ad679e83d72e1cf8d6a4dd4ba4af9a491db85ba62f9d2754c17be276c9"
+              ],
+              "params": {}
+            },
+            {
+              "id": "b3:9df37b95e4ce93e9c1fda766d9adaf5785ea4128d461bbbed02b46fb397aacda",
+              "producer": "ToolCallProjection",
+              "output_id": "b3:c86f43bb2c17c3dbc3923a21fd01aed3ec2a2a54fadce7eb0067e6a7f7fa40b5",
+              "input_ids": [
+                "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a"
               ],
               "params": {
                 "tool_call_id": "call-malformed-1",
@@ -2615,23 +2569,20 @@
               }
             },
             {
-              "id": "b3:5bcc56f9dd8e9f8602f3512c355bfd7d27f9512ad38d85a5fa7f2ef2acd14c76",
-              "producer": "ToolCallProjection",
-              "output_id": "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35",
+              "id": "b3:ba2eeaaabef784bc03982f7214f6312a6dbf621e27c39cecf385481ee2c419ed",
+              "producer": "ModelResponse",
+              "output_id": "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a",
               "input_ids": [
-                "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275"
+                "b3:2fc0e3bb501460aca199bd243ae11f7755ae305494bbcb373e8c5adb453abf9d"
               ],
-              "params": {
-                "tool_call_id": "call-canonical-1",
-                "name": "bash"
-              }
+              "params": {}
             },
             {
-              "id": "b3:6070bc5e04304cc3094cd3873f81343520f7dd763e623630281a08c0327aca92",
+              "id": "b3:bcedefa501cdcacd145e68f112ea609fb8e1f0f3477f6394bd55822a07738257",
               "producer": "ToolExecution",
-              "output_id": "b3:b31059fef8e48bc5d31160bad37937f5c0e7dccd683e2f9398c54b9b072c8021",
+              "output_id": "b3:77faa4b0ae8d621257760f6df6f90394b2eb8120780c5eb9474ae652e2876d50",
               "input_ids": [
-                "b3:d038ff68fcab152295178dcb2665fcab852bf2b9c308e10347a91ddf98ce9d35"
+                "b3:c980858399bb58b635bd07348901c162311902df271bb824c40b73ef218cedba"
               ],
               "params": {
                 "tool_call_id": "call-canonical-1",
@@ -2639,22 +2590,28 @@
               }
             },
             {
-              "id": "b3:cab026ab59f2bfe7cc2599370347cb9659c980ca4b0b17e3a38fdab066ececea",
-              "producer": "ModelResponse",
-              "output_id": "b3:1ea85ccb98823f366f0f632d14f48642810ab0fe3b17153ebef93ef2392402a8",
+              "id": "b3:ddf1358107f4bba487faa02fd2fd7b7dda1aa7450325883e034fb58e7d803276",
+              "producer": "ToolExecution",
+              "output_id": "b3:73b35196f7f30ee320e39f6c31914697085c15b3dd9455a6aeed01acd336c6f6",
               "input_ids": [
-                "b3:b07a7ca940b672a84421e46b43bed083ef26c2e19c06541976ce7b999acb344a"
+                "b3:c86f43bb2c17c3dbc3923a21fd01aed3ec2a2a54fadce7eb0067e6a7f7fa40b5"
               ],
-              "params": {}
+              "params": {
+                "tool_call_id": "call-malformed-1",
+                "name": "lookup"
+              }
             },
             {
-              "id": "b3:e73d6d372ed30bad0cfb761cd6ac6b2e441ddd4c9d82811175b115ea9f49b176",
-              "producer": "ModelResponse",
-              "output_id": "b3:7a410056a16dd1b037ba945c562e76055712fee6eac1d026631fff74ff851275",
+              "id": "b3:e2c98baf95e01e8de3e48bc80ae0f3326c96a0d20777cdb90c6f823f8073cbe3",
+              "producer": "ToolCallProjection",
+              "output_id": "b3:c980858399bb58b635bd07348901c162311902df271bb824c40b73ef218cedba",
               "input_ids": [
-                "b3:8f8b986622e5c0866eedacb754327a5a858890b4176d78df42762d65d6603927"
+                "b3:c896e82ecfa5c41004dc57a10e1b991f059745338d717b772caa3c27721e9f2a"
               ],
-              "params": {}
+              "params": {
+                "tool_call_id": "call-canonical-1",
+                "name": "bash"
+              }
             }
           ]
         }
@@ -2783,7 +2740,7 @@
                   }
                 }
               ],
-              "prompt_object_id": "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69",
+              "prompt_object_id": "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-codex-1",
@@ -2920,7 +2877,7 @@
                   }
                 }
               ],
-              "prompt_object_id": "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801",
+              "prompt_object_id": "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-codex-2",
@@ -2934,7 +2891,7 @@
             "source": "ansi",
             "payload": {
               "content": "The command passed.",
-              "prompt_object_id": "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18",
+              "prompt_object_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
               "_timeline_type": "model"
             },
             "idempotency_key": "ansi.model_call.completed:model-codex-3",
@@ -2972,16 +2929,16 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69",
-            "assistant_message_object_id": "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac"
+            "prompt_object_id": "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97",
+            "assistant_message_object_id": "b3:2483b5661f19f0269dc274f334b89aadcb69e7c97c8c2ae264b59f0eb5556914"
           },
           {
-            "prompt_object_id": "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801",
-            "assistant_message_object_id": "b3:0c49d477101963acf9c4256823f2c26b24c4b664b7fc3066511ec4d3ecfa08d2"
+            "prompt_object_id": "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4",
+            "assistant_message_object_id": "b3:5063c469af133692c48ad1a4bc1267ed7c96f4ef6f4dc36bd3561ee867cf783c"
           },
           {
-            "prompt_object_id": "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18",
-            "assistant_message_object_id": "b3:20a5560b98ea0e88f7dcd7e694a46bf197662ea46236f544e0d7b2db262653f4"
+            "prompt_object_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
+            "assistant_message_object_id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1"
           }
         ],
         "steps": [
@@ -3025,7 +2982,54 @@
         "trace": {
           "objects": [
             {
-              "id": "b3:0c49d477101963acf9c4256823f2c26b24c4b664b7fc3066511ec4d3ecfa08d2",
+              "id": "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+              "kind": "system_prompt",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- bash(command): Execute a shell command.",
+                "base_prompt": "Answer plainly.",
+                "allowed_tools": [
+                  "ansi.bash"
+                ],
+                "message": {
+                  "role": "system",
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- bash(command): Execute a shell command."
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:8179dff665241de4763f932a57a361ffb55798cbc321dee580da146321706dd0"
+              },
+              "links": [
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
+                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5"
+              ]
+            },
+            {
+              "id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:6a2846424a40984450de69f7b45f55efe555ac974231aacf01a9e748d37ed0af"
+              },
+              "links": [
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
+                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
+                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
+                "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1",
+                "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066"
+              ]
+            },
+            {
+              "id": "b3:2483b5661f19f0269dc274f334b89aadcb69e7c97c8c2ae264b59f0eb5556914",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
@@ -3057,102 +3061,50 @@
                 }
               },
               "links": [
-                "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801"
+                "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97"
               ]
             },
             {
-              "id": "b3:167dd9a8558ad74426985141700e374d90ce2748a6091b5aac73b13f6c0d90b2",
-              "kind": "tool_result",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "index": 1,
-                "event_index": 4,
-                "message": {
-                  "role": "tool",
-                  "tool_call_id": "call-codex-1",
-                  "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"tests passed\"}]}"
-                },
-                "source_event_type": "tool_result",
-                "source_event_role": "",
-                "source_tool_name": "bash",
-                "source_tool_call_id": "call-codex-1",
-                "source_tool_result": {
-                  "ok": true,
-                  "content": [
-                    {
-                      "type": "text",
-                      "text": "tests passed"
-                    }
-                  ]
-                },
-                "source_tool_result_object_id": "b3:3663e935106d19252ddfe4b9d7076033523c361be09e6e386dbba7f286cecdbc",
-                "source_tool_call_object_id": "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9",
-                "representation": "full"
-              },
-              "links": [
-                "b3:3663e935106d19252ddfe4b9d7076033523c361be09e6e386dbba7f286cecdbc",
-                "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9"
-              ]
-            },
-            {
-              "id": "b3:20a5560b98ea0e88f7dcd7e694a46bf197662ea46236f544e0d7b2db262653f4",
+              "id": "b3:5063c469af133692c48ad1a4bc1267ed7c96f4ef6f4dc36bd3561ee867cf783c",
               "kind": "assistant_message",
               "schema": "ansi.model_output.v1",
               "data": {
                 "message": {
-                  "content": "The command passed."
+                  "tool_calls": [
+                    {
+                      "id": "call-codex-1",
+                      "type": "function",
+                      "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"pytest\"}"
+                      }
+                    }
+                  ]
                 },
                 "model_output": {
                   "message": {
-                    "content": "The command passed."
+                    "tool_calls": [
+                      {
+                        "id": "call-codex-1",
+                        "type": "function",
+                        "function": {
+                          "name": "bash",
+                          "arguments": "{\"command\":\"pytest\"}"
+                        }
+                      }
+                    ]
                   }
                 }
               },
               "links": [
-                "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18"
+                "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4"
               ]
             },
             {
-              "id": "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:aed2251ac9f72026554eb6cd30f2bf563fd7c4a78ad336cd75159a90703d051e"
-              },
-              "links": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
-                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5"
-              ]
-            },
-            {
-              "id": "b3:3663e935106d19252ddfe4b9d7076033523c361be09e6e386dbba7f286cecdbc",
-              "kind": "tool_result",
-              "schema": "ansi.tool_result.v1",
-              "data": {
-                "tool_call_id": "call-codex-1",
-                "name": "bash",
-                "result": {
-                  "ok": true,
-                  "content": [
-                    {
-                      "type": "text",
-                      "text": "tests passed"
-                    }
-                  ]
-                }
-              },
-              "links": [
-                "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9"
-              ]
-            },
-            {
-              "id": "b3:82295b99d35342c1c7b1e8028c8801fc12ec86e9879294f8d533069d79ca52c1",
+              "id": "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
               "kind": "assistant_message",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 0,
-                "event_index": 0,
                 "message": {
                   "role": "assistant",
                   "content": null,
@@ -3179,11 +3131,50 @@
                     }
                   }
                 ],
-                "source_assistant_message_object_id": "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac",
                 "representation": "full"
               },
+              "links": []
+            },
+            {
+              "id": "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1",
+              "kind": "tool_result",
+              "schema": "ansi.prompt_component.v2",
+              "data": {
+                "message": {
+                  "role": "tool",
+                  "tool_call_id": "call-codex-1",
+                  "content": "{\"ok\":true,\"content\":[{\"text\":\"tests passed\",\"type\":\"text\"}]}"
+                },
+                "source_event_type": "tool_result",
+                "source_event_role": "",
+                "source_tool_name": "bash",
+                "source_tool_call_id": "call-codex-1",
+                "source_tool_result": {
+                  "ok": true,
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "tests passed"
+                    }
+                  ]
+                },
+                "representation": "full"
+              },
+              "links": []
+            },
+            {
+              "id": "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
+              "data": {
+                "payload_address": "b3:4f479a118e6b2f8dfef03c07675a1270a952da7775560e6be5944d45b14ccbc1"
+              },
               "links": [
-                "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac"
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
+                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
+                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
+                "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1"
               ]
             },
             {
@@ -3220,6 +3211,40 @@
               "links": []
             },
             {
+              "id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1",
+              "kind": "assistant_message",
+              "schema": "ansi.model_output.v1",
+              "data": {
+                "message": {
+                  "content": "The command passed."
+                },
+                "model_output": {
+                  "message": {
+                    "content": "The command passed."
+                  }
+                }
+              },
+              "links": [
+                "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b"
+              ]
+            },
+            {
+              "id": "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df",
+              "kind": "tool_call",
+              "schema": "ansi.tool_call.v1",
+              "data": {
+                "tool_call_id": "call-codex-1",
+                "name": "bash",
+                "input": {
+                  "command": "pytest"
+                },
+                "arguments": "{\"command\":\"pytest\"}"
+              },
+              "links": [
+                "b3:2483b5661f19f0269dc274f334b89aadcb69e7c97c8c2ae264b59f0eb5556914"
+              ]
+            },
+            {
               "id": "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
               "kind": "user_message",
               "schema": "ansi.prompt_component.v2",
@@ -3236,48 +3261,31 @@
               "links": []
             },
             {
-              "id": "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac",
-              "kind": "assistant_message",
-              "schema": "ansi.model_output.v1",
+              "id": "b3:ba60f98bb05f564770c8687a72e416137881aafc149742c02b0c5bb106091bd0",
+              "kind": "tool_result",
+              "schema": "ansi.tool_result.v1",
               "data": {
-                "message": {
-                  "tool_calls": [
+                "tool_call_id": "call-codex-1",
+                "name": "bash",
+                "result": {
+                  "ok": true,
+                  "content": [
                     {
-                      "id": "call-codex-1",
-                      "type": "function",
-                      "function": {
-                        "name": "bash",
-                        "arguments": "{\"command\":\"pytest\"}"
-                      }
+                      "type": "text",
+                      "text": "tests passed"
                     }
                   ]
-                },
-                "model_output": {
-                  "message": {
-                    "tool_calls": [
-                      {
-                        "id": "call-codex-1",
-                        "type": "function",
-                        "function": {
-                          "name": "bash",
-                          "arguments": "{\"command\":\"pytest\"}"
-                        }
-                      }
-                    ]
-                  }
                 }
               },
               "links": [
-                "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69"
+                "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df"
               ]
             },
             {
-              "id": "b3:c0704b1da86dd113c936d2f2930df4e5a27bbf3f79af364b704ac0f02a98f7f3",
+              "id": "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066",
               "kind": "assistant_message",
               "schema": "ansi.prompt_component.v2",
               "data": {
-                "index": 2,
-                "event_index": 6,
                 "message": {
                   "role": "assistant",
                   "content": null,
@@ -3304,74 +3312,7 @@
                     }
                   }
                 ],
-                "source_assistant_message_object_id": "b3:0c49d477101963acf9c4256823f2c26b24c4b664b7fc3066511ec4d3ecfa08d2",
-                "representation": "full"
-              },
-              "links": [
-                "b3:0c49d477101963acf9c4256823f2c26b24c4b664b7fc3066511ec4d3ecfa08d2"
-              ]
-            },
-            {
-              "id": "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:a42473baaf1623c20dc752621957534db9e4c85ac9efd159c8570fe4f2c3a87b"
-              },
-              "links": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
-                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
-                "b3:82295b99d35342c1c7b1e8028c8801fc12ec86e9879294f8d533069d79ca52c1",
-                "b3:167dd9a8558ad74426985141700e374d90ce2748a6091b5aac73b13f6c0d90b2",
-                "b3:c0704b1da86dd113c936d2f2930df4e5a27bbf3f79af364b704ac0f02a98f7f3"
-              ]
-            },
-            {
-              "id": "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9",
-              "kind": "tool_call",
-              "schema": "ansi.tool_call.v1",
-              "data": {
-                "tool_call_id": "call-codex-1",
-                "name": "bash",
-                "input": {
-                  "command": "pytest"
-                },
-                "arguments": "{\"command\":\"pytest\"}"
-              },
-              "links": [
-                "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac"
-              ]
-            },
-            {
-              "id": "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
-              "data": {
-                "payload_address": "b3:11e07ceaea5b9ddcc90786883218db2c4acf4a4bb8d3eb35e59f8a5db514302c"
-              },
-              "links": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
-                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
-                "b3:82295b99d35342c1c7b1e8028c8801fc12ec86e9879294f8d533069d79ca52c1",
-                "b3:167dd9a8558ad74426985141700e374d90ce2748a6091b5aac73b13f6c0d90b2"
-              ]
-            },
-            {
-              "id": "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-              "kind": "system_prompt",
-              "schema": "ansi.prompt_component.v2",
-              "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- bash(command): Execute a shell command.",
-                "base_prompt": "Answer plainly.",
-                "allowed_tools": [
-                  "ansi.bash"
-                ],
-                "message": {
-                  "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- bash(command): Execute a shell command."
-                },
+                "occurrence": 1,
                 "representation": "full"
               },
               "links": []
@@ -3379,11 +3320,20 @@
           ],
           "derivations": [
             {
-              "id": "b3:0c766d921e4b2f21de582b6f411923a58152cea303d115027064ffaeebd548e0",
+              "id": "b3:06fae8ff5b12fdc832d214ff1623d5353d8cbf89516858d441817165390423cf",
+              "producer": "ModelResponse",
+              "output_id": "b3:a014fe57613f2c1682d1b61da4b169c1a8027cbe5af0015396323fc5a86783e1",
+              "input_ids": [
+                "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b"
+              ],
+              "params": {}
+            },
+            {
+              "id": "b3:1793e48290f37720abac3bd12590b79d50d9358f0402a58754950837e16f0a75",
               "producer": "ToolCallProjection",
-              "output_id": "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9",
+              "output_id": "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df",
               "input_ids": [
-                "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac"
+                "b3:2483b5661f19f0269dc274f334b89aadcb69e7c97c8c2ae264b59f0eb5556914"
               ],
               "params": {
                 "tool_call_id": "call-codex-1",
@@ -3391,55 +3341,37 @@
               }
             },
             {
-              "id": "b3:16ef9819287cd2aa22c877690f1e302675ca41ffb29ac0c00fdeb39ecd4691c4",
-              "producer": "ModelResponse",
-              "output_id": "b3:0c49d477101963acf9c4256823f2c26b24c4b664b7fc3066511ec4d3ecfa08d2",
+              "id": "b3:33299eb6deacf89995eae80e28e32f61f3427987d530e03b80fd4a5d47721d67",
+              "producer": "PromptBuilder",
+              "output_id": "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4",
               "input_ids": [
-                "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801"
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
+                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
+                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
+                "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1"
+              ],
+              "params": {
+                "max_tokens": 8192,
+                "selected_model": "unit-model",
+                "thinking": null
+              }
+            },
+            {
+              "id": "b3:38ff1070b634cda304c5bd3685e251a66103967a38951f1218d42e209c0e7e03",
+              "producer": "ModelResponse",
+              "output_id": "b3:2483b5661f19f0269dc274f334b89aadcb69e7c97c8c2ae264b59f0eb5556914",
+              "input_ids": [
+                "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97"
               ],
               "params": {}
             },
             {
-              "id": "b3:22c78777edfc33b39587fcbba68df68c41ff70f9ed58aebdf1d90bcaf2583029",
-              "producer": "PromptBuilder",
-              "output_id": "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18",
-              "input_ids": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
-                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
-                "b3:82295b99d35342c1c7b1e8028c8801fc12ec86e9879294f8d533069d79ca52c1",
-                "b3:167dd9a8558ad74426985141700e374d90ce2748a6091b5aac73b13f6c0d90b2",
-                "b3:c0704b1da86dd113c936d2f2930df4e5a27bbf3f79af364b704ac0f02a98f7f3"
-              ],
-              "params": {
-                "max_tokens": 8192,
-                "selected_model": "unit-model",
-                "thinking": null
-              }
-            },
-            {
-              "id": "b3:31b61831ee763957c755a2f753f3d519b147465b8e234220788e9c7fa8669cc7",
-              "producer": "PromptBuilder",
-              "output_id": "b3:dc1acdf80413474c5df63fcfe0214c5adcf3b5a4abac2f766e0d1168ff16b801",
-              "input_ids": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
-                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
-                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
-                "b3:82295b99d35342c1c7b1e8028c8801fc12ec86e9879294f8d533069d79ca52c1",
-                "b3:167dd9a8558ad74426985141700e374d90ce2748a6091b5aac73b13f6c0d90b2"
-              ],
-              "params": {
-                "max_tokens": 8192,
-                "selected_model": "unit-model",
-                "thinking": null
-              }
-            },
-            {
-              "id": "b3:44ba49bd310eaf7714c41604666d6109e70a546e4238fdd1ffba221001b0c5e6",
+              "id": "b3:55a25194b5e2c7dcd9d6783fa322a1c60d339867b91ef64cb3a0af0d110b2c8e",
               "producer": "ToolExecution",
-              "output_id": "b3:3663e935106d19252ddfe4b9d7076033523c361be09e6e386dbba7f286cecdbc",
+              "output_id": "b3:ba60f98bb05f564770c8687a72e416137881aafc149742c02b0c5bb106091bd0",
               "input_ids": [
-                "b3:d4757aeffad7d0e78a638a33cc3ae3c716ebb11ce55ef2815b481861b86a9eb9"
+                "b3:a14ca2b537003312cf4f07c8296ecbcedefe100a7bbd8da5b07e544e2837b3df"
               ],
               "params": {
                 "tool_call_id": "call-codex-1",
@@ -3447,29 +3379,38 @@
               }
             },
             {
-              "id": "b3:54f10f7a2de903d9aea79f316cfa517591e690328077bac53b4cb6d7c84da88b",
-              "producer": "ModelResponse",
-              "output_id": "b3:20a5560b98ea0e88f7dcd7e694a46bf197662ea46236f544e0d7b2db262653f4",
-              "input_ids": [
-                "b3:cae7f045ad715d4b9dfd1ad6476f41e9d817c19de8e4948fefd27f0965dd1d18"
-              ],
-              "params": {}
-            },
-            {
-              "id": "b3:a4086f923ccbc1f5c0ac9357c97f95a7ba3c7170f3c62a39b769b0c38e6d092c",
-              "producer": "ModelResponse",
-              "output_id": "b3:b083f1eb4bfe303dba28acbd933886858a794c9df471728812e7de4e607930ac",
-              "input_ids": [
-                "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69"
-              ],
-              "params": {}
-            },
-            {
-              "id": "b3:dd849efb6661f29a5d787f8f52c0b14d4bd7e80a2a92e948ff304ccdd4ce699e",
+              "id": "b3:66b9d5c1cf8ef4ebfdbef30529b4bf1d3e1cf70eaf471b9578a7cddd688b4ee8",
               "producer": "PromptBuilder",
-              "output_id": "b3:233894e4c2e4e3fbbdd6e991fced5a2c236751cf34e3fe0fb4871ecc63ca0f69",
+              "output_id": "b3:1e71044fde4aa332d64cfa2f534c3ce1229c93d57ef3532cef409bd4254c709b",
               "input_ids": [
-                "b3:f39a6c516fb053748ffdc134d788f4a24cad8914db6183fc336dc10aca74f5ca",
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
+                "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
+                "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5",
+                "b3:5077ef8a88a3858bfaae04975b92aedc66c73ff99e6b0405abee9cea17ec807f",
+                "b3:67b27c7f53691878f840b029f5c2d205c48a5f318847f4e8da3e200dedebbeb1",
+                "b3:fad7ea721e340d865d29e4e1d7f57dcd9d748a83855d6237c0c71e9b709db066"
+              ],
+              "params": {
+                "max_tokens": 8192,
+                "selected_model": "unit-model",
+                "thinking": null
+              }
+            },
+            {
+              "id": "b3:b4df988f5fd28f49d301af440066c07ff6532615e50f934356db0998721fc64a",
+              "producer": "ModelResponse",
+              "output_id": "b3:5063c469af133692c48ad1a4bc1267ed7c96f4ef6f4dc36bd3561ee867cf783c",
+              "input_ids": [
+                "b3:8a54f3bd131a754b589b81d2aaad36ccc05d029565a687ce080f1f6ffe4cd0c4"
+              ],
+              "params": {}
+            },
+            {
+              "id": "b3:dca11ab89b8a886b84384b3ef538e5feca2ae5a3e9e5c197589c4c7dc76c85d6",
+              "producer": "PromptBuilder",
+              "output_id": "b3:0a97355c637ac7adcf03cad104c31f454311477d1953c6cdc441aec2a8e16d97",
+              "input_ids": [
+                "b3:014dac171830facdca6f078bf5af91e19ece0701d8db394e661ab38ec7f3abdc",
                 "b3:9bced72ef1a976e894dec93388d4961019e20ad6ceb7f69bfdd7f57b12c0c2a8",
                 "b3:a60e94d75ae68c0e5c0877f616fcf089472e277f02cb350327b4ea35df5320b5"
               ],
@@ -5683,7 +5624,7 @@
         "requests": [],
         "prompt_traces": [
           {
-            "prompt_object_id": "b3:b4780970ca24e3db3b4cdbf2a935ad77b0591d123eb02adf06860875b4884fa4",
+            "prompt_object_id": "b3:0c7c0a7e5e3778026aeb879c985bcddc6c83947bba5508e2e9ae0358c175ccd1",
             "assistant_message_object_id": null
           }
         ],
@@ -5699,20 +5640,17 @@
         "trace": {
           "objects": [
             {
-              "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "kind": "system_prompt",
-              "schema": "ansi.prompt_component.v2",
+              "id": "b3:0c7c0a7e5e3778026aeb879c985bcddc6c83947bba5508e2e9ae0358c175ccd1",
+              "kind": "prompt",
+              "schema": "ansi.prompt.v2",
               "data": {
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-                "base_prompt": "Answer plainly.",
-                "allowed_tools": [],
-                "message": {
-                  "role": "system",
-                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-                },
-                "representation": "full"
+                "payload_address": "b3:8c4e781fba03a9a5d3df82536967c54e59d2d2a2866c72403b18441721cbc528"
               },
-              "links": []
+              "links": [
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+                "b3:e2c9e6da61a4507273eb593acff3704abbe69e28dd00258e0af7d6e40514af8e"
+              ]
             },
             {
               "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
@@ -5726,17 +5664,20 @@
               "links": []
             },
             {
-              "id": "b3:b4780970ca24e3db3b4cdbf2a935ad77b0591d123eb02adf06860875b4884fa4",
-              "kind": "prompt",
-              "schema": "ansi.prompt.v2",
+              "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "kind": "system_prompt",
+              "schema": "ansi.prompt_component.v2",
               "data": {
-                "payload_address": "b3:cfad05d09d50761a8bf6358020be58ded8f6a922dcdecf6ee52455ba4b7000a9"
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+                "base_prompt": "Answer plainly.",
+                "allowed_tools": [],
+                "message": {
+                  "role": "system",
+                  "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+                },
+                "representation": "full"
               },
-              "links": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-                "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-                "b3:e2c9e6da61a4507273eb593acff3704abbe69e28dd00258e0af7d6e40514af8e"
-              ]
+              "links": []
             },
             {
               "id": "b3:e2c9e6da61a4507273eb593acff3704abbe69e28dd00258e0af7d6e40514af8e",
@@ -5757,11 +5698,11 @@
           ],
           "derivations": [
             {
-              "id": "b3:6339d75c2b554452124f44afda603646064ad4dc5cef2c01bc0766cc8be3c534",
+              "id": "b3:2f1eae8ec65d33b156c727f26cc3968652159514099c8da5a1c5716c29173fd5",
               "producer": "PromptBuilder",
-              "output_id": "b3:b4780970ca24e3db3b4cdbf2a935ad77b0591d123eb02adf06860875b4884fa4",
+              "output_id": "b3:0c7c0a7e5e3778026aeb879c985bcddc6c83947bba5508e2e9ae0358c175ccd1",
               "input_ids": [
-                "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+                "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
                 "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
                 "b3:e2c9e6da61a4507273eb593acff3704abbe69e28dd00258e0af7d6e40514af8e"
               ],

@@ -1,15 +1,13 @@
 //! Prepares the micro-VM boot bundle and cached OCI ext4 rootfs before starting an ANSI runtime.
 
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::host::oci::{ImageReference, OciCache};
 use crate::host::project_config::DEFAULT_OCI_IMAGE;
-use crate::host::{ProjectConfig, VmConfig};
+use crate::host::{ProjectConfig, VmConfig, VmLaunchConfig};
 
 use super::CliError;
 
@@ -42,11 +40,7 @@ pub(super) fn cache_dir() -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn launch(
-    workspace: &Path,
-    arguments: &[OsString],
-    extra_runners: &[&str],
-) -> Result<u8, CliError> {
+pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), CliError> {
     if !cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(
@@ -112,9 +106,6 @@ pub(super) fn launch(
     }
     let configuration = fs::read_to_string(output.path())?;
     let mut configuration = configuration.lines();
-    let controller = configuration
-        .next()
-        .ok_or_else(|| io::Error::other("missing VM controller"))?;
     let executor = configuration
         .next()
         .ok_or_else(|| io::Error::other("missing VM executor"))?;
@@ -124,7 +115,6 @@ pub(super) fn launch(
     let initrd = configuration
         .next()
         .ok_or_else(|| io::Error::other("missing VM initrd"))?;
-    let controller = PathBuf::from(controller).canonicalize()?;
     let executor = PathBuf::from(executor).canonicalize()?;
     let kernel = PathBuf::from(kernel).canonicalize()?;
     let initrd = PathBuf::from(initrd).canonicalize()?;
@@ -133,7 +123,6 @@ pub(super) fn launch(
         Some(path) if !path.is_empty() => PathBuf::from(path).canonicalize()?,
         _ => prepare_oci_rootfs(
             &cache,
-            &controller,
             &kernel,
             &initrd,
             &oci_image_ref,
@@ -142,36 +131,31 @@ pub(super) fn launch(
         )?,
     };
 
-    let mut command = Command::new(executable);
-    command
-        .env_remove("ANSI_SESSION")
-        .env("ANSI_SHELL_CONTROLLER", &controller)
-        .env("MINIMAL_VM_EXECUTOR", &executor)
-        .env("MINIMAL_VM_KERNEL", &kernel)
-        .env("MINIMAL_VM_INITRD", &initrd)
-        .env("MINIMAL_VM_OCI_ROOTFS", &oci_rootfs);
+    let cpus = if std::env::var_os("ANSI_VM_CPUS").is_none() {
+        vm_config.as_ref().and_then(|vm: &VmConfig| vm.cpus)
+    } else {
+        None
+    };
+    let memory_mib = if std::env::var_os("ANSI_VM_MEMORY_MIB").is_none() {
+        vm_config.as_ref().and_then(|vm: &VmConfig| vm.memory_mib)
+    } else {
+        None
+    };
 
-    if std::env::var_os("ANSI_VM_CPUS").is_none()
-        && let Some(cpus) = vm_config.as_ref().and_then(|vm: &VmConfig| vm.cpus)
-    {
-        command.env("ANSI_VM_CPUS", cpus.to_string());
-    }
-    if std::env::var_os("ANSI_VM_MEMORY_MIB").is_none()
-        && let Some(memory_mib) = vm_config.as_ref().and_then(|vm: &VmConfig| vm.memory_mib)
-    {
-        command.env("ANSI_VM_MEMORY_MIB", memory_mib.to_string());
-    }
-
-    command.args(&arguments[1..]);
+    crate::host::configure_vm_launch(VmLaunchConfig {
+        executor,
+        kernel,
+        initrd,
+        oci_rootfs,
+        cpus,
+        memory_mib,
+    });
     lock.unlock()?;
-    drop(lock);
-    drop(output);
-    Err(command.exec().into())
+    Ok(())
 }
 
 fn prepare_oci_rootfs(
     cache: &Path,
-    controller: &Path,
     kernel: &Path,
     initrd: &Path,
     image_ref: &str,
@@ -225,21 +209,20 @@ fn prepare_oci_rootfs(
             prepared.staged_dir.clone()
         };
         eprintln!("ansi · building cached read-only ext4 rootfs for {image_ref} (first run only)");
-        let status = Command::new(controller)
-            .arg("prepare-oci")
-            .arg(kernel)
-            .arg(initrd)
-            .arg(&prep_dir)
-            .arg(&rootfs_raw)
-            .status()?;
+        let result = super::block_on(async {
+            crate::host::vm::prepare_oci_rootfs(
+                kernel.to_path_buf(),
+                initrd.to_path_buf(),
+                prep_dir,
+                rootfs_raw.clone(),
+            )
+            .await
+            .map_err(|error| CliError::Session {
+                message: format!("failed preparing cached OCI rootfs for {image_ref}: {error}"),
+            })
+        });
         drop(build_dir_guard);
-        if !status.success() {
-            return Err(CliError::Session {
-                message: format!(
-                    "failed preparing cached OCI rootfs for {image_ref} (exit {status})"
-                ),
-            });
-        }
+        result?;
     }
     Ok(rootfs_raw.canonicalize()?)
 }

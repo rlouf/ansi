@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 ansi-agent = { path = "../agent" }
 ansi-dispatch = { path = "../dispatch" }
-ansi-executor = { path = "../executor" }
 ansi-interpreter = { path = "../interpreter" }
 ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }
@@ -39,6 +38,7 @@ rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
+signal-hook.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

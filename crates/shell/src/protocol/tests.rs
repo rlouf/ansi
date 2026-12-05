@@ -6,7 +6,8 @@ pub(super) mod support;
 use super::*;
 use std::{fs, time::Duration};
 use support::{
-    TestDirectory, V1_HELLO_REQUEST, create_actor, create_workspace, response, run_protocol,
+    TestDirectory, V1_HELLO_REQUEST, create_actor, create_workspace, is_terminal_result, response,
+    response_code, response_error, result_exit_code, result_output, run_protocol,
     run_protocol_exact, run_protocol_with_defaults, test_shell_command,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -105,16 +106,16 @@ async fn protocol_v1_error_recovery_matches_the_canonical_vector() {
         run_protocol_exact(root, V1_ERROR_RECOVERY_REQUESTS, ProtocolLimits::default()).await;
 
     assert_eq!(responses.len(), 4);
-    assert_eq!(responses[0].kind, ResponseKind::Ready);
+    assert!(matches!(responses[0], CommandResponse::Ready { .. }));
     assert_eq!(
-        response(&responses, "bad").code,
+        response_code(response(&responses, "bad")),
         Some(ErrorCode::InvalidRequest)
     );
     assert_eq!(
-        response(&responses, "missing").code,
+        response_code(response(&responses, "missing")),
         Some(ErrorCode::SessionNotOpen)
     );
-    assert_eq!(responses[3].kind, ResponseKind::ShutdownComplete);
+    assert!(matches!(responses[3], CommandResponse::ShutdownComplete));
 }
 
 #[tokio::test]
@@ -135,13 +136,15 @@ async fn protocol_v1_handshake_errors_are_terminal() {
         unknown_field.as_slice(),
     ] {
         let responses = run_protocol_exact(root, requests, ProtocolLimits::default()).await;
-        assert_eq!(responses.last().unwrap().kind, ResponseKind::Error);
-        assert_eq!(
-            responses.last().unwrap().code,
-            Some(ErrorCode::InvalidRequest)
-        );
+        assert!(matches!(
+            responses.last().unwrap(),
+            CommandResponse::Error {
+                code: Some(ErrorCode::InvalidRequest),
+                ..
+            }
+        ));
         for response in &responses {
-            assert_ne!(response.id.as_deref(), Some("ignored"));
+            assert_ne!(response.id(), Some("ignored"));
         }
     }
 }
@@ -157,7 +160,7 @@ async fn protocol_v1_defines_non_utf8_command_output() {
 
     let responses = run_protocol_with_defaults(root, requests).await;
 
-    assert_eq!(response(&responses, "binary").output, "\u{fffd}");
+    assert_eq!(result_output(response(&responses, "binary")), "\u{fffd}");
 }
 
 #[tokio::test]
@@ -170,9 +173,15 @@ async fn protocol_v1_rejects_unknown_lifecycle_fields_without_closing() {
 
     let responses = run_protocol_with_defaults(root, requests).await;
 
-    assert_eq!(responses[1].id, None);
-    assert_eq!(responses[1].code, Some(ErrorCode::InvalidRequest));
-    assert_eq!(response(&responses, "good").kind, ResponseKind::Opened);
+    assert_eq!(responses[1].id(), None);
+    assert_eq!(
+        response_code(&responses[1]),
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert!(matches!(
+        response(&responses, "good"),
+        CommandResponse::Opened { .. }
+    ));
 }
 
 #[tokio::test]
@@ -191,21 +200,27 @@ async fn protocol_v1_requires_an_available_actor_view() {
 
     let responses = run_protocol_with_defaults(root, requests).await;
 
-    assert_eq!(responses[1].id, None);
-    assert_eq!(responses[1].code, Some(ErrorCode::InvalidRequest));
+    assert_eq!(responses[1].id(), None);
     assert_eq!(
-        response(&responses, "invalid").code,
+        response_code(&responses[1]),
         Some(ErrorCode::InvalidRequest)
     );
     assert_eq!(
-        response(&responses, "missing").code,
+        response_code(response(&responses, "invalid")),
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        response_code(response(&responses, "missing")),
         Some(ErrorCode::ActorUnavailable)
     );
     assert_eq!(
-        response(&responses, "incomplete").code,
+        response_code(response(&responses, "incomplete")),
         Some(ErrorCode::ActorUnavailable)
     );
-    assert_eq!(response(&responses, "good").kind, ResponseKind::Opened);
+    assert!(matches!(
+        response(&responses, "good"),
+        CommandResponse::Opened { .. }
+    ));
 }
 
 #[tokio::test]
@@ -219,7 +234,7 @@ async fn open_passes_the_selected_actor_view_to_the_shell() {
     let responses = run_protocol_with_defaults(root, requests).await;
 
     assert_eq!(
-        response(&responses, "view").output,
+        result_output(response(&responses, "view")),
         root.join("actors").join("p-42").to_string_lossy()
     );
 }
@@ -243,9 +258,18 @@ async fn sessions_can_select_distinct_or_shared_actor_views() {
 
     let p_42 = root.join("actors").join("p-42");
     let p_73 = root.join("actors").join("p-73");
-    assert_eq!(response(&responses, "4").output, p_42.to_string_lossy());
-    assert_eq!(response(&responses, "5").output, p_73.to_string_lossy());
-    assert_eq!(response(&responses, "6").output, p_42.to_string_lossy());
+    assert_eq!(
+        result_output(response(&responses, "4")),
+        p_42.to_string_lossy()
+    );
+    assert_eq!(
+        result_output(response(&responses, "5")),
+        p_73.to_string_lossy()
+    );
+    assert_eq!(
+        result_output(response(&responses, "6")),
+        p_42.to_string_lossy()
+    );
 }
 
 #[tokio::test]
@@ -262,15 +286,13 @@ async fn execution_is_fenced_when_a_new_generation_has_run() {
 "#,
     )
     .await;
-    assert_eq!(response(&responses, "new").output.as_str(), "current");
+    assert_eq!(result_output(response(&responses, "new")), "current");
     assert!(
-        response(&responses, "stale")
-            .error
-            .as_deref()
+        response_error(response(&responses, "stale"))
             .unwrap()
             .contains("stale shell ownership")
     );
-    assert_eq!(response(&responses, "next").exit_code, Some(0));
+    assert_eq!(result_exit_code(response(&responses, "next")), Some(0));
 }
 
 #[tokio::test]
@@ -288,14 +310,20 @@ async fn sessions_preserve_independent_shell_state() {
 
     let responses = run_protocol_with_defaults(root, requests).await;
 
-    assert_eq!(response(&responses, "1").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "2").kind, ResponseKind::Opened);
+    assert!(matches!(
+        response(&responses, "1"),
+        CommandResponse::Opened { .. }
+    ));
+    assert!(matches!(
+        response(&responses, "2"),
+        CommandResponse::Opened { .. }
+    ));
     assert_eq!(
-        response(&responses, "4").output,
+        result_output(response(&responses, "4")),
         format!("unset\n{}\n", beta.display())
     );
     assert_eq!(
-        response(&responses, "5").output,
+        result_output(response(&responses, "5")),
         format!("alpha\n{}\n", alpha.join("nested").display())
     );
 }
@@ -317,7 +345,7 @@ async fn slow_session_does_not_block_another_session() {
     let mut fast = None;
     let mut slow = None;
     for (index, response) in responses.iter().enumerate() {
-        match response.id.as_deref() {
+        match response.id() {
             Some("fast") => fast = Some(index),
             Some("slow") => slow = Some(index),
             Some(_) => {}
@@ -339,8 +367,8 @@ async fn commands_remain_ordered_within_a_session() {
 
     let responses = run_protocol(root, requests, ProtocolLimits::default()).await;
 
-    assert_eq!(response(&responses, "2").exit_code, Some(0));
-    assert_eq!(response(&responses, "3").output, "first");
+    assert_eq!(result_exit_code(response(&responses, "2")), Some(0));
+    assert_eq!(result_output(response(&responses, "3")), "first");
 }
 
 #[tokio::test]
@@ -358,11 +386,11 @@ async fn terminal_failure_is_local_to_one_session() {
 
     let responses = run_protocol(root, requests, ProtocolLimits::default()).await;
 
-    assert_eq!(response(&responses, "4").output, "alive");
-    assert_eq!(response(&responses, "4").exit_code, Some(0));
-    assert!(response(&responses, "3").terminal);
-    assert_eq!(response(&responses, "3").code, None);
-    assert!(response(&responses, "5").terminal);
+    assert_eq!(result_output(response(&responses, "4")), "alive");
+    assert_eq!(result_exit_code(response(&responses, "4")), Some(0));
+    assert!(is_terminal_result(response(&responses, "3")));
+    assert_eq!(response_code(response(&responses, "3")), None);
+    assert!(is_terminal_result(response(&responses, "5")));
 }
 
 #[tokio::test]
@@ -379,20 +407,22 @@ async fn abort_terminates_active_and_queued_commands_before_shutdown() {
     .expect("abort did not stop the session");
 
     assert_eq!(responses.len(), 6);
-    assert_eq!(responses[2].id.as_deref(), Some("active"));
-    assert_eq!(responses[3].id.as_deref(), Some("queued"));
-    assert_eq!(responses[4].id.as_deref(), Some("abort"));
+    assert_eq!(responses[2].id(), Some("active"));
+    assert_eq!(responses[3].id(), Some("queued"));
+    assert_eq!(responses[4].id(), Some("abort"));
     for id in ["active", "queued"] {
         let result = response(&responses, id);
-        assert_eq!(result.kind, ResponseKind::Result);
-        assert_eq!(result.error.as_deref(), Some("session aborted"));
-        assert!(result.terminal);
+        assert!(is_terminal_result(result));
+        assert_eq!(response_error(result), Some("session aborted"));
     }
-    assert_eq!(response(&responses, "abort").kind, ResponseKind::Aborted);
-    assert_eq!(
-        responses.last().unwrap().kind,
-        ResponseKind::ShutdownComplete
-    );
+    assert!(matches!(
+        response(&responses, "abort"),
+        CommandResponse::Aborted { .. }
+    ));
+    assert!(matches!(
+        responses.last().unwrap(),
+        CommandResponse::ShutdownComplete
+    ));
     assert!(!alpha.join("active-finished").exists());
     assert!(!alpha.join("queued-ran").exists());
 }
@@ -413,12 +443,14 @@ async fn abort_acknowledgement_allows_a_fresh_session() {
 {\"type\":\"shutdown\"}\n";
     let (mut request_writer, request_reader) = tokio::io::duplex(64 * 1024);
     let (response_writer, response_reader) = tokio::io::duplex(64 * 1024);
-    let protocol = run(
+    let protocol = run_with_limits(
         request_reader,
         response_writer,
         root.to_path_buf(),
         root.join("actors"),
         test_shell_command,
+        ProtocolLimits::default(),
+        |_| Ok(()),
     );
     let client = async {
         request_writer.write_all(V1_HELLO_REQUEST).await.unwrap();
@@ -446,12 +478,18 @@ async fn abort_acknowledgement_allows_a_fresh_session() {
         responses.push(serde_json::from_str::<CommandResponse>(line).unwrap());
     }
     assert_eq!(
-        response(&responses, "2").error.as_deref(),
+        response_error(response(&responses, "2")),
         Some("session aborted")
     );
-    assert_eq!(response(&responses, "3").kind, ResponseKind::Aborted);
-    assert_eq!(response(&responses, "4").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "5").output, "fresh");
+    assert!(matches!(
+        response(&responses, "3"),
+        CommandResponse::Aborted { .. }
+    ));
+    assert!(matches!(
+        response(&responses, "4"),
+        CommandResponse::Opened { .. }
+    ));
+    assert_eq!(result_output(response(&responses, "5")), "fresh");
 }
 
 #[tokio::test]
@@ -470,15 +508,18 @@ async fn abort_is_distinct_from_graceful_close() {
     let responses = run_protocol_with_defaults(root, requests).await;
 
     assert_eq!(
-        response(&responses, "missing").code,
+        response_code(response(&responses, "missing")),
         Some(ErrorCode::SessionNotOpen)
     );
     assert_eq!(
-        response(&responses, "late").code,
+        response_code(response(&responses, "late")),
         Some(ErrorCode::SessionClosing)
     );
-    assert_eq!(response(&responses, "slow").output, "finished");
-    assert_eq!(response(&responses, "close").kind, ResponseKind::Closed);
+    assert_eq!(result_output(response(&responses, "slow")), "finished");
+    assert!(matches!(
+        response(&responses, "close"),
+        CommandResponse::Closed { .. }
+    ));
 }
 
 #[tokio::test]
@@ -504,7 +545,7 @@ async fn abort_rejects_later_session_requests() {
 
     for id in ["exec", "close", "again"] {
         assert_eq!(
-            response(&responses, id).code,
+            response_code(response(&responses, id)),
             Some(ErrorCode::SessionClosing)
         );
     }
@@ -525,12 +566,14 @@ async fn close_allows_a_clean_reopen_after_acknowledgement() {
 {\"type\":\"shutdown\"}\n";
     let (mut request_writer, request_reader) = tokio::io::duplex(64 * 1024);
     let (response_writer, response_reader) = tokio::io::duplex(64 * 1024);
-    let protocol = run(
+    let protocol = run_with_limits(
         request_reader,
         response_writer,
         root.to_path_buf(),
         root.join("actors"),
         test_shell_command,
+        ProtocolLimits::default(),
+        |_| Ok(()),
     );
     let client = async {
         request_writer.write_all(V1_HELLO_REQUEST).await.unwrap();
@@ -554,9 +597,15 @@ async fn close_allows_a_clean_reopen_after_acknowledgement() {
         responses.push(serde_json::from_str::<CommandResponse>(line).unwrap());
     }
 
-    assert_eq!(response(&responses, "3").kind, ResponseKind::Closed);
-    assert_eq!(response(&responses, "4").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "5").output, "unset");
+    assert!(matches!(
+        response(&responses, "3"),
+        CommandResponse::Closed { .. }
+    ));
+    assert!(matches!(
+        response(&responses, "4"),
+        CommandResponse::Opened { .. }
+    ));
+    assert_eq!(result_output(response(&responses, "5")), "unset");
 }
 
 #[tokio::test]
@@ -578,7 +627,7 @@ async fn closing_a_slow_session_does_not_block_another_session() {
     let mut slow = None;
     let mut close = None;
     for (index, response) in responses.iter().enumerate() {
-        match response.id.as_deref() {
+        match response.id() {
             Some("fast") => fast = Some(index),
             Some("slow") => slow = Some(index),
             Some("close") => close = Some(index),
@@ -607,10 +656,16 @@ async fn sessions_share_a_workspace_with_independent_shell_state() {
         requests.push('\n');
     }
     let responses = run_protocol(root, requests.as_bytes(), ProtocolLimits::default()).await;
-    assert_eq!(response(&responses, "1").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "2").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "3").output, "first");
-    assert_eq!(response(&responses, "4").output, "unset");
+    assert!(matches!(
+        response(&responses, "1"),
+        CommandResponse::Opened { .. }
+    ));
+    assert!(matches!(
+        response(&responses, "2"),
+        CommandResponse::Opened { .. }
+    ));
+    assert_eq!(result_output(response(&responses, "3")), "first");
+    assert_eq!(result_output(response(&responses, "4")), "unset");
 }
 
 #[tokio::test]
@@ -633,25 +688,21 @@ async fn session_count_is_bounded() {
     let responses = run_protocol(root, requests, limits).await;
 
     assert!(
-        response(&responses, "2")
-            .error
-            .as_ref()
+        response_error(response(&responses, "2"))
             .unwrap()
             .contains("maximum")
     );
     assert_eq!(
-        response(&responses, "2").code,
+        response_code(response(&responses, "2")),
         Some(ErrorCode::CapacityExceeded)
     );
     assert!(
-        response(&responses, "3")
-            .error
-            .as_ref()
+        response_error(response(&responses, "3"))
             .unwrap()
             .contains("maximum")
     );
     assert_eq!(
-        response(&responses, "3").code,
+        response_code(response(&responses, "3")),
         Some(ErrorCode::CapacityExceeded)
     );
 }
@@ -668,7 +719,7 @@ async fn shutdown_drains_commands_that_were_already_accepted() {
 
     let responses = run_protocol(root, requests, ProtocolLimits::default()).await;
 
-    assert_eq!(response(&responses, "2").exit_code, Some(0));
+    assert_eq!(result_exit_code(response(&responses, "2")), Some(0));
     assert!(alpha.join("drained").is_file());
 }
 
@@ -690,22 +741,27 @@ async fn malformed_and_oversized_lines_are_non_terminal() {
 
     assert_eq!(responses.len(), 4);
     assert!(
-        responses[1]
-            .error
-            .as_ref()
+        response_error(&responses[1])
             .unwrap()
             .contains("invalid request")
     );
-    assert_eq!(responses[1].code, Some(ErrorCode::InvalidRequest));
+    assert_eq!(
+        response_code(&responses[1]),
+        Some(ErrorCode::InvalidRequest)
+    );
     assert!(
-        responses[2]
-            .error
-            .as_ref()
+        response_error(&responses[2])
             .unwrap()
             .contains("line exceeds")
     );
-    assert_eq!(responses[2].code, Some(ErrorCode::InvalidRequest));
-    assert_eq!(response(&responses, "ok").kind, ResponseKind::Opened);
+    assert_eq!(
+        response_code(&responses[2]),
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert!(matches!(
+        response(&responses, "ok"),
+        CommandResponse::Opened { .. }
+    ));
 }
 
 #[tokio::test]
@@ -728,14 +784,17 @@ async fn direct_pty_session_injects_env_streams_io_and_refuses_exec() {
         ..ProtocolLimits::default()
     };
     let responses = run_protocol(root, requests, limits).await;
-    assert_eq!(response(&responses, "open").kind, ResponseKind::Opened);
+    assert!(matches!(
+        response(&responses, "open"),
+        CommandResponse::Opened { .. }
+    ));
 
     let mut combined = Vec::new();
     for id in ["attach", "send", "poll", "detach"] {
         let reply = response(&responses, id);
-        assert_eq!(reply.kind, ResponseKind::Result, "{id}: {reply:?}");
-        assert_eq!(reply.exit_code, Some(0), "{id}: {reply:?}");
-        let bytes: Vec<u8> = serde_json::from_str(&reply.output).expect("terminal byte array");
+        assert_eq!(result_exit_code(reply), Some(0), "{id}: {reply:?}");
+        let bytes = ansi_shell_protocol::decode_bytes(result_output(reply))
+            .expect("base64 terminal output");
         combined.extend(bytes);
     }
     let text = String::from_utf8_lossy(&combined);
@@ -743,17 +802,23 @@ async fn direct_pty_session_injects_env_streams_io_and_refuses_exec() {
     assert!(text.contains("ECHO=hi"), "got: {text:?}");
 
     let exec_refused = response(&responses, "exec-refused");
-    assert_eq!(exec_refused.kind, ResponseKind::Error);
-    assert_eq!(exec_refused.code, Some(ErrorCode::InvalidRequest));
+    assert!(matches!(
+        exec_refused,
+        CommandResponse::Error {
+            code: Some(ErrorCode::InvalidRequest),
+            ..
+        }
+    ));
     assert!(
-        exec_refused
-            .error
-            .as_deref()
+        response_error(exec_refused)
             .unwrap_or("")
             .contains("direct PTY"),
         "unexpected error: {exec_refused:?}"
     );
-    assert_eq!(response(&responses, "close").kind, ResponseKind::Closed);
+    assert!(matches!(
+        response(&responses, "close"),
+        CommandResponse::Closed { .. }
+    ));
 }
 
 #[tokio::test]
@@ -771,18 +836,77 @@ async fn open_passes_env_to_bash_and_rejects_invalid_launch_options() {
 
     let responses = run_protocol_with_defaults(root, requests).await;
     assert_eq!(
-        response(&responses, "bad-env").code,
+        response_code(response(&responses, "bad-env")),
         Some(ErrorCode::InvalidRequest)
     );
     assert_eq!(
-        response(&responses, "bad-cmd").code,
+        response_code(response(&responses, "bad-cmd")),
         Some(ErrorCode::InvalidRequest)
     );
-    assert_eq!(response(&responses, "good").kind, ResponseKind::Opened);
-    assert_eq!(response(&responses, "check").exit_code, Some(0));
+    assert!(matches!(
+        response(&responses, "good"),
+        CommandResponse::Opened { .. }
+    ));
+    assert_eq!(result_exit_code(response(&responses, "check")), Some(0));
     assert_eq!(
-        response(&responses, "check").output,
+        result_output(response(&responses, "check")),
         "http://127.0.0.1:4242"
     );
-    assert_eq!(response(&responses, "close").kind, ResponseKind::Closed);
+    assert!(matches!(
+        response(&responses, "close"),
+        CommandResponse::Closed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn hello_negotiates_llm_proxy_flag_into_hook_and_launch_options() {
+    use std::sync::{Arc, Mutex};
+
+    let directory = TestDirectory::create();
+    let TestDirectory { root } = &directory;
+    create_workspace(root, "alpha");
+    create_actor(root, "p-42");
+
+    for expected_flag in [false, true] {
+        let observed_hook = Arc::new(Mutex::new(None));
+        let observed_launch = Arc::new(Mutex::new(None));
+        let hook_sink = Arc::clone(&observed_hook);
+        let launch_sink = Arc::clone(&observed_launch);
+
+        let hello = if expected_flag {
+            "{\"type\":\"hello\",\"version\":1,\"llm_proxy\":true}\n"
+        } else {
+            "{\"type\":\"hello\",\"version\":1}\n"
+        };
+        let transcript = format!(
+            "{hello}{{\"type\":\"open\",\"id\":\"1\",\"session\":\"s\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}}\n{{\"type\":\"shutdown\"}}\n"
+        );
+        let (mut req_w, req_r) = tokio::io::duplex(4096);
+        let (resp_w, mut resp_r) = tokio::io::duplex(4096);
+        let protocol = run_with_limits(
+            req_r,
+            resp_w,
+            root.to_path_buf(),
+            root.join("actors"),
+            move |ws, actor, opts| {
+                *launch_sink.lock().unwrap() = Some(opts.llm_proxy);
+                test_shell_command(ws, actor, opts)
+            },
+            ProtocolLimits::default(),
+            move |flag| {
+                *hook_sink.lock().unwrap() = Some(flag);
+                Ok(())
+            },
+        );
+        let client = async move {
+            req_w.write_all(transcript.as_bytes()).await.unwrap();
+            req_w.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            resp_r.read_to_end(&mut out).await.unwrap();
+        };
+        let (res, ()) = tokio::join!(protocol, client);
+        res.unwrap();
+        assert_eq!(*observed_hook.lock().unwrap(), Some(expected_flag));
+        assert_eq!(*observed_launch.lock().unwrap(), Some(expected_flag));
+    }
 }

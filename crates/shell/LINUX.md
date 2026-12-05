@@ -36,16 +36,17 @@ Image preparation uses network access only when installing packages or running
 a setup script; ordinary session VMs have no network device. Tools remain
 accessible through ANSI's host-provided filesystem.
 
-Release archives for Linux `x86_64` and `aarch64` include `ansi-shell` and
-`ansi-shell-guest` beside `ansi`. From a source checkout, setup builds the host
-controller and static musl guest automatically using Rust's bundled linker.
-Keep the three release executables together when installing them.
+Release archives for Linux `x86_64` and `aarch64` include `ansi-shell-guest`
+beside `ansi`; the host VM launcher is built directly into `ansi`. From a
+source checkout, setup builds the static musl guest automatically using Rust's
+bundled linker. Keep `ansi` and `ansi-shell-guest` together when installing
+them.
 
 QEMU boots the micro-VM directly with `-kernel` and `-initrd`, attaches the
 cached OCI ext4 rootfs read-only, and exports the workspace and runtime shares
-with 9P over virtio. Two private virtio-serial channels carry the executor
-protocol and the ANSI 9P connection. Each agent receives its own Bubblewrap
-namespace inside the shared VM.
+with 9P over virtio. Private virtio-serial channels carry the executor
+protocol, the ANSI 9P connection, and (when configured) the host LLM proxy.
+Each agent receives its own Bubblewrap namespace inside the shared VM.
 
 `ANSI_SHELL_CONTROLLER`, `MINIMAL_VM_EXECUTOR`, `MINIMAL_VM_KERNEL`,
 `MINIMAL_VM_INITRD`, `MINIMAL_VM_OCI_ROOTFS`, `ANSI_VM_IMAGE`, and

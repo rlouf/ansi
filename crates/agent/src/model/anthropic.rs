@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
+use super::DecodedModelStream;
 use super::sse::{decode_stream_event, format_stream_error};
-use super::{DecodedModelStream, ModelInput, Observation};
+use super::{DecodedModelTurn, ModelInput, NormalizedUsage, Observation, StreamFrameError};
 use crate::error::AgentError;
 
 /// Private replay key carrying signed Anthropic thinking blocks across turns.
@@ -103,9 +105,9 @@ pub fn anthropic_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
 pub fn decode_anthropic_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = AnthropicStreamDecoder::default();
     for frame in frames {
-        decoder.push_frame(frame)?;
+        decoder.push_frame(frame).map_err(|failure| failure.error)?;
     }
-    decoder.finish()
+    decoder.finish().map(DecodedModelTurn::into_legacy_stream)
 }
 
 #[derive(Default)]
@@ -118,6 +120,7 @@ pub(super) struct AnthropicStreamDecoder {
     thinking_blocks: BTreeMap<u64, ThinkingBlock>,
     tool_calls: BTreeMap<u64, ToolUseBlock>,
     stop_reason: Option<String>,
+    base_input_tokens: Option<u64>,
     input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
@@ -178,7 +181,7 @@ impl ToolUseBlock {
 }
 
 impl AnthropicStreamDecoder {
-    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, AgentError> {
+    pub(super) fn push_frame(&mut self, frame: &str) -> Result<Vec<Observation>, StreamFrameError> {
         if self.stopped {
             return Ok(Vec::new());
         }
@@ -200,7 +203,7 @@ impl AnthropicStreamDecoder {
             || !self.thinking_blocks.is_empty()
     }
 
-    pub(super) fn finish(self) -> Result<DecodedModelStream, AgentError> {
+    pub(super) fn finish(self) -> Result<DecodedModelTurn, AgentError> {
         if !self.stopped {
             return Err(AgentError::model(
                 "model stream failed: stream ended before message_stop",
@@ -209,17 +212,25 @@ impl AnthropicStreamDecoder {
         self.response()
     }
 
-    fn add_event(&mut self, event: &Map<String, Value>) -> Result<bool, AgentError> {
+    fn add_event(&mut self, event: &Map<String, Value>) -> Result<bool, StreamFrameError> {
         match str_field(event, "type") {
             "error" => {
-                let err = event
+                let err_obj = event
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .unwrap_or(event);
+                let err_val = event
                     .get("error")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(event.clone()));
-                return Err(AgentError::model(format!(
-                    "model request failed: {}",
-                    format_stream_error(&err)
-                )));
+                return Err(StreamFrameError::provider(
+                    AgentError::model(format!(
+                        "model request failed: {}",
+                        format_stream_error(&err_val)
+                    )),
+                    Some(err_obj),
+                    event,
+                ));
             }
             "message_start" => {
                 if let Some(msg) = event.get("message").and_then(Value::as_object) {
@@ -391,6 +402,9 @@ impl AnthropicStreamDecoder {
             get("cache_creation_input_tokens"),
             get("cache_read_input_tokens"),
         );
+        if let Some(base) = base {
+            self.base_input_tokens = Some(base);
+        }
         if let Some(create) = create {
             self.cache_creation_input_tokens = Some(create);
         }
@@ -399,9 +413,10 @@ impl AnthropicStreamDecoder {
         }
         if base.is_some() || create.is_some() || read.is_some() {
             self.input_tokens = Some(
-                base.unwrap_or(0)
-                    .saturating_add(create.unwrap_or(0))
-                    .saturating_add(read.unwrap_or(0)),
+                self.base_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(self.cache_read_input_tokens.unwrap_or(0)),
             );
         }
         if let Some(out) = get("output_tokens") {
@@ -426,7 +441,7 @@ impl AnthropicStreamDecoder {
         }
     }
 
-    fn response(self) -> Result<DecodedModelStream, AgentError> {
+    fn response(self) -> Result<DecodedModelTurn, AgentError> {
         let Some(stop_reason) = self.stop_reason else {
             return Err(AgentError::model(
                 "model stream failed: completion stop_reason is missing",
@@ -473,40 +488,29 @@ impl AnthropicStreamDecoder {
                 .collect();
             message.insert("tool_calls".to_owned(), Value::Array(calls));
         }
-        let mut response = Map::from_iter([
-            ("stop_reason".to_owned(), Value::String(stop_reason)),
-            (
-                "choices".to_owned(),
-                json!([{"index": 0, "message": message, "finish_reason": finish_reason}]),
-            ),
-        ]);
-        if let Some(id) = self.id {
-            response.insert("id".to_owned(), Value::String(id));
-        }
-        if let Some(model) = self.model {
-            response.insert("model".to_owned(), Value::String(model));
-        }
-        if self.input_tokens.is_some() || self.output_tokens.is_some() {
-            let prompt = self.input_tokens.unwrap_or(0);
-            let completion = self.output_tokens.unwrap_or(0);
-            let mut usage = Map::from_iter([
-                ("prompt_tokens".to_owned(), json!(prompt)),
-                ("completion_tokens".to_owned(), json!(completion)),
-                (
-                    "total_tokens".to_owned(),
-                    json!(prompt.saturating_add(completion)),
-                ),
-            ]);
-            if let Some(created) = self.cache_creation_input_tokens {
-                usage.insert("cache_creation_input_tokens".to_owned(), json!(created));
-            }
-            if let Some(read) = self.cache_read_input_tokens {
-                usage.insert("cache_read_input_tokens".to_owned(), json!(read));
-            }
-            response.insert("usage".to_owned(), Value::Object(usage));
-        }
-        Ok(DecodedModelStream {
-            response,
+        let usage = if self.input_tokens.is_some() || self.output_tokens.is_some() {
+            let input_tokens = self.input_tokens.unwrap_or(0);
+            let output_tokens = self.output_tokens.unwrap_or(0);
+            Some(NormalizedUsage {
+                input_tokens,
+                output_tokens,
+                total_tokens: input_tokens.saturating_add(output_tokens),
+                cached_input_tokens: self.cache_read_input_tokens.unwrap_or(0),
+                cache_creation_input_tokens: self.cache_creation_input_tokens.unwrap_or(0),
+                reasoning_tokens: 0,
+            })
+        } else {
+            None
+        };
+        Ok(DecodedModelTurn {
+            message,
+            finish_reason: Some(finish_reason.to_owned()),
+            usage,
+            stop_reason: Some(stop_reason),
+            model: self.model,
+            id: self.id,
+            extra_metadata: Map::new(),
+            include_choice_index: true,
             observations: self.observations,
         })
     }

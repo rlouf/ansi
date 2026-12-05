@@ -8,9 +8,7 @@ publish = false
 
 [dependencies]
 jiff.workspace = true
-num-bigint.workspace = true
 rusqlite.workspace = true
-rustpython-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ansi-journal = { path = "../journal" }

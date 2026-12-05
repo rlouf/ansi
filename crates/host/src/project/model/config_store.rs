@@ -8,10 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::providers::ProfileDraft;
-use super::{
-    SectionHeader, model_config_path, parse_profiles, parse_section_header, parse_value,
-    split_key_value, strip_comment,
-};
+use super::{SectionHeader, model_config_path, parse_profiles, parse_section_header};
+use crate::project::toml::{parse_scalar, split_key_value, strip_comment};
 
 /// Saves `draft` into `~/.ansi/models.toml` (creating parent directories if
 /// needed) and returns the written path.
@@ -61,7 +59,7 @@ pub(crate) fn render_profile_block(draft: &ProfileDraft) -> String {
     out.push_str("[[models]]\n");
     let _ = writeln!(out, "name = {}", toml_quote(&draft.name));
     let _ = writeln!(out, "model = {}", toml_quote(&draft.model));
-    let _ = writeln!(out, "api = {}", toml_quote(&draft.api));
+    let _ = writeln!(out, "api = {}", toml_quote(draft.api.as_str()));
     if let Some(url) = &draft.url {
         let _ = writeln!(out, "url = {}", toml_quote(url));
     }
@@ -92,7 +90,7 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
     for (index, raw_line) in source.lines().enumerate() {
         let line_number = index + 1;
         let trimmed = strip_comment(raw_line).trim();
-        if let Some(header) = parse_section_header(trimmed) {
+        if let Some(header) = parse_section_header(trimmed, line_number)? {
             match header {
                 SectionHeader::Models => {
                     if let Some(chunk) = current.take() {
@@ -132,9 +130,10 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
             Some(Chunk::Model { name, lines }) => {
                 if !in_headers
                     && !trimmed.is_empty()
-                    && let Ok((key, raw_value)) = split_key_value(trimmed, line_number)
+                    && let Ok((key, raw_value)) =
+                        split_key_value(trimmed, line_number, "[[models]]")
                     && key == "name"
-                    && let Ok(parsed) = parse_value(raw_value)
+                    && let Ok(parsed) = parse_scalar(raw_value)
                 {
                     *name = Some(parsed);
                 }
@@ -154,9 +153,15 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
     let new_lines: Vec<String> = rendered_new.lines().map(str::to_owned).collect();
     let mut replaced = false;
 
-    for chunk in &mut chunks {
-        if let Chunk::Model { name, lines } = chunk {
+    let mut next_chunks = Vec::with_capacity(chunks.len());
+    for mut chunk in chunks {
+        if let Chunk::Model { name, lines } = &mut chunk {
             if name.as_deref() == Some(draft.name.as_str()) {
+                if replaced {
+                    // Drop duplicate profiles sharing the same name so upserting
+                    // with `default = true` never produces duplicate defaults.
+                    continue;
+                }
                 let trailing_blanks = lines
                     .iter()
                     .rev()
@@ -172,7 +177,9 @@ pub(crate) fn upsert_profile_toml(source: &str, draft: &ProfileDraft) -> Result<
                 strip_default_true_line(lines);
             }
         }
+        next_chunks.push(chunk);
     }
+    let chunks = next_chunks;
 
     let mut out = String::new();
     for chunk in &chunks {
@@ -202,16 +209,16 @@ fn strip_default_true_line(lines: &mut Vec<String>) {
     let mut in_headers = false;
     lines.retain(|line| {
         let trimmed = strip_comment(line).trim();
-        if let Some(header) = parse_section_header(trimmed) {
+        if let Ok(Some(header)) = parse_section_header(trimmed, 1) {
             in_headers = matches!(header, SectionHeader::ModelHeaders);
             return true;
         }
         if in_headers || trimmed.is_empty() {
             return true;
         }
-        if let Ok((key, raw_value)) = split_key_value(trimmed, 1)
+        if let Ok((key, raw_value)) = split_key_value(trimmed, 1, "[[models]]")
             && key == "default"
-            && parse_value(raw_value).ok().as_deref() == Some("true")
+            && parse_scalar(raw_value).ok().as_deref() == Some("true")
         {
             return false;
         }

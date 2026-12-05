@@ -1,24 +1,6 @@
 //! Joining finished children into their parents: the result fact, the
-//! join fact, the notice that wakes the parent shell, and the brief a child
-//! receives about completed parent turns.
+//! join fact, and the brief a child receives about completed parent turns.
 use super::*;
-
-pub(super) fn history_notices(
-    dispatch: &Dispatch,
-    root: &str,
-) -> Result<Vec<PathBuf>, RuntimeError> {
-    let mut paths = BTreeSet::new();
-    for event in dispatch.list_events(&EventFilter {
-        session_id: Some(root.to_owned()),
-        event_type: Some(crate::event_types::JOB_HISTORY_NOTICE.to_owned()),
-        ..EventFilter::default()
-    })? {
-        if let Some(path) = event.payload.get("path").and_then(Value::as_str) {
-            paths.insert(PathBuf::from(path));
-        }
-    }
-    Ok(paths.into_iter().collect())
-}
 
 pub(in crate::runtime) fn record_child_results(
     dispatch: &mut Dispatch,
@@ -81,12 +63,6 @@ pub(in crate::runtime) fn record_child_results(
                     let mut status = status;
                     if events
                         .iter()
-                        .any(|event| event.event_type == crate::event_types::JOB_BLOCKED)
-                    {
-                        status = "blocked";
-                    }
-                    if events
-                        .iter()
                         .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)
                     {
                         status = "interrupted";
@@ -120,13 +96,6 @@ pub(in crate::runtime) fn record_child_results(
                 Some(format!("job-join:{queue}")),
             )?;
             state.index.borrow_mut().joined.insert(queue.to_owned());
-            let mut notices = history_notices(dispatch, &child.root_session)?;
-            if let Some(notice) = &child.history_notice {
-                notices.push(notice.clone());
-            }
-            for notice in notices {
-                let _notified = std::fs::File::create(notice);
-            }
             changed = true;
         }
     }

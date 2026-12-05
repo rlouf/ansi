@@ -24,18 +24,18 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
               "base_prompt": "Answer plainly.",
               "allowed_tools": []
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
+            "object_id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38"
           },
           {
             "kind": "tool_descriptor_set",
@@ -74,7 +74,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             {
               "role": "user",
@@ -93,7 +93,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             {
               "role": "user",
@@ -106,42 +106,13 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
+        "prompt_object_id": "b3:ed1928afb2440ee272358291020188d6c8ee83ec90ce170452bd8e0976145e41",
         "component_object_ids": [
-          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
           "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
           "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
         ],
         "objects": [
-          {
-            "id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
-            "data": {
-              "payload_address": "b3:d046aa0ca78eabc9dfaf160d1f3a84dc9f713efd26781b4fd3bdd866cab9b58e"
-            },
-            "links": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-              "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
-            ]
-          },
-          {
-            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
           {
             "id": "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616",
             "kind": "user_message",
@@ -168,15 +139,44 @@
               "representation": "full"
             },
             "links": []
+          },
+          {
+            "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:ed1928afb2440ee272358291020188d6c8ee83ec90ce170452bd8e0976145e41",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:43f2a6411e4f2e9533e1cc886212f1d7d51b7ffa3d43c9f597227476bf4154c0"
+            },
+            "links": [
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
+            ]
           }
         ],
         "derivations": [
           {
-            "id": "b3:31f57aa59c2db1b6444f139c571fe5786a72d496ab00ebda22bbb5b0479ebc4f",
+            "id": "b3:c6948ffcfa24af81d1ce8537ed5203cff5696a747276d6fafbc630e5b600ef1d",
             "producer": "PromptBuilder",
-            "output_id": "b3:17f0972008da1ecac375dd790c2dbd1a4188291ea133b82b55d3625fb81dd635",
+            "output_id": "b3:ed1928afb2440ee272358291020188d6c8ee83ec90ce170452bd8e0976145e41",
             "input_ids": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
               "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
               "b3:34f3d07aabd26d19b57eaac4bd8920258ae76dcc983aed23f17c2673e0701616"
             ],
@@ -258,7 +258,7 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
               "base_prompt": "Answer plainly.",
               "allowed_tools": [
                 "test.lookup"
@@ -266,12 +266,12 @@
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
+            "object_id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -322,15 +322,12 @@
           {
             "kind": "user_message",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "user",
                 "content": "Find the version."
               },
               "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "user",
@@ -339,13 +336,12 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7"
+            "object_id": "b3:4798e94dd41935d6c77f6d43c3a61edb49a6229dbb868e4335baee062a895bbf",
+            "historical": true
           },
           {
             "kind": "assistant_message",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -362,7 +358,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-lookup-1",
@@ -391,13 +386,12 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738"
+            "object_id": "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+            "historical": true
           },
           {
             "kind": "tool_result",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-lookup-1",
@@ -405,7 +399,6 @@
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_name": "lookup",
               "source_tool_call_id": "call-lookup-1",
               "source_tool_result": {
@@ -421,7 +414,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808"
+            "object_id": "b3:bed5e15dba05d96f9ac2da96e664dbb0ec943c5d7951dcb6ddb2fc30464be4a9",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -448,7 +442,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -510,7 +504,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -569,14 +563,14 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
+        "prompt_object_id": "b3:bf91ef6ba9119fff304da28a31d4e648017a5054885715dc0e559fa03cf4d348",
         "component_object_ids": [
-          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
           "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
           "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-          "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
-          "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
-          "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+          "b3:4798e94dd41935d6c77f6d43c3a61edb49a6229dbb868e4335baee062a895bbf",
+          "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+          "b3:bed5e15dba05d96f9ac2da96e664dbb0ec943c5d7951dcb6ddb2fc30464be4a9",
           "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
         ],
         "objects": [
@@ -590,23 +584,6 @@
               "representation": "full"
             },
             "links": []
-          },
-          {
-            "id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
-            "data": {
-              "payload_address": "b3:7814b07d69934636252613cedce129708ae296ffb4b2ab01af81a4e458ed36f4"
-            },
-            "links": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-              "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
-              "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
-              "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
-              "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
-            ]
           },
           {
             "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
@@ -642,30 +619,25 @@
             "links": []
           },
           {
-            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-            "kind": "system_prompt",
+            "id": "b3:4798e94dd41935d6c77f6d43c3a61edb49a6229dbb868e4335baee062a895bbf",
+            "kind": "user_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
               "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+                "role": "user",
+                "content": "Find the version."
               },
+              "source_event_type": "user_message",
+              "source_event_role": "",
               "representation": "full"
             },
             "links": []
           },
           {
-            "id": "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+            "id": "b3:bed5e15dba05d96f9ac2da96e664dbb0ec943c5d7951dcb6ddb2fc30464be4a9",
             "kind": "tool_result",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-lookup-1",
@@ -673,7 +645,6 @@
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_name": "lookup",
               "source_tool_call_id": "call-lookup-1",
               "source_tool_result": {
@@ -685,19 +656,53 @@
             "links": []
           },
           {
-            "id": "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
-            "kind": "user_message",
+            "id": "b3:bf91ef6ba9119fff304da28a31d4e648017a5054885715dc0e559fa03cf4d348",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:1f0c9e764bc1aad72a6a8a35e81a075b46048c8ba7116d986dee10d733d02a2d"
+            },
+            "links": [
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:4798e94dd41935d6c77f6d43c3a61edb49a6229dbb868e4335baee062a895bbf",
+              "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+              "b3:bed5e15dba05d96f9ac2da96e664dbb0ec943c5d7951dcb6ddb2fc30464be4a9",
+              "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
+            ]
+          },
+          {
+            "id": "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+            "kind": "assistant_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
-                "role": "user",
-                "content": "Find the version."
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "call-lookup-1",
+                    "type": "function",
+                    "function": {
+                      "name": "lookup",
+                      "arguments": "{\"key\":\"version\"}"
+                    }
+                  }
+                ]
               },
-              "source_event_type": "user_message",
+              "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
+              "source_model_tool_calls": [
+                {
+                  "id": "call-lookup-1",
+                  "type": "function",
+                  "function": {
+                    "name": "lookup",
+                    "arguments": "{\"key\":\"version\"}"
+                  }
+                }
+              ],
               "representation": "full"
             },
             "links": []
@@ -719,39 +724,19 @@
             "links": []
           },
           {
-            "id": "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
-            "kind": "assistant_message",
+            "id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+            "kind": "system_prompt",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 1,
-              "event_index": 1,
-              "message": {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [
-                  {
-                    "id": "call-lookup-1",
-                    "type": "function",
-                    "function": {
-                      "name": "lookup",
-                      "arguments": "{\"key\":\"version\"}"
-                    }
-                  }
-                ]
-              },
-              "source_event_type": "model",
-              "source_event_role": "",
-              "historical": true,
-              "source_model_tool_calls": [
-                {
-                  "id": "call-lookup-1",
-                  "type": "function",
-                  "function": {
-                    "name": "lookup",
-                    "arguments": "{\"key\":\"version\"}"
-                  }
-                }
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
               ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
               "representation": "full"
             },
             "links": []
@@ -759,16 +744,16 @@
         ],
         "derivations": [
           {
-            "id": "b3:908276ed4bfaf61012bbafa76b5da6fbcd3f69d779cd6e6116061e28a6a6cc3e",
+            "id": "b3:15932dccf39c422df831489009f87652df1a5b531c0a773a48bba0f610dce312",
             "producer": "PromptBuilder",
-            "output_id": "b3:13b01cd54503f55ab0fd98e250a8849de4b66e1a23ed83d3eefd1d3c1de1ad71",
+            "output_id": "b3:bf91ef6ba9119fff304da28a31d4e648017a5054885715dc0e559fa03cf4d348",
             "input_ids": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
               "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
               "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-              "b3:56e16e17f02456e66814a56d52d285feeba0ae103227d9cd5ff68e92cf3f4df7",
-              "b3:dee18d3e85c7fd726b443fd55e1dc11638d34cea768a999f1bf7a712a7ea4738",
-              "b3:490ab532f3743ca459067af4df03ed7d9ba87f6d0ca3aad89d37215c2da52808",
+              "b3:4798e94dd41935d6c77f6d43c3a61edb49a6229dbb868e4335baee062a895bbf",
+              "b3:cdecc5b599ca4b93313732a61b3785ad72ff44cc42d8e831ec5fec3e63beee33",
+              "b3:bed5e15dba05d96f9ac2da96e664dbb0ec943c5d7951dcb6ddb2fc30464be4a9",
               "b3:d2897a203098fb15f16539aa2ad731740c0a6853a63734a05034bdc233ffa3a7"
             ],
             "params": {
@@ -846,7 +831,7 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
               "base_prompt": "Answer plainly.",
               "allowed_tools": [
                 "test.lookup"
@@ -854,12 +839,12 @@
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
+            "object_id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -898,8 +883,6 @@
           {
             "kind": "assistant_message",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -916,7 +899,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-broken-1",
@@ -945,13 +927,12 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163"
+            "object_id": "b3:44e7c64bc59631077a2f0c47231c37addea66c394304f920b57eeb260061f09d",
+            "historical": true
           },
           {
             "kind": "tool_result",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-broken-1",
@@ -959,7 +940,6 @@
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_name": "lookup",
               "source_tool_call_id": "call-broken-1",
               "source_tool_result": {
@@ -977,7 +957,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2"
+            "object_id": "b3:e8f5ae86524f074ca9c28310342d9f0b7c59fa16d66c5bdc0bb0dbc49e7380c1",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -1004,7 +985,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "assistant",
@@ -1062,7 +1043,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "assistant",
@@ -1116,80 +1097,15 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
+        "prompt_object_id": "b3:874bbdd012013af1e6d095362f5c39e8a2b7c6a8784d125016d0d5f5094f381f",
         "component_object_ids": [
-          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
           "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-          "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
-          "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+          "b3:44e7c64bc59631077a2f0c47231c37addea66c394304f920b57eeb260061f09d",
+          "b3:e8f5ae86524f074ca9c28310342d9f0b7c59fa16d66c5bdc0bb0dbc49e7380c1",
           "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
         ],
         "objects": [
-          {
-            "id": "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
-            "kind": "tool_result",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "index": 1,
-              "event_index": 1,
-              "message": {
-                "role": "tool",
-                "tool_call_id": "call-broken-1",
-                "content": "{\"ok\":false,\"error\":{\"code\":\"broken\"}}"
-              },
-              "source_event_type": "tool_result",
-              "source_event_role": "",
-              "historical": true,
-              "source_tool_name": "lookup",
-              "source_tool_call_id": "call-broken-1",
-              "source_tool_result": {
-                "ok": false,
-                "error": {
-                  "code": "broken"
-                }
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
-            "kind": "assistant_message",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [
-                  {
-                    "id": "call-broken-1",
-                    "type": "function",
-                    "function": {
-                      "name": "lookup",
-                      "arguments": "{\"truncated_arguments\": \"{\\\"key\\\":\\\"broken\\\"\"}"
-                    }
-                  }
-                ]
-              },
-              "source_event_type": "model",
-              "source_event_role": "",
-              "historical": true,
-              "source_model_tool_calls": [
-                {
-                  "id": "call-broken-1",
-                  "type": "function",
-                  "function": {
-                    "name": "lookup",
-                    "arguments": "{\"key\":\"broken\""
-                  }
-                }
-              ],
-              "representation": "full"
-            },
-            "links": []
-          },
           {
             "id": "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
             "kind": "tool_descriptor_set",
@@ -1224,22 +1140,54 @@
             "links": []
           },
           {
-            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-            "kind": "system_prompt",
+            "id": "b3:44e7c64bc59631077a2f0c47231c37addea66c394304f920b57eeb260061f09d",
+            "kind": "assistant_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
               "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "call-broken-1",
+                    "type": "function",
+                    "function": {
+                      "name": "lookup",
+                      "arguments": "{\"truncated_arguments\": \"{\\\"key\\\":\\\"broken\\\"\"}"
+                    }
+                  }
+                ]
               },
+              "source_event_type": "model",
+              "source_event_role": "",
+              "source_model_tool_calls": [
+                {
+                  "id": "call-broken-1",
+                  "type": "function",
+                  "function": {
+                    "name": "lookup",
+                    "arguments": "{\"key\":\"broken\""
+                  }
+                }
+              ],
               "representation": "full"
             },
             "links": []
+          },
+          {
+            "id": "b3:874bbdd012013af1e6d095362f5c39e8a2b7c6a8784d125016d0d5f5094f381f",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:37ac6fbabb9beb2eadc34990e0a18399acfe4c79040810760462cae12b99f8f7"
+            },
+            "links": [
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:44e7c64bc59631077a2f0c47231c37addea66c394304f920b57eeb260061f09d",
+              "b3:e8f5ae86524f074ca9c28310342d9f0b7c59fa16d66c5bdc0bb0dbc49e7380c1",
+              "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
+            ]
           },
           {
             "id": "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47",
@@ -1258,31 +1206,58 @@
             "links": []
           },
           {
-            "id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
+            "id": "b3:e8f5ae86524f074ca9c28310342d9f0b7c59fa16d66c5bdc0bb0dbc49e7380c1",
+            "kind": "tool_result",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:c03b481d95fed9be760b1963c48002678021c4745d745ef5fa828fd6f956f706"
+              "message": {
+                "role": "tool",
+                "tool_call_id": "call-broken-1",
+                "content": "{\"ok\":false,\"error\":{\"code\":\"broken\"}}"
+              },
+              "source_event_type": "tool_result",
+              "source_event_role": "",
+              "source_tool_name": "lookup",
+              "source_tool_call_id": "call-broken-1",
+              "source_tool_result": {
+                "ok": false,
+                "error": {
+                  "code": "broken"
+                }
+              },
+              "representation": "full"
             },
-            "links": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
-              "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
-              "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
-            ]
+            "links": []
+          },
+          {
+            "id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
+              "representation": "full"
+            },
+            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:f94eaafb8f0f30f94d254a39fa72d49bcb9fd9be39b5dfb2d1e6aff640eeffbe",
+            "id": "b3:92ce0eefadf7aa0ccaf6724b38572cbbe9c5f2c836860b68978c7af90390b664",
             "producer": "PromptBuilder",
-            "output_id": "b3:d1b68763326957eae02e831ec76de79db8ca5bb3137a5441fbfcaa817b1220d1",
+            "output_id": "b3:874bbdd012013af1e6d095362f5c39e8a2b7c6a8784d125016d0d5f5094f381f",
             "input_ids": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
               "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:21d6b69a40cbeb1724b159894f464e06cc6d5b090aba676ac6d94ef85d699163",
-              "b3:15c475bde9a2c79520b2a2aec6eaee05fd1121f362bfef5403ff420dd947bbb2",
+              "b3:44e7c64bc59631077a2f0c47231c37addea66c394304f920b57eeb260061f09d",
+              "b3:e8f5ae86524f074ca9c28310342d9f0b7c59fa16d66c5bdc0bb0dbc49e7380c1",
               "b3:aeab814486de3a1175d707952f9b2dee144fb249f843cb05463f9e18a2d37e47"
             ],
             "params": {
@@ -1558,7 +1533,7 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
               "base_prompt": "Answer plainly.",
               "allowed_tools": [
                 "test.lookup"
@@ -1566,12 +1541,12 @@
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
+            "object_id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -1610,15 +1585,12 @@
           {
             "kind": "user_message",
             "data": {
-              "index": 0,
-              "event_index": 48,
               "message": {
                 "role": "user",
                 "content": "Retained tail message."
               },
               "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "user",
@@ -1627,7 +1599,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5"
+            "object_id": "b3:e0397ee2581df694921f2fda86daf862131718359d02874629127e72997c1688",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -1654,7 +1627,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -1697,7 +1670,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -1736,11 +1709,11 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
+        "prompt_object_id": "b3:5113ad8a8360c275927226d75b8ea446db280d9485dfa02fa670e843d6bece76",
         "component_object_ids": [
-          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
           "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-          "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+          "b3:e0397ee2581df694921f2fda86daf862131718359d02874629127e72997c1688",
           "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
         ],
         "objects": [
@@ -1778,52 +1751,16 @@
             "links": []
           },
           {
-            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
-            "kind": "user_message",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 48,
-              "message": {
-                "role": "user",
-                "content": "Retained tail message."
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
+            "id": "b3:5113ad8a8360c275927226d75b8ea446db280d9485dfa02fa670e843d6bece76",
             "kind": "prompt",
             "schema": "ansi.prompt.v2",
             "data": {
-              "payload_address": "b3:6617a8935d538f7cae4d7c42824d0a41e837b9c1d37024733ae3714113898a4c"
+              "payload_address": "b3:babaa384f34d40333cb1ce5c0be78979ffd2b29e0153f67bc4adf3bc1d9049cc"
             },
             "links": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
               "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+              "b3:e0397ee2581df694921f2fda86daf862131718359d02874629127e72997c1688",
               "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
             ]
           },
@@ -1842,17 +1779,50 @@
               "representation": "full"
             },
             "links": []
+          },
+          {
+            "id": "b3:e0397ee2581df694921f2fda86daf862131718359d02874629127e72997c1688",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "message": {
+                "role": "user",
+                "content": "Retained tail message."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
+              "representation": "full"
+            },
+            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:bf5fa25b5f1913d176dcfe4622f1fd301e2bed2e29390ae0d09da96adee07bca",
+            "id": "b3:ca4b37e5fc23173b6f41cfe9e72c0fb1b2f6c5e54da9ba1a04330e20431fe345",
             "producer": "PromptBuilder",
-            "output_id": "b3:6f82898dbaaa8a4b2054c13d4ffc763249671111bee2aa1a8ecf80cbab5795a1",
+            "output_id": "b3:5113ad8a8360c275927226d75b8ea446db280d9485dfa02fa670e843d6bece76",
             "input_ids": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
               "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:4378eb60b33ef03b1f15bdcbd74f08de621bcf9a4bc2387febda7a08876d8ea5",
+              "b3:e0397ee2581df694921f2fda86daf862131718359d02874629127e72997c1688",
               "b3:a4915a35ae17f7a4a6f8cc1ba16a8825859a006164e708d9e225dc18209857f3"
             ],
             "params": {
@@ -1946,7 +1916,7 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
               "base_prompt": "Answer plainly.",
               "allowed_tools": [
                 "test.lookup"
@@ -1954,12 +1924,12 @@
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996"
+            "object_id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -1998,15 +1968,12 @@
           {
             "kind": "user_message",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "user",
                 "content": "Keep this message."
               },
               "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "user",
@@ -2015,42 +1982,35 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13"
+            "object_id": "b3:c0d8f7394d6ddf0d930e7dddd525d04bdfb3e71bd4351dc5fbf415fdad9e8e3b",
+            "historical": true
           },
           {
             "kind": "user_message",
             "data": {
-              "index": 1,
-              "event_index": 2,
               "message": {
                 "role": "user",
-                "content": "Tool result JSON:\n{\"type\":\"tool_result\",\"tool_call_id\":\"call-orphan\",\"name\":\"lookup\",\"result\":{\"ok\":false,\"error\":{\"code\":\"orphaned\"}}}"
+                "content": "Tool result JSON:\n{\"name\":\"lookup\",\"result\":{\"error\":{\"code\":\"orphaned\"},\"ok\":false},\"tool_call_id\":\"call-orphan\",\"type\":\"tool_result\"}"
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_call_id": "call-orphan",
               "source_tool_result": {
                 "ok": false,
                 "error": {
                   "code": "orphaned"
                 }
-              },
-              "source_tool_result_object_id": "b3:4444444444444444444444444444444444444444444444444444444444444444",
-              "source_tool_call_object_id": "b3:3333333333333333333333333333333333333333333333333333333333333333"
+              }
             },
             "message": {
               "role": "user",
-              "content": "Tool result JSON:\n{\"type\":\"tool_result\",\"tool_call_id\":\"call-orphan\",\"name\":\"lookup\",\"result\":{\"ok\":false,\"error\":{\"code\":\"orphaned\"}}}"
+              "content": "Tool result JSON:\n{\"name\":\"lookup\",\"result\":{\"error\":{\"code\":\"orphaned\"},\"ok\":false},\"tool_call_id\":\"call-orphan\",\"type\":\"tool_result\"}"
             },
             "representation": "full",
             "source_object_id": null,
-            "links": [
-              "b3:2222222222222222222222222222222222222222222222222222222222222222",
-              "b3:4444444444444444444444444444444444444444444444444444444444444444",
-              "b3:3333333333333333333333333333333333333333333333333333333333333333"
-            ],
-            "object_id": "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4"
+            "links": [],
+            "object_id": "b3:e8f3dcfc74a59003991e7691e424ca208b32f8a661df3e8289a73d17ed6fae61",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -2077,7 +2037,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -2085,7 +2045,7 @@
             },
             {
               "role": "user",
-              "content": "Tool result JSON:\n{\"type\":\"tool_result\",\"tool_call_id\":\"call-orphan\",\"name\":\"lookup\",\"result\":{\"ok\":false,\"error\":{\"code\":\"orphaned\"}}}"
+              "content": "Tool result JSON:\n{\"name\":\"lookup\",\"result\":{\"error\":{\"code\":\"orphaned\"},\"ok\":false},\"tool_call_id\":\"call-orphan\",\"type\":\"tool_result\"}"
             },
             {
               "role": "user",
@@ -2124,7 +2084,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
             },
             {
               "role": "user",
@@ -2132,7 +2092,7 @@
             },
             {
               "role": "user",
-              "content": "Tool result JSON:\n{\"type\":\"tool_result\",\"tool_call_id\":\"call-orphan\",\"name\":\"lookup\",\"result\":{\"ok\":false,\"error\":{\"code\":\"orphaned\"}}}"
+              "content": "Tool result JSON:\n{\"name\":\"lookup\",\"result\":{\"error\":{\"code\":\"orphaned\"},\"ok\":false},\"tool_call_id\":\"call-orphan\",\"type\":\"tool_result\"}"
             },
             {
               "role": "user",
@@ -2167,12 +2127,12 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
+        "prompt_object_id": "b3:c27290f0f359f002b9b03d16337d4f9d1df73bb9c57c9ee5a38b3e38322b3095",
         "component_object_ids": [
-          "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+          "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
           "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-          "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
-          "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+          "b3:c0d8f7394d6ddf0d930e7dddd525d04bdfb3e71bd4351dc5fbf415fdad9e8e3b",
+          "b3:e8f3dcfc74a59003991e7691e424ca208b32f8a661df3e8289a73d17ed6fae61",
           "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
         ],
         "objects": [
@@ -2210,42 +2170,6 @@
             "links": []
           },
           {
-            "id": "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "test.lookup"
-              ],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
-              },
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
-            "kind": "user_message",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "Keep this message."
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
             "id": "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec",
             "kind": "user_message",
             "schema": "ansi.prompt_component.v2",
@@ -2262,19 +2186,46 @@
             "links": []
           },
           {
-            "id": "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+            "id": "b3:c0d8f7394d6ddf0d930e7dddd525d04bdfb3e71bd4351dc5fbf415fdad9e8e3b",
             "kind": "user_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 1,
-              "event_index": 2,
               "message": {
                 "role": "user",
-                "content": "Tool result JSON:\n{\"type\":\"tool_result\",\"tool_call_id\":\"call-orphan\",\"name\":\"lookup\",\"result\":{\"ok\":false,\"error\":{\"code\":\"orphaned\"}}}"
+                "content": "Keep this message."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:c27290f0f359f002b9b03d16337d4f9d1df73bb9c57c9ee5a38b3e38322b3095",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:32d21f99dad21479edfa5a147b637de042b4084d9d685330088b031fe2f6a9f9"
+            },
+            "links": [
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
+              "b3:c0d8f7394d6ddf0d930e7dddd525d04bdfb3e71bd4351dc5fbf415fdad9e8e3b",
+              "b3:e8f3dcfc74a59003991e7691e424ca208b32f8a661df3e8289a73d17ed6fae61",
+              "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
+            ]
+          },
+          {
+            "id": "b3:e8f3dcfc74a59003991e7691e424ca208b32f8a661df3e8289a73d17ed6fae61",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "message": {
+                "role": "user",
+                "content": "Tool result JSON:\n{\"name\":\"lookup\",\"result\":{\"error\":{\"code\":\"orphaned\"},\"ok\":false},\"tool_call_id\":\"call-orphan\",\"type\":\"tool_result\"}"
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_call_id": "call-orphan",
               "source_tool_result": {
                 "ok": false,
@@ -2282,42 +2233,39 @@
                   "code": "orphaned"
                 }
               },
-              "source_tool_result_object_id": "b3:4444444444444444444444444444444444444444444444444444444444444444",
-              "source_tool_call_object_id": "b3:3333333333333333333333333333333333333333333333333333333333333333",
               "representation": "full"
             },
-            "links": [
-              "b3:2222222222222222222222222222222222222222222222222222222222222222",
-              "b3:4444444444444444444444444444444444444444444444444444444444444444",
-              "b3:3333333333333333333333333333333333333333333333333333333333333333"
-            ]
+            "links": []
           },
           {
-            "id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
+            "id": "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:0e03e69c7e241ad0ba65cb9978616ad3b088d504232b4931dae6269fc5439f18"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "test.lookup"
+              ],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- lookup(key): Look up a value."
+              },
+              "representation": "full"
             },
-            "links": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
-              "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
-              "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
-              "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
-            ]
+            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:750f85856f11a1e538335fe20b11f92ddc5b6261a0e66093b5c5eadf575fff1c",
+            "id": "b3:5c509d7f9bf91f59becac06fcdfaac32b3774ae131501110c4751a27117b8921",
             "producer": "PromptBuilder",
-            "output_id": "b3:ce5e96047664595cfe17ce10829880a12b98f91c8d266261d5d9846b2de30be9",
+            "output_id": "b3:c27290f0f359f002b9b03d16337d4f9d1df73bb9c57c9ee5a38b3e38322b3095",
             "input_ids": [
-              "b3:2862c7f1d036e66a59f01379fbd312c850cf6e38f68b2d6c399b7c2741a04996",
+              "b3:f266d6f4d3899b80e1d72486f37a92a15ffdf4ae5df1b2dae2bae52777f14f8e",
               "b3:27e7c1c42618127d6b7a188fb8b2267196f2c39b7bc6e20c5bffdf80b9a01ce7",
-              "b3:2df2042a9349fb0bbc9c27aff7918f6047666d6ce19defb9ef79e99fbe378b13",
-              "b3:b78ee65a400db4514fb31310d3f990656d9ecdac131ed90d75ce3f15e3c6b3b4",
+              "b3:c0d8f7394d6ddf0d930e7dddd525d04bdfb3e71bd4351dc5fbf415fdad9e8e3b",
+              "b3:e8f3dcfc74a59003991e7691e424ca208b32f8a661df3e8289a73d17ed6fae61",
               "b3:836d2c0759e9260b42afaa3e4d6d9f154a8753cc24e521fd79cc7fc7695638ec"
             ],
             "params": {
@@ -2426,18 +2374,18 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
               "base_prompt": "Answer plainly.",
               "allowed_tools": []
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
+            "object_id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38"
           },
           {
             "kind": "tool_descriptor_set",
@@ -2540,15 +2488,12 @@
           {
             "kind": "user_message",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "user",
                 "content": "The release is tomorrow."
               },
               "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "user",
@@ -2557,7 +2502,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b"
+            "object_id": "b3:7bb94a8ddedc3daaaa87f947a064e473571ae2c29f87850c7d33169f17190e3e",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -2584,7 +2530,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             {
               "role": "system",
@@ -2619,7 +2565,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             {
               "role": "system",
@@ -2648,15 +2594,15 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
+        "prompt_object_id": "b3:e0cbb808f6304824a1265863eb5786efb68352fc10e64c158c25cb57c94a035d",
         "component_object_ids": [
-          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
           "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
           "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
           "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
           "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
           "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
-          "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
+          "b3:7bb94a8ddedc3daaaa87f947a064e473571ae2c29f87850c7d33169f17190e3e",
           "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
         ],
         "objects": [
@@ -2667,22 +2613,6 @@
             "data": {
               "content_address": "b3:3c3c7923252d7091065799a32530a72aef41b2fbc145c5d8e06ad4800f4f8b5b",
               "chars": 16,
-              "representation": "full"
-            },
-            "links": []
-          },
-          {
-            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-              },
               "representation": "full"
             },
             "links": []
@@ -2725,22 +2655,19 @@
             ]
           },
           {
-            "id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
+            "id": "b3:7bb94a8ddedc3daaaa87f947a064e473571ae2c29f87850c7d33169f17190e3e",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
             "data": {
-              "payload_address": "b3:514b349dc4729726535060ed16f003144bb0c72c9404a142ea1f2010d70a5b31"
+              "message": {
+                "role": "user",
+                "content": "The release is tomorrow."
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
+              "representation": "full"
             },
-            "links": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
-              "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
-              "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
-              "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
-              "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
-              "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
-            ]
+            "links": []
           },
           {
             "id": "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
@@ -2774,19 +2701,17 @@
             "links": []
           },
           {
-            "id": "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
-            "kind": "user_message",
+            "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+            "kind": "system_prompt",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 0,
-              "event_index": 0,
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [],
               "message": {
-                "role": "user",
-                "content": "The release is tomorrow."
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
               },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
               "representation": "full"
             },
             "links": []
@@ -2826,21 +2751,39 @@
             "links": [
               "b3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
             ]
-          }
-        ],
-        "derivations": [
+          },
           {
-            "id": "b3:bd571a3de47b638599017353dc7cf3281c5aef992556ac1f5e6011d6c482f570",
-            "producer": "PromptBuilder",
-            "output_id": "b3:5c9c1efdb8c91813ef78585296ad7e80cde1b8789f72894b8a3957ecc9a1e8ca",
-            "input_ids": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+            "id": "b3:e0cbb808f6304824a1265863eb5786efb68352fc10e64c158c25cb57c94a035d",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:6a00ddd26f518caa909a8cb25df305189ff6e8c724382e1bdcc9af3a041cd239"
+            },
+            "links": [
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
               "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
               "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
               "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
               "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
               "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
-              "b3:8f7754a0b5be5320afe46341c5b90627491fa7fbe6691020c9338d8826fb809b",
+              "b3:7bb94a8ddedc3daaaa87f947a064e473571ae2c29f87850c7d33169f17190e3e",
+              "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
+            ]
+          }
+        ],
+        "derivations": [
+          {
+            "id": "b3:a1003a348b2d741f38756873dbe98a2a99a9bdfe65cedd02eb5153d921da8cdb",
+            "producer": "PromptBuilder",
+            "output_id": "b3:e0cbb808f6304824a1265863eb5786efb68352fc10e64c158c25cb57c94a035d",
+            "input_ids": [
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:02ab8c32081c2090f0c9204a2650791cea7b23d66d5316f076e33d21e45b93c8",
+              "b3:467e503187485a757eff9101dbe49a98461b913346b44a8e77dbbff0ff25419b",
+              "b3:8032d3392ad5d4fe98f58d1764d11f3cc51b99c2ae6fb987f6ede496c28c5e35",
+              "b3:cc92a246d1be3e4b1f09e2e1ded06186a891c30e1734b79652268d1f885f4ea6",
+              "b3:7bb94a8ddedc3daaaa87f947a064e473571ae2c29f87850c7d33169f17190e3e",
               "b3:aa197acc449edc089dd22a3d7e2470b5ad7ce9fe9db2fbbdca5f097c60b427c6"
             ],
             "params": {
@@ -2958,7 +2901,7 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file.",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file.",
               "base_prompt": "Answer plainly.",
               "allowed_tools": [
                 "native.read"
@@ -2966,12 +2909,12 @@
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01"
+            "object_id": "b3:4da48f7e560a262800824d7ec40921ba7e575126be1689e366b8b40d4c66904e"
           },
           {
             "kind": "tool_descriptor_set",
@@ -3010,8 +2953,6 @@
           {
             "kind": "assistant_message",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -3028,7 +2969,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-at-limit",
@@ -3057,21 +2997,19 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0"
+            "object_id": "b3:5a16fb861d87cb261e590a6fcd1f596d1169e1c3ef8d2802e023a6cea2f2c337",
+            "historical": true
           },
           {
             "kind": "tool_result",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-at-limit",
-                "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxx\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+                "content": "{\"ok\":true,\"content\":[{\"text\":\"xxxxxxxxxxxxxxxxxxxxx\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
               "source_tool_name": "read",
               "source_tool_call_id": "call-at-limit",
               "source_tool_result": {
@@ -3090,18 +3028,17 @@
             "message": {
               "role": "tool",
               "tool_call_id": "call-at-limit",
-              "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxx\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+              "content": "{\"ok\":true,\"content\":[{\"text\":\"xxxxxxxxxxxxxxxxxxxxx\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df"
+            "object_id": "b3:8f1fcc8bc16d269c543addabc7d9e5f2db79d818e431997a4d8bef1390c3a59a",
+            "historical": true
           },
           {
             "kind": "assistant_message",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -3118,7 +3055,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-over-limit",
@@ -3147,7 +3083,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6"
+            "object_id": "b3:f70126077fcf0b69f3f84970d5ec9a7e3003df68b31a7450fb0d520aff1f23ba",
+            "historical": true
           },
           {
             "kind": "compacted_context",
@@ -3157,10 +3094,10 @@
               "trim": {
                 "trimmed": true,
                 "trim_method": "structural",
-                "raw_content_address": "b3:4a68a5e3d0880e4cd8664381d46d18c6bf39ee4226203945c05786471fcb26ce",
+                "raw_content_address": "b3:0227ad8ecee4b6f50b4274d2dd0d6a40c71c64e6d6b5b2c35bb716bc3fe5b29b",
                 "raw_content_chars": 101,
                 "raw_content_bytes": 101,
-                "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
+                "source_object_id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73",
                 "tool_call_id": "call-over-limit",
                 "tool_result": {
                   "ok": true,
@@ -3180,21 +3117,22 @@
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-over-limit",
-                "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+                "content": "[elided tool_result 26~tok id=b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73 — re-run the original tool call to recover this content]"
               },
-              "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
+              "source_object_id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73"
             },
             "message": {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73 — re-run the original tool call to recover this content]"
             },
             "representation": "stub",
-            "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
+            "source_object_id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73",
             "links": [
-              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
+              "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73"
             ],
-            "object_id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923"
+            "object_id": "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -3221,7 +3159,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
             },
             {
               "role": "assistant",
@@ -3240,7 +3178,7 @@
             {
               "role": "tool",
               "tool_call_id": "call-at-limit",
-              "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxx\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+              "content": "{\"ok\":true,\"content\":[{\"text\":\"xxxxxxxxxxxxxxxxxxxxx\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
             },
             {
               "role": "assistant",
@@ -3259,7 +3197,7 @@
             {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73 — re-run the original tool call to recover this content]"
             },
             {
               "role": "user",
@@ -3298,7 +3236,7 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
             },
             {
               "role": "assistant",
@@ -3317,7 +3255,7 @@
             {
               "role": "tool",
               "tool_call_id": "call-at-limit",
-              "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxx\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+              "content": "{\"ok\":true,\"content\":[{\"text\":\"xxxxxxxxxxxxxxxxxxxxx\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
             },
             {
               "role": "assistant",
@@ -3336,7 +3274,7 @@
             {
               "role": "tool",
               "tool_call_id": "call-over-limit",
-              "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+              "content": "[elided tool_result 26~tok id=b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73 — re-run the original tool call to recover this content]"
             },
             {
               "role": "user",
@@ -3371,49 +3309,75 @@
           ],
           "tool_choice": "auto"
         },
-        "prompt_object_id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
+        "prompt_object_id": "b3:0c8ccab7197f0af16c911fa4f4342fc2b16bc4c129e006e67841946b253164f4",
         "component_object_ids": [
-          "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
+          "b3:4da48f7e560a262800824d7ec40921ba7e575126be1689e366b8b40d4c66904e",
           "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
-          "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
-          "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
-          "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
-          "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+          "b3:5a16fb861d87cb261e590a6fcd1f596d1169e1c3ef8d2802e023a6cea2f2c337",
+          "b3:8f1fcc8bc16d269c543addabc7d9e5f2db79d818e431997a4d8bef1390c3a59a",
+          "b3:f70126077fcf0b69f3f84970d5ec9a7e3003df68b31a7450fb0d520aff1f23ba",
+          "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
           "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
         ],
         "objects": [
           {
-            "id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
-            "kind": "tool_result",
+            "id": "b3:0c8ccab7197f0af16c911fa4f4342fc2b16bc4c129e006e67841946b253164f4",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
+            "data": {
+              "payload_address": "b3:0dd9c223ae365020465b329bb0bb1260c096f215b66c343f4d559236997b4a7d"
+            },
+            "links": [
+              "b3:4da48f7e560a262800824d7ec40921ba7e575126be1689e366b8b40d4c66904e",
+              "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
+              "b3:5a16fb861d87cb261e590a6fcd1f596d1169e1c3ef8d2802e023a6cea2f2c337",
+              "b3:8f1fcc8bc16d269c543addabc7d9e5f2db79d818e431997a4d8bef1390c3a59a",
+              "b3:f70126077fcf0b69f3f84970d5ec9a7e3003df68b31a7450fb0d520aff1f23ba",
+              "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
+              "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
+            ]
+          },
+          {
+            "id": "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
+            "kind": "compacted_context",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 3,
-              "event_index": 3,
+              "method": "structural_trim",
+              "source_kind": "tool_result",
+              "trim": {
+                "trimmed": true,
+                "trim_method": "structural",
+                "raw_content_address": "b3:0227ad8ecee4b6f50b4274d2dd0d6a40c71c64e6d6b5b2c35bb716bc3fe5b29b",
+                "raw_content_chars": 101,
+                "raw_content_bytes": 101,
+                "source_object_id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73",
+                "tool_call_id": "call-over-limit",
+                "tool_result": {
+                  "ok": true,
+                  "metadata": {
+                    "path": "big.txt"
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text_address": "b3:85f902bf2da2e4edd015fb9c6a984872f291e2a1ed791b3002112396c485502d",
+                      "text_chars": 22,
+                      "text_lines": 1
+                    }
+                  ]
+                }
+              },
               "message": {
                 "role": "tool",
                 "tool_call_id": "call-over-limit",
-                "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"yyyyyyyyyyyyyyyyyyyyyy\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+                "content": "[elided tool_result 26~tok id=b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73 — re-run the original tool call to recover this content]"
               },
-              "source_event_type": "tool_result",
-              "source_event_role": "",
-              "historical": true,
-              "source_tool_name": "read",
-              "source_tool_call_id": "call-over-limit",
-              "source_tool_result": {
-                "ok": true,
-                "content": [
-                  {
-                    "type": "text",
-                    "text": "yyyyyyyyyyyyyyyyyyyyyy"
-                  }
-                ],
-                "metadata": {
-                  "path": "big.txt"
-                }
-              },
-              "representation": "full"
+              "source_object_id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73",
+              "representation": "stub"
             },
-            "links": []
+            "links": [
+              "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73"
+            ]
           },
           {
             "id": "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
@@ -3449,28 +3413,28 @@
             "links": []
           },
           {
-            "id": "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c",
-            "kind": "user_message",
+            "id": "b3:4da48f7e560a262800824d7ec40921ba7e575126be1689e366b8b40d4c66904e",
+            "kind": "system_prompt",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "objective": "Use the compacted read results.",
-              "expanded_objective": "Use the compacted read results.",
-              "context": "",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file.",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [
+                "native.read"
+              ],
               "message": {
-                "role": "user",
-                "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
               },
               "representation": "full"
             },
             "links": []
           },
           {
-            "id": "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
+            "id": "b3:5a16fb861d87cb261e590a6fcd1f596d1169e1c3ef8d2802e023a6cea2f2c337",
             "kind": "assistant_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 0,
-              "event_index": 0,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -3487,7 +3451,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-at-limit",
@@ -3503,62 +3466,63 @@
             "links": []
           },
           {
-            "id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
-            "kind": "compacted_context",
+            "id": "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c",
+            "kind": "user_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "method": "structural_trim",
-              "source_kind": "tool_result",
-              "trim": {
-                "trimmed": true,
-                "trim_method": "structural",
-                "raw_content_address": "b3:4a68a5e3d0880e4cd8664381d46d18c6bf39ee4226203945c05786471fcb26ce",
-                "raw_content_chars": 101,
-                "raw_content_bytes": 101,
-                "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
-                "tool_call_id": "call-over-limit",
-                "tool_result": {
-                  "ok": true,
-                  "metadata": {
-                    "path": "big.txt"
-                  },
-                  "content": [
-                    {
-                      "type": "text",
-                      "text_address": "b3:85f902bf2da2e4edd015fb9c6a984872f291e2a1ed791b3002112396c485502d",
-                      "text_chars": 22,
-                      "text_lines": 1
-                    }
-                  ]
-                }
-              },
+              "objective": "Use the compacted read results.",
+              "expanded_objective": "Use the compacted read results.",
+              "context": "",
               "message": {
-                "role": "tool",
-                "tool_call_id": "call-over-limit",
-                "content": "[elided tool_result 26~tok id=b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3 — re-run the original tool call to recover this content]"
+                "role": "user",
+                "content": "Use the compacted read results.\n\ncwd:\n/workspace/ansi"
               },
-              "source_object_id": "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3",
-              "representation": "stub"
+              "representation": "full"
             },
-            "links": [
-              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
-            ]
+            "links": []
           },
           {
-            "id": "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
+            "id": "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73",
             "kind": "tool_result",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "tool",
-                "tool_call_id": "call-at-limit",
-                "content": "{\"ok\":true,\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxx\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+                "tool_call_id": "call-over-limit",
+                "content": "{\"ok\":true,\"content\":[{\"text\":\"yyyyyyyyyyyyyyyyyyyyyy\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
               },
               "source_event_type": "tool_result",
               "source_event_role": "",
-              "historical": true,
+              "source_tool_name": "read",
+              "source_tool_call_id": "call-over-limit",
+              "source_tool_result": {
+                "ok": true,
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "yyyyyyyyyyyyyyyyyyyyyy"
+                  }
+                ],
+                "metadata": {
+                  "path": "big.txt"
+                }
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:8f1fcc8bc16d269c543addabc7d9e5f2db79d818e431997a4d8bef1390c3a59a",
+            "kind": "tool_result",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "message": {
+                "role": "tool",
+                "tool_call_id": "call-at-limit",
+                "content": "{\"ok\":true,\"content\":[{\"text\":\"xxxxxxxxxxxxxxxxxxxxx\",\"type\":\"text\"}],\"metadata\":{\"path\":\"big.txt\"}}"
+              },
+              "source_event_type": "tool_result",
+              "source_event_role": "",
               "source_tool_name": "read",
               "source_tool_call_id": "call-at-limit",
               "source_tool_result": {
@@ -3578,12 +3542,10 @@
             "links": []
           },
           {
-            "id": "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
+            "id": "b3:f70126077fcf0b69f3f84970d5ec9a7e3003df68b31a7450fb0d520aff1f23ba",
             "kind": "assistant_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "assistant",
                 "content": null,
@@ -3600,7 +3562,6 @@
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
               "source_model_tool_calls": [
                 {
                   "id": "call-over-limit",
@@ -3614,64 +3575,20 @@
               "representation": "full"
             },
             "links": []
-          },
-          {
-            "id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
-            "data": {
-              "payload_address": "b3:40b5c15daa88d4b31ec651558dbb8f7de8dd08fae7db4fe672a45405be61457b"
-            },
-            "links": [
-              "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
-              "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
-              "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
-              "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
-              "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
-              "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
-              "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
-            ]
-          },
-          {
-            "id": "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file.",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [
-                "native.read"
-              ],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n- read(path): Read a file."
-              },
-              "representation": "full"
-            },
-            "links": []
           }
         ],
         "derivations": [
           {
-            "id": "b3:4de31d54f405628e150ea89ac5ac7284bfad4da8508487b37246d01748f31cce",
-            "producer": "PromptStructuralTrim:v1",
-            "output_id": "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
-            "input_ids": [
-              "b3:20dc7bf4427f0331e3636ad0111388f7f5f3e61eb75835786da70a580e33f8e3"
-            ],
-            "params": {}
-          },
-          {
-            "id": "b3:aff2e6ad3d40b06c419a486df0c5f558c39a384dee8a9c4de39281a0991ad5b3",
+            "id": "b3:8ce9a3280e66a7f060a0bee736fca40d2dd1bf87a473e52d6362e7630054b9f0",
             "producer": "PromptBuilder",
-            "output_id": "b3:df6915d9a360ce58608b5cab29d0d53790badbf5f06f4a3d7ca0e7ee8b647070",
+            "output_id": "b3:0c8ccab7197f0af16c911fa4f4342fc2b16bc4c129e006e67841946b253164f4",
             "input_ids": [
-              "b3:f54a5b08c75bda87f955d1ba591ffe4e1328f555c5bd6dce3a4e2e72d287bd01",
+              "b3:4da48f7e560a262800824d7ec40921ba7e575126be1689e366b8b40d4c66904e",
               "b3:4843aba055f228fb69365f1518ec2a6c802ed013f0f112a95c19f4e093d3a0c1",
-              "b3:8be52b2dfb6606a9acb7038ea2c4b62a2a680814454abc55c8af627eac9d58d0",
-              "b3:ad71221be4a014e57285c47bb4c916dfd030c8da2c757591f9c9d98353fd73df",
-              "b3:d0205e2ee3f55ce38c33e16d333e15ece761da226c911f7f9c474d50073f8bc6",
-              "b3:8d3f9e7a849d3d39eea5bb72710939248880d6546af37a629b480157bfc0d923",
+              "b3:5a16fb861d87cb261e590a6fcd1f596d1169e1c3ef8d2802e023a6cea2f2c337",
+              "b3:8f1fcc8bc16d269c543addabc7d9e5f2db79d818e431997a4d8bef1390c3a59a",
+              "b3:f70126077fcf0b69f3f84970d5ec9a7e3003df68b31a7450fb0d520aff1f23ba",
+              "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
               "b3:81f64c7544148055cab23904bf6573016ece0c47387c029842f560c2667f680c"
             ],
             "params": {
@@ -3679,6 +3596,15 @@
               "selected_model": "unit-model",
               "thinking": null
             }
+          },
+          {
+            "id": "b3:b057b9f7a545a53b834ec910f1eea6e181d6858212e5c5be6235a71806cdf667",
+            "producer": "PromptStructuralTrim:v1",
+            "output_id": "b3:3e4ee1f6f308d4c77651ec858ad66a24e5cf770a874bd64cc2ffaa2579c07f09",
+            "input_ids": [
+              "b3:88228e44a180d2175792c762f5f989096ba2bb5ae6f21d992e8c9fa124286d73"
+            ],
+            "params": {}
           }
         ]
       }
@@ -3719,18 +3645,18 @@
           {
             "kind": "system_prompt",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
               "base_prompt": "Answer plainly.",
               "allowed_tools": []
             },
             "message": {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
             },
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e"
+            "object_id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38"
           },
           {
             "kind": "tool_descriptor_set",
@@ -3745,17 +3671,34 @@
             "object_id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd"
           },
           {
+            "kind": "user_message",
+            "data": {
+              "message": {
+                "role": "user",
+                "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "source_event_type": "user_message",
+              "source_event_role": ""
+            },
+            "message": {
+              "role": "user",
+              "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "representation": "full",
+            "source_object_id": null,
+            "links": [],
+            "object_id": "b3:beccfdc82da184531709d69fa81e5217cab25e4804e708147dd2d33e2eed2fac",
+            "historical": true
+          },
+          {
             "kind": "assistant_message",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "assistant",
                 "content": "middle bbbbbbbbbbbbbbbb"
               },
               "source_event_type": "model",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "assistant",
@@ -3764,20 +3707,18 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955"
+            "object_id": "b3:950c52e328b90ac3fb6d39550ccbec8b0f0b3b78329649c573112bb86d3a7b28",
+            "historical": true
           },
           {
             "kind": "user_message",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "user",
                 "content": "newest cccccccc"
               },
               "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true
+              "source_event_role": ""
             },
             "message": {
               "role": "user",
@@ -3786,7 +3727,8 @@
             "representation": "full",
             "source_object_id": null,
             "links": [],
-            "object_id": "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb"
+            "object_id": "b3:056f61e5f21b86015370ac38275da86e98b7eb1ab18a73912f76bd8fb1711103",
+            "historical": true
           },
           {
             "kind": "user_message",
@@ -3813,7 +3755,11 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+            },
+            {
+              "role": "user",
+              "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             {
               "role": "assistant",
@@ -3840,7 +3786,11 @@
           "messages": [
             {
               "role": "system",
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+            },
+            {
+              "role": "user",
+              "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             {
               "role": "assistant",
@@ -3861,66 +3811,46 @@
             "include_usage": true
           }
         },
-        "prompt_object_id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
+        "prompt_object_id": "b3:064c99235f89442e5d805e6dcf13b29ba3a9ea6ae78ce99a4101ded40c31c7eb",
         "component_object_ids": [
-          "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+          "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
           "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-          "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
-          "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+          "b3:beccfdc82da184531709d69fa81e5217cab25e4804e708147dd2d33e2eed2fac",
+          "b3:950c52e328b90ac3fb6d39550ccbec8b0f0b3b78329649c573112bb86d3a7b28",
+          "b3:056f61e5f21b86015370ac38275da86e98b7eb1ab18a73912f76bd8fb1711103",
           "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
         ],
         "objects": [
           {
-            "id": "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+            "id": "b3:056f61e5f21b86015370ac38275da86e98b7eb1ab18a73912f76bd8fb1711103",
             "kind": "user_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 2,
-              "event_index": 2,
               "message": {
                 "role": "user",
                 "content": "newest cccccccc"
               },
               "source_event_type": "user_message",
               "source_event_role": "",
-              "historical": true,
               "representation": "full"
             },
             "links": []
           },
           {
-            "id": "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-            "kind": "system_prompt",
-            "schema": "ansi.prompt_component.v2",
+            "id": "b3:064c99235f89442e5d805e6dcf13b29ba3a9ea6ae78ce99a4101ded40c31c7eb",
+            "kind": "prompt",
+            "schema": "ansi.prompt.v2",
             "data": {
-              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
-              "base_prompt": "Answer plainly.",
-              "allowed_tools": [],
-              "message": {
-                "role": "system",
-                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native Chat Completions function tools exposed by the runtime.\n- You may request multiple read-only tool calls in one turn when useful.\n- Mutating tools apply their effects when you call them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
-              },
-              "representation": "full"
+              "payload_address": "b3:3588e6570d8b6633be3a047dd38cecf3cfa1f6a8a6714d516022907b05ebc467"
             },
-            "links": []
-          },
-          {
-            "id": "b3:36a5acc23babe81398c4a85d647d39f4365be92d01e2fb136ddaec771fdb48d3",
-            "kind": "user_message",
-            "schema": "ansi.prompt_component.v2",
-            "data": {
-              "index": 0,
-              "event_index": 0,
-              "message": {
-                "role": "user",
-                "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              },
-              "source_event_type": "user_message",
-              "source_event_role": "",
-              "historical": true,
-              "representation": "full"
-            },
-            "links": []
+            "links": [
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
+              "b3:beccfdc82da184531709d69fa81e5217cab25e4804e708147dd2d33e2eed2fac",
+              "b3:950c52e328b90ac3fb6d39550ccbec8b0f0b3b78329649c573112bb86d3a7b28",
+              "b3:056f61e5f21b86015370ac38275da86e98b7eb1ab18a73912f76bd8fb1711103",
+              "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
+            ]
           },
           {
             "id": "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
@@ -3934,34 +3864,47 @@
             "links": []
           },
           {
-            "id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
-            "kind": "prompt",
-            "schema": "ansi.prompt.v2",
-            "data": {
-              "payload_address": "b3:99f3a166bcbf0a5945c71c9e4a248f1cc3f47b4af261641b0de4717dd98ec7ac"
-            },
-            "links": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
-              "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-              "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
-              "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
-              "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
-            ]
-          },
-          {
-            "id": "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
+            "id": "b3:950c52e328b90ac3fb6d39550ccbec8b0f0b3b78329649c573112bb86d3a7b28",
             "kind": "assistant_message",
             "schema": "ansi.prompt_component.v2",
             "data": {
-              "index": 1,
-              "event_index": 1,
               "message": {
                 "role": "assistant",
                 "content": "middle bbbbbbbbbbbbbbbb"
               },
               "source_event_type": "model",
               "source_event_role": "",
-              "historical": true,
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
+            "kind": "system_prompt",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)",
+              "base_prompt": "Answer plainly.",
+              "allowed_tools": [],
+              "message": {
+                "role": "system",
+                "content": "Answer plainly.\n\nToday is 2026-08-12 (Wednesday).\n\nTool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.\n\nAvailable tools:\n(none)"
+              },
+              "representation": "full"
+            },
+            "links": []
+          },
+          {
+            "id": "b3:beccfdc82da184531709d69fa81e5217cab25e4804e708147dd2d33e2eed2fac",
+            "kind": "user_message",
+            "schema": "ansi.prompt_component.v2",
+            "data": {
+              "message": {
+                "role": "user",
+                "content": "oldest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "source_event_type": "user_message",
+              "source_event_role": "",
               "representation": "full"
             },
             "links": []
@@ -3985,14 +3928,15 @@
         ],
         "derivations": [
           {
-            "id": "b3:87d0a3415937cf6ad380903d7395c7f5b21980018ffd55174ddd290303f546e2",
+            "id": "b3:2077f0d6af8846e06032c8ae0beeb1120eb6f7ff1e85bb38972bef54ddc97925",
             "producer": "PromptBuilder",
-            "output_id": "b3:9a1aa66d597d73dac4754fa3afc7db739c5143faac432a3e1f18287df1ecf171",
+            "output_id": "b3:064c99235f89442e5d805e6dcf13b29ba3a9ea6ae78ce99a4101ded40c31c7eb",
             "input_ids": [
-              "b3:28fbe82c6bd1bfeb275f81d0e5cb90841212762d6ec722a05f9bbfa087e94d9e",
+              "b3:a657aeef5c6ef44b9493896db72e2894a946e27d44aed8e6f28d8854227eed38",
               "b3:8872a555d2513f977c42a78ee536e3d93b8871198c740f91a3e93e975e31b4bd",
-              "b3:ba9bee27a0aee66a4482da6b8fc91d152a229ac344d00932209c169875d11955",
-              "b3:00d560e79ab9541f403613696734f4be157befdafc29087eef993cf04754b0cb",
+              "b3:beccfdc82da184531709d69fa81e5217cab25e4804e708147dd2d33e2eed2fac",
+              "b3:950c52e328b90ac3fb6d39550ccbec8b0f0b3b78329649c573112bb86d3a7b28",
+              "b3:056f61e5f21b86015370ac38275da86e98b7eb1ab18a73912f76bd8fb1711103",
               "b3:dacf1c3a0efd9d587046b6bee68f6365be4b5d11f2373eb624eea6d533e36678"
             ],
             "params": {

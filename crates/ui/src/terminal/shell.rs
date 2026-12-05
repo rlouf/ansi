@@ -6,8 +6,6 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nix::sys::stat::fstat;
-
 use crate::{DetailHint, HumanTurnPresenter, OutputStyle, PresentationMode, ReplRenderer};
 use ansi_interpreter::{InterpreterEvent, TurnOutcome};
 
@@ -15,50 +13,40 @@ use super::background_process;
 
 const MAX_ASSISTANT_BYTES: usize = 1024 * 1024;
 
-/// A child's stream as the runtime captures it.
-///
-/// While the child runs in the background, writes that would land on the
-/// terminal are dropped and the terminal is marked invalidated, and writes
-/// that would only duplicate the runtime's own capture file are dropped
-/// silently. Everything else reaches the stream unchanged.
-pub struct ChildOutput<W> {
+/// Wraps a stream so writes aimed at the controlling terminal are silently
+/// dropped while the process runs in the background (avoiding `SIGTTOU` stops
+/// or interleaving narration over the user's shell prompt), while redirected
+/// files and pipes receive output normally.
+pub struct BackgroundSafeWriter<W> {
     stream: W,
-    capture_variable: &'static str,
     invalidated: Arc<AtomicBool>,
 }
 
-impl<W> ChildOutput<W> {
-    /// Wraps `stream`; `capture_variable` names the environment variable the
-    /// runtime sets to the path of its capture file for this stream.
-    pub fn new(stream: W, capture_variable: &'static str, invalidated: Arc<AtomicBool>) -> Self {
+impl<W> BackgroundSafeWriter<W> {
+    /// Wraps `stream`, marking `invalidated` whenever background terminal
+    /// writes are suppressed so foreground resumption redraws cleanly.
+    #[must_use]
+    pub fn new(stream: W, invalidated: Arc<AtomicBool>) -> Self {
         Self {
             stream,
-            capture_variable,
             invalidated,
         }
     }
 }
 
-impl<W: Write + IsTerminal + AsFd> Write for ChildOutput<W> {
+impl<W: Write + IsTerminal> Write for BackgroundSafeWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if background_process() {
-            if self.stream.is_terminal() {
-                self.invalidated.store(true, Ordering::SeqCst);
-                return Ok(bytes.len());
-            }
-            if let Ok(path) = std::env::var(self.capture_variable)
-                && let Ok(capture) = std::fs::File::open(path)
-                && let (Ok(capture), Ok(output)) = (fstat(&capture), fstat(&self.stream))
-                && capture.st_dev == output.st_dev
-                && capture.st_ino == output.st_ino
-            {
-                return Ok(bytes.len());
-            }
+        if background_process() && self.stream.is_terminal() {
+            self.invalidated.store(true, Ordering::SeqCst);
+            return Ok(bytes.len());
         }
         self.stream.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if background_process() && self.stream.is_terminal() {
+            return Ok(());
+        }
         self.stream.flush()
     }
 }
@@ -312,8 +300,12 @@ impl PipeOutput {
         }
     }
 
-    /// Closes the narration for the turn; the answer waits for [`Self::finish`].
-    pub fn finish_turn(&mut self) -> io::Result<()> {
+    /// Closes the narration for the turn; discards any unfinished answer when
+    /// the turn did not succeed, and leaves a succeeded answer for [`Self::finish`].
+    pub fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
+        if completion != TurnOutcome::Succeeded {
+            self.assistant.clear();
+        }
         self.trace.flush()
     }
 

@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_plugin::{
-    AuthKind, AuthSpec, ListenerSpec, McpSpec, OAuthProvider, Permission, PluginManifest,
-    PluginName, StdioCwd, WebhookSpec, WebhookVerify, parse_manifest,
+    AuthSpec, ListenerSpec, McpSpec, OAuthProvider, Permission, PluginManifest, PluginName,
+    StdioCwd, WebhookSpec, WebhookVerify, parse_manifest,
 };
 
 use super::super::{CliError, session_backend_error, usage_error};
@@ -72,13 +72,13 @@ pub(super) fn render_manifest_yaml(manifest: &ManifestDraft) -> String {
 
     if let Some(auth) = &manifest.auth {
         let is_stdio = manifest.mcp.as_ref().is_some_and(|m| m.stdio().is_some());
-        match auth.kind {
-            AuthKind::None => {
+        match auth {
+            AuthSpec::None => {
                 if !is_stdio {
                     out.push_str("auth: none\n");
                 }
             }
-            AuthKind::Bearer => match &auth.env {
+            AuthSpec::Bearer { env } => match env {
                 None => out.push_str("auth: bearer\n"),
                 Some(env_name) => {
                     out.push_str("auth:\n");
@@ -86,35 +86,41 @@ pub(super) fn render_manifest_yaml(manifest: &ManifestDraft) -> String {
                     let _ = writeln!(out, "  env: {}", yaml_scalar(env_name));
                 }
             },
-            AuthKind::Header => {
+            AuthSpec::Header {
+                header,
+                prefix,
+                env,
+            } => {
                 out.push_str("auth:\n");
                 out.push_str("  kind: header\n");
-                if let Some(header) = &auth.header {
-                    let _ = writeln!(out, "  header: {}", yaml_scalar(header));
-                }
-                if let Some(prefix) = &auth.prefix {
+                let _ = writeln!(out, "  header: {}", yaml_scalar(header));
+                if let Some(prefix) = prefix {
                     let _ = writeln!(out, "  prefix: {}", yaml_quoted(prefix));
                 }
-                if let Some(env_name) = &auth.env {
+                if let Some(env_name) = env {
                     let _ = writeln!(out, "  env: {}", yaml_scalar(env_name));
                 }
             }
-            AuthKind::Oauth2 => {
-                let is_default = auth.provider == OAuthProvider::Mcp
-                    && auth.scopes.is_empty()
-                    && auth.identity.is_none()
-                    && auth.client.is_none();
+            AuthSpec::OAuth2 {
+                provider,
+                scopes,
+                identity,
+                client,
+            } => {
+                let is_default = *provider == OAuthProvider::Mcp
+                    && scopes.is_empty()
+                    && identity.is_none()
+                    && client.is_none();
                 if !is_default {
                     out.push_str("auth:\n");
-                    if auth.provider != OAuthProvider::Mcp {
+                    if *provider != OAuthProvider::Mcp {
                         let _ = writeln!(out, "  provider: google");
                     }
-                    if !auth.scopes.is_empty() {
-                        let scopes: Vec<String> =
-                            auth.scopes.iter().map(|s| yaml_scalar(s)).collect();
+                    if !scopes.is_empty() {
+                        let scopes: Vec<String> = scopes.iter().map(|s| yaml_scalar(s)).collect();
                         let _ = writeln!(out, "  scopes: [{}]", scopes.join(", "));
                     }
-                    if let Some(identity) = &auth.identity {
+                    if let Some(identity) = identity {
                         let _ = writeln!(
                             out,
                             "  identity: {{tool: {}, field: {}}}",
@@ -122,7 +128,7 @@ pub(super) fn render_manifest_yaml(manifest: &ManifestDraft) -> String {
                             yaml_scalar(&identity.field)
                         );
                     }
-                    if let Some(client) = &auth.client {
+                    if let Some(client) = client {
                         if let Some(id) = &client.client_id {
                             let _ = writeln!(out, "  client_id: {}", yaml_scalar(id));
                         }
@@ -385,15 +391,11 @@ mod tests {
                 version: 1,
                 description: "Linear issues.".to_owned(),
                 mcp: Some(McpSpec::Http("https://mcp.linear.app/mcp".to_owned())),
-                auth: Some(AuthSpec {
-                    kind: AuthKind::Oauth2,
+                auth: Some(AuthSpec::OAuth2 {
                     provider: OAuthProvider::Mcp,
                     scopes: Vec::new(),
                     identity: None,
                     client: None,
-                    env: None,
-                    header: None,
-                    prefix: None,
                 }),
                 headers: BTreeMap::new(),
                 tools: tools.clone(),
@@ -406,8 +408,7 @@ mod tests {
                 version: 1,
                 description: "Corp MCP: internal".to_owned(),
                 mcp: Some(McpSpec::Http("https://mcp.corp.example/mcp".to_owned())),
-                auth: Some(AuthSpec {
-                    kind: AuthKind::Oauth2,
+                auth: Some(AuthSpec::OAuth2 {
                     provider: OAuthProvider::Mcp,
                     scopes: vec!["read".to_owned(), "write".to_owned()],
                     identity: Some(IdentitySpec {
@@ -419,9 +420,6 @@ mod tests {
                         client_id_env: None,
                         client_secret_env: Some("CORP_SECRET".to_owned()),
                     }),
-                    env: None,
-                    header: None,
-                    prefix: None,
                 }),
                 headers: headers.clone(),
                 tools: tools.clone(),
@@ -434,15 +432,10 @@ mod tests {
                 version: 1,
                 description: "Header API.".to_owned(),
                 mcp: Some(McpSpec::Http("https://api.example.test/mcp".to_owned())),
-                auth: Some(AuthSpec {
-                    kind: AuthKind::Header,
-                    provider: OAuthProvider::Mcp,
-                    scopes: Vec::new(),
-                    identity: None,
-                    client: None,
-                    env: Some("API_KEY".to_owned()),
-                    header: Some("x-api-key".to_owned()),
+                auth: Some(AuthSpec::Header {
+                    header: "x-api-key".to_owned(),
                     prefix: Some("Key ".to_owned()),
+                    env: Some("API_KEY".to_owned()),
                 }),
                 headers,
                 tools: tools.clone(),
@@ -490,16 +483,7 @@ mod tests {
                     env: vec!["DATABASE_URL".to_owned()],
                     cwd: StdioCwd::Plugin,
                 })),
-                auth: Some(AuthSpec {
-                    kind: AuthKind::None,
-                    provider: OAuthProvider::Mcp,
-                    scopes: Vec::new(),
-                    identity: None,
-                    client: None,
-                    env: None,
-                    header: None,
-                    prefix: None,
-                }),
+                auth: Some(AuthSpec::None),
                 headers: BTreeMap::new(),
                 tools,
                 webhook: None,

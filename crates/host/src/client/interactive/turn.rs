@@ -50,9 +50,6 @@ impl InteractiveHost {
                 }
                 subagent_refresh = Instant::now();
             }
-            if let Some(poll) = &mut self.question_poll {
-                poll(&self.session)?;
-            }
             if self.cancellation.load(Ordering::SeqCst) && !cancel_requested {
                 cancel_requested = true;
                 self.backend.cancel_turn(&submitted, &self.session)?;
@@ -181,15 +178,6 @@ impl InteractiveHost {
             }
             AttemptStatus::Running => TurnOutcome::Failed,
         };
-        if events
-            .iter()
-            .any(|event| event.event_type == crate::event_types::JOB_BLOCKED)
-        {
-            outcome = TurnOutcome::Blocked;
-            emit(InterpreterEvent::Error(
-                "a strict filter needs a decision; run it with a controlling terminal".to_owned(),
-            ));
-        }
         if events
             .iter()
             .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)

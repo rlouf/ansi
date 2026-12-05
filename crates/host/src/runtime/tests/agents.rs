@@ -108,9 +108,7 @@ fn missing_vm_controller_never_executes_on_the_host() {
     let temporary = TempDir::new().unwrap();
     let marker = temporary.path().join("host-command-ran");
     let mut runner = VmShellRunner {
-        environment: crate::environment::Environment::for_test(
-            &temporary.path().join("ansi.sqlite"),
-        ),
+        environment: crate::environment::Environment::for_test(),
         session: "vm-only".to_owned(),
         run: "vm-only-run".to_owned(),
         sink: None,
@@ -251,7 +249,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
     let execution = AgentExecutor {
         _terminal: None,
         readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
-        environment: crate::environment::Environment::for_test(&database),
+        environment: crate::environment::Environment::for_test(),
         database,
         runners: RunnerRegistry::with_native(),
     }

@@ -9,17 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
-use super::delegation::configure_questions;
 use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
-use super::session_control::SessionControlClient;
 use super::{CliError, io_error, session_backend_error, usage_error};
 use crate::host::SessionRequest;
-use crate::host::{
-    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Selection,
-};
+use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, Selection};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
-use crate::ui::terminal::{TurnHeader, background_process, read_prompt_input, runs_as_filter};
+use crate::ui::terminal::{TurnHeader, read_prompt_input};
 
 pub(super) enum SessionChoice {
     Fresh,
@@ -50,7 +46,6 @@ impl PersistenceArgs {
 /// Everything resolved from the command line before the host exists.
 pub(super) struct SessionLaunch {
     pub(super) input: Option<String>,
-    pub(super) invocation: Option<InvocationContext>,
     pub(super) workspace: PathBuf,
     pub(super) database: PathBuf,
     pub(super) ephemeral: Option<tempfile::TempDir>,
@@ -66,15 +61,6 @@ pub(super) struct SessionLaunch {
 pub(super) struct TurnRequest {
     pub(super) prompt: Option<String>,
     pub(super) format: EventEncoding,
-}
-
-/// Who invoked this run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Caller {
-    /// A person at a plain terminal, or a script.
-    Terminal,
-    /// The integrated zsh, which binds the session and may send SIGTERM.
-    IntegratedShell,
 }
 
 /// Where the session's turns run.
@@ -107,27 +93,20 @@ pub(super) fn spawn(
 
 /// Runs one prompt in the foreground on the requested session.
 pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError> {
-    if args.shell_session.is_none() && args.persistence.resume.as_deref() == Some("") {
+    if args.persistence.resume.as_deref() == Some("") {
         let Some(selected) = super::inspect::pick_workspace_session(&shared, "Resume session")?
         else {
             return Ok(130);
         };
         args.persistence.resume = Some(selected);
     }
-    let caller = if args.shell_session.is_some() {
-        Caller::IntegratedShell
-    } else {
-        Caller::Terminal
-    };
-    let shell_history_notice = args.shell_history_notice.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
-    let signals = match caller {
-        Caller::IntegratedShell => Signals::InterruptAndTerminate,
-        Caller::Terminal => Signals::Interrupt,
-    };
-    let input_signal =
-        CancellationSignal::register(Arc::clone(&cancelled), Arc::clone(&received), signals)?;
+    let input_signal = CancellationSignal::register(
+        Arc::clone(&cancelled),
+        Arc::clone(&received),
+        Signals::Interrupt,
+    )?;
     let (launch, turn) = match resolve_launch(args, shared, &cancelled) {
         Ok(launch) => launch,
         Err(_error) if cancelled.load(Ordering::SeqCst) => {
@@ -139,8 +118,7 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
         return Ok(interruption_exit_code(&received));
     }
     let format = turn.format;
-    let interactive = caller == Caller::Terminal
-        && io::stdin().is_terminal()
+    let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && match format {
             EventEncoding::Rendered => true,
@@ -148,31 +126,22 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
         }
         && turn.prompt.is_none();
     let prompt = turn.prompt;
-    let database = launch.database.clone();
     let (mut backend, header) = open_host(launch)?;
-    if caller == Caller::IntegratedShell {
-        attach_shell_services(&mut backend, &database, shell_history_notice.as_deref())?;
-    }
-    let _signal =
-        CancellationSignal::register(backend.cancellation_flag(), Arc::clone(&received), signals)?;
+    let _signal = CancellationSignal::register(
+        backend.cancellation_flag(),
+        Arc::clone(&received),
+        Signals::Interrupt,
+    )?;
     drop(input_signal);
     if cancelled.load(Ordering::SeqCst) {
         return Ok(interruption_exit_code(&received));
     }
     let next_turn = backend.next_turn();
-    let mut output = match caller {
-        Caller::IntegratedShell => CliOutput::shell(next_turn, format),
-        Caller::Terminal => {
-            if interactive {
-                CliOutput::new(next_turn, format, DetailHint::ReplShow)
-            } else {
-                CliOutput::one_shot(next_turn, format)
-            }
-        }
+    let mut output = if interactive {
+        CliOutput::new(next_turn, format, DetailHint::ReplShow)
+    } else {
+        CliOutput::one_shot(next_turn, format)
     };
-    if let Some(notice) = shell_history_notice {
-        std::fs::File::create(notice)?;
-    }
     if interactive {
         let workspace_path = backend.workspace().to_path_buf();
         let frontend = backend.frontend_id().to_owned();
@@ -191,7 +160,7 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
     }
     let prompt =
         prompt.ok_or_else(|| usage_error("provide a quoted prompt or run ansi in a terminal"))?;
-    let exit_code = run_one_shot(&mut backend, &mut output, prompt, caller)?;
+    let exit_code = run_one_shot(&mut backend, &mut output, prompt)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(&received));
@@ -204,12 +173,6 @@ pub(super) fn resolve_launch(
     shared: SharedArgs,
     cancelled: &AtomicBool,
 ) -> Result<(SessionLaunch, TurnRequest), CliError> {
-    if env::var_os("ANSI_AGENT_EXECUTION").is_some() && env::var_os("ANSI_EXECUTOR_LEASE").is_none()
-    {
-        return Err(usage_error(
-            "model delegation requires an active executor lease",
-        ));
-    }
     let CliSessionArgs {
         prompt,
         max_steps,
@@ -219,9 +182,6 @@ pub(super) fn resolve_launch(
         raw,
         persistence,
         jsonl,
-        shell_session,
-        shell_workspace,
-        shell_history_notice: _shell_history_notice,
     } = args;
     if persistence.ephemeral && shared.session_store.is_some() {
         return Err(usage_error("--ephemeral conflicts with --session-store"));
@@ -229,12 +189,6 @@ pub(super) fn resolve_launch(
     if let Some(workspace) = &shared.workspace {
         require_workspace_directory(workspace)?;
     }
-    let invocation = shell_invocation(
-        shell_session.as_deref(),
-        shell_workspace.as_deref(),
-        prompt.as_deref(),
-        &persistence,
-    )?;
     let PromptInput {
         prompt,
         evidence: input,
@@ -242,10 +196,7 @@ pub(super) fn resolve_launch(
         read_prompt_input(&mut io::stdin().lock(), cancelled)
     })?;
     let (database, ephemeral) = session_database(&persistence, &shared)?;
-    let session = match shell_session {
-        Some(session) => SessionChoice::Resume(session),
-        None => persistence.request(),
-    };
+    let session = persistence.request();
     let instructions = match instructions {
         Some(path) => Some(read_instructions(&path)?),
         None => None,
@@ -262,10 +213,7 @@ pub(super) fn resolve_launch(
     let runtime = persistence.runtime();
     let launch = SessionLaunch {
         input,
-        invocation,
-        workspace: shell_workspace
-            .or(shared.workspace)
-            .unwrap_or_else(|| PathBuf::from(".")),
+        workspace: shared.workspace.unwrap_or_else(|| PathBuf::from(".")),
         database,
         ephemeral,
         agent,
@@ -280,56 +228,6 @@ pub(super) fn resolve_launch(
         format: EventEncoding::from_jsonl_flag(jsonl),
     };
     Ok((launch, turn))
-}
-
-/// Decides whether the run is bound to a shell, and how, from the hidden
-/// `--shell-*` options and the environment an integrated shell sets.
-fn shell_invocation(
-    shell_session: Option<&str>,
-    shell_workspace: Option<&Path>,
-    prompt: Option<&str>,
-    persistence: &PersistenceArgs,
-) -> Result<Option<InvocationContext>, CliError> {
-    match (shell_session, shell_workspace) {
-        (Some(session), Some(_workspace)) => {
-            if env::var("ANSI_SESSION").ok().as_deref() != Some(session) {
-                return Err(usage_error("shell session does not match ANSI_SESSION"));
-            }
-            if prompt.is_none() {
-                return Err(usage_error("provide a quoted prompt: ansi 'prompt'"));
-            }
-            if persistence.ephemeral
-                || persistence.continue_session
-                || persistence.resume.is_some()
-                || persistence.name.is_some()
-            {
-                return Err(usage_error(
-                    "shell-bound prompts cannot select another session",
-                ));
-            }
-            Ok(Some(InvocationContext::Shell {
-                cwd: env::current_dir()?,
-                strict_filter: runs_as_filter(),
-                external_execution: None,
-            }))
-        }
-        (None, None) => {
-            if background_process()
-                || env::var_os("ANSI_SESSION").is_some_and(|session| !session.is_empty())
-            {
-                Ok(Some(InvocationContext::Shell {
-                    cwd: env::current_dir()?,
-                    strict_filter: runs_as_filter(),
-                    external_execution: None,
-                }))
-            } else {
-                Ok(None)
-            }
-        }
-        (Some(_), None) | (None, Some(_)) => Err(usage_error(
-            "shell binding requires both a session and workspace",
-        )),
-    }
 }
 
 /// The database the session lives in, with the temporary directory that
@@ -358,31 +256,10 @@ fn read_instructions(path: &Path) -> Result<String, CliError> {
     })
 }
 
-/// Lets a served runtime ask the person questions and tells it where the
-/// shell wants its history notice, when a runtime is serving.
-fn attach_shell_services(
-    backend: &mut InteractiveHost,
-    database: &Path,
-    history_notice: Option<&Path>,
-) -> Result<(), CliError> {
-    let Some(socket) = served_socket(database)? else {
-        return Ok(());
-    };
-    configure_questions(backend, &socket)?;
-    if let Some(notice) = history_notice {
-        SessionControlClient::connect(&socket)?.call(&SessionRequest::HistoryNotice {
-            id: backend.session_name().to_owned(),
-            path: notice.to_string_lossy().into_owned(),
-        })?;
-    }
-    Ok(())
-}
-
 /// Opens the host on the requested session and returns the prompt header.
 pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnHeader), CliError> {
     let SessionLaunch {
         input,
-        invocation,
         workspace,
         database,
         ephemeral,
@@ -397,7 +274,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
         SessionChoice::Resume(query) => Some(query.clone()),
         SessionChoice::Fresh | SessionChoice::Continue => None,
     };
-    let socket = runtime_socket(runtime, invocation.as_ref(), &workspace, &database)?;
+    let socket = runtime_socket(runtime, &workspace, &database)?;
     let config = InteractiveConfig {
         workspace,
         database,
@@ -420,12 +297,7 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
             ));
         }
     }
-    match invocation {
-        Some(context) => host
-            .configure_invocation(context, input)
-            .map_err(session_backend_error)?,
-        None => host.set_input_evidence(input),
-    }
+    host.set_input_evidence(input);
     let header = turn_header(&host);
     Ok((host.keep(ephemeral), header))
 }
@@ -433,17 +305,20 @@ pub(super) fn open_host(launch: SessionLaunch) -> Result<(InteractiveHost, TurnH
 /// Finds or starts the runtime socket; ephemeral runs own their runtime.
 fn runtime_socket(
     runtime: RuntimeChoice,
-    _invocation: Option<&InvocationContext>,
     workspace: &Path,
     database: &Path,
 ) -> Result<Option<PathBuf>, CliError> {
     match runtime {
         RuntimeChoice::Ephemeral => Ok(None),
         RuntimeChoice::Automatic => {
-            if let Some(socket) = served_socket(database)? {
+            if let Some(socket) =
+                crate::host::served_socket(database).map_err(session_backend_error)?
+            {
                 return Ok(Some(socket));
             }
-            Ok(Some(super::serve::ensure_runtime(workspace, database)?))
+            Ok(Some(
+                crate::host::ensure_runtime(workspace, database).map_err(session_backend_error)?,
+            ))
         }
     }
 }
@@ -471,33 +346,10 @@ fn turn_header(host: &InteractiveHost) -> TurnHeader {
     }
 }
 
-/// Returns the server socket when a server serves this database.
-pub(super) fn served_socket(database: &std::path::Path) -> Result<Option<PathBuf>, CliError> {
-    let paths = crate::host::runtime_services::RuntimePaths::for_database(database)?;
-    let held = super::serve::lease_is_held(&paths).map_err(io_error)?;
-    if !held {
-        return Ok(None);
-    }
-    let metadata =
-        crate::host::runtime_services::RuntimeMetadata::read(&paths).map_err(io_error)?;
-    if metadata
-        .as_ref()
-        .is_some_and(|metadata| !metadata.vm_execution)
-    {
-        return Err(session_backend_error(
-            "the running runtime predates VM-only execution; run ansi runtime restart",
-        ));
-    }
-    Ok(metadata
-        .map(|metadata| metadata.socket)
-        .filter(|socket| socket.exists()))
-}
-
 fn run_one_shot(
     backend: &mut dyn SessionHost,
     output: &mut CliOutput,
     prompt: String,
-    caller: Caller,
 ) -> Result<u8, CliError> {
     let turn = backend.next_turn();
     let action = submit_interpreter_request(
@@ -508,12 +360,7 @@ fn run_one_shot(
         output,
         None,
     )?;
-    let exit_code = if caller == Caller::IntegratedShell && action.action.is_err() {
-        1
-    } else {
-        exit_code(action.completion)
-    };
-    Ok(exit_code)
+    Ok(exit_code(action.completion))
 }
 
 struct PromptInput {
@@ -691,59 +538,51 @@ pub(super) fn attachment_database(
     })
 }
 
-/// Connects to the runtime that serves `session`, starting one when none
-/// does, and returns the session's host, its database, and the control
-/// client that reached it.
-fn connect_control(
-    shared: &SharedArgs,
-    session: &str,
-) -> Result<
-    (
-        InteractiveHost,
-        PathBuf,
-        super::session_control::SessionControlClient,
-    ),
-    CliError,
-> {
-    let database = attachment_database(shared.session_store.clone(), session)?;
-    let client =
-        super::session_control::SessionControlClient::ensure(&shared.workspace()?, &database)?;
-    let host = InteractiveHost::connect_session(client.socket(), session)
-        .map_err(session_backend_error)?;
-    Ok((host, database, client))
-}
-
 pub(super) fn send(
     shared: SharedArgs,
     session: &str,
     text: String,
     steer: bool,
 ) -> Result<u8, CliError> {
-    let (host, _database, client) = connect_control(&shared, session)?;
-    if steer {
-        let root =
-            crate::host::RootClient::attach(client.socket()).map_err(session_backend_error)?;
-        root.call(
-            "journal/publish",
-            &serde_json::json!({
-                "type": "session.message",
-                "source": "cli",
-                "session_id": host.session_name(),
-                "delivery": "steer",
-                "payload": {"text": text},
-            }),
-        )
+    let selector = session.trim();
+    let database = attachment_database(shared.session_store.clone(), selector)?;
+    let client = crate::host::SessionControlClient::ensure(&shared.workspace()?, &database)
         .map_err(session_backend_error)?;
+    let status = client
+        .call(&SessionRequest::Show {
+            id: selector.to_owned(),
+        })
+        .map_err(session_backend_error)?;
+    let session_id = status["id"]
+        .as_str()
+        .ok_or_else(|| session_backend_error("the runtime's session reply has no id"))?
+        .to_owned();
+    if steer {
+        client
+            .root()
+            .call(
+                "journal/publish",
+                &serde_json::json!({
+                    "type": "session.message",
+                    "source": "cli",
+                    "session_id": session_id,
+                    "delivery": "steer",
+                    "payload": {"text": text},
+                }),
+            )
+            .map_err(session_backend_error)?;
     } else {
-        client.call(&SessionRequest::Send(
-            crate::host::session_request::Message {
-                id: host.session_name().to_owned(),
-                text,
-                ..Default::default()
-            },
-        ))?;
+        client
+            .call(&SessionRequest::Send(
+                crate::host::session_request::Message {
+                    id: session_id.clone(),
+                    text,
+                    ..Default::default()
+                },
+            ))
+            .map_err(session_backend_error)?;
     }
-    println!("{}", host.session_name());
+    println!("{session_id}");
     Ok(0)
 }
 
@@ -752,12 +591,13 @@ pub(super) fn wait(
     session: &str,
     format: EventEncoding,
 ) -> Result<u8, CliError> {
-    let (host, database, _client) = connect_control(&shared, session)?;
+    let selector = session.trim();
+    let database = attachment_database(shared.session_store.clone(), selector)?;
     let shared = SharedArgs {
         workspace: shared.workspace,
         session_store: Some(database),
     };
-    super::delegation::run_session_attachment(shared, host.session_name(), format)
+    super::delegation::run_session_attachment(shared, selector, format)
 }
 
 #[cfg(test)]

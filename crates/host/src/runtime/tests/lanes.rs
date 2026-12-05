@@ -325,7 +325,6 @@ fn queued_turns_keep_their_own_context_across_restart_and_retry() {
     let contexts = [
         InvocationContext::Shell {
             cwd: temporary.path().join("first"),
-            strict_filter: false,
             external_execution: None,
         },
         InvocationContext::Standalone {
@@ -333,7 +332,6 @@ fn queued_turns_keep_their_own_context_across_restart_and_retry() {
         },
         InvocationContext::Shell {
             cwd: temporary.path().join("last"),
-            strict_filter: false,
             external_execution: None,
         },
     ];

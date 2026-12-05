@@ -450,24 +450,11 @@ pub(super) struct CliSessionArgs {
         help = "Emit versioned newline-delimited runtime events"
     )]
     pub(super) jsonl: bool,
-    #[arg(long, hide = true, requires = "shell_workspace")]
-    pub(super) shell_session: Option<String>,
-    #[arg(long, hide = true, requires = "shell_session")]
-    pub(super) shell_workspace: Option<PathBuf>,
-    #[arg(long, hide = true, requires = "shell_session")]
-    pub(super) shell_history_notice: Option<PathBuf>,
 }
 
 /// Which session the run opens.
 #[derive(Debug, Args)]
 pub(super) struct PersistenceArgs {
-    #[arg(
-        long = "new",
-        conflicts_with_all = ["resume", "continue_session", "ephemeral", "name"],
-        help_heading = "Sessions",
-        help = "Start a fresh conversation; optionally provide a prompt"
-    )]
-    pub(super) new_session: bool,
     #[arg(
         long,
         value_name = "SESSION",

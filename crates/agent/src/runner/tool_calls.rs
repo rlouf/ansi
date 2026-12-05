@@ -93,21 +93,6 @@ pub(super) struct ToolExecution {
     pub(super) effect: Option<EffectCompletionContext>,
 }
 
-impl ToolExecution {
-    pub(super) fn control(
-        capability_id: &CapabilityId,
-        tool_result: Map<String, Value>,
-        stop: bool,
-    ) -> Self {
-        ToolExecution {
-            capability_id: Some(capability_id.clone()),
-            tool_result,
-            stop,
-            effect: None,
-        }
-    }
-}
-
 fn invalid_arguments(call_id: String, name: String, arguments: &str) -> ParsedToolCall {
     ParsedToolCall {
         call_id,

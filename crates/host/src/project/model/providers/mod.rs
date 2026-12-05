@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::ModelProfile;
+use super::{ModelApi, ModelProfile};
 
 /// Timeout used for live `/models` catalog discovery during interactive setup.
 pub(crate) const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -97,7 +97,7 @@ pub struct ProfileDraft {
     /// Model identifier sent to the provider.
     pub model: String,
     /// ANSI wire protocol (`codex-responses`, `anthropic-messages`, `chat-completions`).
-    pub api: String,
+    pub api: ModelApi,
     /// Optional endpoint URL (omitted when the protocol default applies).
     pub url: Option<String>,
     /// Optional inline API key.
@@ -115,7 +115,7 @@ impl ProfileDraft {
             model: Some(self.model.clone()),
             url: self.url.clone(),
             thinking: None,
-            api: Some(self.api.clone()),
+            api: Some(self.api.as_str().to_owned()),
             api_key: self.api_key.clone(),
             api_key_env: self.api_key_env.clone(),
             headers: std::collections::BTreeMap::new(),
@@ -156,7 +156,7 @@ pub trait ModelProvider: Send + Sync {
     fn summary(&self) -> &'static str;
 
     /// Underlying ANSI wire protocol (`codex-responses`, `anthropic-messages`, `chat-completions`).
-    fn api(&self) -> &'static str;
+    fn api(&self) -> ModelApi;
 
     /// Reports whether setup must collect an endpoint URL before authentication.
     fn needs_endpoint(&self) -> bool {

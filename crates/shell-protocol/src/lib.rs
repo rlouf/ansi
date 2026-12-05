@@ -3,12 +3,99 @@
 //! compile against these types, so a field cannot be spelled one way by the
 //! host and another by the guest.
 
+pub mod llm_mux;
+
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use base64::Engine as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The version a `hello` must name and a `ready` announces.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Encodes raw terminal bytes into compact standard base64 for wire transport.
+#[must_use]
+pub fn encode_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Decodes wire-encoded terminal bytes, accepting standard base64 or a legacy
+/// JSON byte array string.
+///
+/// # Errors
+///
+/// Returns an error message when the payload is neither valid base64 nor a
+/// JSON array of bytes.
+pub fn decode_bytes(encoded: &str) -> Result<Vec<u8>, String> {
+    if encoded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed = encoded.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Ok(Vec::new());
+        }
+        return inner
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .parse::<u8>()
+                    .map_err(|error| format!("invalid legacy byte array terminal payload: {error}"))
+            })
+            .collect();
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("invalid base64 terminal payload: {error}"))
+}
+
+mod base64_bytes {
+    use super::*;
+    use serde::de;
+
+    pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&encode_bytes(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesVisitor;
+
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a base64 string or array of byte values")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                decode_bytes(value).map_err(E::custom)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
 
 /// One request from the host.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -18,6 +105,11 @@ pub enum Request {
     Hello {
         /// The version the host speaks.
         version: u32,
+        /// Whether the host has an active LLM reverse-proxy relay attached for
+        /// this VM session. When `false`, the guest does not expose an LLM
+        /// proxy socket or wrap sandboxes with `--sandbox-llm-proxy`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        llm_proxy: bool,
     },
     /// Starts a persistent shell (or direct interactive command) for a session.
     Open {
@@ -60,8 +152,8 @@ pub enum Request {
         session: String,
         /// What the terminal asks.
         action: TerminalAction,
-        /// Keystrokes to deliver.
-        #[serde(default)]
+        /// Keystrokes to deliver (base64 on the wire).
+        #[serde(default, with = "base64_bytes", skip_serializing_if = "Vec::is_empty")]
         data: Vec<u8>,
         /// The terminal's height.
         rows: u16,
@@ -116,38 +208,6 @@ pub enum TerminalAction {
     Detach,
 }
 
-impl TerminalAction {
-    /// The action's wire name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Attach => "attach",
-            Self::Poll => "poll",
-            Self::Detach => "detach",
-        }
-    }
-}
-
-/// What a response reports.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseKind {
-    /// The controller accepted `hello`.
-    Ready,
-    /// A session's shell started.
-    Opened,
-    /// A command or terminal request finished.
-    Result,
-    /// A session's shell ended.
-    Closed,
-    /// A session's shell was killed.
-    Aborted,
-    /// The request was refused.
-    Error,
-    /// The controller stopped.
-    ShutdownComplete,
-}
-
 /// Why a request failed, for the host to act on without reading the message.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,60 +240,96 @@ pub struct WireLimits {
     pub max_timeout_ms: u64,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// One response from the controller.
+/// One typed response from the controller.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Response {
-    /// What the response reports.
-    #[serde(rename = "type")]
-    pub kind: ResponseKind,
-    /// The request this answers, when it answers one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// The session incarnation, when one is concerned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// A command's exit status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// A command's output.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub output: String,
-    /// Why the request failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    /// The failure's classification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<ErrorCode>,
-    /// The shell was lost; its state is gone.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub terminal: bool,
-    /// The protocol version, on `ready`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<u32>,
-    /// The controller's limits, on `ready`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<WireLimits>,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    /// The controller accepted `hello`.
+    Ready {
+        /// The negotiated protocol version.
+        version: u32,
+        /// The controller's announced limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<WireLimits>,
+    },
+    /// A session's shell started.
+    Opened {
+        /// The paired request id.
+        id: String,
+        /// The session incarnation.
+        session: String,
+    },
+    /// A command or terminal request finished.
+    Result {
+        /// The paired request id.
+        id: String,
+        /// The session incarnation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        /// The command's exit status.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// The command's output (UTF-8 for exec, base64 for terminal frames).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        output: String,
+        /// Why the command ended abnormally.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// Structured failure classification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+        /// The shell was lost; its state is gone.
+        #[serde(default, skip_serializing_if = "is_false")]
+        terminal: bool,
+    },
+    /// A session's shell ended cleanly.
+    Closed {
+        /// The paired request id.
+        id: String,
+        /// The session incarnation.
+        session: String,
+    },
+    /// A session's shell was killed.
+    Aborted {
+        /// The paired request id.
+        id: String,
+        /// The session incarnation.
+        session: String,
+    },
+    /// The request was refused.
+    Error {
+        /// The paired request id, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The session incarnation, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        /// Why the request was refused.
+        error: String,
+        /// Structured error classification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+    },
+    /// The controller stopped.
+    ShutdownComplete,
 }
 
 impl Response {
-    /// A response of `kind` with nothing else set.
+    /// Returns the paired request id, when this response answers a request.
     #[must_use]
-    pub const fn new(kind: ResponseKind) -> Self {
-        Self {
-            kind,
-            id: None,
-            session: None,
-            exit_code: None,
-            output: String::new(),
-            error: None,
-            code: None,
-            terminal: false,
-            version: None,
-            limits: None,
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Opened { id, .. }
+            | Self::Result { id, .. }
+            | Self::Closed { id, .. }
+            | Self::Aborted { id, .. } => Some(id.as_str()),
+            Self::Error { id, .. } => id.as_deref(),
+            Self::Ready { .. } | Self::ShutdownComplete => None,
         }
     }
 }
@@ -257,14 +353,49 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
             serde_json::json!({"type": "terminal", "id": "r", "session": "s", "action": "attach",
-                "data": [3], "rows": 24, "columns": 80, "generation": 2})
+                "data": "Aw==", "rows": 24, "columns": 80, "generation": 2})
         );
+        // Legacy byte-array terminal frames still deserialize cleanly.
+        let legacy: Request = serde_json::from_value(serde_json::json!({
+            "type": "terminal", "id": "r", "session": "s", "action": "attach",
+            "data": [3], "rows": 24, "columns": 80, "generation": 2
+        }))
+        .unwrap();
+        assert_eq!(legacy, request);
+
+        let hello_no_proxy = Request::Hello {
+            version: 1,
+            llm_proxy: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&hello_no_proxy).unwrap(),
+            serde_json::json!({"type": "hello", "version": 1})
+        );
+        let hello_with_proxy = Request::Hello {
+            version: 1,
+            llm_proxy: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&hello_with_proxy).unwrap(),
+            serde_json::json!({"type": "hello", "version": 1, "llm_proxy": true})
+        );
+
         let response: Response = serde_json::from_value(serde_json::json!(
             {"type": "result", "id": "r", "terminal": true, "error": "gone", "code": "timed_out"}
         ))
         .unwrap();
-        assert_eq!(response.code, Some(ErrorCode::TimedOut));
-        assert!(response.terminal);
+        assert_eq!(
+            response,
+            Response::Result {
+                id: "r".into(),
+                session: None,
+                exit_code: None,
+                output: String::new(),
+                error: Some("gone".into()),
+                code: Some(ErrorCode::TimedOut),
+                terminal: true,
+            }
+        );
 
         let default_open = Request::Open {
             id: "1".into(),

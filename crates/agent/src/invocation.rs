@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::capability::CapabilityId;
+use crate::model::ModelApi;
 use crate::prompt::PromptTransform;
 
 fn default_max_model_calls() -> usize {
@@ -41,17 +42,6 @@ pub struct PromptEnvironment {
     pub calendar_date: String,
 }
 
-/// Keeps runtime orchestration out of command-only action surfaces.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeControls {
-    /// Exposes the runtime's authored event operations.
-    #[default]
-    Enabled,
-    /// Exposes only the invocation's explicitly granted capabilities.
-    Disabled,
-}
-
 /// Contains every resolved value needed to execute one invocation.
 ///
 /// The value is portable and carries no provider client, store, process, or
@@ -70,8 +60,6 @@ pub struct AgentInvocation {
     pub system_prompt: Option<String>,
     /// Grants canonical capability ids in caller order.
     pub allowed_capabilities: Vec<CapabilityId>,
-    /// Selects whether the runtime adds its orchestration tools.
-    pub runtime_controls: RuntimeControls,
     /// Bounds model requests while allowing a final pending tool batch.
     pub max_model_calls: usize,
     /// Selects the resolved provider model name.
@@ -79,7 +67,7 @@ pub struct AgentInvocation {
     /// Selects the resolved provider endpoint.
     pub model_url: Option<String>,
     /// Selects the resolved provider protocol.
-    pub model_api: Option<String>,
+    pub model_api: Option<ModelApi>,
     /// Carries the resolved provider reasoning option.
     pub thinking: Option<String>,
     /// Carries an optional sampling temperature override.
@@ -100,10 +88,6 @@ pub struct AgentInvocation {
     pub effect_scope: Option<String>,
     /// Enables retry-stable control handles for a queue item.
     pub source_queue_item_id: Option<String>,
-    /// Associates cancellation requests with an authored agent.
-    pub source_agent_id: Option<String>,
-    /// Associates cancellation requests with an authored session.
-    pub source_session_id: Option<String>,
     /// Names the causal parent of the first model proposal.
     pub caused_by: Option<String>,
     /// Names the producer on model, tool, and turn drafts.
@@ -118,12 +102,8 @@ pub struct AgentInvocation {
     pub environment: PromptEnvironment,
     /// Selects the authored prompt-compaction behavior.
     pub prompt_transform: PromptTransform,
-    /// Reports the caller's context threshold to budget queries.
-    pub compaction_threshold_tokens: Option<usize>,
     /// Stops the run at this caller-defined clock value.
     pub deadline_ms: Option<i64>,
-    /// Lists schemas the publish control operation may propose.
-    pub publishable_events: Map<String, Value>,
     /// Optional Draft 2020-12 JSON Schema enforcing a structured JSON final answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Map<String, Value>>,
@@ -137,7 +117,6 @@ impl Default for AgentInvocation {
             context: String::new(),
             system_prompt: None,
             allowed_capabilities: Vec::new(),
-            runtime_controls: RuntimeControls::Enabled,
             max_model_calls: default_max_model_calls(),
             model_name: None,
             model_url: None,
@@ -151,8 +130,6 @@ impl Default for AgentInvocation {
             base_directory: None,
             effect_scope: None,
             source_queue_item_id: None,
-            source_agent_id: None,
-            source_session_id: None,
             caused_by: None,
             event_source: default_event_source(),
             session_id: None,
@@ -163,9 +140,7 @@ impl Default for AgentInvocation {
                 calendar_date: String::new(),
             },
             prompt_transform: PromptTransform::None,
-            compaction_threshold_tokens: None,
             deadline_ms: None,
-            publishable_events: Map::new(),
             output_schema: None,
         }
     }

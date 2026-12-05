@@ -2,6 +2,7 @@
 //! pseudo-terminal with random markers, so state survives between commands
 //! while each command still gets its own bounded output and exit status.
 
+use ansi_shell_protocol::TerminalAction;
 use nix::{
     errno::Errno,
     sys::signal::{Signal, kill},
@@ -38,6 +39,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) command: Vec<String>,
     /// Extra environment variables applied inside the session sandbox.
     pub(crate) env: BTreeMap<String, String>,
+    /// Whether the host negotiated an active LLM reverse proxy for this VM.
+    pub(crate) llm_proxy: bool,
 }
 
 impl LaunchOptions {
@@ -67,7 +70,7 @@ pub(crate) fn sandboxed_shell_command_with_options(
     let oci_env_path = Path::new(crate::GUEST_OCI_ROOTFS).join(".ansi-oci-env");
     let oci_env = read_oci_env_file(&oci_env_path);
     let llm_proxy_socket = Path::new(crate::GUEST_LLM_PROXY_SOCKET);
-    let llm_proxy = llm_proxy_socket.exists().then_some(llm_proxy_socket);
+    let llm_proxy = (options.llm_proxy && llm_proxy_socket.exists()).then_some(llm_proxy_socket);
     sandboxed_shell_command_for_oci_with_options(workspace, actor, &oci_env, options, llm_proxy)
 }
 
@@ -428,8 +431,9 @@ impl PersistentShell {
             .stdout(Stdio::from(pty.slave.try_clone()?))
             .stderr(Stdio::from(pty.slave.try_clone()?))
             .kill_on_drop(true);
-        // SAFETY: the hook runs in the forked child before exec and calls
-        // only setsid and ioctl, both async-signal-safe, and allocates nothing.
+        // SAFETY: the hook runs in the forked child before exec and calls only
+        // async-signal-safe POSIX functions (setsid, ioctl, signal) with no
+        // allocations.
         #[allow(unsafe_code)]
         unsafe {
             command.pre_exec(|| {
@@ -439,6 +443,7 @@ impl PersistentShell {
                 if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                let _ = nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL);
                 Ok(())
             });
         }
@@ -460,7 +465,7 @@ impl PersistentShell {
 
     pub(crate) async fn terminal(
         &mut self,
-        action: &str,
+        action: TerminalAction,
         data: &[u8],
         rows: u16,
         columns: u16,
@@ -472,7 +477,7 @@ impl PersistentShell {
             return self.direct_terminal(action, data, rows, columns).await;
         }
         let mut output = Vec::new();
-        if action == "attach" {
+        if action == TerminalAction::Attach {
             let initial_prompts = self.prompt_count;
             let marker = format!("\\036{}:prompt\\037", self.token);
             self.execute(
@@ -497,11 +502,9 @@ impl PersistentShell {
             })
             .await
             .map_err(|_error| io::Error::other("Bash did not enable terminal editing"))??;
-        } else if action != "poll" && action != "detach" {
-            return Err(io::ErrorKind::InvalidInput.into());
         }
         output.extend(self.read_terminal().await?);
-        if action == "detach" && self.at_prompt {
+        if action == TerminalAction::Detach && self.at_prompt {
             self.terminal.write(b"\x15set +o emacs +o vi; PS1=$__ansi_saved_ps1; PS2=$__ansi_saved_ps2; unset PROMPT_COMMAND; eval \"$__ansi_saved_prompt\"; unset __ansi_saved_ps1 __ansi_saved_ps2 __ansi_saved_prompt\n").await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
             self.execute(":", Duration::from_secs(3)).await?;
@@ -510,7 +513,7 @@ impl PersistentShell {
             self.at_prompt = false;
             return Ok(ShellOutput {
                 exit_code: 0,
-                output: serde_json::to_vec(&output)?,
+                output: ansi_shell_protocol::encode_bytes(&output).into_bytes(),
             });
         }
         self.terminal.resize(rows, columns)?;
@@ -520,8 +523,12 @@ impl PersistentShell {
         self.terminal.write(data).await?;
         output.extend(self.read_terminal().await?);
         Ok(ShellOutput {
-            exit_code: if action == "detach" { 75 } else { 0 },
-            output: serde_json::to_vec(&output)?,
+            exit_code: if action == TerminalAction::Detach {
+                75
+            } else {
+                0
+            },
+            output: ansi_shell_protocol::encode_bytes(&output).into_bytes(),
         })
     }
 
@@ -563,26 +570,25 @@ impl PersistentShell {
 
     async fn direct_terminal(
         &mut self,
-        action: &str,
+        action: TerminalAction,
         data: &[u8],
         rows: u16,
         columns: u16,
     ) -> io::Result<ShellOutput> {
         match action {
-            "attach" => {
+            TerminalAction::Attach => {
                 self.terminal.human_mode(rows, columns)?;
             }
-            "poll" => {
+            TerminalAction::Poll => {
                 self.terminal.resize(rows, columns)?;
             }
-            "detach" => {
+            TerminalAction::Detach => {
                 let output = self.read_direct_terminal_nonblocking().await;
                 return Ok(ShellOutput {
                     exit_code: 0,
-                    output: serde_json::to_vec(&output)?,
+                    output: ansi_shell_protocol::encode_bytes(&output).into_bytes(),
                 });
             }
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
         if !data.is_empty() {
             self.terminal.write(data).await?;
@@ -590,7 +596,7 @@ impl PersistentShell {
         let output = self.read_direct_terminal().await?;
         Ok(ShellOutput {
             exit_code: 0,
-            output: serde_json::to_vec(&output)?,
+            output: ansi_shell_protocol::encode_bytes(&output).into_bytes(),
         })
     }
 
@@ -759,11 +765,23 @@ impl PersistentShell {
             Err(Errno::ESRCH) => None,
             Err(error) => Some(io::Error::from_raw_os_error(error as i32)),
         };
-        let wait_result = match timeout(SHELL_STOP_TIMEOUT, self.child.wait()).await {
+        let grace = Duration::from_millis(500).min(SHELL_STOP_TIMEOUT);
+        let wait_result = match timeout(grace, self.child.wait()).await {
             Ok(result) => result,
-            Err(elapsed) => {
-                let _kill = self.child.start_kill();
-                return Err(io::Error::new(io::ErrorKind::TimedOut, elapsed));
+            Err(_) => {
+                let _ = kill(Pid::from_raw(-id), Signal::SIGTERM);
+                let remaining = SHELL_STOP_TIMEOUT.saturating_sub(grace);
+                match timeout(remaining, self.child.wait()).await {
+                    Ok(result) => result,
+                    Err(elapsed) => {
+                        let _ = kill(Pid::from_raw(-id), Signal::SIGKILL);
+                        let _kill = self.child.start_kill();
+                        match timeout(Duration::from_secs(2), self.child.wait()).await {
+                            Ok(result) => result,
+                            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, elapsed)),
+                        }
+                    }
+                }
             }
         };
         if wait_result.is_ok() {

@@ -1,4 +1,4 @@
-//! Defines content-addressed values and blob storage.
+//! Defines content-addressed values and canonical JSON identities.
 //!
 //! This crate implements `spec/substrate-v0.md` verbatim, with the vectors in
 //! `spec/vectors/substrate`. Every domain context is frozen by that
@@ -12,12 +12,7 @@
 mod domain;
 mod hash;
 mod objects;
-mod store;
 
 pub use domain::{Domain, derive};
-pub use hash::{Hash, HashParseError, hash_bytes, hash_file};
-pub use objects::{
-    CanonicalJsonError, Derivation, Object, ObjectId, Ref, RefName, RefUpdate, canonical_json,
-    derive_value,
-};
-pub use store::BlobStore;
+pub use hash::{Hash, HashParseError, hash_bytes};
+pub use objects::{CanonicalJsonError, Derivation, Object, ObjectId, canonical_json};

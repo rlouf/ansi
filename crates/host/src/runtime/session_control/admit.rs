@@ -38,39 +38,9 @@ pub(super) fn retained_tree_limits(
     Ok(limits)
 }
 
-pub(super) fn active_tree_limits(
-    dispatch: &mut Dispatch,
-    state: &ActorState,
-    run: &str,
-) -> Result<(String, crate::runtime_services::TreeLimits), RuntimeError> {
-    let active = state
-        .active_agents
-        .values()
-        .find(|active| active.run == run)
-        .ok_or_else(|| RuntimeError::new("the parent turn is no longer running"))?;
-    let children = state.children(dispatch)?;
-    let root = children
-        .iter()
-        .find(|child| child.session_id == active.session)
-        .map_or(&active.session, |child| &child.root_session)
-        .clone();
-    let item = dispatch
-        .queue_item(active.claim.queue_item_id())?
-        .ok_or_else(|| RuntimeError::new("the active queue item is absent"))?;
-    let limits = retained_tree_limits(
-        dispatch,
-        state,
-        &root,
-        item.project_revision().unwrap_or_default(),
-        item.target_agent(),
-    )?;
-    Ok((root, limits))
-}
-
-/// Who is admitting a child: an agent through its executor lease, a session
-/// through its own namespace, or a person through a registered shell.
-pub(super) enum AdmissionOrigin<'a> {
-    Lease(&'a ExecutorLease),
+/// Who is admitting a child: a session through its own namespace, or a person
+/// through a registered shell.
+pub(super) enum AdmissionOrigin {
     Namespace,
     Shell,
 }
@@ -79,7 +49,7 @@ pub(super) fn admit_child(
     dispatch: &mut Dispatch,
     state: &ActorState,
     admission: &Admission,
-    origin: AdmissionOrigin<'_>,
+    origin: AdmissionOrigin,
     children: &[crate::runtime_services::Delegation],
 ) -> Result<Value, RuntimeError> {
     use crate::runtime_services::{Delegation, delegated_session_status};
@@ -87,10 +57,6 @@ pub(super) fn admit_child(
     let parent = required(Some(&admission.parent), "parent")?;
     let objective = admission.objective.as_str();
     let key = admission.key.as_str();
-    let lease = match origin {
-        AdmissionOrigin::Lease(lease) => Some(lease),
-        AdmissionOrigin::Namespace | AdmissionOrigin::Shell => None,
-    };
     let bindings = crate::Projection::new(dispatch).shell_bindings()?;
     if matches!(origin, AdmissionOrigin::Shell) && !bindings.contains_key(parent) {
         return Err(RuntimeError::new(
@@ -105,18 +71,6 @@ pub(super) fn admit_child(
                 ));
             }
             return delegated_session_status(dispatch, child).map_err(RuntimeError::from);
-        }
-    }
-    for event in dispatch.list_events(&EventFilter {
-        event_type: Some(crate::event_types::JOB_PREPARING.to_owned()),
-        session_id: Some(parent.to_owned()),
-        ..EventFilter::default()
-    })? {
-        if event.payload.get("key").and_then(Value::as_str) == Some(key) {
-            return Err(RuntimeError::new(format!(
-                "job setup {} did not finish; inspect ansi ls --json before submitting a new request",
-                event.payload["id"]
-            )));
         }
     }
     let parent_delegation = children.iter().find(|child| child.session_id == parent);
@@ -171,10 +125,7 @@ pub(super) fn admit_child(
     if !cwd.is_absolute() {
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }
-    let (parent_cursor, brief) = match lease {
-        Some(lease) => (lease.parent_cursor, lease.brief.clone()),
-        None => completed_parent_brief(dispatch, parent)?,
-    };
+    let (parent_cursor, brief) = completed_parent_brief(dispatch, parent)?;
     let id = format!("session-{}", Uuid::new_v4());
     let directory = if cwd.starts_with(revision.project_root()) {
         revision.project_root().to_path_buf()
@@ -186,15 +137,25 @@ pub(super) fn admit_child(
         cwd: cwd.to_path_buf(),
     };
     let now = current_time_ms()?;
-    let parent_run = lease.map(|lease| lease.run.clone()).or_else(|| {
-        matches!(origin, AdmissionOrigin::Namespace).then(|| {
+    let active_parent = matches!(origin, AdmissionOrigin::Namespace)
+        .then(|| {
             state
                 .active_agents
                 .values()
                 .find(|active| active.session == parent)
-                .map(|active| active.run.clone())
-        })?
-    });
+        })
+        .flatten();
+    if let Some(active) = active_parent {
+        let cancel_requested = dispatch
+            .queue_item(active.claim.queue_item_id())?
+            .is_some_and(|item| item.cancellation_requested_event_id().is_some());
+        if ansi_agent::AbortSignal::reason(&active.cancellation).is_some() || cancel_requested {
+            return Err(RuntimeError::new(
+                "cannot admit a child after a durable cancellation request",
+            ));
+        }
+    }
+    let parent_run = active_parent.map(|active| active.run.clone());
     let child = Delegation {
         session_id: id.clone(),
         key: key.to_owned(),
@@ -208,12 +169,6 @@ pub(super) fn admit_child(
         revision_id: revision_id.to_owned(),
         agent: agent.to_owned(),
         workspace,
-        history_notice: admission
-            .history_notice
-            .clone()
-            .or_else(|| parent_delegation.and_then(|child| child.history_notice.clone()))
-            .or(history_notices(dispatch, root)?.into_iter().next()),
-        strict_filter: admission.strict_filter,
     };
     let invocation = InvocationContext::Delegated {
         cwd: child.workspace.cwd.clone(),

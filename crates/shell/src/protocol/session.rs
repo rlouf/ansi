@@ -12,7 +12,7 @@ use tokio::{
 use super::{
     combine,
     request::SessionId,
-    wire::{CommandResponse, ErrorCode, ResponseKind, Responses, TerminalAction, send_response},
+    wire::{CommandResponse, ErrorCode, Responses, TerminalAction, send_response},
 };
 
 pub(super) enum SessionRequest {
@@ -252,7 +252,7 @@ pub(super) async fn run_session(
                     continue;
                 }
                 current_generation = generation;
-                let response = match shell.terminal(action.as_str(), &data, rows, columns).await {
+                let response = match shell.terminal(action, &data, rows, columns).await {
                     Ok(output) => {
                         if action == TerminalAction::Attach {
                             attached = true;
@@ -313,7 +313,7 @@ pub(super) async fn run_session(
             return combine(operation, cleanup);
         };
         let response = match cleanup {
-            Ok(()) => CommandResponse::success(ResponseKind::Closed, id, &session),
+            Ok(()) => CommandResponse::closed(id, &session),
             Err(error) => CommandResponse::request_error(
                 Some(id),
                 Some(session.0.clone()),
@@ -357,7 +357,7 @@ async fn finish_session(
         Err(error) => Some(format!("session abort failed: {error}")),
     };
     let response = match error {
-        None => CommandResponse::success(ResponseKind::Aborted, id, &session),
+        None => CommandResponse::aborted(id, &session),
         Some(error) => CommandResponse::request_error(
             Some(id),
             Some(session.0.clone()),

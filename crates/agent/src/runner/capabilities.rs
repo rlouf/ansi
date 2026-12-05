@@ -11,7 +11,6 @@ use crate::invocation::AgentInvocation;
 
 use super::schema::schema_error;
 use super::tool_calls::ParsedToolCall;
-use super::values::object;
 
 pub(super) struct CapabilitySet {
     routes: HashMap<String, Route>,
@@ -24,15 +23,7 @@ pub(super) struct CapabilitySet {
 pub(super) struct Route {
     pub(super) id: CapabilityId,
     schema: Map<String, Value>,
-    pub(super) kind: RouteKind,
-}
-
-pub(super) enum RouteKind {
-    External(Box<Capability>),
-    Publish,
-    Wait,
-    Cancel,
-    QueryContextBudget,
+    pub(super) capability: Box<Capability>,
 }
 
 impl CapabilitySet {
@@ -69,100 +60,29 @@ impl CapabilitySet {
                     "unknown capability grant: {id}"
                 )));
             };
-            let kind = match declaration.id.as_str() {
+            if matches!(
+                declaration.id.as_str(),
                 "ansi.query_content"
-                | "ansi.transform_content"
-                | "ansi.finish"
-                | "ansi.query_log" => {
-                    return Err(AgentError::invocation(format!(
-                        "unsupported capability grant: {id}"
-                    )));
-                }
-                "ansi.query_context_budget" => RouteKind::QueryContextBudget,
-                _ => RouteKind::External(Box::new((*declaration).clone())),
-            };
+                    | "ansi.transform_content"
+                    | "ansi.finish"
+                    | "ansi.query_log"
+                    | "ansi.query_context_budget"
+            ) {
+                return Err(AgentError::invocation(format!(
+                    "unsupported capability grant: {id}"
+                )));
+            }
             set.add_route(
                 declaration.id.model_name(),
                 Route {
                     id: declaration.id.clone(),
                     schema: declaration.input_schema.clone(),
-                    kind,
+                    capability: Box::new((*declaration).clone()),
                 },
                 declaration.description.as_str(),
             )?;
         }
-        if invocation.runtime_controls == crate::RuntimeControls::Disabled {
-            return Ok(set);
-        }
-        if !invocation.publishable_events.is_empty() && invocation.source_queue_item_id.is_some() {
-            set.add_internal(
-                "publish_event",
-                "ansi.publish_event",
-                "Request an event when this agent attempt completes successfully.",
-                object(json!({
-                    "type": "object",
-                    "required": ["event_type", "payload"],
-                    "properties": {
-                        "event_type": {"type": "string"},
-                        "payload": {"type": "object"},
-                        "at": {"type": "string"},
-                    },
-                    "additionalProperties": false,
-                })),
-                RouteKind::Publish,
-            )?;
-        }
-        if invocation.source_queue_item_id.is_some() {
-            set.add_internal(
-                "wait_for",
-                "ansi.wait_for",
-                "End this run and resume when a matching event arrives.",
-                object(json!({
-                    "type": "object",
-                    "required": ["event_type"],
-                    "properties": {
-                        "event_type": {"type": "string", "minLength": 1},
-                        "fields": {"type": "object"},
-                        "deadline": {"type": "string"},
-                    },
-                    "additionalProperties": false,
-                })),
-                RouteKind::Wait,
-            )?;
-        }
-        if invocation.source_queue_item_id.is_some()
-            && invocation.source_agent_id.is_some()
-            && invocation.source_session_id.is_some()
-        {
-            set.add_internal(
-                "cancel",
-                "ansi.cancel",
-                "Cancel an active wait or pending deferred publication from this session.",
-                object(json!({
-                    "type": "object",
-                    "required": ["handle"],
-                    "properties": {
-                        "handle": {"type": "string", "pattern": "^(?:wait|pub)_.+$"},
-                        "reason": {"type": "string", "minLength": 1},
-                    },
-                    "additionalProperties": false,
-                })),
-                RouteKind::Cancel,
-            )?;
-        }
         Ok(set)
-    }
-
-    fn add_internal(
-        &mut self,
-        name: &str,
-        id: &str,
-        description: &str,
-        schema: Map<String, Value>,
-        kind: RouteKind,
-    ) -> Result<(), AgentError> {
-        let id = id.parse::<CapabilityId>()?;
-        self.add_route(name, Route { id, schema, kind }, description)
     }
 
     fn add_route(&mut self, name: &str, route: Route, description: &str) -> Result<(), AgentError> {

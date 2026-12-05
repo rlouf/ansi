@@ -58,13 +58,12 @@ path, every attempt, `publish`, `requeue`, `stream`, and `query`, the one file
 that takes a question, because a filtered read of events is the one thing a
 directory cannot answer; `sessions/`, every session as the directory
 `/sessions/self` shows it, with `index` (one line per session for a picker or
-resume to read at once instead of walking each directory) and `incomplete`;
+resume to read at once instead of walking each directory);
 `project/revisions` and `project/record`; `plugins/lease` and
 `plugins/release`. It keeps two kinds of request apart. Reads go to a pool of
 read-only database connections (`host/journal/journal_read.rs`), and the
-session actions that only look, listing sessions, showing one, reading its
-questions, go there too, with a view of the actor's executor leases the actor
-publishes after every batch. Writes go to the runtime actor. A frontend's read
+session actions that only look, listing sessions or showing one,
+go there too. Writes go to the runtime actor. A frontend's read
 therefore completes while the actor is busy committing someone else's turn.
 
 What a frontend states about a session, its name, a fork at one of its
@@ -95,17 +94,16 @@ The **runtime** (`host/runtime.rs`) is a handle to one actor thread and a
 few worker threads. The actor (`runtime/actor.rs`) owns the writing
 database connection and a mailbox. Every command that changes durable
 state passes through that mailbox in order, and the actor drains the
-mailbox in batches: handle what has queued, refresh once, wake the
-observers once, publish its executor view once. Refreshing means renewing
+mailbox in batches: handle what has queued, refresh once, and wake the
+observers once. Refreshing means renewing
 leases, recording the results of finished children, advancing due work,
 and filling the lanes with claimable work.
 
 Beside the actor sits **session control** (`runtime/session_control.rs`),
 the dispatcher for everything a client may ask of a session, with one file
 per concern: admitting a child under its tree limits (`admit.rs`), cancelling
-a turn and the subtree it started (`cancel.rs`), the executor leases a
-child's shell holds (`executors.rs`), recording session facts (`facts.rs`),
-the questions a child asks and the answers it gets (`questions.rs`), what a
+a turn and the subtree it started (`cancel.rs`), recording session facts
+(`facts.rs`), what a
 restarted runtime does with the children the previous one left behind
 (`recover.rs`), and joining finished children back into their parents
 (`results.rs`). External HTTP/1.1 + SSE ingress, declarative HMAC-SHA256
@@ -199,7 +197,7 @@ under `.actions/{group}/{name}`:
   `pending`, `schemas/`, and executable `publish`, `wait`, and `cancel`
   commands for staging downstream workflow events.
 - `/sessions/` (`host/server/agents/`) exposes `/sessions/self`, child
-  sessions, and executable `spawn`, `send`, `cancel`, and `answer` commands
+  sessions, and executable `spawn`, `send`, and `cancel` commands
   (with raw `sessions/new` and `sessions/{id}/ctl` retained for frontends).
   The turn is the unit: each child's `turns/N/` holds `input`, `status`,
   `progress` while it runs, and `answer`, whose read waits until the answer is

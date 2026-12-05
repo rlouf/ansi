@@ -37,8 +37,7 @@ fn sample_skill(name: &str, description: &str, body: &str) -> MountedSkill {
 
 #[test]
 fn skills_mount_serves_help_nested_files_modes_and_updates_dynamically() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let namespace = Namespace::shared(&temp.path().join("skills.sqlite")).unwrap();
+    let namespace = Namespace::new().unwrap();
 
     let binding_a = namespace.binding("session-a").unwrap();
     let binding_b = namespace.binding("session-b").unwrap();

@@ -47,20 +47,17 @@ jobs:
           rustup +stable target add ${{ matrix.target }}
       - name: Build
         run: cargo +stable build --release --locked --target ${{ matrix.target }}
-      - name: Build VM companions
+      - name: Build VM guest companion
         if: runner.os == 'macOS'
         run: |
           brew install zig
           cargo +stable install --locked cargo-zigbuild
           rustup +stable target add aarch64-unknown-linux-musl
-          cargo +stable build --release --locked -p ansi-shell --target aarch64-apple-darwin
           cargo +stable zigbuild --release --locked -p ansi-shell --target aarch64-unknown-linux-musl
           cp target/aarch64-unknown-linux-musl/release/ansi-shell target/aarch64-apple-darwin/release/ansi-shell-guest
-          codesign --sign - --force target/aarch64-apple-darwin/release/ansi-shell
-      - name: Build Linux VM companions
+      - name: Build Linux VM guest companion
         if: runner.os == 'Linux'
         run: |
-          cargo +stable build --release --locked -p ansi-shell --target ${{ matrix.target }}
           rustup +stable target add ${{ matrix.musl_target }}
           cargo +stable rustc --release --locked -p ansi-shell --target ${{ matrix.musl_target }} -- -C linker=rust-lld
           cp target/${{ matrix.musl_target }}/release/ansi-shell target/${{ matrix.target }}/release/ansi-shell-guest
@@ -74,7 +71,7 @@ jobs:
           version="${RELEASE_TAG#v}"
           name="ansi-${version}-${{ matrix.target }}"
           mkdir -p dist
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-shell ansi-shell-guest
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${name}.tar.gz" ansi ansi-shell-guest
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
       - name: Upload
         uses: actions/upload-artifact@v4

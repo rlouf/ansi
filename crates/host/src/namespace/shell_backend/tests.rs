@@ -35,7 +35,7 @@ for line in sys.stdin:
 
 struct Active;
 impl AbortSignal for Active {
-    fn reason(&self) -> Option<ansi_executor::AbortReason> {
+    fn reason(&self) -> Option<ansi_agent::AbortReason> {
         None
     }
 }
