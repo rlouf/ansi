@@ -79,7 +79,12 @@ jobs:
       - name: Cache the build
         uses: Swatinem/rust-cache@v2
       - name: Run tests
+        env:
+          ANSI_TEST_PYTHON_SDK: "1"
         run: cargo +stable test --workspace --all-targets --locked
+      - name: Test Python SDK
+        working-directory: sdk/python
+        run: python3 -m unittest discover -s tests
       - name: Test VM setup and retry behavior
         run: python3 tests/vm_setup.py
       - name: Run doctests

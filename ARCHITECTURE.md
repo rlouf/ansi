@@ -284,7 +284,12 @@ client of it without reading anything of ours but the `help` files.
   cannot express, extend the namespace and its contract first, then make
   the adapter a client of it. Equivalent operations under equivalent
   authority must have equivalent runtime effects, regardless of frontend
-  or transport. Internal implementation protocols (such as the VM shell
+  or transport. The host-independent `ansi-client` crate owns common
+  namespace transport and streaming; the runtime owns one request boundary
+  for addressed session controls and typed actions, and prepares shared
+  turn inputs before invoking a harness. Live equivalence tests in
+  `tests/namespace.rs` compare admitted journal intent across frontends.
+  Internal implementation protocols (such as the VM shell
   controller) are not public runtime APIs and are outside this rule.
 - **Dependencies point down the story.** `interpreter` is the shared
   vocabulary: `ui` and `host` both depend on it and never on each other;

@@ -49,8 +49,8 @@ binding must be limited to a trusted isolated network.
 
 ## Follow-ups
 
-Remote CLI and ACP should eventually consume a transport-neutral endpoint
-instead of assuming Unix socket paths. Interactive PTY attachment requires a
+The Rust 9P client and server now share a transport-neutral endpoint and codec.
+Remote CLI and ACP still need endpoint plumbing above the client library. Interactive PTY attachment requires a
 separate terminal transport or a namespace-backed terminal stream. Workspace
 and agent provisioning, TypeScript, browser transport, identity, per-client
 authorization and multi-tenancy are outside this first implementation.
