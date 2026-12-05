@@ -11,8 +11,8 @@ use clap::Args;
 
 use crate::host::runtime_services::{RuntimeOwnerMode, RuntimePaths};
 use crate::host::{
-    ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, RootClient,
-    StatusReport, check_project_models, ensure_runtime, probe_runtime, status_report, stop_runtime,
+    ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, ProjectConfig,
+    RootClient, StatusReport, check_project_models, ensure_runtime, probe_runtime, status_report, stop_runtime,
     wait_for_shutdown,
 };
 
@@ -22,7 +22,7 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
 /// Options for serving a workspace.
 #[derive(Debug, Args)]
 pub(super) struct ServeArgs {
-    /// Expose the trusted 9P namespace over TCP (no authentication or TLS).
+    /// Override [ninep].bind for this runtime (no authentication or TLS).
     #[arg(long, value_name = "ADDRESS:PORT")]
     listen: Option<std::net::SocketAddr>,
 }
@@ -30,7 +30,12 @@ pub(super) struct ServeArgs {
 pub(super) fn run_serve(args: ServeArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let workspace = shared.workspace()?;
     let paths = runtime_paths(&shared)?;
-    block_on(serve(workspace, paths, RuntimeOwnerMode::Foreground, args.listen))
+    block_on(serve(
+        workspace,
+        paths,
+        RuntimeOwnerMode::Foreground,
+        args.listen,
+    ))
 }
 
 pub(super) fn run_child_host(workspace: &Path, database: &Path) -> Result<u8, CliError> {
@@ -149,15 +154,8 @@ async fn serve(
     mode: RuntimeOwnerMode,
     listen: Option<std::net::SocketAddr>,
 ) -> Result<u8, CliError> {
-    let remote = match listen {
-        Some(address) => {
-            if !address.ip().is_loopback() {
-                eprintln!("warning: unauthenticated 9P grants full runtime access; use only on a trusted network");
-            }
-            Some(tokio::net::TcpListener::bind(address).await?)
-        }
-        None => None,
-    };
+    let configured = ProjectConfig::load(&workspace).map_err(session_backend_error)?;
+    let address = listen.or(configured.ninep_bind);
     let instance_id = uuid::Uuid::new_v4().to_string();
     let max_attempts = if mode == RuntimeOwnerMode::Detached {
         10
@@ -181,8 +179,10 @@ async fn serve(
                 // freshly spawned daemon to yield prematurely.
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            Err(OwnershipError::LeaseHeld) if remote.is_some() => {
-                return Err(session_backend_error("stop the existing runtime before serving with --listen"));
+            Err(OwnershipError::LeaseHeld) if listen.is_some() => {
+                return Err(session_backend_error(
+                    "stop the existing runtime before overriding its 9P listener with --listen",
+                ));
             }
             Err(OwnershipError::LeaseHeld) => return join_running_runtime(&paths, mode).await,
             Err(error) => return Err(session_backend_error(error)),
@@ -190,6 +190,25 @@ async fn serve(
     }
     let Some(owned) = owned else {
         return join_running_runtime(&paths, mode).await;
+    };
+    // Bind only after acquiring ownership, so another process cannot claim
+    // this port while probing or joining an existing runtime.
+    let remote = match address {
+        Some(address) => {
+            if !address.ip().is_loopback() {
+                eprintln!(
+                    "warning: unauthenticated 9P grants full runtime access; use only on a trusted network"
+                );
+            }
+            match tokio::net::TcpListener::bind(address).await {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    let _ = owned.stop().await;
+                    return Err(io_error(format!("cannot bind 9P listener at {address}: {error}")));
+                }
+            }
+        }
+        None => None,
     };
     let mut host_shutdown = owned.server().host_shutdown();
     if mode == RuntimeOwnerMode::Foreground {
