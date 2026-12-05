@@ -20,10 +20,10 @@ use super::picker::{
     run_tool_picker,
 };
 use super::{AddArgs, AddAuthMode, BUNDLED};
-use crate::host::plugins::{
+use ansi_frontend::plugins::{
     CredentialStore, ProviderKey, StoredCredential, authorize, discover, open_in_browser,
 };
-use crate::host::{McpError, McpPluginClient, McpToolDescriptor};
+use ansi_frontend::{McpError, McpPluginClient, McpToolDescriptor};
 
 fn looks_like_url(value: &str) -> bool {
     value.starts_with("https://") || value.starts_with("http://")

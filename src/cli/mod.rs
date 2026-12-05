@@ -140,8 +140,8 @@ fn block_on<T>(future: impl Future<Output = Result<T, CliError>>) -> Result<T, C
 fn ensure_runtime_socket(shared: &args::SharedArgs) -> Result<std::path::PathBuf, CliError> {
     let database = shared.database()?;
     let workspace = shared.workspace()?;
-    match crate::host::served_socket(&database).map_err(session_backend_error)? {
+    match ansi_frontend::served_socket(&database).map_err(session_backend_error)? {
         Some(socket) => Ok(socket),
-        None => crate::host::ensure_runtime(&workspace, &database).map_err(session_backend_error),
+        None => ansi_frontend::ensure_runtime(&workspace, &database).map_err(session_backend_error),
     }
 }

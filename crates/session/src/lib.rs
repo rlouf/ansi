@@ -73,3 +73,13 @@ pub use invocation::InvocationContext;
 
 /// Identifies the layout served by the root and session directories.
 pub const NAMESPACE_VERSION: &str = "ansi-namespace-v1";
+
+/// Shared Plan 9 OS environment summary injected into external runner prompts.
+pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
+- You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\
+- Project files live at `/workspace` (read/write); build caches live at `/cache`.\n\
+- Unified tools & MCP plugins: inspect `/tools/help` (and `/tools/<plugin>/help`) and run granted tools directly as `/tools/<plugin>/<tool> --flag value` (pass `--help` or `--describe` for usage).\n\
+- Skills: inspect `/skills/help` and read `/skills/<name>/SKILL.md`.\n\
+- Events: inspect `/events/help` and `/events/trigger.json`; run `/events/publish --help` to stage downstream events.\n\
+- Peer agents: inspect `/sessions/help`; run `/sessions/spawn --help` to delegate and read `/sessions/<id>/turns/<n>/answer` to wait.\n\
+- Host UTC clock: read `/now`.";

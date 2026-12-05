@@ -52,3 +52,12 @@ pub fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
 }
 mod vm;
 pub use vm::{VmLaunchConfig, configure_vm_launch, vm_launch_config};
+
+mod process;
+pub use process::RuntimeProcess;
+/// Drives sessions with a separate process for ephemeral runtime ownership.
+pub type InteractiveHost = interactive::InteractiveHost<RuntimeProcess>;
+pub mod llm_proxy;
+pub mod terminal;
+pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
+pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";

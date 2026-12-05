@@ -5,9 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::host::oci::{ImageReference, OciCache};
-use crate::host::project_config::DEFAULT_OCI_IMAGE;
-use crate::host::{ProjectConfig, VmConfig, VmLaunchConfig};
+use ansi_frontend::project_config::DEFAULT_OCI_IMAGE;
+use ansi_frontend::{ProjectConfig, VmConfig, VmLaunchConfig};
+use ansi_oci::{ImageReference, OciCache};
 
 use super::CliError;
 
@@ -64,7 +64,7 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
         .iter()
         .map(|runner| (*runner).to_owned())
         .collect();
-    if let Ok(revision) = crate::host::ProjectRevision::load(workspace) {
+    if let Ok(revision) = ansi_frontend::ProjectRevision::load(workspace) {
         for agent in revision.agents().filter(|agent| agent.enabled) {
             let name = agent.runner_kind().as_str();
             if matches!(name, "claude" | "codex") && !required_runners.iter().any(|r| r == name) {
@@ -142,7 +142,7 @@ pub(super) fn prepare(workspace: &Path, extra_runners: &[&str]) -> Result<(), Cl
         None
     };
 
-    crate::host::configure_vm_launch(VmLaunchConfig {
+    ansi_frontend::configure_vm_launch(VmLaunchConfig {
         executor,
         kernel,
         initrd,
@@ -209,20 +209,19 @@ fn prepare_oci_rootfs(
             prepared.staged_dir.clone()
         };
         eprintln!("ansi · building cached read-only ext4 rootfs for {image_ref} (first run only)");
-        let result = super::block_on(async {
-            crate::host::vm::prepare_oci_rootfs(
-                kernel.to_path_buf(),
-                initrd.to_path_buf(),
-                prep_dir,
-                rootfs_raw.clone(),
-            )
-            .await
-            .map_err(|error| CliError::Session {
-                message: format!("failed preparing cached OCI rootfs for {image_ref}: {error}"),
-            })
-        });
+        let status = ansi_frontend::runtime_command()?
+            .arg("prepare-oci")
+            .arg(kernel)
+            .arg(initrd)
+            .arg(prep_dir)
+            .arg(&rootfs_raw)
+            .status()?;
         drop(build_dir_guard);
-        result?;
+        if !status.success() {
+            return Err(CliError::Session {
+                message: format!("failed preparing cached OCI rootfs for {image_ref}: {status}"),
+            });
+        }
     }
     Ok(rootfs_raw.canonicalize()?)
 }

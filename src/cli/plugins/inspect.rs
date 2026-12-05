@@ -12,8 +12,8 @@ use super::inventory::{
     invalid_plugin_fix_hint, key_of, plugin_scope, plugin_scope_for_dir, static_token_env_set,
 };
 use super::{ShowArgs, cache, live};
-use crate::host::McpToolDescriptor;
-use crate::host::plugins::{CredentialStore, InstalledPlugin, ProviderKey};
+use ansi_frontend::McpToolDescriptor;
+use ansi_frontend::plugins::{CredentialStore, InstalledPlugin, ProviderKey};
 
 struct ListEntry {
     sort_key: String,

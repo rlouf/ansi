@@ -215,7 +215,7 @@ pub fn served_socket(database: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// Ensures a durable detached runtime is serving `workspace` and `database`,
-/// spawning one via the current `ansi` executable when none holds the lease,
+/// spawning one via the sibling `ansi-runtime` executable when none holds the lease,
 /// and returns its control socket path.
 ///
 /// # Errors
@@ -223,7 +223,7 @@ pub fn served_socket(database: &Path) -> Result<Option<PathBuf>, String> {
 /// Returns an error when spawning fails, the child exits unsuccessfully, or
 /// the runtime does not become healthy before timeout.
 pub fn ensure_runtime(workspace: &Path, database: &Path) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let exe = runtime_executable().map_err(|error| error.to_string())?;
     ensure_runtime_with_exe(workspace, database, &exe)
 }
 
@@ -260,26 +260,10 @@ pub fn ensure_runtime_with_exe(
                 .arg("__shell-host")
                 .arg(workspace)
                 .arg(paths.dispatch())
-                .env_remove("ANSI_SESSION")
-                .env_remove("ANSI_AGENT_EXECUTION")
-                .env_remove("ANSI_PLUGIN_SOCKET")
-                .env_remove("ANSI_PLUGIN_TOKEN")
                 .stdin(std::process::Stdio::null())
                 .stdout(log.try_clone().map_err(|error| error.to_string())?)
                 .stderr(log);
-            if let Some(vm) = crate::vm_launch_config() {
-                command
-                    .env("MINIMAL_VM_EXECUTOR", &vm.executor)
-                    .env("MINIMAL_VM_KERNEL", &vm.kernel)
-                    .env("MINIMAL_VM_INITRD", &vm.initrd)
-                    .env("MINIMAL_VM_OCI_ROOTFS", &vm.oci_rootfs);
-                if let Some(cpus) = vm.cpus {
-                    command.env("ANSI_VM_CPUS", cpus.to_string());
-                }
-                if let Some(memory_mib) = vm.memory_mib {
-                    command.env("ANSI_VM_MEMORY_MIB", memory_mib.to_string());
-                }
-            }
+            configure_child(&mut command);
             child = Some(command.spawn().map_err(|error| error.to_string())?);
         }
         if lease_is_held(&paths)?
@@ -659,5 +643,38 @@ mod tests {
         assert_eq!(report.status, DaemonStatus::Degraded);
         assert!(report.runtime.is_some());
         assert_eq!(report.detail.as_deref(), Some("schedule refresh failed"));
+    }
+}
+
+/// Resolves the installed runtime without consulting PATH or the workspace.
+pub fn runtime_executable() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("ansi-runtime"))
+}
+
+/// Creates a runtime command with the selected VM artifacts.
+pub fn runtime_command() -> io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(runtime_executable()?);
+    configure_child(&mut command);
+    Ok(command)
+}
+
+fn configure_child(command: &mut std::process::Command) {
+    command
+        .env_remove("ANSI_SESSION")
+        .env_remove("ANSI_AGENT_EXECUTION")
+        .env_remove("ANSI_PLUGIN_SOCKET")
+        .env_remove("ANSI_PLUGIN_TOKEN");
+    if let Some(vm) = crate::vm_launch_config() {
+        command
+            .env("MINIMAL_VM_EXECUTOR", &vm.executor)
+            .env("MINIMAL_VM_KERNEL", &vm.kernel)
+            .env("MINIMAL_VM_INITRD", &vm.initrd)
+            .env("MINIMAL_VM_OCI_ROOTFS", &vm.oci_rootfs);
+        if let Some(cpus) = vm.cpus {
+            command.env("ANSI_VM_CPUS", cpus.to_string());
+        }
+        if let Some(memory_mib) = vm.memory_mib {
+            command.env("ANSI_VM_MEMORY_MIB", memory_mib.to_string());
+        }
     }
 }

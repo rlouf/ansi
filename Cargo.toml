@@ -1,5 +1,6 @@
 [package]
-name = "ansi"
+name = "ansi-cli"
+default-run = "ansi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +9,7 @@ publish = false
 
 [workspace]
 members = ["crates/*"]
+default-members = [".", "crates/ansi", "crates/acp"]
 exclude = ["vendor/rs9p"]
 resolver = "2"
 
@@ -68,7 +70,8 @@ yaml_serde = "0.10"
 [dependencies]
 ansi-acp = { path = "crates/acp", optional = true }
 ansi-dispatch = { path = "crates/dispatch" }
-ansi-host = { path = "crates/host" }
+ansi-frontend = { path = "crates/frontend" }
+ansi-oci = { path = "crates/oci" }
 ansi-interpreter = { path = "crates/interpreter" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
@@ -102,6 +105,8 @@ tui = [
 ]
 
 [dev-dependencies]
+ansi = { path = "crates/ansi" }
+ansi-host = { path = "crates/host" }
 ansi-agent = { path = "crates/agent" }
 jiff.workspace = true
 rs9p.workspace = true

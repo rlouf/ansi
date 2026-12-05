@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::args::{CliSessionArgs, PersistenceArgs, SharedArgs};
 use super::output::{CliOutput, EventEncoding, submit_interpreter_request};
 use super::{CliError, io_error, session_backend_error, usage_error};
-use crate::host::SessionRequest;
-use crate::host::{InteractiveAgent, InteractiveConfig, InteractiveHost, Selection};
 use crate::interpreter::{InterpreterRequest, SessionHost, StepBudget, TurnOutcome};
 use crate::ui::DetailHint;
 use crate::ui::terminal::{TurnHeader, read_prompt_input};
+use ansi_frontend::SessionRequest;
+use ansi_frontend::{InteractiveAgent, InteractiveConfig, InteractiveHost, Selection};
 
 pub(super) enum SessionChoice {
     Fresh,
@@ -312,12 +312,13 @@ fn runtime_socket(
         RuntimeChoice::Ephemeral => Ok(None),
         RuntimeChoice::Automatic => {
             if let Some(socket) =
-                crate::host::served_socket(database).map_err(session_backend_error)?
+                ansi_frontend::served_socket(database).map_err(session_backend_error)?
             {
                 return Ok(Some(socket));
             }
             Ok(Some(
-                crate::host::ensure_runtime(workspace, database).map_err(session_backend_error)?,
+                ansi_frontend::ensure_runtime(workspace, database)
+                    .map_err(session_backend_error)?,
             ))
         }
     }
@@ -327,7 +328,7 @@ fn runtime_socket(
 fn turn_header(host: &InteractiveHost) -> TurnHeader {
     let session = (host.session_display_name() != host.session_name())
         .then(|| host.session_display_name().to_owned());
-    let agent = if host.agent_slug() == crate::host::INTERACTIVE_AGENT {
+    let agent = if host.agent_slug() == ansi_frontend::INTERACTIVE_AGENT {
         None
     } else {
         Some(host.agent_slug().to_owned())
@@ -509,13 +510,13 @@ pub(super) fn attachment_database(
         }
         let dispatch =
             ansi_dispatch::Dispatch::open_read_only(&database).map_err(session_backend_error)?;
-        let projection = crate::host::projection::Projection::new(&dispatch);
+        let projection = ansi_frontend::projection::Projection::new(&dispatch);
         let names = projection.session_names().map_err(session_backend_error)?;
         let sessions = projection.first_turns().map_err(session_backend_error)?;
         let candidates = sessions
             .keys()
             .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
-        match crate::host::select_session(candidates, selector) {
+        match ansi_frontend::select_session(candidates, selector) {
             Selection::None => continue,
             Selection::Ambiguous => {
                 return Err(usage_error(format!(
@@ -546,7 +547,7 @@ pub(super) fn send(
 ) -> Result<u8, CliError> {
     let selector = session.trim();
     let database = attachment_database(shared.session_store.clone(), selector)?;
-    let client = crate::host::SessionControlClient::ensure(&shared.workspace()?, &database)
+    let client = ansi_frontend::SessionControlClient::ensure(&shared.workspace()?, &database)
         .map_err(session_backend_error)?;
     let status = client
         .call(&SessionRequest::Show {
@@ -574,7 +575,7 @@ pub(super) fn send(
     } else {
         client
             .call(&SessionRequest::Send(
-                crate::host::session_request::Message {
+                ansi_frontend::session_request::Message {
                     id: session_id.clone(),
                     text,
                     ..Default::default()

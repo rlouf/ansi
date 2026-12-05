@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use ansi_plugin::Permission;
 use serde::{Deserialize, Serialize};
 
-use crate::host::McpToolDescriptor;
+use ansi_frontend::McpToolDescriptor;
 
 /// Cached metadata for a single MCP tool.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

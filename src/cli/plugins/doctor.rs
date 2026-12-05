@@ -15,7 +15,7 @@ use super::inventory::{
     lookup_plugin_or_invalid, plugin_scope, plugin_scope_for_dir,
 };
 use super::live::connect_live_plugin;
-use crate::host::plugins::{CredentialStore, InstalledPlugin};
+use ansi_frontend::plugins::{CredentialStore, InstalledPlugin};
 
 pub(super) fn run_doctor(args: DoctorArgs) -> Result<u8, CliError> {
     let (plugins, invalid) = match &args.name {

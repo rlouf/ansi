@@ -103,10 +103,14 @@ pub trait LocalRuntime: Sized {
     fn start(workspace: &Path, database: &Path, revision: ProjectRevision) -> Result<Self, String>;
     /// Returns the public namespace socket.
     fn socket(&self) -> &Path;
-    /// Returns a guest binding only for an embedded runtime.
-    fn private_namespace_binding(&self, session: &str) -> std::io::Result<(PathBuf, String)>;
     /// Stops the owned runtime and waits for cleanup.
     fn shutdown(self) -> Result<(), String>;
+}
+
+/// Provides private guest bindings only to in-process embedders.
+pub trait EmbeddedRuntime: LocalRuntime {
+    /// Binds the embedded guest to its session actor.
+    fn private_namespace_binding(&self, session: &str) -> std::io::Result<(PathBuf, String)>;
 }
 
 /// Drives an interactive session through the runtime namespace.
@@ -249,7 +253,10 @@ impl<S: LocalRuntime> InteractiveHost<S> {
     /// # Errors
     ///
     /// Returns an I/O error if the session's actor cannot be bound.
-    pub fn private_namespace_binding(&self) -> std::io::Result<Option<(PathBuf, String)>> {
+    pub fn private_namespace_binding(&self) -> std::io::Result<Option<(PathBuf, String)>>
+    where
+        S: EmbeddedRuntime,
+    {
         self.local_server
             .as_ref()
             .map(|server| server.private_namespace_binding(&self.session))

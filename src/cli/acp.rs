@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use ansi_acp::{AcpConfig, AcpError, serve_stdio};
 use clap::Args;
 
-use crate::host::InteractiveAgent;
 use crate::interpreter::StepBudget;
+use ansi_frontend::InteractiveAgent;
 
 use super::args::SharedArgs;
 use super::{CliError, io_error, session_backend_error, usage_error};

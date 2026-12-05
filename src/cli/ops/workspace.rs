@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::cli::args::SharedArgs;
 use crate::cli::{CliError, OutputFormat, io_error, session_backend_error};
-use crate::host::project_config::ProjectConfig;
-use crate::host::{Project, ProjectRevision};
+use ansi_frontend::project_config::ProjectConfig;
+use ansi_frontend::{Project, ProjectRevision};
 
 use super::{AgentsArgs, AgentsCommand, AgentsGraphArgs};
 
@@ -200,7 +200,7 @@ fn doctor_config(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
 }
 
 fn doctor_model(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
-    match crate::host::model::resolve(None, workspace, "ansi-doctor") {
+    match ansi_frontend::model::resolve(None, workspace, "ansi-doctor") {
         Ok(resolved) => {
             push(
                 "model",
@@ -234,7 +234,7 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
             vm_cfg
                 .as_ref()
                 .filter(|vm| vm.uses_oci())
-                .map(|_| crate::host::project_config::DEFAULT_OCI_IMAGE.to_owned())
+                .map(|_| ansi_frontend::project_config::DEFAULT_OCI_IMAGE.to_owned())
         });
     let oci_suffix = match &oci_image {
         Some(image) => {
@@ -342,7 +342,7 @@ fn doctor_plugins(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
 }
 
 fn doctor_skills(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
-    let catalog = crate::host::discover_skills(workspace);
+    let catalog = ansi_frontend::discover_skills(workspace);
     if catalog.diagnostics.is_empty() {
         push(
             "skills",
@@ -414,7 +414,7 @@ fn doctor_database(database: &Path, push: &mut impl FnMut(&str, &str, String)) {
 }
 
 fn doctor_agent_assets(
-    assets_by_slug: &BTreeMap<String, crate::host::project_revision::AgentAssets>,
+    assets_by_slug: &BTreeMap<String, ansi_frontend::project_revision::AgentAssets>,
     push: &mut impl FnMut(&str, &str, String),
 ) {
     for (slug, assets) in assets_by_slug {
@@ -426,7 +426,7 @@ fn doctor_agent_assets(
             .chain(assets.pre_finish.iter())
             .chain(assets.bin.values())
         {
-            if !crate::host::project_revision::assets::hook_has_valid_header(&asset.path) {
+            if !ansi_frontend::project_revision::assets::hook_has_valid_header(&asset.path) {
                 missing_headers.push(asset.path.display().to_string());
             }
         }

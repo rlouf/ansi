@@ -11,7 +11,7 @@ use ansi_plugin::{
 };
 
 use super::super::{CliError, session_backend_error, usage_error};
-use crate::host::plugins::store::MANIFEST_FILE;
+use ansi_frontend::plugins::store::MANIFEST_FILE;
 
 /// Editable manifest fields written to `plugin.yaml` without needing a precomputed
 /// content address.

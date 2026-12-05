@@ -9,7 +9,7 @@ use std::path::Path;
 use super::args::{HistoryArgs, SharedArgs};
 use super::inspect::open_dispatch;
 use super::{CliError, session_backend_error, usage_error};
-use crate::host::{Projection, ShellCommandRecord};
+use ansi_frontend::{Projection, ShellCommandRecord};
 
 /// Runs one internal `__shell-*` operation.
 ///

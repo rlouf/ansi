@@ -15,8 +15,8 @@ use super::picker::{
     ToolPreset, apply_preset, build_picker_items, is_interactive_tty, prompt_yes_no,
     run_tool_picker,
 };
-use crate::host::McpToolDescriptor;
-use crate::host::plugins::discover;
+use ansi_frontend::McpToolDescriptor;
+use ansi_frontend::plugins::discover;
 
 pub(super) fn run_configure(args: ConfigureArgs) -> Result<u8, CliError> {
     let plugin = installed(&args.name)?;

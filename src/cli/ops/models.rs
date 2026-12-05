@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::cli::args::SharedArgs;
 use crate::cli::{CliError, block_on, io_error, session_backend_error};
-use crate::host::model::{
+use ansi_frontend::model::{
     ModelDoctorResult, ModelProfileSummary, doctor_models, list_profiles, missing_model_hint,
 };
 
@@ -157,7 +157,7 @@ fn format_model_doctor_styled(results: &[ModelDoctorResult], styled: bool) -> St
 
 #[cfg(test)]
 mod tests {
-    use crate::host::model::{ModelApi, ModelAuthStatus, ModelDoctorResult, ModelProfileSummary};
+    use ansi_frontend::model::{ModelApi, ModelAuthStatus, ModelDoctorResult, ModelProfileSummary};
 
     use super::{format_model_doctor, format_model_list};
 

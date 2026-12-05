@@ -35,7 +35,7 @@ use crate::ui::terminal::{stderr_is_terminal, zsh};
 /// use std::process::ExitCode;
 ///
 /// fn main() -> ExitCode {
-///     ansi::run_coding_cli()
+///     ansi_cli::run_coding_cli()
 /// }
 /// ```
 pub fn run_coding_cli() -> ExitCode {
@@ -171,7 +171,7 @@ fn session_store_needs_vm(shared: &SharedArgs, selector: &str) -> bool {
     else {
         return false;
     };
-    crate::host::served_socket(&database)
+    ansi_frontend::served_socket(&database)
         .ok()
         .flatten()
         .is_none()
@@ -181,7 +181,7 @@ fn live_daemon_available(shared: &SharedArgs) -> bool {
     let Ok(database) = shared.database() else {
         return false;
     };
-    crate::host::served_socket(&database)
+    ansi_frontend::served_socket(&database)
         .ok()
         .flatten()
         .is_some()
@@ -208,7 +208,7 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
     }
     if allow_default_global_agent
         && model_name.is_none()
-        && let Ok(Some(default_agent)) = crate::host::ProjectRevision::load_default_global_agent()
+        && let Ok(Some(default_agent)) = ansi_frontend::ProjectRevision::load_default_global_agent()
         && default_agent.spec.model.is_some()
     {
         return Ok(None);
@@ -221,12 +221,12 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
         && !cli.session.jsonl
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
-        && crate::host::model::is_missing_default_profile(&workspace)
+        && ansi_frontend::model::is_missing_default_profile(&workspace)
     {
         return run_inline_onboarding(&workspace);
     }
     let spec = model_name.map(ansi_manifest::ModelSpec::new);
-    crate::host::model::selection(spec.as_ref(), &workspace)
+    ansi_frontend::model::selection(spec.as_ref(), &workspace)
         .map(|_| None)
         .map_err(|message| CliError::Session { message })
 }

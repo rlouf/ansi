@@ -1,0 +1,86 @@
+//! Owns foreground, detached and session-only runtimes.
+mod serve;
+
+use ansi_host::{
+    LocalServer, ProjectRevision,
+    runtime_services::{RuntimeOwnerMode, RuntimePaths},
+};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+type CliError = Box<dyn std::error::Error>;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<u8, CliError> {
+    let mut args = std::env::args_os().skip(1);
+    let operation = args.next().ok_or("missing runtime operation")?;
+    let args: Vec<_> = args.map(std::path::PathBuf::from).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    match (operation.to_str(), args.as_slice()) {
+        (Some("local"), [workspace, database]) => local(workspace, database),
+        (Some("prepare-oci"), [kernel, initrd, source, target]) => {
+            runtime.block_on(ansi_host::vm::prepare_oci_rootfs(
+                kernel.clone(),
+                initrd.clone(),
+                source.clone(),
+                target.clone(),
+            ))?;
+            Ok(0)
+        }
+        (Some("__shell-host"), [workspace, database]) => {
+            nix::unistd::setsid()?;
+            runtime.block_on(serve::serve(
+                workspace.canonicalize()?,
+                RuntimePaths::for_database(database)?,
+                RuntimeOwnerMode::Detached,
+                None,
+            ))
+        }
+        (Some("serve"), [workspace, database, listen @ ..]) if listen.len() <= 1 => {
+            let listen = match listen.first() {
+                Some(address) => Some(
+                    address
+                        .to_str()
+                        .ok_or("invalid listener address")?
+                        .parse()?,
+                ),
+                None => None,
+            };
+            runtime.block_on(serve::serve(
+                workspace.canonicalize()?,
+                RuntimePaths::for_database(database)?,
+                RuntimeOwnerMode::Foreground,
+                listen,
+            ))
+        }
+        (_operation, _arguments) => Err("invalid runtime operation".into()),
+    }
+}
+
+fn local(workspace: &Path, database: &Path) -> Result<u8, CliError> {
+    let mut parent = io::stdin().lock();
+    let mut line = String::new();
+    parent.read_line(&mut line)?;
+    let revision: ProjectRevision = serde_json::from_str(&line)?;
+    if revision.project_root() != workspace.canonicalize()? {
+        return Err("session revision does not match the workspace".into());
+    }
+    let server = LocalServer::start(workspace, database, revision)?;
+    writeln!(io::stdout().lock(), "ready")?;
+    // EOF also releases the lease if the frontend exits without unwinding.
+    io::copy(&mut parent, &mut io::sink())?;
+    server.shutdown()?;
+    Ok(0)
+}

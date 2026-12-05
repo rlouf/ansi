@@ -14,9 +14,7 @@ use std::path::{Path, PathBuf};
 use ansi_ninep::Client;
 use clap::{Args, Subcommand};
 
-use crate::host::plugins::{
-    SOCKET_VARIABLE as PLUGIN_SOCKET_VAR, TOKEN_VARIABLE as PLUGIN_TOKEN_VAR,
-};
+use ansi_frontend::{SOCKET_VARIABLE as PLUGIN_SOCKET_VAR, TOKEN_VARIABLE as PLUGIN_TOKEN_VAR};
 
 use super::args::SharedArgs;
 use super::{CliError, io_error, session_backend_error, usage_error};
@@ -255,7 +253,7 @@ fn connect_client(args: &NinePArgs, shared: &SharedArgs) -> Result<Client, CliEr
 
 fn served_socket_required(shared: &SharedArgs) -> Result<PathBuf, CliError> {
     let database = shared.database()?;
-    crate::host::served_socket(&database)
+    ansi_frontend::served_socket(&database)
         .map_err(session_backend_error)?
         .ok_or_else(|| {
         session_backend_error(

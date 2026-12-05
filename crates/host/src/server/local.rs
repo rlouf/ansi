@@ -189,10 +189,13 @@ impl ansi_frontend::interactive::LocalRuntime for LocalServer {
     fn socket(&self) -> &Path {
         self.socket()
     }
-    fn private_namespace_binding(&self, session: &str) -> io::Result<(PathBuf, String)> {
-        self.private_namespace_binding(session)
-    }
     fn shutdown(self) -> Result<(), String> {
         self.shutdown().map_err(|error| error.to_string())
+    }
+}
+
+impl ansi_frontend::interactive::EmbeddedRuntime for LocalServer {
+    fn private_namespace_binding(&self, session: &str) -> io::Result<(PathBuf, String)> {
+        self.private_namespace_binding(session)
     }
 }

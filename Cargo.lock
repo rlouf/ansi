@@ -38,14 +38,59 @@ dependencies = [
 name = "ansi"
 version = "0.6.1"
 dependencies = [
+ "ansi-cli",
+ "ansi-host",
+ "ansi-interpreter",
+ "ansi-ui",
+ "nix",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ansi-acp"
+version = "0.6.1"
+dependencies = [
+ "ansi-frontend",
+ "ansi-interpreter",
+ "ansi-manifest",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ansi-agent"
+version = "0.6.1"
+dependencies = [
+ "ansi-journal",
+ "ansi-substrate",
+ "futures-util",
+ "jiff",
+ "jsonschema",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ansi-cli"
+version = "0.6.1"
+dependencies = [
+ "ansi",
  "ansi-acp",
  "ansi-agent",
  "ansi-dispatch",
+ "ansi-frontend",
  "ansi-host",
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",
  "ansi-ninep",
+ "ansi-oci",
  "ansi-plugin",
  "ansi-shell-protocol",
  "ansi-ui",
@@ -65,33 +110,6 @@ dependencies = [
  "tokio",
  "uuid",
  "vt100",
-]
-
-[[package]]
-name = "ansi-acp"
-version = "0.6.1"
-dependencies = [
- "ansi-host",
- "ansi-interpreter",
- "ansi-manifest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "ansi-agent"
-version = "0.6.1"
-dependencies = [
- "ansi-journal",
- "ansi-substrate",
- "futures-util",
- "jiff",
- "jsonschema",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

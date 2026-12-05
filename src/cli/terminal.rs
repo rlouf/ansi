@@ -24,7 +24,7 @@ pub(super) fn terminal_size() -> (u16, u16) {
 }
 
 fn exchange(connection: &mut BufReader<UnixStream>, request: Value) -> io::Result<Value> {
-    crate::host::terminal::send(connection, &request)?;
+    ansi_frontend::terminal::send(connection, &request)?;
     let mut line = String::new();
     let count = connection.take(65537).read_line(&mut line)?;
     if count == 0 || count > 65536 {
@@ -54,14 +54,14 @@ pub(super) fn run(args: AttachArgs, shared: SharedArgs) -> Result<u8, CliError> 
         },
     };
     let database = super::session::attachment_database(shared.session_store, &session_selector)?;
-    let runtime_socket = crate::host::served_socket(&database)
+    let runtime_socket = ansi_frontend::served_socket(&database)
         .map_err(super::session_backend_error)?
         .ok_or_else(|| io::Error::other("no runtime serves this session"))?;
-    let host = crate::host::InteractiveHost::connect_session(&runtime_socket, &session_selector)
+    let host = ansi_frontend::InteractiveHost::connect_session(&runtime_socket, &session_selector)
         .map_err(super::session_backend_error)?;
     let session = host.session_name().to_owned();
     drop(host);
-    let socket = crate::host::terminal::socket_path(&database)?;
+    let socket = ansi_frontend::terminal::socket_path(&database)?;
     let (rows, columns) = terminal_size();
     let initial = json!({
         "action": "attach",

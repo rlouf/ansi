@@ -7,7 +7,7 @@ use ansi_plugin::{AuthSpec, Permission, PluginName, WebhookVerify};
 
 use super::super::{CliError, session_backend_error, usage_error};
 use super::BUNDLED;
-use crate::host::plugins::{
+use ansi_frontend::plugins::{
     CredentialStore, InstalledPlugin, InvalidPlugin, PluginInventory, ProviderKey,
     discover_plugin_inventory, plugins_dir, read_plugin, store::MANIFEST_FILE,
     workspace_plugins_dir,

@@ -3,8 +3,8 @@
 use crate::shell_backend::terminal::{Action, Connection, Input, Reply, Request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::io::{self, BufRead, BufReader};
+
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,46 +51,7 @@ fn columns() -> u16 {
     80
 }
 
-/// Returns the private per-database Unix socket path used for terminal attachment.
-pub fn socket_path(database: &Path) -> io::Result<PathBuf> {
-    let database = match database.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let absolute = std::path::absolute(database)?;
-            let parent = absolute
-                .parent()
-                .ok_or_else(|| io::Error::other("journal has no parent"))?;
-            parent.canonicalize()?.join(
-                absolute
-                    .file_name()
-                    .ok_or_else(|| io::Error::other("journal has no filename"))?,
-            )
-        }
-        Err(error) => return Err(error),
-    };
-    let directory = PathBuf::from(format!("/tmp/ansi-terminal-{}", nix::unistd::geteuid()));
-    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = std::fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir()
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "terminal socket directory is not private",
-        ));
-    }
-    use std::os::unix::ffi::OsStrExt;
-    Ok(directory.join(format!(
-        "{}.sock",
-        &blake3::hash(database.as_os_str().as_bytes()).to_hex()[..32]
-    )))
-}
-
+pub use ansi_frontend::terminal::{send, socket_path};
 pub(crate) struct Server {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -228,13 +189,6 @@ pub fn receive(connection: &mut impl BufRead) -> io::Result<Frame> {
     }
     serde_json::from_str(&line).map_err(io::Error::other)
 }
-/// Writes one JSON-line terminal frame to a socket connection and flushes it.
-pub fn send(connection: &mut BufReader<UnixStream>, value: &serde_json::Value) -> io::Result<()> {
-    serde_json::to_writer(connection.get_mut(), value)?;
-    connection.get_mut().write_all(b"\n")?;
-    connection.get_mut().flush()
-}
-
 impl Frame {
     fn input(&self) -> io::Result<Input> {
         if self.data.len() > 8192 {

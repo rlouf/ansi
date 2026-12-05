@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use ansi_host::{
+use ansi_frontend::{
     InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
     RootClient, ensure_runtime, ensure_runtime_with_exe, served_socket,
 };
@@ -562,7 +562,7 @@ impl AcpServer {
 
     fn shutdown(&mut self) {
         // Dropping attached hosts disconnects from a shared runtime without
-        // stopping it, while dropping any in-process ephemeral LocalServer.
+        // stopping it, while dropping any ephemeral runtime process.
         self.sessions.clear();
     }
 }

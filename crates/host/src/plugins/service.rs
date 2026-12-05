@@ -35,11 +35,11 @@ use super::store::{
 
 /// The environment variable naming the namespace socket a shell's lease is
 /// good on.
-pub const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
+pub use ansi_frontend::SOCKET_VARIABLE;
 
 /// The environment variable carrying the shell's lease token, its name on
 /// that socket.
-pub const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
+pub use ansi_frontend::TOKEN_VARIABLE;
 
 /// The journal fact recorded when a plugin call begins.
 pub const CALL_STARTED_EVENT: &str = "ansi.plugin.call.started";
@@ -91,7 +91,14 @@ impl ServiceConfig {
                 .as_ref()
                 .map(|home| CredentialStore::new(home.join(".ansi").join("credentials"))),
             runtime_dir: crate::runtime_services::runtime_dir(),
-            shim_executable: std::env::current_exe()?,
+            shim_executable: {
+                let executable = std::env::current_exe()?;
+                if executable.file_name() == Some(std::ffi::OsStr::new("ansi-runtime")) {
+                    executable.with_file_name("ansi")
+                } else {
+                    executable
+                }
+            },
         })
     }
 }
