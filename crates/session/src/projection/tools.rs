@@ -21,7 +21,7 @@ use ansi_interpreter::{
 };
 
 /// Projects one journal event into the durable output a turn replay shows.
-pub(crate) fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
+pub fn recorded_output(event: &Event) -> Vec<RecordedOutput> {
     let payload = &event.payload;
     let name = payload
         .get("name")
@@ -117,7 +117,7 @@ fn payload_capability_id(payload: &Map<String, Value>) -> Option<CapabilityId> {
 }
 
 /// Renders an accepted tool call the way the REPL shows it live.
-pub(crate) fn tool_started(
+pub fn tool_started(
     capability_id: Option<&CapabilityId>,
     name: &str,
     input: &Map<String, Value>,
@@ -153,7 +153,7 @@ pub(crate) fn tool_started(
 }
 
 /// Renders a returned tool call the way the REPL shows it live.
-pub(crate) fn tool_finished(
+pub fn tool_finished(
     capability_id: Option<&CapabilityId>,
     name: &str,
     result: &Map<String, Value>,
@@ -210,7 +210,7 @@ pub(crate) fn tool_finished(
 }
 
 /// Returns the finished command a bash tool-result event describes.
-pub(crate) fn command_finished(event: &Event) -> Option<CommandFinished> {
+pub fn command_finished(event: &Event) -> Option<CommandFinished> {
     if event.event_type != TOOL_COMPLETED_EVENT && event.event_type != TOOL_FAILED_EVENT {
         return None;
     }

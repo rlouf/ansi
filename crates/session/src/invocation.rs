@@ -1,7 +1,9 @@
 //! Where a turn is invoked from: a plain client, a shell with its history,
 //! or a delegation, and what older records carried about external execution.
 
-use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 /// Retains external-execution metadata from older session records.
 ///
@@ -11,7 +13,7 @@ use super::*;
 /// # Examples
 ///
 /// ```
-/// use ansi_host::interactive::ExternalExecution;
+/// use ansi_session::invocation::ExternalExecution;
 ///
 /// let execution = ExternalExecution {
 ///     instructions: "Commands run in the connected client's environment.".to_owned(),
@@ -53,7 +55,7 @@ pub enum InvocationContext {
         cwd: PathBuf,
         /// Makes admission facts atomic with the executable session message.
         #[serde(rename = "delegation", alias = "job")]
-        child: Box<crate::runtime_services::Delegation>,
+        child: Box<crate::delegation::Delegation>,
     },
 }
 
@@ -79,21 +81,20 @@ where
 }
 
 impl InvocationContext {
-    pub(crate) fn cwd(&self) -> &Path {
+    pub fn cwd(&self) -> &Path {
         match self {
             Self::Standalone { cwd } | Self::Shell { cwd, .. } | Self::Delegated { cwd, .. } => cwd,
         }
     }
 
-    pub(crate) fn is_shell(&self) -> bool {
+    pub fn is_shell(&self) -> bool {
         match self {
             Self::Shell { .. } | Self::Delegated { .. } => true,
             Self::Standalone { .. } => false,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn external_execution(&self) -> Option<&ExternalExecution> {
+    pub fn external_execution(&self) -> Option<&ExternalExecution> {
         match self {
             Self::Shell {
                 external_execution, ..
@@ -102,7 +103,7 @@ impl InvocationContext {
         }
     }
 
-    pub(crate) fn from_value(value: Option<&Value>) -> Result<Option<Self>, String> {
+    pub fn from_value(value: Option<&Value>) -> Result<Option<Self>, String> {
         let Some(value) = value else {
             return Ok(None);
         };

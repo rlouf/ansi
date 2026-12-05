@@ -50,21 +50,7 @@ pub(super) struct AgentTask {
     pub plugins: Option<Arc<LazyPluginService>>,
 }
 
-/// Reports one transient observation from an active agent run.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct AgentProgress {
-    /// Durable queue item that owns this run.
-    pub queue_item_id: String,
-    /// Active agent slug.
-    pub agent_slug: String,
-    /// Resolved durable session.
-    pub session_id: String,
-    /// Active invocation run.
-    pub run_id: String,
-    /// Transient model observation.
-    pub observation: ansi_agent::Observation,
-}
-
+pub use ansi_session::AgentProgress;
 /// Reports one agent-execution failure before Dispatch selects a retry.
 #[derive(Clone, Debug)]
 pub(super) struct AgentExecutionError {

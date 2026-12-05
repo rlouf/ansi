@@ -32,7 +32,7 @@ impl Default for TreeLimits {
 }
 
 impl TreeLimits {
-    pub(crate) fn from_agent(agent: &AgentSpec) -> Result<Self, String> {
+    pub fn from_agent(agent: &AgentSpec) -> Result<Self, String> {
         let defaults = Self::default();
         let Some(jobs) = agent.jobs else {
             return Ok(defaults);
@@ -136,7 +136,7 @@ pub fn delegation_of(event: &ansi_journal::Event) -> Result<Option<Delegation>, 
     Ok(Some(child))
 }
 
-pub(crate) fn delegated_session_status(
+pub fn delegated_session_status(
     dispatch: &Dispatch,
     child: &Delegation,
 ) -> Result<Value, DispatchError> {

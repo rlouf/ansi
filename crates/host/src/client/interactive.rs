@@ -18,7 +18,6 @@ use ansi_dispatch::{
 };
 use ansi_journal::Event;
 use ansi_manifest::{AgentSpec, parse_agent};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -38,8 +37,7 @@ mod commands;
 use crate::builtin_agent::built_in_agent;
 use crate::session_facts::*;
 use activity::*;
-mod invocation;
-pub use invocation::{ExternalExecution, InvocationContext};
+pub use ansi_session::invocation::{ExternalExecution, InvocationContext};
 mod sessions;
 mod subagents;
 mod turn;

@@ -116,8 +116,8 @@ pub fn shell_command_event(session: &str, record: &ShellCommandRecord) -> Event 
 ///
 /// ```
 /// let mut dispatch = ansi_dispatch::Dispatch::open_in_memory()?;
-/// let event = ansi_host::shell_binding_event("session", std::path::Path::new("."), 1);
-/// ansi_host::append_session_event(&mut dispatch, event)?;
+/// let event = ansi_session::shell_binding_event("session", std::path::Path::new("."), 1);
+/// ansi_session::append_session_event(&mut dispatch, event)?;
 /// # Ok::<(), ansi_dispatch::DispatchError>(())
 /// ```
 ///
@@ -262,7 +262,7 @@ pub fn session_name_event(session: &str, name: Option<&str>, now_ms: i64) -> Eve
 }
 
 /// Mints an id for a new session, unique across processes and time.
-pub(crate) fn fresh_session_id() -> String {
+pub fn fresh_session_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

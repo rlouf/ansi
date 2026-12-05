@@ -63,7 +63,7 @@ pub use session_facts::{
     ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,
     shell_command_event, validate_session_name,
 };
-pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
+pub use session_index::{Selection, SessionIndexEntry, select_session};
 pub use session_request::{SessionEnvelope, SessionRequest};
 pub use shell_backend::configure_shell_controller;
 pub use skills::{SkillCatalog, discover_skills, instructions_with_skills};

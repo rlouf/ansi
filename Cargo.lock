@@ -129,6 +129,7 @@ dependencies = [
  "ansi-oci",
  "ansi-plugin",
  "ansi-plugin-client",
+ "ansi-session",
  "ansi-shell-protocol",
  "ansi-substrate",
  "async-trait",
@@ -237,6 +238,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ansi-session"
+version = "0.6.1"
+dependencies = [
+ "ansi-agent",
+ "ansi-dispatch",
+ "ansi-interpreter",
+ "ansi-journal",
+ "ansi-manifest",
+ "ansi-substrate",
+ "blake3",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

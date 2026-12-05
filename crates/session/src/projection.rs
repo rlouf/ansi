@@ -23,19 +23,19 @@ use ansi_interpreter::{
 };
 
 mod tools;
-pub(crate) use tools::{command_finished, recorded_output, tool_finished, tool_started};
+pub use tools::{command_finished, recorded_output, tool_finished, tool_started};
 
 use crate::event_types;
 /// The agent runner's model-call event.
-pub(crate) const MODEL_CALL_EVENT: &str = event_types::MODEL_CALL_COMPLETED;
+pub const MODEL_CALL_EVENT: &str = event_types::MODEL_CALL_COMPLETED;
 /// The agent runner's accepted-tool-call event.
-pub(crate) const TOOL_STARTED_EVENT: &str = event_types::TOOL_CALL_STARTED;
+pub const TOOL_STARTED_EVENT: &str = event_types::TOOL_CALL_STARTED;
 /// The agent runner's successful tool-result event.
-pub(crate) const TOOL_COMPLETED_EVENT: &str = event_types::TOOL_CALL_COMPLETED;
+pub const TOOL_COMPLETED_EVENT: &str = event_types::TOOL_CALL_COMPLETED;
 /// The agent runner's failed tool-result event.
-pub(crate) const TOOL_FAILED_EVENT: &str = event_types::TOOL_CALL_FAILED;
+pub const TOOL_FAILED_EVENT: &str = event_types::TOOL_CALL_FAILED;
 /// The agent runner's aborted-turn event.
-pub(crate) const TURN_FAILED_EVENT: &str = event_types::TURN_FAILED;
+pub const TURN_FAILED_EVENT: &str = event_types::TURN_FAILED;
 
 /// Reads one dispatch database as transcripts.
 pub struct Projection<'a> {
@@ -92,7 +92,7 @@ impl<'a> Projection<'a> {
     ) -> Result<Vec<ShellCommandRecord>, DispatchError> {
         let mut records = BTreeMap::new();
         let mut sessions = std::collections::BTreeSet::from([session.to_owned()]);
-        let children = crate::runtime_services::delegations(self.dispatch)?;
+        let children = crate::delegation::delegations(self.dispatch)?;
         loop {
             let before = sessions.len();
             for child in &children {
@@ -536,17 +536,17 @@ impl<'a> Projection<'a> {
 
 /// Normalized token usage parsed from one `runtime.attempt.completed` event.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AttemptUsage {
-    pub(crate) input_tokens: u64,
-    pub(crate) output_tokens: u64,
-    pub(crate) total_tokens: u64,
-    pub(crate) cached_tokens: u64,
-    pub(crate) cache_creation_tokens: u64,
-    pub(crate) context_window_tokens: Option<u64>,
+pub struct AttemptUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Extracts normalized token usage from a `runtime.attempt.completed` event.
-pub(crate) fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
+pub fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
     if event.event_type != ansi_dispatch::event_types::ATTEMPT_COMPLETED {
         return None;
     }
@@ -573,12 +573,12 @@ pub(crate) fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
 pub const MODEL_CALL_LIMIT: &str = "The run reached its model-call limit before finishing.";
 
 /// Whether the run's completed attempt stopped at its model-call limit.
-pub(crate) fn reached_model_call_limit(events: &[Event]) -> bool {
+pub fn reached_model_call_limit(events: &[Event]) -> bool {
     completed_answer(events) == Err(MODEL_CALL_LIMIT)
 }
 
 /// Publishes only the final text committed by a normally finished model run.
-pub(crate) fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'static str> {
+pub fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'static str> {
     let mut terminal = None;
     for event in events {
         match event.event_type.as_str() {
