@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+pub use ansi_ninep::Endpoint;
 use ansi_ninep::{Client, Interrupter};
 use serde_json::Value;
 
@@ -16,7 +17,12 @@ pub struct Namespace(Mutex<Client>);
 impl Namespace {
     /// Attaches to a named actor (empty for the runtime root).
     pub fn attach(socket: &Path, name: &str) -> io::Result<Self> {
-        Ok(Self(Mutex::new(Client::attach(socket, name)?)))
+        Self::connect(&Endpoint::Unix(socket.to_path_buf()), name)
+    }
+
+    /// Connects over either native transport.
+    pub fn connect(endpoint: &Endpoint, name: &str) -> io::Result<Self> {
+        Ok(Self(Mutex::new(Client::attach_endpoint(endpoint, name)?)))
     }
 
     /// Attaches with bounded socket reply waits.
@@ -65,10 +71,27 @@ pub fn follow<T: Send + 'static>(
     socket: &Path,
     name: &str,
     path: &str,
+    offset: u64,
+    parse: impl Fn(&[u8]) -> Option<T> + Send + 'static,
+) -> io::Result<Follower<T>> {
+    follow_endpoint(
+        &Endpoint::Unix(socket.to_path_buf()),
+        name,
+        path,
+        offset,
+        parse,
+    )
+}
+
+/// Follows records over either native transport.
+pub fn follow_endpoint<T: Send + 'static>(
+    endpoint: &Endpoint,
+    name: &str,
+    path: &str,
     mut offset: u64,
     parse: impl Fn(&[u8]) -> Option<T> + Send + 'static,
 ) -> io::Result<Follower<T>> {
-    let mut client = Client::attach(socket, name)?;
+    let mut client = Client::attach_endpoint(endpoint, name)?;
     let interrupt = client.interrupter()?;
     let fid = client.open_for_reading(path)?;
     let (sender, items) = mpsc::channel();

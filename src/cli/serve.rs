@@ -200,7 +200,7 @@ async fn serve(
                     "warning: unauthenticated 9P grants full runtime access; use only on a trusted network"
                 );
             }
-            match tokio::net::TcpListener::bind(address).await {
+            match owned.server().serve_tcp(address) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
                     let _ = owned.stop().await;
@@ -221,13 +221,13 @@ async fn serve(
         std::process::id()
     );
     io::stdout().flush()?;
-    let wait = if let Some(listener) = remote {
-        eprintln!("9P listening on {}", listener.local_addr()?);
+    let wait = if let Some(mut listener) = remote {
+        eprintln!("9P listening on {}", listener.local_addr());
         tokio::select! {
             result = wait_for_shutdown(owned.server(), &mut host_shutdown) => {
                 result.map_err(session_backend_error)
             }
-            result = serve_remote(listener, paths.socket()) => result.map_err(io_error),
+            result = listener.wait() => result.map_err(io_error),
         }
     } else {
         wait_for_shutdown(owned.server(), &mut host_shutdown)
@@ -239,34 +239,6 @@ async fn serve(
     stopped.map_err(session_backend_error)?;
     println!("Runtime stopped.");
     Ok(0)
-}
-
-/// A transport only: every TCP connection gets its own trusted Unix socket
-/// connection. Dropping this future closes the listener and all relays, but
-/// does not cancel any admitted work.
-async fn serve_remote(listener: tokio::net::TcpListener, socket: &Path) -> io::Result<()> {
-    let mut connections = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept(), if connections.len() < 128 => {
-                let (mut client, _) = accepted?;
-                let socket = socket.to_path_buf();
-                connections.spawn(async move {
-                    let mut runtime = tokio::net::UnixStream::connect(socket).await?;
-                    tokio::io::copy_bidirectional(&mut client, &mut runtime).await?;
-                    Ok::<(), io::Error>(())
-                });
-            }
-            finished = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Ok(Err(error))) = finished
-                    && error.kind() != io::ErrorKind::ConnectionReset
-                    && error.kind() != io::ErrorKind::BrokenPipe
-                {
-                    eprintln!("warning: 9P relay: {error}");
-                }
-            }
-        }
-    }
 }
 
 /// What `ansi runtime serve` does when another process already holds the lease:

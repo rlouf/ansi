@@ -34,8 +34,7 @@ from another machine without opening an unauthenticated service to a network:
 ssh -N -L 5640:127.0.0.1:5640 server
 ```
 
-The optional listener is a byte-for-byte TCP relay into the existing trusted
-host namespace. There is no new RPC layer. **Every reachable TCP client is
+The optional TCP listener serves the same trusted host namespace directly. There is no new RPC layer. **Every reachable TCP client is
 fully trusted and can access runtime data and use its configured capabilities.
 There is no authentication or encryption.** Do not expose it to untrusted
 clients. Binding a non-loopback address explicitly is only for isolated

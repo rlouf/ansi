@@ -20,7 +20,7 @@ pub use action::{
     action_entry, validate_input,
 };
 mod client;
-pub use client::{Client, Fid, Interrupter};
+pub use client::{Client, Endpoint, Fid, Interrupter};
 mod filesystem;
 pub mod invoke;
 mod server;
@@ -52,9 +52,48 @@ pub struct Server {
 pub struct Listener {
     path: PathBuf,
     task: tokio::task::AbortHandle,
+    filesystem: filesystem::ActorFilesystem,
+    handle: tokio::runtime::Handle,
+}
+
+/// A named TCP listener; dropping it closes the listener and connections.
+pub struct TcpService {
+    address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl TcpService {
+    /// The actual bound address.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    /// Waits until the listener stops accepting.
+    pub async fn wait(&mut self) -> io::Result<()> {
+        (&mut self.task).await.map_err(io::Error::other)?
+    }
+}
+
+impl Drop for TcpService {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl Listener {
+    /// Serves the identical trusted actor resolver over an additional TCP socket.
+    pub fn serve_tcp(&self, address: std::net::SocketAddr) -> io::Result<TcpService> {
+        let listener = std::net::TcpListener::bind(address)?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let _context = self.handle.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let task = self
+            .handle
+            .spawn(server::serve_tcp(self.filesystem.clone(), listener));
+        Ok(TcpService { address, task })
+    }
+
     /// Returns the socket's path.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -158,9 +197,14 @@ impl Server {
         };
         let task = self
             .handle
-            .spawn(server::serve_listener(filesystem, listener))
+            .spawn(server::serve_listener(filesystem.clone(), listener))
             .abort_handle();
-        Ok(Listener { path, task })
+        Ok(Listener {
+            path,
+            task,
+            filesystem,
+            handle: self.handle.clone(),
+        })
     }
 
     /// Adds an actor's immutable help, identity, and empty discovery indexes.

@@ -12,11 +12,8 @@ to reside in the calling application.
 9P remains the canonical interface. A runtime may opt into a TCP
 listener with `[ninep].bind` in `ansi.toml` or
 `ansi runtime serve --listen ADDRESS:PORT` (CLI override, then project
-configuration, otherwise disabled). The first
-implementation relays each TCP stream into a separate connection to the
-trusted Unix namespace socket. This makes local and remote attachment
-semantically identical without introducing a second server or changing 9P
-framing. The relay is scoped to the owning foreground or detached runtime
+configuration, otherwise disabled). Both listeners use the same actor resolver and 9P codec.
+No proxy or additional application protocol is required. The TCP listener is scoped to the owning foreground or detached runtime
 and bounded to 128 simultaneous connections. The listener is disabled unless
 requested; it is independent of the existing HTTP webhook bridge. Configuration
 is read at startup; a one-off CLI override is not persisted.

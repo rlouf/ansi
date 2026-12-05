@@ -689,6 +689,16 @@ impl Server {
         })
     }
 
+    /// Exposes the same trusted namespace over TCP.
+    ///
+    /// The caller owns the returned listener. No authentication or TLS is added.
+    pub fn serve_tcp(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> std::io::Result<ansi_ninep::TcpService> {
+        self.namespace.serve_tcp(address)
+    }
+
     /// Returns the bound HTTP/SSE bridge address when `[http]` is active.
     #[must_use]
     pub fn http_addr(&self) -> Option<std::net::SocketAddr> {
