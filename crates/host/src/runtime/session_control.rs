@@ -376,10 +376,7 @@ pub(super) fn session_control(
                 let turn_number = turns.iter()
                     .position(|turn| turn.event_id() == queued.event_id())
                     .map_or(turn_number, |index| index + 1);
-                let retained = dispatch.get_event(queued.event_id())?
-                    .ok_or_else(|| RuntimeError::new("the queued request is missing"))?;
-                let run_id = retained.payload.get("run_id").and_then(Value::as_str)
-                    .ok_or_else(|| RuntimeError::new("the queued request has no run id"))?;
+                let run_id = queued.run_id().as_str();
                 let mut status = crate::runtime_services::session_status(dispatch, id, delegation)?;
                 status["queued"] = serde_json::json!({
                     "turn": turn_number,
