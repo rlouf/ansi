@@ -7,12 +7,12 @@ use ansi_journal::{Event, EventFilter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-pub(crate) struct Events {
-    pub(crate) events: Vec<Event>,
-    pub(crate) next: u64,
+pub struct Events {
+    pub events: Vec<Event>,
+    pub next: u64,
 }
 
-pub(crate) fn read_events(
+pub fn read_events(
     dispatch: &dyn JournalRead,
     session: Option<&str>,
     after: u64,

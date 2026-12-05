@@ -2,7 +2,7 @@
 //! own directory in the namespace, `/agents/self`, over 9P.
 //!
 //! The runtime may run in another process or inside this one behind a
-//! [`LocalServer`](crate::LocalServer); the host cannot tell and does not
+//! local server; the host cannot tell and does not
 //! need to. A turn is a line written to `ctl`; what a turn reports is read
 //! from `events`, a file that grows while a follower thread reads it. What
 //! is not about one session, journal reads, the session index, and the
@@ -22,7 +22,7 @@ use crate::projection::{
     MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
     TURN_FAILED_EVENT,
 };
-use crate::services::namespace::NAMESPACE_VERSION;
+use ansi_session::NAMESPACE_VERSION;
 mod follow;
 mod root_client;
 use ansi_agent::{CapabilityId, Observation};
@@ -33,7 +33,6 @@ use follow::{Follower, Line, follow, parse_line};
 pub use root_client::RootClient;
 use serde_json::Value;
 
-use crate::RuntimeError;
 use crate::session_request::{Message, SessionRequest};
 use ansi_ninep::Client;
 
@@ -198,12 +197,7 @@ macro_rules! backend_error_from {
     )*};
 }
 
-backend_error_from!(
-    RuntimeError,
-    DispatchError,
-    std::io::Error,
-    serde_json::Error
-);
+backend_error_from!(DispatchError, std::io::Error, serde_json::Error);
 
 impl Backend {
     /// Returns the runtime socket path this backend is connected to.

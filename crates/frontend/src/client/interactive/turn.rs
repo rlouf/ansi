@@ -4,7 +4,7 @@
 
 use super::*;
 
-impl InteractiveHost {
+impl<S: LocalRuntime> InteractiveHost<S> {
     pub(super) fn follow_submitted(
         &mut self,
         submitted: crate::SubmittedTurn,

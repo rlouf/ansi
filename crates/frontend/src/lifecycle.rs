@@ -23,7 +23,7 @@ mod paths;
 mod socket;
 pub use error::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
 pub use paths::RuntimePaths;
-pub(crate) use paths::{prepare_socket_dir, runtime_dir};
+pub use paths::{prepare_socket_dir, runtime_dir};
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
 use socket::{inspect_runtime_socket, reconcile_runtime_socket};
 
@@ -32,7 +32,7 @@ use socket::{inspect_runtime_socket, reconcile_runtime_socket};
 /// # Examples
 ///
 /// ```
-/// let mode = ansi_host::runtime_services::RuntimeOwnerMode::Detached;
+/// let mode = ansi_frontend::runtime_services::RuntimeOwnerMode::Detached;
 /// assert_eq!(serde_json::to_value(mode)?, "detached");
 /// # Ok::<(), serde_json::Error>(())
 /// ```
@@ -50,7 +50,7 @@ pub enum RuntimeOwnerMode {
 /// # Examples
 ///
 /// ```
-/// let phase = ansi_host::runtime_services::RuntimePhase::Running;
+/// let phase = ansi_frontend::runtime_services::RuntimePhase::Running;
 /// assert_eq!(serde_json::to_value(phase)?, "running");
 /// # Ok::<(), serde_json::Error>(())
 /// ```
@@ -67,12 +67,12 @@ pub enum RuntimePhase {
 /// # Examples
 ///
 /// ```
-/// let paths = ansi_host::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
-/// let metadata = ansi_host::runtime_services::RuntimeMetadata::new(
+/// let paths = ansi_frontend::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
+/// let metadata = ansi_frontend::runtime_services::RuntimeMetadata::new(
 ///     "instance-1",
 ///     42,
-///     ansi_host::runtime_services::RuntimeOwnerMode::Foreground,
-///     ansi_host::runtime_services::RuntimePhase::Running,
+///     ansi_frontend::runtime_services::RuntimeOwnerMode::Foreground,
+///     ansi_frontend::runtime_services::RuntimePhase::Running,
 ///     "/tmp/project",
 ///     &paths,
 ///     1,

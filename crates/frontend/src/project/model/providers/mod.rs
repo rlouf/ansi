@@ -22,7 +22,7 @@ use serde_json::Value;
 use super::{ModelApi, ModelProfile};
 
 /// Timeout used for live `/models` catalog discovery during interactive setup.
-pub(crate) const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// How a provider authenticates during setup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,9 +257,7 @@ pub(super) fn auto_detect_default() -> Option<ModelProfile> {
 }
 
 /// Resolves the raw secret string for live discovery from inline key or env var.
-pub(crate) fn resolve_secret(
-    creds: &ProviderCredentials,
-) -> Result<Option<String>, ModelFetchError> {
+pub fn resolve_secret(creds: &ProviderCredentials) -> Result<Option<String>, ModelFetchError> {
     if let Some(key) = creds.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         return Ok(Some(key.trim().to_owned()));
     }
@@ -281,11 +279,11 @@ pub(crate) fn resolve_secret(
     Ok(None)
 }
 
-pub(crate) fn env_var_present(name: &str) -> bool {
+pub fn env_var_present(name: &str) -> bool {
     env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
-pub(crate) fn discovery_client() -> Result<reqwest::Client, ModelFetchError> {
+pub fn discovery_client() -> Result<reqwest::Client, ModelFetchError> {
     reqwest::Client::builder()
         .connect_timeout(MODEL_DISCOVERY_TIMEOUT)
         .timeout(MODEL_DISCOVERY_TIMEOUT)
@@ -296,7 +294,7 @@ pub(crate) fn discovery_client() -> Result<reqwest::Client, ModelFetchError> {
 /// Parses an OpenAI-style `{ "data": [{ "id", "name"|"display_name", "created"|"created_at" }] }`
 /// payload, sorting newest to oldest when timestamps are present while preserving
 /// server order otherwise.
-pub(crate) fn parse_openai_model_list(
+pub fn parse_openai_model_list(
     document: &Value,
     filter: impl Fn(&str) -> bool,
     strip_models_prefix: bool,
@@ -360,7 +358,7 @@ pub(crate) fn parse_openai_model_list(
         .collect()
 }
 
-pub(crate) async fn fetch_bearer_models(
+pub async fn fetch_bearer_models(
     models_url: &str,
     secret: Option<&str>,
     filter: impl Fn(&str) -> bool,

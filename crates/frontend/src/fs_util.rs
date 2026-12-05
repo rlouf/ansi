@@ -16,12 +16,7 @@ use std::path::Path;
 /// Returns [`io::Error`] when `path` has no parent directory or when creating,
 /// writing, syncing, setting permissions on, or renaming the temporary file
 /// fails.
-pub(crate) fn atomic_write(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    create_parents: bool,
-) -> io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32, create_parents: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("path has no parent directory"))?;

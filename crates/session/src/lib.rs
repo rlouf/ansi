@@ -70,3 +70,6 @@ pub struct RuntimeHealth {
 
 pub mod invocation;
 pub use invocation::InvocationContext;
+
+/// Identifies the layout served by the root and session directories.
+pub const NAMESPACE_VERSION: &str = "ansi-namespace-v1";

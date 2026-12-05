@@ -20,7 +20,7 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// # Errors
 ///
 /// Returns the error when the runtime's threads cannot be started.
-pub(crate) fn io_runtime() -> io::Result<&'static Runtime> {
+pub fn io_runtime() -> io::Result<&'static Runtime> {
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime);
     }

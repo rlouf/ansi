@@ -11,7 +11,33 @@ use std::sync::Arc;
 use ansi_manifest::{AgentSpec, parse_skill};
 
 use crate::project_revision::assets::{AgentAssets, AssetRef, load_executable_dir};
-use crate::services::skills::{MountedSkill, SKILLS_HELP_NAME, SkillFile, SkillNode};
+/// The reserved index filename inside `/skills/`.
+pub const SKILLS_HELP_NAME: &str = "help";
+
+/// One file inside a mounted skill directory tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillFile {
+    /// Read-only regular file (`0o444`), such as `SKILL.md` or reference docs.
+    Regular(Arc<[u8]>),
+    /// Read-only executable file (`0o555`), such as helper scripts in `scripts/` or `bin/`.
+    Executable(Arc<[u8]>),
+}
+
+/// One directory node in a mounted skill tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillNode {
+    pub files: BTreeMap<String, SkillFile>,
+    pub dirs: BTreeMap<String, SkillNode>,
+}
+
+/// One skill projected read-only at `/skills/<name>/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedSkill {
+    pub name: String,
+    pub description: String,
+    pub root: SkillNode,
+}
+
 use ansi_interpreter::SkillSummary;
 
 const MAX_SKILL_TREE_DEPTH: usize = 16;
@@ -131,7 +157,7 @@ pub fn instructions_with_skills_and_roots(
 /// Renders an agent's instructions followed by its permitted skills from a
 /// previously discovered [`SkillCatalog`].
 #[must_use]
-pub(crate) fn instructions_with_skill_catalog(agent: &AgentSpec, catalog: &SkillCatalog) -> String {
+pub fn instructions_with_skill_catalog(agent: &AgentSpec, catalog: &SkillCatalog) -> String {
     let selected: Vec<&SkillSummary> = catalog
         .skills
         .iter()
@@ -144,7 +170,7 @@ pub(crate) fn instructions_with_skill_catalog(agent: &AgentSpec, catalog: &Skill
 
 /// Collects optional executable helpers under `<skill_dir>/bin/` for every
 /// skill permitted to `agent` from a previously discovered [`SkillCatalog`].
-pub(crate) fn collect_skill_bins_from_catalog(
+pub fn collect_skill_bins_from_catalog(
     agent: &AgentSpec,
     catalog: &SkillCatalog,
 ) -> Result<BTreeMap<String, AssetRef>, String> {
@@ -174,7 +200,7 @@ pub(crate) fn collect_skill_bins_from_catalog(
 /// global). Symlinks that escape the skill's canonical root or point
 /// to directories are skipped so a skill cannot expose outside host files or
 /// break unrelated sessions.
-pub(crate) fn collect_mounted_skills(
+pub fn collect_mounted_skills(
     agent: &AgentSpec,
     workspace: &Path,
     private_roots: &[PathBuf],
@@ -185,7 +211,7 @@ pub(crate) fn collect_mounted_skills(
 
 /// Collects the read-only `/skills/<name>/` directory trees for every skill
 /// permitted to `agent` from a previously discovered [`SkillCatalog`].
-pub(crate) fn collect_mounted_skills_from_catalog(
+pub fn collect_mounted_skills_from_catalog(
     agent: &AgentSpec,
     catalog: &SkillCatalog,
 ) -> Result<Vec<MountedSkill>, String> {
@@ -344,10 +370,7 @@ pub fn skills_section(skills: &[&SkillSummary]) -> String {
 
 /// Reports every declared skill the workspace does not offer.
 #[cfg(test)]
-pub(crate) fn unknown_skills(
-    workspace: &Path,
-    agents: &BTreeMap<String, AgentSpec>,
-) -> Vec<String> {
+pub fn unknown_skills(workspace: &Path, agents: &BTreeMap<String, AgentSpec>) -> Vec<String> {
     unknown_skills_with_assets(workspace, agents, &BTreeMap::new())
 }
 

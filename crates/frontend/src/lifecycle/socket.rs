@@ -17,8 +17,8 @@ use super::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
 /// # Examples
 ///
 /// ```
-/// let disposition = ansi_host::runtime_services::RuntimeSocketDisposition::Missing;
-/// assert_eq!(disposition, ansi_host::runtime_services::RuntimeSocketDisposition::Missing);
+/// let disposition = ansi_frontend::runtime_services::RuntimeSocketDisposition::Missing;
+/// assert_eq!(disposition, ansi_frontend::runtime_services::RuntimeSocketDisposition::Missing);
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeSocketDisposition {

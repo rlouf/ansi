@@ -44,10 +44,10 @@ use crate::{
 };
 use crate::{InvocationContext, timeline};
 
-pub(crate) mod builtin_agent;
+pub(crate) use ansi_frontend::builtin_agent;
 mod completion;
+pub(crate) use ansi_frontend::io_runtime;
 pub use completion::{CompletionHandoffError, CompletionHandoffErrorKind, attempt_completion};
-pub(crate) mod io_runtime;
 pub mod runtime_services;
 
 mod actor;

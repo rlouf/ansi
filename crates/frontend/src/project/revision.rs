@@ -353,14 +353,14 @@ impl ProjectRevision {
         Ok(routes)
     }
 
-    pub(crate) fn from_agents(
+    pub fn from_agents(
         project_root: &Path,
         agents: BTreeMap<String, AgentSpec>,
     ) -> Result<Self, ProjectError> {
         Self::from_agents_with_assets(project_root, agents, BTreeMap::new())
     }
 
-    pub(crate) fn from_agents_with_assets(
+    pub fn from_agents_with_assets(
         project_root: &Path,
         agents: BTreeMap<String, AgentSpec>,
         agent_assets: BTreeMap<String, AgentAssets>,

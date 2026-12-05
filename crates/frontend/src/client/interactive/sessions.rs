@@ -5,7 +5,7 @@
 
 use super::*;
 
-impl InteractiveHost {
+impl<S: LocalRuntime> InteractiveHost<S> {
     /// Switches to the most recently active session in this workspace.
     ///
     /// Returns the session when one exists; a workspace without sessions is

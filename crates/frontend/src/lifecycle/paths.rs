@@ -30,7 +30,7 @@ const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
 /// # Examples
 ///
 /// ```
-/// let paths = ansi_host::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
+/// let paths = ansi_frontend::runtime_services::RuntimePaths::new("/tmp/project/.ansi");
 /// assert_eq!(paths.dispatch(), std::path::Path::new("/tmp/project/.ansi/ansi.sqlite"));
 /// assert_eq!(paths.socket().parent(), Some(paths.socket_dir()));
 /// ```
@@ -52,7 +52,7 @@ impl RuntimePaths {
     /// # Examples
     ///
     /// ```
-    /// let paths = ansi_host::runtime_services::RuntimePaths::for_database("state.sqlite")?;
+    /// let paths = ansi_frontend::runtime_services::RuntimePaths::for_database("state.sqlite")?;
     /// assert!(paths.dispatch().is_absolute());
     /// assert!(paths.dispatch().ends_with("state.sqlite"));
     /// # Ok::<(), std::io::Error>(())
@@ -172,7 +172,7 @@ fn resolved_state_dir(state_dir: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn runtime_dir() -> PathBuf {
+pub fn runtime_dir() -> PathBuf {
     for variable in ["XDG_RUNTIME_DIR", "TMPDIR"] {
         if let Some(directory) = std::env::var_os(variable)
             && !directory.is_empty()
@@ -185,7 +185,7 @@ pub(crate) fn runtime_dir() -> PathBuf {
 
 /// Creates the socket directory and refuses one this user does not own or
 /// that others can enter, since the runtime directory may be shared.
-pub(crate) fn prepare_socket_dir(paths: &RuntimePaths) -> Result<(), RuntimeLifecycleError> {
+pub fn prepare_socket_dir(paths: &RuntimePaths) -> Result<(), RuntimeLifecycleError> {
     let directory = paths.socket_dir();
     let socket_error = |message: String| {
         RuntimeLifecycleError::new(

@@ -16,33 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use ansi_ninep::{Entry, Listing};
 
-/// The reserved index filename inside `/skills/`.
-pub(crate) const SKILLS_HELP_NAME: &str = "help";
-
-/// One file inside a mounted skill directory tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SkillFile {
-    /// Read-only regular file (`0o444`), such as `SKILL.md` or reference docs.
-    Regular(Arc<[u8]>),
-    /// Read-only executable file (`0o555`), such as helper scripts in `scripts/` or `bin/`.
-    Executable(Arc<[u8]>),
-}
-
-/// One directory node in a mounted skill tree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SkillNode {
-    pub(crate) files: BTreeMap<String, SkillFile>,
-    pub(crate) dirs: BTreeMap<String, SkillNode>,
-}
-
-/// One skill projected read-only at `/skills/<name>/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MountedSkill {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) root: SkillNode,
-}
-
+pub(crate) use ansi_frontend::skills::{MountedSkill, SKILLS_HELP_NAME, SkillFile, SkillNode};
 /// Dynamic read-only `/skills` directory mounted in every session's 9P namespace.
 #[derive(Default)]
 pub(crate) struct SkillsDirectory {

@@ -116,12 +116,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-frontend"
+version = "0.6.1"
+dependencies = [
+ "ansi-agent",
+ "ansi-client",
+ "ansi-dispatch",
+ "ansi-interpreter",
+ "ansi-journal",
+ "ansi-manifest",
+ "ansi-ninep",
+ "ansi-plugin-client",
+ "ansi-session",
+ "ansi-substrate",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "jiff",
+ "jsonschema",
+ "nix",
+ "oauth2",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "yaml_serde",
+]
+
+[[package]]
 name = "ansi-host"
 version = "0.6.1"
 dependencies = [
  "ansi-agent",
  "ansi-client",
  "ansi-dispatch",
+ "ansi-frontend",
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",

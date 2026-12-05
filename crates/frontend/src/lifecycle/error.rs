@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// # Examples
 ///
 /// ```
-/// let kind = ansi_host::runtime_services::RuntimeLifecycleErrorKind::LeaseHeld;
+/// let kind = ansi_frontend::runtime_services::RuntimeLifecycleErrorKind::LeaseHeld;
 /// assert_eq!(kind.reason(), "lease_held");
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

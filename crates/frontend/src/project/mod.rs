@@ -3,5 +3,5 @@
 pub mod config;
 pub mod model;
 pub mod revision;
-pub(crate) mod skills;
-pub(crate) mod toml;
+pub mod skills;
+pub mod toml;

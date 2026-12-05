@@ -249,26 +249,4 @@ pub(super) fn agent_bash_limits(agent: &AgentSpec) -> ansi_agent::BashLimits {
     limits
 }
 
-pub(crate) fn agent_base_directory(agent: &AgentSpec, project_root: &Path) -> PathBuf {
-    let Some(base_directory) = agent.base_dir.as_deref() else {
-        return project_root.to_path_buf();
-    };
-    let base_directory = base_directory.to_string_lossy();
-    if base_directory == "~" {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| project_root.to_path_buf());
-    }
-    if let Some(relative) = base_directory.strip_prefix("~/") {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| home.join(relative))
-            .unwrap_or_else(|| project_root.join(relative));
-    }
-    let path = PathBuf::from(base_directory.as_ref());
-    if path.is_absolute() {
-        path
-    } else {
-        project_root.join(path)
-    }
-}
+pub(crate) use ansi_frontend::agent_base_directory;

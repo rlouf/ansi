@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::ProjectError;
 
 /// Known Git-style executable hook names supported inside `agents/<slug>/hooks/`.
-pub(crate) const HOOK_PRE_COMMAND: &str = "pre-command";
-pub(crate) const HOOK_POST_COMMAND: &str = "post-command";
-pub(crate) const HOOK_PRE_FINISH: &str = "pre-finish";
+pub const HOOK_PRE_COMMAND: &str = "pre-command";
+pub const HOOK_POST_COMMAND: &str = "post-command";
+pub const HOOK_PRE_FINISH: &str = "pre-finish";
 const KNOWN_HOOKS: [&str; 3] = [HOOK_PRE_COMMAND, HOOK_POST_COMMAND, HOOK_PRE_FINISH];
 
 /// Content-addressed reference to one regular executable or script file.

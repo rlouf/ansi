@@ -13,7 +13,7 @@ pub use delegation::{
     ChildWorkspace, Delegation, TreeLimits, delegation_of, delegations, session_status,
 };
 
-mod lifecycle;
+use ansi_frontend::lifecycle;
 pub use lifecycle::{
     RuntimeLease, RuntimeLifecycleError, RuntimeLifecycleErrorKind, RuntimeMetadata,
     RuntimeOwnerMode, RuntimePaths, RuntimePhase, RuntimeSocketDisposition,

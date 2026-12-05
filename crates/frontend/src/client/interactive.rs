@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, TurnProgress};
 use crate::projection::{MODEL_CALL_EVENT, Projection, tool_finished, tool_started};
 use crate::timeline;
-use crate::{JournalRead, LocalServer, ProjectRevision, model};
+use crate::{JournalRead, ProjectRevision, model};
 use ansi_interpreter::SessionError;
 use ansi_interpreter::{
     ActivityKind, InterpreterActivity, InterpreterCommand, InterpreterError, InterpreterEvent,
@@ -97,13 +97,25 @@ pub struct FollowedTurn {
     pub objective: String,
 }
 
-/// Runs interactive sessions on the runtime without a server.
-pub struct InteractiveHost {
+/// Owns a local runtime for the lifetime of an interactive client.
+pub trait LocalRuntime: Sized {
+    /// Starts a session-only runtime for a compiled revision.
+    fn start(workspace: &Path, database: &Path, revision: ProjectRevision) -> Result<Self, String>;
+    /// Returns the public namespace socket.
+    fn socket(&self) -> &Path;
+    /// Returns a guest binding only for an embedded runtime.
+    fn private_namespace_binding(&self, session: &str) -> std::io::Result<(PathBuf, String)>;
+    /// Stops the owned runtime and waits for cleanup.
+    fn shutdown(self) -> Result<(), String>;
+}
+
+/// Drives an interactive session through the runtime namespace.
+pub struct InteractiveHost<S: LocalRuntime> {
     backend: Backend,
     frontend: String,
     revision: ProjectRevision,
     /// The server this process started for a local or ephemeral run.
-    local_server: Option<LocalServer>,
+    local_server: Option<S>,
     workspace: PathBuf,
     agent: AgentSpec,
     session: String,
@@ -117,7 +129,7 @@ pub struct InteractiveHost {
     input_evidence: Option<String>,
 }
 
-impl InteractiveHost {
+impl<S: LocalRuntime> InteractiveHost<S> {
     /// Starts the runtime for one workspace and opens or resumes a session.
     ///
     /// # Errors
@@ -199,7 +211,7 @@ impl InteractiveHost {
         let invocation = InvocationContext::from_value(event.payload.get("context"))
             .map_err(session_error)?
             .unwrap_or_else(|| InvocationContext::Standalone {
-                cwd: crate::runtime::agent_base_directory(&agent, &workspace),
+                cwd: crate::agent_base_directory(&agent, &workspace),
             });
         let mut host = Self {
             backend,
@@ -335,7 +347,8 @@ impl InteractiveHost {
             Some(socket) => (Backend::attach(&socket)?, None, None),
             None => {
                 let (revision, agent) = compile_once(&workspace)?;
-                let server = LocalServer::start(&workspace, &database, revision.clone())?;
+                let server =
+                    S::start(&workspace, &database, revision.clone()).map_err(session_error)?;
                 let backend = Backend::attach(server.socket())?;
                 (backend, Some(server), Some((revision, agent)))
             }
@@ -406,7 +419,7 @@ impl InteractiveHost {
                     child: Box::new(child),
                 },
                 None => InvocationContext::Standalone {
-                    cwd: crate::runtime::agent_base_directory(&agent, &workspace),
+                    cwd: crate::agent_base_directory(&agent, &workspace),
                 },
             },
             backend,
@@ -513,7 +526,7 @@ impl InteractiveHost {
     pub fn shutdown(self) -> Result<(), InterpreterError> {
         self.backend.shutdown()?;
         if let Some(server) = self.local_server {
-            server.shutdown()?;
+            server.shutdown().map_err(session_error)?;
         }
         Ok(())
     }
@@ -629,7 +642,7 @@ impl InteractiveHost {
     }
 }
 
-impl SessionHost for InteractiveHost {
+impl<S: LocalRuntime> SessionHost for InteractiveHost<S> {
     fn submit(
         &mut self,
         request: InterpreterRequest,
@@ -790,4 +803,4 @@ macro_rules! session_error_from {
     )*};
 }
 
-session_error_from!(crate::BackendError, crate::RuntimeError,);
+session_error_from!(crate::BackendError,);

@@ -40,7 +40,7 @@ Credentials stay on the host.\n";
 /// client finds at the root and in a session, and what each file means. It
 /// is served as `version` at both, so a client can refuse a layout it does
 /// not know.
-pub(crate) const NAMESPACE_VERSION: &str = "ansi-namespace-v1";
+pub(crate) use ansi_session::NAMESPACE_VERSION;
 
 /// Reads [`NAMESPACE_VERSION`] as one line.
 pub(crate) struct Version;

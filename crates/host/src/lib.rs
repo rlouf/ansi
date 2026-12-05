@@ -7,13 +7,13 @@
 //! format identities and keep their names.
 
 mod broker;
-mod client;
-mod fs_util;
+use ansi_frontend as client;
+use ansi_frontend::fs_util;
 mod http_util;
 mod journal;
 mod namespace;
 pub mod plugins;
-mod project;
+use ansi_frontend::project;
 pub mod runtime;
 pub mod server;
 
@@ -33,9 +33,7 @@ use server::{agents, documents};
 
 pub use backend::{Backend, BackendError, ProgressSource, RootClient, SubmittedTurn, TurnProgress};
 pub use builtin_agent::INTERACTIVE_AGENT;
-pub use interactive::{
-    FollowedTurn, InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext,
-};
+pub use interactive::{FollowedTurn, InteractiveAgent, InteractiveConfig, InvocationContext};
 pub use journal_read::JournalRead;
 pub use mcp::{McpError, McpPluginClient, McpServerMetadata, McpToolDescriptor};
 pub use model::codex_auth::{CodexAuthError, CredentialStore, codex_credentials};
@@ -80,3 +78,6 @@ pub async fn check_project_models(revision: &ProjectRevision) -> Result<Vec<Stri
     )
     .await
 }
+
+/// Runs an interactive namespace client with optional in-process ownership.
+pub type InteractiveHost = interactive::InteractiveHost<LocalServer>;

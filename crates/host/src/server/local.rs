@@ -181,3 +181,18 @@ impl Drop for LocalServer {
         let _stopped = self.stop_thread();
     }
 }
+
+impl ansi_frontend::interactive::LocalRuntime for LocalServer {
+    fn start(workspace: &Path, database: &Path, revision: ProjectRevision) -> Result<Self, String> {
+        Self::start(workspace, database, revision).map_err(|error| error.to_string())
+    }
+    fn socket(&self) -> &Path {
+        self.socket()
+    }
+    fn private_namespace_binding(&self, session: &str) -> io::Result<(PathBuf, String)> {
+        self.private_namespace_binding(session)
+    }
+    fn shutdown(self) -> Result<(), String> {
+        self.shutdown().map_err(|error| error.to_string())
+    }
+}

@@ -13,7 +13,7 @@ use super::*;
 
 const MAX_DIFF_LINES: usize = 120;
 
-impl InteractiveHost {
+impl<S: LocalRuntime> InteractiveHost<S> {
     pub(super) fn handle_model(
         &mut self,
         profile: Option<String>,

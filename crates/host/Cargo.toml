@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-frontend = { path = "../frontend" }
 ansi-session = { path = "../session" }
 ansi-agent = { path = "../agent" }
 ansi-client = { path = "../client" }

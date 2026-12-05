@@ -14,7 +14,7 @@ const DEFAULT_INSTRUCTIONS: &str = "You are a coding agent running inside an ANS
 /// Builds the built-in interactive agent. Skills are not part of its
 /// instructions: every agent gets its skill catalog at invocation time, see
 /// [`crate::instructions_with_skills`].
-pub(crate) fn built_in_agent(
+pub fn built_in_agent(
     instructions: Option<&str>,
     step_budget: StepBudget,
 ) -> Result<AgentSpec, InterpreterError> {
