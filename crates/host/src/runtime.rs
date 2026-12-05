@@ -111,6 +111,13 @@ impl RuntimeError {
             source: None,
         }
     }
+
+    fn context(self, operation: &str) -> Self {
+        Self {
+            detail: format!("{operation}: {self}"),
+            source: Some(Box::new(self)),
+        }
+    }
 }
 
 impl fmt::Display for RuntimeError {
@@ -193,6 +200,23 @@ pub struct RuntimeStatus {
     pub next_deadline_ms: Option<i64>,
 }
 
+/// Keeps maintenance failures observable when the database cannot answer status queries.
+///
+/// # Examples
+///
+/// ```
+/// let health = ansi_host::runtime::RuntimeHealth::default();
+/// assert!(health.error.is_none());
+/// assert!(health.retry_delay_ms.is_none());
+/// ```
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeHealth {
+    /// Describes the operation and cause of the unresolved maintenance failure.
+    pub error: Option<String>,
+    /// Reports the delay selected for the pending retry, rather than a countdown.
+    pub retry_delay_ms: Option<u64>,
+}
+
 /// Carries a coalescing local notification after durable work commits.
 #[derive(Clone)]
 pub struct RuntimeWake {
@@ -259,6 +283,7 @@ pub struct Runtime {
     sender: mpsc::Sender<RuntimeCommand>,
     wake: RuntimeWake,
     progress: ProgressSink,
+    health: watch::Receiver<RuntimeHealth>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
     plugins: Arc<LazyPluginService>,
     readers: Arc<crate::journal_read::SharedReaders>,
@@ -535,6 +560,8 @@ impl Runtime {
         let readers_wake = ansi_ninep::Wake::new();
         let (wake, _initial_receiver) = RuntimeWake::new(readers_wake.clone());
         let progress = ProgressSink::new(readers_wake);
+        let (health_sender, health) = watch::channel(RuntimeHealth::default());
+        let next_schedule_tick_ms = current_time_ms()?;
         let actor_wake = wake.clone();
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
@@ -548,7 +575,7 @@ impl Runtime {
                         revision,
                         routes,
                         scheduler,
-                        next_schedule_tick_ms: current_time_ms().unwrap_or(0),
+                        next_schedule_tick_ms,
                         archive,
                     },
                     receiver,
@@ -558,6 +585,7 @@ impl Runtime {
                     agent_runner,
                     lanes,
                     plugins: actor_plugins,
+                    health: health_sender,
                 })
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
@@ -565,6 +593,7 @@ impl Runtime {
             sender,
             wake,
             progress,
+            health,
             thread: Mutex::new(Some(thread)),
             plugins,
             readers,
@@ -716,6 +745,22 @@ impl Runtime {
     /// Returns durable queue and timer state.
     pub fn status(&self) -> Result<RuntimeStatus, RuntimeError> {
         self.request(|reply| RuntimeCommand::Status { reply })
+    }
+
+    /// Returns maintenance health without waiting for the actor or reading the database.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn inspect(runtime: &ansi_host::Runtime) {
+    /// if let Some(error) = runtime.health().error {
+    ///     eprintln!("Runtime degraded: {error}");
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn health(&self) -> RuntimeHealth {
+        self.health.borrow().clone()
     }
 
     /// Publishes due schedules and starts their routed agent work.

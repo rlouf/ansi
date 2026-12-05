@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::runtime::RuntimeHealth;
 use crate::runtime_services::{RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase};
 use crate::{ActiveProjectStatus, RootClient, RuntimeStatus, Server};
 
@@ -36,7 +37,7 @@ pub enum DaemonStatus {
     Stopping,
     /// No lease is held and no stale runtime artifacts remain.
     Stopped,
-    /// Lease or endpoint is in an unexpected or unresponsive state.
+    /// Lease, endpoint, or live runtime health indicates a failure.
     Degraded,
     /// No lease is held, but leftover metadata or socket artifacts exist.
     Stale,
@@ -79,6 +80,18 @@ pub struct StatusReport {
     pub project: Option<ActiveProjectStatus>,
     /// Live actor queue and capacity status when live-queried.
     pub runtime: Option<RuntimeStatus>,
+    /// Maintenance health remains available when durable counters cannot be read.
+    pub health: Option<RuntimeHealth>,
+    /// Preserves the counter-read failure without replacing maintenance diagnostics.
+    pub runtime_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RunningStatus {
+    project: ActiveProjectStatus,
+    runtime: Option<RuntimeStatus>,
+    health: RuntimeHealth,
+    runtime_error: Option<String>,
 }
 
 impl StatusReport {
@@ -94,6 +107,8 @@ impl StatusReport {
             detail,
             project: None,
             runtime: None,
+            health: None,
+            runtime_error: None,
         }
     }
 
@@ -114,7 +129,26 @@ impl StatusReport {
             detail,
             project: None,
             runtime: None,
+            health: None,
+            runtime_error: None,
         }
+    }
+
+    fn set_runtime(&mut self, status: RunningStatus) {
+        let RunningStatus {
+            project,
+            runtime,
+            health,
+            runtime_error,
+        } = status;
+        if let Some(error) = health.error.as_ref().or(runtime_error.as_ref()) {
+            self.status = DaemonStatus::Degraded;
+            self.detail = Some(error.clone());
+        }
+        self.project = Some(project);
+        self.runtime = runtime;
+        self.health = Some(health);
+        self.runtime_error = runtime_error;
     }
 }
 
@@ -422,11 +456,8 @@ pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
         report.detail = Some("running runtime returned no status document".to_owned());
         return report;
     };
-    match parse_running_runtime(&status) {
-        Ok((project, runtime)) => {
-            report.project = Some(project);
-            report.runtime = Some(runtime);
-        }
+    match parse_running_runtime(status) {
+        Ok(status) => report.set_runtime(status),
         Err(error) => {
             report.status = DaemonStatus::Degraded;
             report.detail = Some(error);
@@ -435,14 +466,9 @@ pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
     report
 }
 
-fn parse_running_runtime(
-    status: &serde_json::Value,
-) -> Result<(ActiveProjectStatus, RuntimeStatus), String> {
-    let project = serde_json::from_value(status["project"].clone())
-        .map_err(|error| format!("the runtime's project status is invalid: {error}"))?;
-    let runtime = serde_json::from_value(status["runtime"].clone())
-        .map_err(|error| format!("the runtime's status is invalid: {error}"))?;
-    Ok((project, runtime))
+fn parse_running_runtime(status: serde_json::Value) -> Result<RunningStatus, String> {
+    serde_json::from_value(status)
+        .map_err(|error| format!("the runtime's status is invalid: {error}"))
 }
 
 /// Stops a running runtime (or cleans up stale artifacts) and waits for lease release.
@@ -605,5 +631,77 @@ mod tests {
             "probe_runtime + runtime drop took too long: {elapsed:?}"
         );
         drop(lease);
+    }
+
+    #[test]
+    fn runtime_status_preserves_health_when_counters_are_unavailable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::for_database(temporary.path().join("ansi.sqlite")).unwrap();
+        let mut report = StatusReport::bare(DaemonStatus::Running, &paths, None);
+        let project = ActiveProjectStatus {
+            revision_id: "revision".to_owned(),
+            agents: Vec::new(),
+        };
+        report.set_runtime(RunningStatus {
+            project,
+            runtime: None,
+            health: RuntimeHealth {
+                error: Some("refresh failed: database is locked".to_owned()),
+                retry_delay_ms: Some(200),
+            },
+            runtime_error: Some("no such table: queue_items".to_owned()),
+        });
+
+        assert_eq!(report.status, DaemonStatus::Degraded);
+        assert!(report.runtime.is_none());
+        assert!(report.project.is_some());
+        assert_eq!(report.health.as_ref().unwrap().retry_delay_ms, Some(200));
+        assert!(report.detail.as_ref().unwrap().contains("refresh failed"));
+        let document = serde_json::to_value(report).unwrap();
+        assert_eq!(document["status"], "degraded");
+        assert_eq!(document["runtime_error"], "no such table: queue_items");
+    }
+
+    #[test]
+    fn runtime_status_reports_counter_failure_without_an_actor_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::for_database(temporary.path().join("ansi.sqlite")).unwrap();
+        let mut report = StatusReport::bare(DaemonStatus::Running, &paths, None);
+        let project = ActiveProjectStatus {
+            revision_id: "revision".to_owned(),
+            agents: Vec::new(),
+        };
+        report.set_runtime(RunningStatus {
+            project,
+            runtime: None,
+            health: RuntimeHealth::default(),
+            runtime_error: Some("no such table: queue_items".to_owned()),
+        });
+
+        assert_eq!(report.status, DaemonStatus::Degraded);
+        assert_eq!(report.detail.as_deref(), Some("no such table: queue_items"));
+    }
+
+    #[test]
+    fn runtime_status_reports_maintenance_failure_with_readable_counters() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::for_database(temporary.path().join("ansi.sqlite")).unwrap();
+        let mut report = StatusReport::bare(DaemonStatus::Running, &paths, None);
+        report.set_runtime(RunningStatus {
+            project: ActiveProjectStatus {
+                revision_id: "revision".to_owned(),
+                agents: Vec::new(),
+            },
+            runtime: Some(RuntimeStatus::default()),
+            health: RuntimeHealth {
+                error: Some("schedule refresh failed".to_owned()),
+                retry_delay_ms: Some(200),
+            },
+            runtime_error: None,
+        });
+
+        assert_eq!(report.status, DaemonStatus::Degraded);
+        assert!(report.runtime.is_some());
+        assert_eq!(report.detail.as_deref(), Some("schedule refresh failed"));
     }
 }

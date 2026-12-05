@@ -1593,6 +1593,59 @@ fn serve_owns_the_runtime_until_stopped() {
 }
 
 #[test]
+fn runtime_status_exposes_database_failure_without_blocking_stop() {
+    let workspace = Workspace::without_model();
+    let _command = workspace.native_command();
+    let database = workspace.home.path().join(".ansi/ansi.sqlite");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute(
+            "ALTER TABLE queue_items RENAME TO unavailable_queue_items",
+            [],
+        )
+        .unwrap();
+
+    let json = workspace
+        .command()
+        .args(["runtime", "status", "--json"])
+        .output()
+        .unwrap();
+    let text = workspace
+        .command()
+        .args(["runtime", "status"])
+        .output()
+        .unwrap();
+    let stopped = workspace
+        .command()
+        .args(["runtime", "stop"])
+        .output()
+        .unwrap();
+    connection
+        .execute(
+            "ALTER TABLE unavailable_queue_items RENAME TO queue_items",
+            [],
+        )
+        .unwrap();
+
+    assert_eq!(json.status.code(), Some(1));
+    let status: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(status["status"], "degraded");
+    assert!(status["health"].is_object());
+    assert!(status["runtime"].is_null());
+    assert!(
+        status["runtime_error"]
+            .as_str()
+            .unwrap()
+            .contains("queue_items")
+    );
+    assert!(status["detail"].as_str().unwrap().contains("queue_items"));
+    assert_eq!(text.status.code(), Some(1));
+    assert!(stdout_of(&text).starts_with("Runtime: degraded\n"));
+    assert!(stdout_of(&text).contains("queue_items"));
+    assert!(stopped.status.success(), "{}", stderr_of(&stopped));
+}
+
+#[test]
 fn a_repl_beside_a_server_attaches_to_it() {
     let server_model = FakeServer::new(vec![
         assistant_stream("Verified."),

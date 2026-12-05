@@ -23,13 +23,14 @@ pub(in crate::runtime) fn tick_schedules(
     state: &mut ActorState,
     now_ms: i64,
 ) -> Result<usize, RuntimeError> {
-    state.project.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
     if state.lanes.background == 0 {
+        state.project.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
         return Ok(0);
     }
     let mut ids = UuidIdSource::new("scheduler");
     let requested = state.project.scheduler.tick(dispatch, now_ms, &mut ids)?;
     route_unrouted(dispatch, &state.project.routes)?;
+    state.project.next_schedule_tick_ms = now_ms.saturating_add(SCHEDULE_TICK_INTERVAL_MS);
     Ok(requested.len())
 }
 

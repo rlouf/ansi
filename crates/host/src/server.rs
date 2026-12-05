@@ -229,16 +229,23 @@ impl ApplicationState {
     }
 
     /// The runtime's identity and what it serves: the active project's
-    /// status and the durable queue and timer state.
+    /// status, maintenance health, and any readable queue and timer state.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] when the runtime cannot report.
+    /// Returns [`RuntimeError`] when the active project cannot be read.
     pub(crate) fn status_document(&self) -> Result<Value, RuntimeError> {
+        let project = self.revision()?.status();
+        let (runtime, runtime_error) = match self.runtime.status() {
+            Ok(status) => (Some(status), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Ok(json!({
             "pid": std::process::id(),
-            "project": self.revision()?.status(),
-            "runtime": self.runtime.status()?,
+            "project": project,
+            "runtime": runtime,
+            "runtime_error": runtime_error,
+            "health": self.runtime.health(),
         }))
     }
 
@@ -755,4 +762,48 @@ fn session_event_content(event_type: &str, payload: &Map<String, Value>) -> Stri
     }
     let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
     format!("[event:{event_type}] {body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_remains_readable_when_queue_counters_fail() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::for_database(temporary.path().join("ansi.sqlite")).unwrap();
+        let state =
+            ApplicationState::start_with_runtime(temporary.path(), &paths, |database, revision| {
+                Runtime::start_without_agents_for_test(database, revision)
+            })
+            .unwrap();
+        let connection = rusqlite::Connection::open(paths.dispatch()).unwrap();
+        connection
+            .execute(
+                "ALTER TABLE queue_items RENAME TO unavailable_queue_items",
+                [],
+            )
+            .unwrap();
+
+        let status = state.status_document();
+        connection
+            .execute(
+                "ALTER TABLE unavailable_queue_items RENAME TO queue_items",
+                [],
+            )
+            .unwrap();
+        state.runtime().shutdown().unwrap();
+
+        let status = status.unwrap();
+        assert_eq!(status["pid"], std::process::id());
+        assert!(status["project"].is_object());
+        assert!(status["health"].is_object());
+        assert!(status["runtime"].is_null());
+        assert!(
+            status["runtime_error"]
+                .as_str()
+                .unwrap()
+                .contains("queue_items")
+        );
+    }
 }
