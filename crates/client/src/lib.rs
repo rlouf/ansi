@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
-pub use ansi_ninep::Endpoint;
-use ansi_ninep::{Client, Interrupter};
+pub use ansi_transport::Endpoint;
+use ansi_transport::{Client, Interrupter};
 use serde_json::Value;
 
 /// A serialized connection to an actor's namespace.

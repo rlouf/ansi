@@ -1,14 +1,11 @@
 //! Parses the command line and dispatches to the session runner or a subcommand.
 
 use std::env;
-use std::io::{self, IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _};
 use std::process::ExitCode;
 
-use clap::parser::ValueSource;
-use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
-use clap_complete::Shell;
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 
-use super::acp::run_acp;
 use super::args::{
     Cli, CliSessionArgs, Command, RuntimeArgs, RuntimeCommand, SharedArgs, root_command,
 };
@@ -16,37 +13,20 @@ use super::delegation::{delegates, run_cancel, run_delegation};
 use super::init::{run_init, run_inline_onboarding};
 use super::inspect::{run_journal, run_ls, run_queue, run_rename, run_show};
 use super::new::run_new;
-use super::ninep::run_ninep;
 use super::ops::{EventsCommand, run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_shell_control};
-use super::shim::run_shell_helper;
-use super::{CliError, OutputFormat, io_error, usage_error};
-use crate::ui::terminal::{stderr_is_terminal, zsh};
 
-/// Runs the `ansi` command line and returns the process exit code.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::process::ExitCode;
-///
-/// fn main() -> ExitCode {
-///     ansi_cli::run_coding_cli()
-/// }
-/// ```
-pub fn run_coding_cli() -> ExitCode {
-    let arguments = env::args_os().collect::<Vec<_>>();
-    if let Some(program) = helper_program(&arguments) {
-        let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
-        for argument in arguments.iter().skip(1) {
-            argv.push(argument.to_string_lossy().into_owned());
-        }
-        return run_shell_helper(&program, argv);
-    }
+use super::{CliError, OutputFormat, usage_error};
+use ansi_cli::cli::{
+    reject_non_spawn_run_options, reject_run_options, reject_shared_options, report_result,
+};
+
+/// Executes a local workspace command after the frontend process handoff.
+pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     let literal_prompt = arguments.iter().any(|argument| argument == "--");
     if let Some(command) = arguments.get(1).and_then(|argument| argument.to_str())
         && command.starts_with("__shell-")
@@ -61,8 +41,7 @@ pub fn run_coding_cli() -> ExitCode {
     let automatic = match &cli.command {
         None => true,
         Some(
-            Command::Acp(_)
-            | Command::Spawn(_)
+            Command::Spawn(_)
             | Command::Attach(_)
             | Command::Run(_)
             | Command::Send(_)
@@ -80,6 +59,7 @@ pub fn run_coding_cli() -> ExitCode {
         Some(
             Command::History(_)
             | Command::Completions(_)
+            | Command::Acp(_)
             | Command::Runtime(RuntimeArgs {
                 command:
                     RuntimeCommand::Status(_)
@@ -146,7 +126,6 @@ fn command_needs_vm_launch(cli: &Cli) -> bool {
         Some(Command::Runtime(RuntimeArgs {
             command: RuntimeCommand::Serve(_) | RuntimeCommand::Restart,
         })) => true,
-        Some(Command::Acp(args)) if args.ephemeral => true,
         _ if cli.session.persistence.ephemeral => true,
         Some(Command::Send(args)) => session_store_needs_vm(&cli.shared, &args.session),
         Some(Command::Cancel(args)) => session_store_needs_vm(&cli.shared, &args.id),
@@ -198,7 +177,6 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
             args.agent.as_deref().or(cli.session.agent.as_deref()),
             true,
         ),
-        Some(Command::Acp(args)) => (args.model.as_deref(), args.agent.as_deref(), true),
         _ => return Ok(None),
     };
     if agent_slug.is_some() && model_name.is_none() {
@@ -230,33 +208,6 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
         .map_err(|message| CliError::Session { message })
 }
 
-fn report_result(result: Result<u8, CliError>) -> ExitCode {
-    let exit_code = match result {
-        Ok(exit_code) => exit_code,
-        Err(error) => {
-            let _result = writeln!(io::stderr().lock(), "error: {error}");
-            error.exit_code()
-        }
-    };
-    ExitCode::from(exit_code)
-}
-
-/// Recognizes the shell helpers by the name the binary was run as. Only
-/// `ansi` and `ansi-*` run the command line: any other name is taken as a
-/// helper, so a plugin alias left on a PATH is refused with guidance and
-/// never read as a prompt.
-fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
-    let program = arguments.first()?;
-    let program = std::path::Path::new(program).file_name()?.to_str()?;
-    if program == "ansi-invoke" {
-        return Some(program.to_owned());
-    }
-    if program == "ansi" || program.starts_with("ansi-") {
-        return None;
-    }
-    Some(program.to_owned())
-}
-
 /// A prompt within [`tolerated_distance`] of a command name is almost
 /// always a typo; the person can force the literal prompt with `--`.
 pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), CliError> {
@@ -273,7 +224,7 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
         .filter(|subcommand| !subcommand.is_hide_set())
     {
         let name = subcommand.get_name();
-        let distance = edit_distance(prompt, name);
+        let distance = ansi_transport::action::cli::levenshtein(prompt, name);
         if distance <= tolerated_distance(name) && distance < best_distance {
             suggestion = Some(name.to_owned());
             best_distance = distance;
@@ -299,31 +250,6 @@ const fn tolerated_distance(name: &str) -> usize {
     } else {
         2
     }
-}
-
-fn edit_distance(left: &str, right: &str) -> usize {
-    let left = left.chars().collect::<Vec<_>>();
-    let right = right.chars().collect::<Vec<_>>();
-    let mut previous = Vec::with_capacity(right.len().saturating_add(1));
-    for index in 0..=right.len() {
-        previous.push(index);
-    }
-    for (left_index, left_character) in left.iter().enumerate() {
-        let mut current = Vec::with_capacity(right.len().saturating_add(1));
-        current.push(left_index.saturating_add(1));
-        for (right_index, right_character) in right.iter().enumerate() {
-            let substitution = if left_character == right_character {
-                previous[right_index]
-            } else {
-                previous[right_index].saturating_add(1)
-            };
-            let deletion = previous[right_index.saturating_add(1)].saturating_add(1);
-            let insertion = current[right_index].saturating_add(1);
-            current.push(substitution.min(deletion).min(insertion));
-        }
-        previous = current;
-    }
-    previous[right.len()]
 }
 
 fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
@@ -370,18 +296,9 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             }
         }
         Command::Run(args) => super::run::run(args, shared),
-        Command::Completions(args) => {
-            reject_shared_options(&shared, "completions")?;
-            let completion = completion_script(args.shell);
-            if let Err(error) = io::stdout().write_all(&completion)
-                && error.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(io_error(error));
-            }
-            render_completion_guidance(args.shell);
-            Ok(0)
+        Command::Acp(_) | Command::Completions(_) | Command::NineP(_) => {
+            Err(usage_error("this command must run in the ansi frontend"))
         }
-        Command::Acp(args) => run_acp(args, shared),
         Command::Runtime(args) => match args.command {
             RuntimeCommand::Serve(args) => run_serve(args, shared),
             RuntimeCommand::Status(args) => {
@@ -407,7 +324,6 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
         Command::Agents(args) => run_agents(args, shared),
         Command::Events(args) => run_events(args, shared),
         Command::Doctor(args) => run_doctor(shared, OutputFormat::from_json_flag(args.json)),
-        Command::NineP(args) => run_ninep(args, shared),
     }
 }
 
@@ -420,78 +336,6 @@ fn run_root(session: CliSessionArgs, shared: SharedArgs) -> Result<u8, CliError>
         return run_delegation(session, shared);
     }
     run_session(session, shared)
-}
-
-fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliError> {
-    if shared.workspace.is_some() || shared.session_store.is_some() {
-        return Err(usage_error(format!(
-            "{command} does not accept workspace or session-store selection"
-        )));
-    }
-    Ok(())
-}
-
-/// Refuses a run option beside a subcommand. Every visible root argument
-/// but the shared ones is a run option, and clap records which ones the
-/// command line set, so an option added to [`CliSessionArgs`] is refused
-/// without being listed here.
-pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
-    reject_run_options_except(matches, &[])
-}
-
-fn reject_non_spawn_run_options(matches: &ArgMatches) -> Result<(), CliError> {
-    reject_run_options_except(matches, &["model", "agent", "name"])
-}
-
-fn reject_run_options_except(matches: &ArgMatches, allowed: &[&str]) -> Result<(), CliError> {
-    let command = Cli::command();
-    let shared = SharedArgs::group_id();
-    let shared: Vec<&str> = command
-        .get_groups()
-        .filter(|group| Some(group.get_id()) == shared.as_ref())
-        .flat_map(|group| group.get_args())
-        .map(clap::Id::as_str)
-        .collect();
-    let given = command
-        .get_arguments()
-        .filter(|argument| !argument.is_hide_set())
-        .map(|argument| argument.get_id().as_str())
-        .filter(|id| !shared.contains(id) && !allowed.contains(id))
-        .any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
-    if given {
-        return Err(usage_error(
-            "session options cannot be used with an administrative command",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn completion_script(shell: Shell) -> Vec<u8> {
-    let mut command = Cli::command();
-    let mut completion = Vec::new();
-    clap_complete::generate(shell, &mut command, "ansi", &mut completion);
-    if shell != Shell::Zsh {
-        return completion;
-    }
-    let completion = String::from_utf8(completion).expect("clap emits UTF-8 completion scripts");
-    zsh::completion_script(&completion).into_bytes()
-}
-
-fn render_completion_guidance(shell: Shell) {
-    if !stderr_is_terminal() {
-        return;
-    }
-    let guidance = match shell {
-        Shell::Bash => {
-            "Install with: ansi completions bash > ~/.local/share/bash-completion/completions/ansi"
-        }
-        Shell::Zsh => "Install with: ansi completions zsh > ~/.zfunc/_ansi",
-        Shell::Fish => "Install with: ansi completions fish > ~/.config/fish/completions/ansi.fish",
-        Shell::PowerShell => "Install with: ansi completions powershell > ansi.ps1",
-        Shell::Elvish => "Install with: ansi completions elvish > ~/.config/elvish/lib/ansi.elv",
-        _other => "Install the generated script where your shell loads completions",
-    };
-    eprintln!("{guidance}");
 }
 
 #[cfg(test)]

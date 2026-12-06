@@ -1,0 +1,24 @@
+[package]
+name = "ansi-transport"
+description = "Synchronous 9P client and action wire records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+invoke = ["dep:signal-hook", "dep:uuid"]
+
+[dependencies]
+rs9p.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

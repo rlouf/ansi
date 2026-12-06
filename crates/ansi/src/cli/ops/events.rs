@@ -171,7 +171,8 @@ fn run_events_tail(args: EventsTailArgs, shared: SharedArgs) -> Result<u8, CliEr
     }
 
     if let Some(socket) = ansi_frontend::served_socket(&database).map_err(session_backend_error)? {
-        let mut client = ansi_ninep::Client::attach(&socket, "").map_err(session_backend_error)?;
+        let mut client =
+            ansi_transport::Client::attach(&socket, "").map_err(session_backend_error)?;
         let fid = client
             .open_for_reading("journal/stream")
             .map_err(session_backend_error)?;

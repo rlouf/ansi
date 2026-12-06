@@ -22,6 +22,10 @@ use ansi_ninep::{ActionReply, ActionRequest, Client, Endpoint};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/acp.rs"]
+mod acp;
+mod support;
+
 const VECTOR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/spec/vectors/namespace/tree.json"
@@ -45,6 +49,10 @@ impl Runtime {
     }
 
     fn start_with_options(authored: bool, tcp: bool) -> Self {
+        Self::with_model(authored, tcp, "http://127.0.0.1:1/v1/chat/completions")
+    }
+
+    fn with_model(authored: bool, tcp: bool, model: &str) -> Self {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         if authored {
@@ -60,13 +68,7 @@ impl Runtime {
             )
             .unwrap();
         }
-        // Nothing listens on port 1, so the one turn fails at once.
-        fs::write(
-            root.path().join("ansi.toml"),
-            "[[models]]\nname = \"absent\"\nmodel = \"absent\"\n\
-             url = \"http://127.0.0.1:1/v1/chat/completions\"\ndefault = true\n",
-        )
-        .unwrap();
+        fs::write(root.path().join("ansi.toml"),format!("[[models]]\nname = \"absent\"\nmodel = \"absent\"\nurl = \"{model}\"\ndefault = true\n")).unwrap();
         let database = home.path().join(".ansi/ansi.sqlite");
         let mut runtime = Self {
             server: Command::new("true").spawn().unwrap(),
@@ -465,4 +467,118 @@ asyncio.run(main())
         );
         assert_eq!(expected, intent(&mut root, "equivalence-python", 1));
     }
+}
+
+#[test]
+fn standalone_clients_share_sessions_without_a_local_runtime_or_workspace() {
+    let (url, model) = support::scripted_model(
+        [
+            "ready",
+            "first answer",
+            "second answer",
+            "third answer",
+            "fourth answer",
+        ]
+        .map(|text| support::answer_stream(&[text]))
+        .into(),
+        Duration::from_millis(20),
+    );
+    let runtime = Runtime::with_model(true, true, &url);
+    let tcp = format!("tcp://{}", runtime.tcp.unwrap());
+    let unix = format!("unix://{}", runtime.socket().display());
+    let isolated = TempDir::new().unwrap();
+    let cli = Path::new(env!("CARGO_BIN_EXE_ansi"));
+    for name in ["ansi", "ansi-acp"] {
+        fs::copy(cli.with_file_name(name), isolated.path().join(name)).unwrap();
+    }
+    let command = |name: &str| {
+        let mut cmd = Command::new(isolated.path().join(name));
+        cmd.current_dir(isolated.path())
+            .env_clear()
+            .stdin(Stdio::null());
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let output = command("ansi").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let submitted = run(&[
+        "--connect",
+        &tcp,
+        "--agent",
+        "reviewer",
+        "--key",
+        "first",
+        "--input",
+        r#"{"number":42}"#,
+        "--no-wait",
+        "first prompt",
+    ]);
+    let receipt: Value = serde_json::from_str(&submitted).unwrap();
+    let id = receipt["session"].as_str().unwrap();
+    let mut actor = Client::attach(&runtime.socket(), id).unwrap();
+    assert_eq!(
+        actor
+            .read("sessions/self/turns/1/answer")
+            .unwrap()
+            .trim_ascii(),
+        b"first answer"
+    );
+    let retry = run(&[
+        "--connect",
+        &unix,
+        "--resume",
+        id,
+        "--key",
+        "first",
+        "--input",
+        r#"{"number":42}"#,
+        "--no-wait",
+        "first prompt",
+    ]);
+    assert_eq!(serde_json::from_str::<Value>(&retry).unwrap(), receipt);
+    let mut acp = acp::AcpClient::spawn(command("ansi-acp").args([
+        "--connect",
+        &tcp,
+        "--agent",
+        "researcher",
+        "-C",
+        "/nonexistent/editor/path",
+    ]));
+    let mut request = |id, method: &str, params| {
+        let (reply, updates) = acp.request(id, method, params);
+        assert!(reply.get("error").is_none(), "{reply}");
+        (reply["result"].clone(), updates)
+    };
+    request(1, "initialize", json!({"protocolVersion":1}));
+    let (_, history) = request(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":"/never/mounted"}),
+    );
+    assert!(json!(history).to_string().contains("first answer"));
+    let prompt =
+        |name: &str| json!({"sessionId":name,"prompt":[{"type":"text","text":"continue"}]});
+    let (result, updates) = request(3, "session/prompt", prompt(id));
+    assert_eq!(result["stopReason"], "end_turn");
+    assert!(json!(updates).to_string().contains("second answer"));
+    let (created, _) = request(4, "session/new", json!({"cwd":"/never/mounted"}));
+    let other = created["sessionId"].as_str().unwrap();
+    let (result, _) = request(5, "session/prompt", prompt(other));
+    assert_eq!(result["stopReason"], "end_turn");
+    acp.finish();
+    let history = run(&["--connect", &unix, "show", id]);
+    assert!(history.contains("second answer"), "{history}");
+    assert!(run(&["--connect", &tcp, "show", other]).contains("third answer"));
+    let answer = run(&["--connect", &unix, "--resume", other, "another turn"]);
+    assert_eq!(answer.trim(), "fourth answer");
+    let requests = model.join().unwrap();
+    assert_eq!(requests[0]["messages"][0]["content"], "Reply with ready.");
+    assert_eq!(requests.len(), 5);
+    assert_eq!(fs::read_dir(isolated.path()).unwrap().count(), 2);
 }

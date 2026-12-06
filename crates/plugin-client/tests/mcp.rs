@@ -1,3 +1,4 @@
+#[path = "../../../tests/support/mcp.rs"]
 mod support;
 
 use std::net::TcpListener;
@@ -5,31 +6,7 @@ use std::net::TcpListener;
 use ansi_plugin::ErrorCode;
 use ansi_plugin_client::McpPluginClient;
 use serde_json::{Value, json};
-use support::{FakeMcpServer, Received, Reply, initialize_result};
-
-/// Serves MCP at `/mcp` as the Streamable HTTP transport does: the
-/// handler answers each POST, a GET for a server stream is refused, and a
-/// DELETE ends the session.
-fn mcp_server(handler: impl Fn(&Received) -> Reply + Send + Sync + 'static) -> FakeMcpServer {
-    FakeMcpServer::start(move |request| {
-        assert_eq!(request.path, "/mcp", "unexpected request {request:?}");
-        match request.method.as_str() {
-            "POST" => handler(request),
-            "GET" => Reply::empty(405),
-            "DELETE" => Reply::empty(200),
-            method => panic!("unexpected method {method}"),
-        }
-    })
-}
-
-fn handshake(request: &Received) -> Option<Reply> {
-    match request.rpc_method() {
-        "initialize" => Some(Reply::result(request, initialize_result())),
-        "notifications/initialized" => Some(Reply::accepted()),
-        "tools/list" | "tools/call" => None,
-        method => panic!("unexpected method {method}"),
-    }
-}
+use support::{Received, Reply, handshake, initialize_result, mcp_server};
 
 fn methods(received: &[Received]) -> Vec<&str> {
     let mut methods = Vec::new();

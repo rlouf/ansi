@@ -7,19 +7,31 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-journal = { path = "../journal", optional = true }
+ansi-transport = { path = "../transport", features = ["invoke"], optional = true }
+ansi-plugin = { path = "../plugin", optional = true }
+clap = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+shell-words = { workspace = true, optional = true }
+signal-hook = { workspace = true, optional = true }
+tempfile.workspace = true
+
+ansi-frontend = { path = "../frontend" }
+ansi-remote = { path = "../remote" }
+ansi-manifest = { path = "../manifest" }
 ansi-dispatch = { path = "../dispatch" }
 ansi-host = { path = "../host" }
 ansi-cli = { path = "../..", optional = true }
 ansi-interpreter = { path = "../interpreter" }
 ansi-ui = { path = "../ui", optional = true }
-nix = { workspace = true, features = ["process"] }
+nix = { workspace = true, features = ["process","signal","fs","poll","socket","term","user"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time","rt-multi-thread","signal","sync","net","io-util"] }
 uuid.workspace = true
 
 [features]
 default = ["tui"]
-tui = ["dep:ansi-cli", "dep:ansi-ui"]
+tui = ["dep:ansi-cli", "dep:ansi-ui", "dep:ansi-journal", "dep:ansi-transport", "dep:ansi-plugin", "dep:clap", "dep:serde", "dep:shell-words", "dep:signal-hook"]
 
 [[bin]]
 name = "ansi-runtime"

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::backend::{Backend, TurnProgress};
-use crate::projection::{MODEL_CALL_EVENT, Projection, tool_finished, tool_started};
+use crate::projection::{MODEL_CALL_EVENT, Projection};
 use crate::timeline;
 use crate::{JournalRead, ProjectRevision, model};
 use ansi_interpreter::SessionError;

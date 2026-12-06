@@ -1,5 +1,12 @@
 //! Owns foreground, detached and session-only runtimes.
+#[cfg(feature = "tui")]
+mod cli;
+#[cfg(feature = "tui")]
+use ansi_interpreter as interpreter;
+#[cfg(feature = "tui")]
+use ansi_ui as ui;
 mod import;
+mod prepare;
 mod serve;
 
 use ansi_host::{
@@ -13,6 +20,15 @@ use std::process::ExitCode;
 type CliError = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
+    #[cfg(feature = "tui")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("local-cli")) {
+        let mut args: Vec<_> = std::env::args_os().skip(2).collect();
+        if args.is_empty() {
+            return ExitCode::from(2);
+        }
+        args[0] = "ansi".into();
+        return cli::run_coding_cli(args);
+    }
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -30,6 +46,11 @@ fn run() -> Result<u8, CliError> {
         .enable_all()
         .build()?;
     match (operation.to_str(), args.as_slice()) {
+        (Some("prepare-session"), []) => prepare::session(),
+        (Some("discover"), [database]) => {
+            serde_json::to_writer(io::stdout(), &ansi_frontend::served_socket(database)?)?;
+            Ok(0)
+        }
         (Some("import"), [database]) => import::import_journal(database, None),
         (Some("import"), [database, input]) => import::import_journal(database, Some(input)),
         (Some("local"), [workspace, database]) => local(workspace, database),

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::CapabilityId;
 use crate::error::AgentError;
-use crate::invocation::PromptEnvironment;
+use crate::invocation::{PromptEnvironment, default_max_tokens, default_tool_choice};
 use crate::model::ModelInput;
 use crate::trace::{AddressedDerivation, AddressedObject, TraceBatch};
 
@@ -31,14 +31,6 @@ use values::object;
 const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native function tools exposed by the runtime.\n- Tool calls apply their effects when you invoke them.\n- Use a tool only when its schema matches the needed action.\n- Do not mention unavailable tools.\n- If no tool is needed, return a final answer.";
 /// Bounds the historical timeline considered for each model call.
 pub const TIMELINE_TAIL_LIMIT: usize = 50;
-
-fn default_tool_choice() -> Value {
-    Value::String("auto".to_owned())
-}
-
-fn default_max_tokens() -> u64 {
-    8_192
-}
 
 /// Supplies every pure input to one prompt projection.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -36,37 +36,50 @@ dependencies = [
 
 [[package]]
 name = "ansi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-cli",
  "ansi-dispatch",
+ "ansi-frontend",
  "ansi-host",
  "ansi-interpreter",
+ "ansi-journal",
+ "ansi-manifest",
+ "ansi-plugin",
+ "ansi-remote",
+ "ansi-transport",
  "ansi-ui",
+ "clap",
  "nix",
+ "serde",
  "serde_json",
+ "shell-words",
+ "signal-hook",
+ "tempfile",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "ansi-acp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
- "ansi-frontend",
  "ansi-interpreter",
- "ansi-manifest",
+ "ansi-protocol",
+ "ansi-remote",
  "clap",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
 name = "ansi-agent"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-journal",
+ "ansi-protocol",
  "ansi-substrate",
  "futures-util",
  "jiff",
@@ -79,30 +92,28 @@ dependencies = [
 
 [[package]]
 name = "ansi-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi",
  "ansi-acp",
  "ansi-agent",
  "ansi-dispatch",
- "ansi-frontend",
  "ansi-host",
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",
  "ansi-ninep",
  "ansi-plugin",
+ "ansi-remote",
  "ansi-shell-protocol",
+ "ansi-transport",
  "ansi-ui",
- "blake3",
  "clap",
  "clap_complete",
  "jiff",
  "nix",
- "rs9p",
  "rusqlite",
  "rustix",
- "serde",
  "serde_json",
  "shell-words",
  "signal-hook",
@@ -114,17 +125,18 @@ dependencies = [
 
 [[package]]
 name = "ansi-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
- "ansi-ninep",
+ "ansi-transport",
  "serde_json",
 ]
 
 [[package]]
 name = "ansi-dispatch"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-journal",
+ "ansi-protocol",
  "ansi-substrate",
  "jiff",
  "rusqlite",
@@ -135,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-frontend"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-agent",
  "ansi-client",
@@ -143,9 +155,9 @@ dependencies = [
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",
- "ansi-ninep",
  "ansi-oci",
  "ansi-plugin-client",
+ "ansi-protocol",
  "ansi-session",
  "ansi-substrate",
  "async-trait",
@@ -166,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-host"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-agent",
  "ansi-dispatch",
@@ -194,7 +206,6 @@ dependencies = [
  "jsonschema",
  "nix",
  "reqwest",
- "rs9p",
  "rusqlite",
  "serde",
  "serde_json",
@@ -208,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-interpreter"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -216,16 +227,16 @@ dependencies = [
 
 [[package]]
 name = "ansi-journal"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
+ "ansi-protocol",
  "ansi-substrate",
- "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "ansi-manifest"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-substrate",
  "jsonschema",
@@ -237,13 +248,12 @@ dependencies = [
 
 [[package]]
 name = "ansi-ninep"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
+ "ansi-transport",
  "jsonschema",
  "rs9p",
- "serde",
  "serde_json",
- "signal-hook",
  "tempfile",
  "tokio",
  "uuid",
@@ -251,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-oci"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -262,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-plugin"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-substrate",
  "serde",
@@ -272,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-plugin-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-plugin",
  "async-trait",
@@ -286,14 +296,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "ansi-session"
-version = "0.7.0"
+name = "ansi-protocol"
+version = "0.8.0"
 dependencies = [
- "ansi-agent",
+ "ansi-interpreter",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ansi-remote"
+version = "0.8.0"
+dependencies = [
+ "ansi-client",
+ "ansi-interpreter",
+ "ansi-protocol",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "ansi-session"
+version = "0.8.0"
+dependencies = [
  "ansi-dispatch",
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",
+ "ansi-protocol",
  "ansi-substrate",
  "serde",
  "serde_json",
@@ -301,13 +332,12 @@ dependencies = [
 
 [[package]]
 name = "ansi-shell"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
- "ansi-ninep",
  "ansi-shell-protocol",
+ "ansi-transport",
  "nix",
  "rustix",
- "serde",
  "serde_json",
  "tokio",
  "tokio-vsock",
@@ -315,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-shell-protocol"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -325,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "ansi-substrate"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "ryu",
@@ -334,8 +364,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-transport"
+version = "0.8.0"
+dependencies = [
+ "rs9p",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "ansi-ui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ansi-interpreter",
  "crossterm",
@@ -2826,7 +2868,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

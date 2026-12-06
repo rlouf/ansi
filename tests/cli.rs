@@ -2788,64 +2788,50 @@ for line in sys.stdin:
     assert!(shutdown);
 }
 
-#[test]
-fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
-    let output = Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repl_terminal.py"))
-        .arg(env!("CARGO_BIN_EXE_ansi"))
-        .env(
-            "ANSI_SHELL_CONTROLLER",
-            env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
+fn run_terminal_script(script: &str, controller: Option<&str>) {
+    let mut command = Command::new("python3");
+    if let Some(controller) = controller {
+        command.env("ANSI_SHELL_CONTROLLER", controller);
+    }
+    let output = command
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(script),
         )
+        .arg(env!("CARGO_BIN_EXE_ansi"))
         .env_remove("ANSI_EXECUTOR_LEASE")
         .env_remove("ANSI_AGENT_EXECUTION")
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "{}\n{}",
+        "{script}\n{}\n{}",
         stdout_of(&output),
         stderr_of(&output)
     );
 }
 
 #[test]
+fn repl_terminal_keeps_conversation_open_after_completion_and_interrupt() {
+    run_terminal_script(
+        "repl_terminal.py",
+        Some(env!("CARGO_BIN_EXE_ansi-test-shell-controller")),
+    );
+}
+
+#[test]
 fn repl_tab_reveals_the_running_command_once_and_restores_the_terminal() {
-    let output = Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repl_tab.py"))
-        .arg(env!("CARGO_BIN_EXE_ansi"))
-        .env(
-            "ANSI_SHELL_CONTROLLER",
-            env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
-        )
-        .env_remove("ANSI_EXECUTOR_LEASE")
-        .env_remove("ANSI_AGENT_EXECUTION")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        stdout_of(&output),
-        stderr_of(&output)
+    run_terminal_script(
+        "repl_tab.py",
+        Some(env!("CARGO_BIN_EXE_ansi-test-shell-controller")),
     );
 }
 
 #[test]
 #[ignore = "needs a prepared VM: the script checks files the guest writes under /workspace"]
 fn shared_frontends_hand_one_session_between_terminals_and_shells() {
-    let output = Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shared_frontends.py"))
-        .arg(env!("CARGO_BIN_EXE_ansi"))
-        .env_remove("ANSI_EXECUTOR_LEASE")
-        .env_remove("ANSI_AGENT_EXECUTION")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        stdout_of(&output),
-        stderr_of(&output)
-    );
+    run_terminal_script("shared_frontends.py", None);
 }
 
 #[test]
@@ -2969,14 +2955,14 @@ fn a_spawned_session_can_be_cancelled_by_name_and_resumed() {
     let (started, running) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let mut first = true;
-    let server = FakeServer::routed(2, move |_request| {
+    let server = FakeServer::routed_optional(2, move |_request| {
         if first {
             first = false;
             started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(15)).unwrap();
-            assistant_stream("Interrupted answer")
+            None
         } else {
-            assistant_stream("Resumed answer")
+            Some(assistant_stream("Resumed answer"))
         }
     });
     let workspace = Workspace::new(&server);

@@ -1,15 +1,11 @@
 //! Shared conformance vectors and behavior tests for the one tool, `bash`.
 
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ansi_agent::{
     AbortReason, AbortSignal, CapabilityExecutor, CapabilityInvocation, CommandOutput,
@@ -91,39 +87,9 @@ impl AbortSignal for SharedAbort {
     }
 }
 
-struct LocalBashRunner;
-
-impl CommandRunner for LocalBashRunner {
-    fn run_shell(
-        &mut self,
-        command: &str,
-        base_directory: &Path,
-        context: &ShellContext,
-        _timeout: Duration,
-        abort: &dyn AbortSignal,
-    ) -> io::Result<CommandOutput> {
-        if let Some(reason) = abort.reason() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("tool execution aborted: {reason}"),
-            ));
-        }
-        let started = Instant::now();
-        let output = Command::new("bash")
-            .arg("-c")
-            .arg(command)
-            .current_dir(base_directory)
-            .envs(&context.environment)
-            .output()?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            duration_ms: started.elapsed().as_millis() as u64,
-        })
-    }
-}
+#[path = "../../../tests/support/bash.rs"]
+mod bash;
+use bash::LocalBashRunner;
 
 struct ScriptedRunner {
     result: Option<io::Result<CommandOutput>>,
@@ -142,16 +108,8 @@ impl CommandRunner for ScriptedRunner {
     }
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+mod support;
+use support::block_on;
 
 fn vectors() -> ToolVectors {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -191,26 +149,18 @@ fn normalize_duration(actual: &mut Value) {
 }
 
 #[test]
-fn the_bash_declaration_matches_python_ground_truth() {
+fn bash_matches_python_ground_truth() {
     let vectors = vectors();
     assert_eq!(
         vectors.capabilities,
         vec![serde_json::to_value(bash_capability()).unwrap()]
     );
-}
-
-#[test]
-fn bounded_output_matches_python_ground_truth() {
-    let bound = vectors().bounds.bash_output;
+    let bound = vectors.bounds.bash_output;
     assert_eq!(
         bounded_output(&bound.input, bound.limit),
         (bound.expected_text, bound.expected_truncated)
     );
-}
 
-#[test]
-fn bash_vector_matches_python_ground_truth() {
-    let vectors = vectors();
     let case = vectors
         .cases
         .iter()

@@ -17,9 +17,6 @@ pub enum SessionErrorKind {
     Io,
     /// The requested operation is invalid for the current session state.
     Invalid,
-    /// A delegated turn asked a question this process cannot answer; a
-    /// person must attach to the session to respond.
-    NeedsInput,
 }
 
 /// Reports invalid, unavailable, or unreadable durable session state.
@@ -51,11 +48,6 @@ impl SessionError {
     /// The operation is invalid for the session's state.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(SessionErrorKind::Invalid, message)
-    }
-
-    /// A delegated turn needs a person's answer.
-    pub fn needs_input(message: impl Into<String>) -> Self {
-        Self::new(SessionErrorKind::NeedsInput, message)
     }
 
     /// Returns the classification callers react to.

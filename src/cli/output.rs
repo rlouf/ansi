@@ -24,7 +24,7 @@ use super::CliError;
 /// How a run's events are written for the caller: `OutputFormat` is for a
 /// command's one result, this is for a turn's stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum EventEncoding {
+pub enum EventEncoding {
     /// Rendered for a person or narrated for a pipe.
     Rendered,
     /// Versioned newline-delimited JSON.
@@ -32,7 +32,7 @@ pub(super) enum EventEncoding {
 }
 
 impl EventEncoding {
-    pub(super) const fn from_jsonl_flag(jsonl: bool) -> Self {
+    pub const fn from_jsonl_flag(jsonl: bool) -> Self {
         if jsonl {
             Self::JsonLines
         } else {
@@ -41,7 +41,7 @@ impl EventEncoding {
     }
 }
 
-pub(super) enum CliOutput {
+pub enum CliOutput {
     Human(HumanTurnPresenter<io::Stdout>),
     OneShot(ShellOutput<io::Stderr, io::Stdout>),
     Shell(ShellOutput<BackgroundSafeWriter<io::Stderr>, BackgroundSafeWriter<io::Stdout>>),
@@ -50,7 +50,7 @@ pub(super) enum CliOutput {
 }
 
 impl CliOutput {
-    pub(super) fn new(turn: u64, format: EventEncoding, hint: DetailHint) -> Self {
+    pub fn new(turn: u64, format: EventEncoding, hint: DetailHint) -> Self {
         match format {
             EventEncoding::JsonLines => return Self::Json,
             EventEncoding::Rendered => {}
@@ -67,7 +67,7 @@ impl CliOutput {
         Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain))
     }
 
-    pub(super) fn shell(turn: u64, format: EventEncoding) -> Self {
+    pub fn shell(turn: u64, format: EventEncoding) -> Self {
         match format {
             EventEncoding::JsonLines => return Self::Json,
             EventEncoding::Rendered => {}
@@ -89,7 +89,7 @@ impl CliOutput {
         )
     }
 
-    pub(super) fn one_shot(turn: u64, format: EventEncoding) -> Self {
+    pub fn one_shot(turn: u64, format: EventEncoding) -> Self {
         match format {
             EventEncoding::JsonLines => return Self::Json,
             EventEncoding::Rendered => {}
@@ -109,7 +109,7 @@ impl CliOutput {
         )
     }
 
-    pub(super) fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
+    pub fn begin_submission(&mut self, turn: u64, mode: PresentationMode) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.begin_submission(turn, mode),
             Self::Shell(output) => output.begin_submission(turn),
@@ -119,7 +119,7 @@ impl CliOutput {
         }
     }
 
-    pub(super) fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
+    pub fn render(&mut self, output: &InterpreterEvent) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.render(output),
             Self::Shell(presenter) => {
@@ -146,7 +146,7 @@ impl CliOutput {
         }
     }
 
-    pub(super) fn finish(&mut self) -> io::Result<()> {
+    pub fn finish(&mut self) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.flush(),
             Self::Shell(output) => output.flush(),
@@ -156,7 +156,7 @@ impl CliOutput {
         }
     }
 
-    pub(super) fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
+    pub fn finish_turn(&mut self, completion: TurnOutcome) -> io::Result<()> {
         match self {
             Self::Human(presenter) => presenter.finish_turn(completion),
             Self::Shell(output) => output.finish_turn(completion),
@@ -168,9 +168,9 @@ impl CliOutput {
 }
 
 /// Keeps runtime completion distinct from whether a host accepted the request.
-pub(super) struct SubmissionOutcome {
-    pub(super) action: Result<InterpreterOutcome, InterpreterError>,
-    pub(super) completion: TurnOutcome,
+pub struct SubmissionOutcome {
+    pub action: Result<InterpreterOutcome, InterpreterError>,
+    pub completion: TurnOutcome,
 }
 
 /// Submits one request and renders everything it produces.
@@ -179,7 +179,7 @@ pub(super) struct SubmissionOutcome {
 /// the closing `TurnFinished` event is held back until that error has been
 /// rendered; a consumer of the stream then sees the failure before the
 /// outcome that classifies it.
-pub(super) fn submit_interpreter_request(
+pub fn submit_interpreter_request(
     backend: &mut dyn SessionHost,
     request: InterpreterRequest,
     turn: Option<u64>,

@@ -153,7 +153,7 @@ if [ "$mode" = source ]; then
     printf 'Installing ANSI from %s into %s/bin\n' "$source_directory" "$install_root"
     cargo install --locked --path "$source_directory" --bin ansi --root "$install_root" --force ||
         fail 'Cargo installation of ansi failed; shell startup configuration was not changed.'
-    cargo install --locked --path "$source_directory/crates/ansi" --no-default-features --bin ansi-runtime --root "$install_root" --force ||
+    cargo install --locked --path "$source_directory/crates/ansi" --bin ansi-runtime --root "$install_root" --force ||
         fail 'Cargo installation of ansi-runtime failed.'
     cargo install --locked --path "$source_directory/crates/acp" --bin ansi-acp --root "$install_root" --force ||
         fail 'Cargo installation of ansi-acp failed.'

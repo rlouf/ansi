@@ -117,14 +117,16 @@ fn set_interrupt_state(
 #[must_use]
 pub fn run_invoke_process(transport: &InvokeTransport, argv: &[String]) -> u8 {
     let interrupt = spawn_signal_guard();
+    // The signal handler thread must be able to report the request key and
+    // exit while the main thread is blocked waiting for a result.
     let stdout_is_tty = io::stdout().is_terminal();
     let stderr_is_tty = io::stderr().is_terminal();
     run_invoke_inner(
         transport,
         argv,
         &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        &mut io::stdout(),
+        &mut io::stderr(),
         stdout_is_tty,
         stderr_is_tty,
         Some(&interrupt),

@@ -11,10 +11,10 @@ use std::env;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use ansi_ninep::Client;
+use ansi_transport::Client;
 use clap::{Args, Subcommand};
 
-use ansi_frontend::{SOCKET_VARIABLE as PLUGIN_SOCKET_VAR, TOKEN_VARIABLE as PLUGIN_TOKEN_VAR};
+use super::{SOCKET_VARIABLE as PLUGIN_SOCKET_VAR, TOKEN_VARIABLE as PLUGIN_TOKEN_VAR};
 
 use super::args::SharedArgs;
 use super::{CliError, io_error, session_backend_error, usage_error};
@@ -28,33 +28,33 @@ const NINEP_SOCKET_VAR: &str = "ANSI_9P_SOCKET";
 #[command(
     after_long_help = "Examples:\n  ansi 9p ls\n  ansi 9p read status\n  ansi 9p ctl journal/publish '{\"type\":\"docs.sync\",\"payload\":{}}'\n  ansi 9p ctl consumers/slack/ctl 42\n  ansi 9p follow --after 0 journal/stream\n  ansi 9p --session SESSION ls skills\n  ansi 9p --session SESSION read skills/tidy/SKILL.md\n\nSocket resolution:\n  1. --socket PATH or $ANSI_9P_SOCKET (root attach unless --session or --actor is set)\n  2. $ANSI_PLUGIN_SOCKET + $ANSI_PLUGIN_TOKEN when inside a leased shell\n  3. Active runtime socket for --session-store / $HOME/.ansi/ansi.sqlite"
 )]
-pub(super) struct NinePArgs {
+pub struct NinePArgs {
     #[arg(
         long,
         value_name = "PATH",
         help = "Path to a 9P Unix socket [default: $ANSI_9P_SOCKET or active runtime socket]"
     )]
-    pub(super) socket: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
     #[arg(
         long,
         value_name = "SESSION",
         conflicts_with = "actor",
         help = "Attach to a session's namespace on the runtime socket"
     )]
-    pub(super) session: Option<String>,
+    pub session: Option<String>,
     #[arg(
         long,
         value_name = "ACTOR",
         conflicts_with = "session",
         help = "Walk to an actor or plugin lease token on a private 9P socket"
     )]
-    pub(super) actor: Option<String>,
+    pub actor: Option<String>,
     #[command(subcommand)]
-    pub(super) command: NinePCommand,
+    pub command: NinePCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub(super) enum NinePCommand {
+pub enum NinePCommand {
     #[command(about = "List directory entries in the 9P tree")]
     Ls(NinePLsArgs),
     #[command(about = "Read a file to stdout until EOF")]
@@ -68,51 +68,51 @@ pub(super) enum NinePCommand {
 }
 
 #[derive(Debug, Args)]
-pub(super) struct NinePLsArgs {
+pub struct NinePLsArgs {
     #[arg(short = 'l', long, help = "Print mode bits and reported byte size")]
-    pub(super) long: bool,
+    pub long: bool,
     #[arg(
         value_name = "PATH",
         default_value = "",
         help = "Directory path relative to the attach point [default: root]"
     )]
-    pub(super) path: String,
+    pub path: String,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct NinePPathArgs {
+pub struct NinePPathArgs {
     #[arg(value_name = "PATH", help = "File path relative to the attach point")]
-    pub(super) path: String,
+    pub path: String,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct NinePDataArgs {
+pub struct NinePDataArgs {
     #[arg(
         value_name = "PATH",
         help = "Target file path relative to the attach point"
     )]
-    pub(super) path: String,
+    pub path: String,
     #[arg(
         value_name = "DATA",
         help = "Payload to write [reads stdin when omitted]"
     )]
-    pub(super) data: Option<String>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct NinePFollowArgs {
+pub struct NinePFollowArgs {
     #[arg(
         long,
         value_name = "OFFSET",
         default_value = "0",
         help = "Initial read offset (for journal/stream and events, the cursor to start after)"
     )]
-    pub(super) after: u64,
+    pub after: u64,
     #[arg(value_name = "PATH", help = "Stream path relative to the attach point")]
-    pub(super) path: String,
+    pub path: String,
 }
 
-pub(super) fn run_ninep(args: NinePArgs, shared: SharedArgs) -> Result<u8, CliError> {
+pub fn run_ninep(args: NinePArgs, shared: SharedArgs) -> Result<u8, CliError> {
     let mut client = connect_client(&args, &shared)?;
     let mut stdout = io::stdout().lock();
     match args.command {
@@ -184,11 +184,7 @@ pub(super) fn run_ninep(args: NinePArgs, shared: SharedArgs) -> Result<u8, CliEr
 }
 
 /// Streams a 9P file over a single open handle into `out` in bounded chunks.
-pub(super) fn stream_read(
-    client: &mut Client,
-    path: &str,
-    out: &mut impl io::Write,
-) -> io::Result<()> {
+pub fn stream_read(client: &mut Client, path: &str, out: &mut impl io::Write) -> io::Result<()> {
     let fid = client.open_for_reading(path)?;
     let mut offset = 0_u64;
     let result = loop {
@@ -253,7 +249,7 @@ fn connect_client(args: &NinePArgs, shared: &SharedArgs) -> Result<Client, CliEr
 
 fn served_socket_required(shared: &SharedArgs) -> Result<PathBuf, CliError> {
     let database = shared.database()?;
-    ansi_frontend::served_socket(&database)
+    ansi_remote::local::discover(&database)
         .map_err(session_backend_error)?
         .ok_or_else(|| {
         session_backend_error(

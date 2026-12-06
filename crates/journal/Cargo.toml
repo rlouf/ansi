@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-serde.workspace = true
+ansi-protocol = { path = "../protocol" }
 serde_json.workspace = true
 ansi-substrate = { path = "../substrate" }
 

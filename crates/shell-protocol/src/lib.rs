@@ -3,6 +3,7 @@
 //! compile against these types, so a field cannot be spelled one way by the
 //! host and another by the guest.
 
+#[cfg(feature = "llm-mux")]
 pub mod llm_mux;
 
 use std::collections::BTreeMap;

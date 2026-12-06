@@ -1,7 +1,7 @@
 //! Checks how the command line resolves into a session choice and where the
 //! prompt and piped evidence come from.
 
-use super::resolve_prompt_input;
+use super::{Persistence, resolve_prompt_input};
 
 #[test]
 fn bare_terminal_invocation_starts_fresh_without_a_turn() {

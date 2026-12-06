@@ -36,7 +36,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
 /// Builds the root clap [`clap::Command`] with grouped subcommand sections in
 /// its help output while keeping [`Cli::command`] unaltered for shell
 /// completion generation.
-pub(super) fn root_command() -> clap::Command {
+pub fn root_command() -> clap::Command {
     use std::fmt::Write as _;
 
     let cmd = <Cli as clap::CommandFactory>::command();
@@ -74,22 +74,22 @@ pub(super) fn root_command() -> clap::Command {
     version,
     about = "An inspectable agent in your shell, backed by a durable runtime",
     long_about = "ansi is a terminal agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session in the current workspace, or provide a prompt for one submission. Every turn is recorded in the shared runtime database, so a session can be resumed, inspected turn by turn, and forked.",
-    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
+    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
     override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
     subcommand_precedence_over_arg = true
 )]
-pub(super) struct Cli {
+pub struct Cli {
     #[command(flatten)]
-    pub(super) shared: SharedArgs,
+    pub shared: SharedArgs,
     #[command(subcommand)]
-    pub(super) command: Option<Command>,
+    pub command: Option<Command>,
     #[command(flatten)]
-    pub(super) session: CliSessionArgs,
+    pub session: CliSessionArgs,
 }
 
 /// Options every command accepts before its own.
 #[derive(Debug, Args)]
-pub(super) struct SharedArgs {
+pub struct SharedArgs {
     #[arg(
         short = 'C',
         long,
@@ -97,25 +97,25 @@ pub(super) struct SharedArgs {
         help_heading = "Environment",
         help = "Select the workspace without changing the invoking shell directory"
     )]
-    pub(super) workspace: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
     #[arg(
         long,
         value_name = "PATH",
         help_heading = "Sessions",
         help = "Override the default $HOME/.ansi/ansi.sqlite runtime database"
     )]
-    pub(super) session_store: Option<PathBuf>,
+    pub session_store: Option<PathBuf>,
 }
 
 impl SharedArgs {
     /// The runtime database this invocation reads and writes: explicit flag,
     /// then `ANSI_SESSION_STORE`, then `$HOME/.ansi/ansi.sqlite`.
-    pub(super) fn database(&self) -> Result<PathBuf, CliError> {
+    pub fn database(&self) -> Result<PathBuf, CliError> {
         database_path(self.session_store.clone())
     }
 
     /// The selected workspace, canonicalized.
-    pub(super) fn workspace(&self) -> Result<PathBuf, CliError> {
+    pub fn workspace(&self) -> Result<PathBuf, CliError> {
         let path = self
             .workspace
             .as_deref()
@@ -129,23 +129,12 @@ impl SharedArgs {
     }
 }
 
-pub(super) fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
-        return Ok(PathBuf::from(path));
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return Err(super::usage_error(
-            "HOME is not set; pass --session-store to choose the runtime database",
-        ));
-    };
-    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
+pub fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    ansi_remote::local::database_path(explicit).map_err(super::usage_error)
 }
 
 #[derive(Debug, Subcommand)]
-pub(super) enum Command {
+pub enum Command {
     #[command(about = "Inspect recorded human and agent commands without running a turn")]
     History(HistoryArgs),
     #[command(about = "Attach to a session’s conversation, or its VM shell with --shell")]
@@ -232,57 +221,57 @@ pub(super) enum Command {
 }
 
 #[derive(Debug, Args)]
-pub(super) struct SessionControlArgs {
+pub struct SessionControlArgs {
     #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
-    pub(super) id: String,
+    pub id: String,
     #[arg(long)]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct CancelArgs {
+pub struct CancelArgs {
     #[arg(value_name = "SESSION", help = "Session name, ID, or unique prefix")]
-    pub(super) id: String,
+    pub id: String,
     #[arg(long, help = "Also cancel active turns in descendant sessions")]
-    pub(super) cascade: bool,
+    pub cascade: bool,
     #[arg(long)]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct SessionMessageArgs {
+pub struct SessionMessageArgs {
     #[arg(value_name = "SESSION")]
-    pub(super) session: String,
+    pub session: String,
     #[arg(value_name = "TEXT")]
-    pub(super) text: String,
+    pub text: String,
     #[arg(
         long,
         help = "Inject into the active turn before the next model step (queues if idle)"
     )]
-    pub(super) steer: bool,
+    pub steer: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct AttachArgs {
+pub struct AttachArgs {
     #[arg(
         value_name = "SESSION",
         help = "Session name, ID, or prefix (omit in a terminal to pick interactively)"
     )]
-    pub(super) session: Option<String>,
+    pub session: Option<String>,
     #[arg(long, help = "Attach to the session's VM shell")]
-    pub(super) shell: bool,
+    pub shell: bool,
 }
 
 /// Interactive harness supported by `ansi run`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
-pub(super) enum InteractiveRunner {
+pub enum InteractiveRunner {
     Claude,
     Codex,
     Bash,
 }
 
 impl InteractiveRunner {
-    pub(super) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -292,79 +281,79 @@ impl InteractiveRunner {
 }
 
 #[derive(Debug, Args)]
-pub(super) struct RunArgs {
+pub struct RunArgs {
     #[arg(
         value_enum,
         value_name = "RUNNER",
         help = "Interactive harness to run in the VM PTY"
     )]
-    pub(super) runner: InteractiveRunner,
+    pub runner: InteractiveRunner,
     #[arg(
         long,
         value_name = "SESSION",
         help = "Optional session ID to bind in the 9P namespace"
     )]
-    pub(super) session: Option<String>,
+    pub session: Option<String>,
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
         value_name = "ARGS",
         help = "Extra arguments passed through to the runner command"
     )]
-    pub(super) args: Vec<String>,
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct SpawnArgs {
+pub struct SpawnArgs {
     #[arg(value_name = "PROMPT")]
-    pub(super) prompt: String,
+    pub prompt: String,
     #[arg(long)]
-    pub(super) name: Option<String>,
+    pub name: Option<String>,
     #[arg(long)]
-    pub(super) agent: Option<String>,
+    pub agent: Option<String>,
     #[arg(long)]
-    pub(super) model: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct HistoryArgs {
+pub struct HistoryArgs {
     #[arg(long, value_name = "OBJECT_ID", conflicts_with_all = ["session", "after"], help = "Read an immutable command or output record by its CAS address")]
-    pub(super) object: Option<String>,
+    pub object: Option<String>,
     #[arg(
         long,
         value_name = "SESSION",
         help = "Session to inspect; defaults to ANSI_SESSION"
     )]
-    pub(super) session: Option<String>,
+    pub session: Option<String>,
     #[arg(
         long,
         default_value_t = 0,
         help = "Return records after this journal cursor"
     )]
-    pub(super) after: u64,
+    pub after: u64,
     #[arg(
         long,
         help = "Print records as JSON, including provenance and execution identity"
     )]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 /// A command whose only option is JSON output.
 #[derive(Debug, Args)]
-pub(super) struct JsonArgs {
+pub struct JsonArgs {
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 /// `ansi runtime`: manage the runtime daemon, dispatch queue, and journal.
 #[derive(Debug, Args)]
-pub(super) struct RuntimeArgs {
+pub struct RuntimeArgs {
     #[command(subcommand)]
-    pub(super) command: RuntimeCommand,
+    pub command: RuntimeCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub(super) enum RuntimeCommand {
+pub enum RuntimeCommand {
     #[command(
         about = "Run the runtime for this workspace's agents in the foreground",
         long_about = "Start the runtime over the shared database with the workspace's declared agents. Schedules fire, declared events route, and REPLs on this machine attach to it. Stop it with Ctrl-C or `ansi runtime stop`."
@@ -388,45 +377,45 @@ pub(super) enum RuntimeCommand {
 }
 
 #[derive(Debug, Args)]
-pub(super) struct CompletionArgs {
+pub struct CompletionArgs {
     #[arg(
         value_enum,
         value_name = "SHELL",
         help = "Shell whose completion script to generate"
     )]
-    pub(super) shell: Shell,
+    pub shell: Shell,
 }
 
 /// Everything the root command accepts when it runs a session.
 #[derive(Debug, Args)]
-pub(super) struct CliSessionArgs {
+pub struct CliSessionArgs {
     #[arg(
         value_name = "PROMPT",
         help = "Prompt to run; omit for interactive mode",
         long_help = "Prompt to run; omit for interactive mode.\n\nA given prompt is the instruction; redirected stdin is collected separately as evidence (up to 1 MiB). Terminal stdin is never collected. Pass `-` or omit the prompt to use redirected stdin as the instruction. Ctrl-C cancels input collection."
     )]
-    pub(super) prompt: Option<String>,
+    pub prompt: Option<String>,
     #[arg(
         long,
         value_name = "N",
         help_heading = "Agent behavior",
         help = "Limit model calls for one submission; unlimited when omitted"
     )]
-    pub(super) max_steps: Option<NonZeroUsize>,
+    pub max_steps: Option<NonZeroUsize>,
     #[arg(
         long,
         value_name = "SLUG",
         help_heading = "Agent behavior",
         help = "Run as an agent declared in the workspace's agents directory"
     )]
-    pub(super) agent: Option<String>,
+    pub agent: Option<String>,
     #[arg(
         long,
         value_name = "PROFILE",
         help_heading = "Agent behavior",
         help = "Override the agent or default model with a named profile from ansi.toml or ~/.ansi/models.toml"
     )]
-    pub(super) model: Option<String>,
+    pub model: Option<String>,
     #[arg(
         long,
         value_name = "PATH",
@@ -434,27 +423,27 @@ pub(super) struct CliSessionArgs {
         help_heading = "Agent behavior",
         help = "Replace the built-in agent's instructions with the file's contents"
     )]
-    pub(super) instructions: Option<PathBuf>,
+    pub instructions: Option<PathBuf>,
     #[arg(
         long,
         conflicts_with = "agent",
         help_heading = "Agent behavior",
         help = "Bypass any custom ~/.ansi/agents/default and run the built-in interactive agent"
     )]
-    pub(super) raw: bool,
+    pub raw: bool,
     #[command(flatten)]
-    pub(super) persistence: PersistenceArgs,
+    pub persistence: PersistenceArgs,
     #[arg(
         long = "jsonl",
         help_heading = "Output",
         help = "Emit versioned newline-delimited runtime events"
     )]
-    pub(super) jsonl: bool,
+    pub jsonl: bool,
 }
 
 /// Which session the run opens.
 #[derive(Debug, Args)]
-pub(super) struct PersistenceArgs {
+pub struct PersistenceArgs {
     #[arg(
         long,
         value_name = "SESSION",
@@ -464,14 +453,14 @@ pub(super) struct PersistenceArgs {
         help_heading = "Sessions",
         help = "Resume a session by name, full or short ID (omit value in a terminal to pick interactively)"
     )]
-    pub(super) resume: Option<String>,
+    pub resume: Option<String>,
     #[arg(
         long = "continue",
         conflicts_with_all = ["ephemeral", "resume"],
         help_heading = "Sessions",
         help = "Resume the most recently active session in this workspace"
     )]
-    pub(super) continue_session: bool,
+    pub continue_session: bool,
     #[arg(
         long,
         value_name = "NAME",
@@ -479,14 +468,14 @@ pub(super) struct PersistenceArgs {
         help_heading = "Sessions",
         help = "Name the new session so it can be resumed by name"
     )]
-    pub(super) name: Option<String>,
+    pub name: Option<String>,
     #[arg(
         long,
         conflicts_with_all = ["session_store", "resume", "continue_session", "name"],
         help_heading = "Sessions",
         help = "Keep this run's sessions in a temporary database that is discarded on exit"
     )]
-    pub(super) ephemeral: bool,
+    pub ephemeral: bool,
 }
 
 #[cfg(test)]

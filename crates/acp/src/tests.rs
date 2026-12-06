@@ -165,7 +165,7 @@ fn translator_maps_cancellation_budget_and_failures() {
 
     let mut budgeted = TurnTranslator::default();
     budgeted.translate(&InterpreterEvent::Error(
-        ansi_frontend::projection::MODEL_CALL_LIMIT.into(),
+        ansi_protocol::MODEL_CALL_LIMIT.into(),
     ));
     budgeted.translate(&InterpreterEvent::TurnFinished {
         turn: 1,

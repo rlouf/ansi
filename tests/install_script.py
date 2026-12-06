@@ -368,6 +368,7 @@ chmod 755 "$root_dir/bin/$bin_name"
         invocations = cargo_log.read_text().splitlines()
         self.assertEqual(len(invocations), 3)
         self.assertIn("--bin ansi-runtime ", invocations[1])
+        self.assertNotIn("--no-default-features", invocations[1])
         self.assertIn("--bin ansi-acp ", invocations[2])
         self.assertIn("--bin ansi ", invocations[0])
         self.assertEqual(

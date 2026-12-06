@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-protocol = { path = "../protocol" }
 ansi-oci = { path = "../oci" }
 async-trait.workspace = true
 ansi-session = { path = "../session" }
@@ -17,7 +18,6 @@ ansi-dispatch = { path = "../dispatch" }
 ansi-interpreter = { path = "../interpreter" }
 ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }
-ansi-ninep = { path = "../ninep" }
 ansi-plugin-client = { path = "../plugin-client" }
 ansi-substrate = { path = "../substrate" }
 base64.workspace = true

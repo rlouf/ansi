@@ -3,8 +3,6 @@
 
 use std::io;
 use std::path::Path;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ansi_agent::{
@@ -160,16 +158,8 @@ fn object(value: Value) -> Map<String, Value> {
     map
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+mod support;
+use support::block_on;
 
 #[test]
 fn command_hooks_block_forbidden_commands_and_filter_raw_output_before_truncation() {

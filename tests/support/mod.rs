@@ -38,6 +38,14 @@ impl FakeServer {
         count: usize,
         mut response: impl FnMut(&Value) -> String + Send + 'static,
     ) -> Self {
+        Self::routed_optional(count, move |request| Some(response(request)))
+    }
+
+    /// A cancelled request can close before the fixture sends its first byte.
+    pub fn routed_optional(
+        count: usize,
+        mut response: impl FnMut(&Value) -> Option<String> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("the model fixture must bind");
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -54,7 +62,9 @@ impl FakeServer {
                 sender
                     .send(request)
                     .expect("the test retains its request receiver");
-                write_sse_response(&mut stream, &body);
+                if let Some(body) = body {
+                    write_sse_response(&mut stream, &body);
+                }
             }
         });
         Self {

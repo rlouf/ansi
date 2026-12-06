@@ -11,11 +11,11 @@ fn default_max_model_calls() -> usize {
     25
 }
 
-fn default_max_tokens() -> u64 {
+pub(crate) fn default_max_tokens() -> u64 {
     8_192
 }
 
-fn default_tool_choice() -> Value {
+pub(crate) fn default_tool_choice() -> Value {
     Value::String("auto".to_owned())
 }
 

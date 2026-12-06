@@ -55,10 +55,12 @@ jobs:
         run: |
           cargo +stable build --locked -p ansi-cli --bin ansi
           cargo +stable build --locked -p ansi-acp --bin ansi-acp
-          for package in ansi-cli ansi-acp; do
+          for package in ansi-transport ansi-client ansi-protocol ansi-remote ansi-cli ansi-acp ansi-shell; do
             graph=$(cargo +stable tree --locked -p "$package" --edges normal,build --prefix none --color never)
-            if grep -q '^ansi-host ' <<< "$graph"; then
-              echo "$package links ansi-host"
+            forbidden='ansi(-host|-agent|-dispatch|-journal|-plugin-client|-oci|-frontend|-manifest|-ninep)?|rusqlite|libsqlite3-sys|reqwest|oauth2|jsonschema'
+            if [[ "$package" != ansi-shell ]]; then forbidden+='|tokio'; fi
+            if grep -E "^($forbidden) " <<< "$graph"; then
+              echo "$package depends on local execution, storage, or provisioning"
               exit 1
             fi
           done
