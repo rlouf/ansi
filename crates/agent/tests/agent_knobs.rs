@@ -324,6 +324,274 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
             .starts_with("[meter] step 1 | context 1200 tok | total in 1200 (cached 800) out 50 |"),
         "unexpected meter line: {meter}"
     );
+    assert!(!meter.contains("/context/compact"));
+}
+
+#[test]
+fn output_spill_saves_oversized_streams_and_command_preview_avoids_heredoc_echo() {
+    struct MemorySpill(Vec<(String, String)>);
+    impl ansi_agent::OutputSpill for MemorySpill {
+        fn spill(&mut self, stream: &str, content: &str) -> Option<String> {
+            let idx = self.0.len() + 1;
+            self.0.push((stream.to_owned(), content.to_owned()));
+            Some(format!("/context/outputs/{idx:03}-{stream}.txt"))
+        }
+    }
+
+    let heredoc_cmd = format!(
+        "cat > /app/big.py <<'EOF'\n{}\nEOF",
+        "print('line')\n".repeat(40)
+    );
+    let runner = StubRunner {
+        stdout: "0123456789ABCDEF".to_owned(),
+        seen_timeout: None,
+    };
+    let limits = BashLimits {
+        default_timeout_seconds: 30.0,
+        max_output_chars: 6,
+        truncation: BashTruncation::HeadTail,
+    };
+    let mut executor = ShellExecutor::new(runner)
+        .with_limits(limits)
+        .with_output_spill(MemorySpill(Vec::new()));
+    let invocation = CapabilityInvocation {
+        capability_id: bash_capability().id,
+        params: object(json!({"command": heredoc_cmd})),
+        base_directory: Some("/workspace".to_owned()),
+        effect_key: None,
+        event_id: None,
+    };
+    let result = block_on(executor.execute(&invocation, &NeverAbort)).expect("bash executes");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("full 16 chars saved at /context/outputs/001-stdout.txt"),
+        "missing spill path in truncated text: {text}"
+    );
+    assert_eq!(
+        result["metadata"]["stdout_output_path"],
+        json!("/context/outputs/001-stdout.txt")
+    );
+    // Multiline heredoc is summarized in direct text rather than echoed verbatim.
+    assert!(text.starts_with("$ cat > /app/big.py <<'EOF' ... ("));
+    assert!(!text.contains("print('line')\nprint('line')"));
+    // Journal metadata retains full command, while projected prompt compacts metadata.command.
+    assert_eq!(result["metadata"]["command"], json!(heredoc_cmd));
+
+    let env = PromptEnvironment {
+        working_directory: "/workspace".to_owned(),
+        calendar_date: "2026-12-06".to_owned(),
+    };
+    let prompt = build_prompt(
+        &PromptInput {
+            objective: "Check".to_owned(),
+            timeline: vec![
+                object(json!({
+                    "type": "model",
+                    "role": "assistant",
+                    "content": "",
+                    "_anthropic_thinking": [{"type": "thinking", "thinking": "x".repeat(400), "signature": "sig"}],
+                    "tool_calls": [{
+                        "id": "call-h1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": json!({"command": heredoc_cmd}).to_string()}
+                    }]
+                })),
+                object(json!({
+                    "type": "tool_result",
+                    "tool_call_id": "call-h1",
+                    "result": result,
+                })),
+            ],
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt builds");
+
+    let tool_msg = prompt
+        .model_input
+        .messages
+        .iter()
+        .find(|m| m.get("role") == Some(&json!("tool")))
+        .expect("tool message");
+    let tool_content = tool_msg["content"].as_str().unwrap();
+    assert!(
+        tool_content.starts_with("$ cat > /app/big.py <<'EOF' ... ("),
+        "bash tool_result must project as raw plain text, not JSON wrapper: {tool_content}"
+    );
+    assert!(
+        !tool_content.contains("\"metadata\""),
+        "projected bash tool_result must omit JSON metadata wrapper: {tool_content}"
+    );
+    assert!(
+        !tool_content.contains("print('line')\nprint('line')"),
+        "projected tool_result must not duplicate multiline heredoc: {tool_content}"
+    );
+
+    let assistant_comp = prompt
+        .components
+        .iter()
+        .find(|c| c.kind == "assistant_message")
+        .expect("assistant component");
+    let est = ansi_agent::estimated_component_tokens(assistant_comp).expect("token estimate");
+    assert!(
+        est >= 100,
+        "estimated_component_tokens must include thinking & tool_calls, got {est}"
+    );
+}
+
+#[test]
+fn bash_tool_results_project_as_raw_unescaped_text_while_structured_tools_stay_json() {
+    let html_stdout = "<div class=\"hero\">\n  <p>\"quoted\" &amp; <b>bold</b></p>\n</div>\n";
+    let bash_result = json!({
+        "ok": true,
+        "content": [
+            {"type": "text", "text": format!("$ cat page.html\nexit 0\nstdout:\n{html_stdout}")},
+            {"type": "text", "text": "[meter] step 1 | context 500 tok | total in 500 (cached 0) out 20 | 1.0s elapsed"}
+        ],
+        "metadata": {
+            "command": "cat page.html",
+            "status": 0,
+            "duration_ms": 12,
+            "timed_out": false,
+            "stdout_truncated": false,
+            "stderr_truncated": false
+        }
+    });
+    let structured_result = json!({
+        "ok": true,
+        "content": [{"type": "text", "text": "1.0"}],
+        "metadata": {"key": "version"}
+    });
+    let env = PromptEnvironment {
+        working_directory: "/workspace".to_owned(),
+        calendar_date: "2026-12-06".to_owned(),
+    };
+    let prompt = build_prompt(
+        &PromptInput {
+            objective: "Inspect".to_owned(),
+            timeline: vec![
+                object(json!({
+                    "type": "model",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call-bash", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"cat page.html\"}"}},
+                        {"id": "call-lookup", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    ]
+                })),
+                object(json!({"type": "tool_result", "tool_call_id": "call-bash", "result": bash_result})),
+                object(json!({"type": "tool_result", "tool_call_id": "call-lookup", "result": structured_result})),
+            ],
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt builds");
+
+    let bash_msg = prompt
+        .model_input
+        .messages
+        .iter()
+        .find(|m| m.get("tool_call_id") == Some(&json!("call-bash")))
+        .expect("bash tool msg");
+    let bash_text = bash_msg["content"].as_str().unwrap();
+    assert_eq!(
+        bash_text,
+        format!(
+            "$ cat page.html\nexit 0\nstdout:\n{html_stdout}[meter] step 1 | context 500 tok | total in 500 (cached 0) out 20 | 1.0s elapsed"
+        )
+    );
+    assert!(!bash_text.contains("\\\""));
+    assert!(!bash_text.contains("\\n"));
+
+    let lookup_msg = prompt
+        .model_input
+        .messages
+        .iter()
+        .find(|m| m.get("tool_call_id") == Some(&json!("call-lookup")))
+        .expect("lookup tool msg");
+    assert_eq!(
+        lookup_msg["content"].as_str().unwrap(),
+        r#"{"ok":true,"content":[{"text":"1.0","type":"text"}],"metadata":{"key":"version"}}"#
+    );
+}
+
+#[test]
+fn failed_bash_result_does_not_duplicate_flattened_error_and_extra_item_keys_stay_json() {
+    let failed_bash = json!({
+        "ok": false,
+        "content": [
+            {"type": "text", "text": "$ pytest\nexit 1\nstdout:\nFAILED test_a\nFAILED test_b"},
+            {"type": "text", "text": "[meter] step 2 | context 800 tok | total in 800 (cached 0) out 40 | 2.0s elapsed"}
+        ],
+        "metadata": {
+            "command": "pytest",
+            "status": 1,
+            "duration_ms": 50,
+            "timed_out": false,
+            "stdout_truncated": false,
+            "stderr_truncated": false
+        },
+        "error": {
+            "code": "bash-failed",
+            "message": "$ pytest exit 1 stdout: FAILED test_a FAILED test_b"
+        }
+    });
+    let rich_item = json!({
+        "ok": true,
+        "content": [{"type": "text", "text": "a,b\n1,2", "mime": "text/csv"}]
+    });
+    let env = PromptEnvironment {
+        working_directory: "/workspace".to_owned(),
+        calendar_date: "2026-12-06".to_owned(),
+    };
+    let prompt = build_prompt(
+        &PromptInput {
+            objective: "Check errors".to_owned(),
+            timeline: vec![
+                object(json!({
+                    "type": "model",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call-fail", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pytest\"}"}},
+                        {"id": "call-rich", "type": "function", "function": {"name": "export", "arguments": "{}"}}
+                    ]
+                })),
+                object(json!({"type": "tool_result", "tool_call_id": "call-fail", "result": failed_bash})),
+                object(json!({"type": "tool_result", "tool_call_id": "call-rich", "result": rich_item})),
+            ],
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt builds");
+
+    let fail_msg = prompt
+        .model_input
+        .messages
+        .iter()
+        .find(|m| m.get("tool_call_id") == Some(&json!("call-fail")))
+        .expect("failed bash msg");
+    assert_eq!(
+        fail_msg["content"].as_str().unwrap(),
+        "$ pytest\nexit 1\nstdout:\nFAILED test_a\nFAILED test_b\n[meter] step 2 | context 800 tok | total in 800 (cached 0) out 40 | 2.0s elapsed"
+    );
+
+    let rich_msg = prompt
+        .model_input
+        .messages
+        .iter()
+        .find(|m| m.get("tool_call_id") == Some(&json!("call-rich")))
+        .expect("rich item msg");
+    assert!(rich_msg["content"].as_str().unwrap().starts_with('{'));
+    assert!(
+        rich_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"mime\":\"text/csv\"")
+    );
 }
 
 #[test]

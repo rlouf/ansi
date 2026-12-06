@@ -16,6 +16,45 @@ use serde_json::{Map, Value, json};
 const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
 const MAX_TIMEOUT_SECONDS: f64 = 86_400.0;
 const MAX_OUTPUT_CHARS: usize = 12_000;
+const COMMAND_PREVIEW_INLINE_CHARS: usize = 160;
+const COMMAND_PREVIEW_HEAD_CHARS: usize = 120;
+
+/// Persists oversized Bash output streams and returns a guest-readable path.
+pub trait OutputSpill {
+    /// Stores the full untruncated `content` for `stream` (`"stdout"` or `"stderr"`)
+    /// and returns a path the agent can inspect in subsequent commands.
+    fn spill(&mut self, stream: &str, content: &str) -> Option<String>;
+}
+
+/// Default spill handler that performs no external persistence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopOutputSpill;
+
+impl OutputSpill for NoopOutputSpill {
+    fn spill(&mut self, _stream: &str, _content: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Compacts long or multiline commands into a single-line preview so large
+/// heredocs are not echoed verbatim back into tool results and prompt history.
+pub(crate) fn command_preview(command: &str) -> String {
+    if !command.contains('\n') && command.chars().count() <= COMMAND_PREVIEW_INLINE_CHARS {
+        return command.to_owned();
+    }
+    let first_line = command.lines().next().unwrap_or("");
+    let head: String = first_line
+        .chars()
+        .take(COMMAND_PREVIEW_HEAD_CHARS)
+        .collect();
+    let line_count = command.lines().count();
+    let byte_count = command.len();
+    if line_count > 1 {
+        format!("{head} ... ({line_count} lines, {byte_count} bytes)")
+    } else {
+        format!("{head} ... ({byte_count} bytes)")
+    }
+}
 
 /// Names a cooperative reason to stop work.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -208,18 +247,20 @@ pub fn error_result(code: &str, message: impl Into<String>) -> Map<String, Value
     }))
 }
 
-/// Runs the `bash` tool with explicit [`BashLimits`].
+/// Runs the `bash` tool with explicit [`BashLimits`] and an [`OutputSpill`] sink
+/// that saves oversized streams to guest-readable files before truncating inline.
 ///
 /// # Errors
 ///
 /// Returns [`ExecutionError`] when the run was aborted.
-pub fn bash_with_limits<C: CommandRunner + ?Sized>(
+pub fn bash_with_limits_and_spill<C: CommandRunner + ?Sized, S: OutputSpill + ?Sized>(
     params: &Map<String, Value>,
     base_directory: &Path,
     context: &ShellContext,
     commands: &mut C,
     abort: &dyn AbortSignal,
     limits: &BashLimits,
+    spill: &mut S,
 ) -> Result<Map<String, Value>, ExecutionError> {
     let command = string_param(params, "command");
     if command.trim().is_empty() {
@@ -239,7 +280,7 @@ pub fn bash_with_limits<C: CommandRunner + ?Sized>(
         }
         Err(error) => return Ok(error_result("bash-failed", error.to_string())),
     };
-    Ok(render_output(&command, timeout, output, limits))
+    Ok(render_output(&command, timeout, output, limits, spill))
 }
 
 fn timeout_seconds(value: Option<&Value>, default_seconds: f64) -> f64 {
@@ -254,16 +295,68 @@ fn timeout_seconds(value: Option<&Value>, default_seconds: f64) -> f64 {
     value.clamp(1.0, MAX_TIMEOUT_SECONDS)
 }
 
-fn render_output(
+fn bounded_output_with_spill<S: OutputSpill + ?Sized>(
+    text: &str,
+    limit: usize,
+    mode: BashTruncation,
+    stream: &str,
+    spill: &mut S,
+) -> (String, bool, Option<String>) {
+    let characters: Vec<char> = text.chars().collect();
+    if characters.len() <= limit {
+        return (text.to_owned(), false, None);
+    }
+    let total = characters.len();
+    let saved_path = spill.spill(stream, text);
+    let suffix = match &saved_path {
+        Some(path) => format!(" (full {total} chars saved at {path})"),
+        None => String::new(),
+    };
+    let rendered = match mode {
+        BashTruncation::HeadTail => {
+            let half = limit / 2;
+            let head: String = characters[..half].iter().collect();
+            let tail_start = total.saturating_sub(half);
+            let tail: String = characters[tail_start..].iter().collect();
+            let omitted = total - head.chars().count() - tail.chars().count();
+            format!("{head}\n... {omitted} characters truncated{suffix} ...\n{tail}")
+        }
+        BashTruncation::Head => {
+            let head: String = characters[..limit].iter().collect();
+            let omitted = total - limit;
+            format!("{head}\n... {omitted} characters truncated{suffix} ...")
+        }
+        BashTruncation::Tail => {
+            let tail_start = total.saturating_sub(limit);
+            let tail: String = characters[tail_start..].iter().collect();
+            let omitted = tail_start;
+            format!("... {omitted} characters truncated{suffix} ...\n{tail}")
+        }
+    };
+    (rendered, true, saved_path)
+}
+
+fn render_output<S: OutputSpill + ?Sized>(
     command: &str,
     timeout: f64,
     output: CommandOutput,
     limits: &BashLimits,
+    spill: &mut S,
 ) -> Map<String, Value> {
-    let (stdout, stdout_truncated) =
-        bounded_output_with_mode(&output.stdout, limits.max_output_chars, limits.truncation);
-    let (stderr, stderr_truncated) =
-        bounded_output_with_mode(&output.stderr, limits.max_output_chars, limits.truncation);
+    let (stdout, stdout_truncated, stdout_path) = bounded_output_with_spill(
+        &output.stdout,
+        limits.max_output_chars,
+        limits.truncation,
+        "stdout",
+        spill,
+    );
+    let (stderr, stderr_truncated, stderr_path) = bounded_output_with_spill(
+        &output.stderr,
+        limits.max_output_chars,
+        limits.truncation,
+        "stderr",
+        spill,
+    );
     let text = direct_output_text(
         command,
         output.status,
@@ -273,17 +366,24 @@ fn render_output(
         timeout,
     );
     let ok = output.status == 0 && !output.timed_out;
+    let mut metadata = object(json!({
+        "command": command,
+        "status": output.status,
+        "duration_ms": output.duration_ms,
+        "timed_out": output.timed_out,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+    }));
+    if let Some(path) = stdout_path {
+        metadata.insert("stdout_output_path".to_owned(), Value::String(path));
+    }
+    if let Some(path) = stderr_path {
+        metadata.insert("stderr_output_path".to_owned(), Value::String(path));
+    }
     let mut result = object(json!({
         "ok": ok,
         "content": [{"type": "text", "text": text}],
-        "metadata": {
-            "command": command,
-            "status": output.status,
-            "duration_ms": output.duration_ms,
-            "timed_out": output.timed_out,
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
-        },
+        "metadata": metadata,
     }));
     if output.timed_out {
         result.insert(
@@ -316,7 +416,10 @@ fn direct_output_text(
     timed_out: bool,
     timeout: f64,
 ) -> String {
-    let mut sections = vec![format!("$ {command}"), format!("exit {status}")];
+    let mut sections = vec![
+        format!("$ {}", command_preview(command)),
+        format!("exit {status}"),
+    ];
     if timed_out {
         sections.push(format!("timed out after {}s", display_seconds(timeout)));
     }

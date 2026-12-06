@@ -366,20 +366,9 @@ async fn http_gateway_selects_final_answer_without_losing_responses_replay_items
 }
 
 #[tokio::test]
-async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
+async fn http_gateway_rejects_fatal_stop_reasons_and_tags_length_truncation() {
     let answer = r#"{"outcome":"completed","result":"Done","artifact":"result"}"#;
-    let cases = [
-        (
-            ModelApi::ChatCompletions,
-            vec![json!({
-                "choices": [{
-                    "index": 0,
-                    "delta": {"content": answer},
-                    "finish_reason": "length",
-                }],
-            })],
-            "length",
-        ),
+    let fatal_cases = [
         (
             ModelApi::ChatCompletions,
             vec![json!({
@@ -395,20 +384,12 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
             ModelApi::CodexResponses,
             vec![
                 json!({"type": "response.output_text.delta", "delta": answer}),
-                json!({"type": "response.incomplete", "response": {"status": "incomplete"}}),
-            ],
-            "length",
-        ),
-        (
-            ModelApi::CodexResponses,
-            vec![
-                json!({"type": "response.output_text.delta", "delta": answer}),
                 json!({"type": "response.done", "response": {"status": "cancelled"}}),
             ],
             "cancelled",
         ),
     ];
-    for (api, events, reason) in cases {
+    for (api, events, reason) in fatal_cases {
         let mut bytes = Vec::new();
         for event in events {
             bytes.extend_from_slice(format!("data: {event}\n\n").as_bytes());
@@ -434,6 +415,58 @@ async fn http_gateway_rejects_incomplete_responses_even_with_complete_json() {
             error.to_string(),
             format!("model stream failed: completion ended with {reason}"),
             "{api} {reason}",
+        );
+        server.await.unwrap();
+    }
+
+    let length_cases = [
+        (
+            ModelApi::ChatCompletions,
+            vec![json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": answer},
+                    "finish_reason": "length",
+                }],
+            })],
+        ),
+        (
+            ModelApi::CodexResponses,
+            vec![
+                json!({"type": "response.output_text.delta", "delta": answer}),
+                json!({"type": "response.incomplete", "response": {"status": "incomplete"}}),
+            ],
+        ),
+    ];
+    for (api, events) in length_cases {
+        let mut bytes = Vec::new();
+        for event in events {
+            bytes.extend_from_slice(format!("data: {event}\n\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"data: [DONE]\n\n");
+        let (url, server) = fake_server(vec![ResponseChunk {
+            delay: Duration::ZERO,
+            bytes,
+        }])
+        .await;
+        let mut gateway = HttpModelGateway::new(config(api, url, generous_timeouts())).unwrap();
+        let output = gateway
+            .generate(
+                &input(),
+                &request(api),
+                &mut RecordingObserver::default(),
+                &AtomicAbort::default(),
+            )
+            .await
+            .expect("length-truncated responses surface for runner continuation");
+
+        assert_eq!(
+            output
+                .telemetry
+                .get("finish_reason")
+                .and_then(Value::as_str),
+            Some("length"),
+            "{api} length",
         );
         server.await.unwrap();
     }

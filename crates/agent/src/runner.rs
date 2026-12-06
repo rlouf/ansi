@@ -12,6 +12,7 @@ use crate::hooks::{
 use crate::invocation::AgentInvocation;
 use crate::model::{
     AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest, NormalizedUsage,
+    Observation,
 };
 use crate::prompt::{ContextState, ContextStateProvider, PromptBuild, PromptInput, build_prompt};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
@@ -32,6 +33,10 @@ use records::{
 };
 use tool_calls::tool_call_id;
 use values::object;
+
+const LENGTH_CONTINUATION_EVENT: &str = "ansi.agent.length_continuation";
+const MAX_CONSECUTIVE_LENGTH_CONTINUATIONS: usize = 3;
+const LENGTH_CONTINUATION_PROMPT: &str = "Output token limit hit before completing the response. Resume directly from where you left off — no apology or recap. If you were about to run a bash command or write output, do so now.";
 
 /// Owns borrowed runtime services for one provider-neutral invocation.
 pub struct AgentRunner<'a> {
@@ -343,8 +348,18 @@ impl<'a> AgentRunner<'a> {
                 caused_by: state.next_model_caused_by.clone(),
             });
         }
+        let hit_output_limit = output
+            .telemetry
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            == Some("length");
+        let mut recorded_message = output.message;
+        if hit_output_limit {
+            // Never execute or leave behind partially streamed tool calls from a truncated turn.
+            recorded_message.remove("tool_calls");
+        }
         let event_id = next_event_id(self.id_source)?;
-        let model_payload = model_payload(&output.message, &prompt_object_id);
+        let model_payload = model_payload(&recorded_message, &prompt_object_id);
         let mut model_trace = TraceBatch::default();
         let assistant_object_id =
             record_model_trace(&mut model_trace, &prompt_object_id, &model_payload)?;
@@ -367,10 +382,51 @@ impl<'a> AgentRunner<'a> {
         };
         prompt_trace.assistant_message_object_id = Some(assistant_object_id);
         state.model_calls += 1;
-        let tool_calls = assistant_tool_calls(&output.message);
+        if hit_output_limit {
+            state.consecutive_length_continuations += 1;
+            if state.consecutive_length_continuations > MAX_CONSECUTIVE_LENGTH_CONTINUATIONS {
+                return Err(AgentError::model(format!(
+                    "model stream failed: completion exceeded output token limit {MAX_CONSECUTIVE_LENGTH_CONTINUATIONS} consecutive times"
+                ))
+                .into());
+            }
+            self.observer.observe(Observation::Status {
+                status: "continuing".to_owned(),
+                text: format!(
+                    "Output token limit reached; resuming automatically (continuation {}/{MAX_CONSECUTIVE_LENGTH_CONTINUATIONS}).",
+                    state.consecutive_length_continuations
+                ),
+            });
+            let continuation_id = next_event_id(self.id_source)?;
+            let mut continuation_payload = object(json!({
+                "_timeline_type": "user_message",
+                "role": "user",
+                "content": LENGTH_CONTINUATION_PROMPT,
+                "attempt": state.consecutive_length_continuations,
+                "max_continuations": MAX_CONSECUTIVE_LENGTH_CONTINUATIONS,
+            }));
+            if !output.telemetry.is_empty() {
+                continuation_payload.insert(
+                    "model_telemetry".to_owned(),
+                    Value::Object(output.telemetry),
+                );
+            }
+            let draft = draft_with_invocation_context(
+                invocation,
+                LENGTH_CONTINUATION_EVENT.to_owned(),
+                invocation.event_source.clone(),
+                continuation_payload,
+                Some(format!("{LENGTH_CONTINUATION_EVENT}:{continuation_id}")),
+                Some(event_id),
+            );
+            let recorded_id = self.record_durable_draft(result, &continuation_id, draft)?;
+            state.next_model_caused_by = Some(recorded_id);
+            return Ok(RunLoopControl::Continue);
+        }
+        state.consecutive_length_continuations = 0;
+        let tool_calls = assistant_tool_calls(&recorded_message);
         if tool_calls.is_empty() {
-            let proposed_answer = output
-                .message
+            let proposed_answer = recorded_message
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -580,6 +636,7 @@ struct RunState {
     pending_tool_parent_id: Option<String>,
     next_model_caused_by: Option<String>,
     model_calls: usize,
+    consecutive_length_continuations: usize,
     pre_finish_rejections: usize,
     output_schema_rejections: usize,
     started_ms: i64,
@@ -595,6 +652,8 @@ struct UsageMeter {
     total_cached_tokens: u64,
     total_output_tokens: u64,
 }
+
+const CONTEXT_COMPACT_HINT_TOKENS: u64 = 60_000;
 
 impl UsageMeter {
     fn record(&mut self, telemetry: &Map<String, Value>) {
@@ -625,6 +684,10 @@ impl UsageMeter {
             format!("{elapsed_secs:.1}s")
         };
         match self.latest_context_tokens {
+            Some(ctx) if ctx >= CONTEXT_COMPACT_HINT_TOKENS => format!(
+                "[meter] step {step} | context {ctx} tok | total in {} (cached {}) out {} | {elapsed} elapsed | /context/status & /context/compact available",
+                self.total_input_tokens, self.total_cached_tokens, self.total_output_tokens
+            ),
             Some(ctx) => format!(
                 "[meter] step {step} | context {ctx} tok | total in {} (cached {}) out {} | {elapsed} elapsed",
                 self.total_input_tokens, self.total_cached_tokens, self.total_output_tokens

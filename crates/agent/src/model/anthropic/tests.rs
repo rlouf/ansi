@@ -181,6 +181,23 @@ fn translates_tool_choice_variants_and_thinking_budgets() {
 }
 
 #[test]
+fn uses_adaptive_thinking_and_output_effort_for_modern_claude_models() {
+    let mut input = base_input();
+    input.selected_model = Some("claude-opus-5-5".to_owned());
+    input.max_tokens = 8192;
+    input.thinking = Some("high".to_owned());
+    let body = anthropic_request(&input).expect("adaptive high");
+    assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(body["output_config"], json!({"effort": "high"}));
+    assert!(body["max_tokens"].as_u64().unwrap() >= 128_000);
+
+    input.thinking = Some("none".to_owned());
+    let body = anthropic_request(&input).expect("adaptive disabled");
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    assert!(body.get("output_config").is_none());
+}
+
+#[test]
 fn decodes_streaming_thinking_signatures_redacted_thinking_text_and_tool_calls() {
     let decoded = decode_anthropic_stream(&frames(&[
         r#"{"type":"message_start","message":{"id":"msg_123","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":5,"output_tokens":1}}}"#,
@@ -280,20 +297,40 @@ fn unsigned_thinking_blocks_are_omitted_from_replay_payload() {
 }
 
 #[test]
-fn fails_on_max_tokens_refusal_missing_stop_and_error_frame() {
+fn decodes_max_tokens_as_length_preserving_usage_and_signed_thinking() {
+    let decoded = decode_anthropic_stream(&frames(&[
+        r#"{"type":"message_start","message":{"id":"msg_trunc","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Long reasoning chain."}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_trunc_1"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":128000}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]))
+    .expect("max_tokens stream decodes");
+    let choice = &decoded.response["choices"][0];
+    assert_eq!(choice["finish_reason"], "length");
+    assert_eq!(decoded.response["stop_reason"], "max_tokens");
+    assert_eq!(decoded.response["usage"]["completion_tokens"], 128000);
+    assert_eq!(
+        choice["message"][ANTHROPIC_THINKING_FIELD][0]["signature"],
+        "sig_trunc_1"
+    );
+}
+
+#[test]
+fn fails_on_refusal_missing_stop_and_error_frame() {
     let start = r#"{"type":"message_start","message":{"id":"m1","role":"assistant"}}"#;
     let stop = r#"{"type":"message_stop"}"#;
     let check = |items: &[&str], expected: &str| {
         let err = decode_anthropic_stream(&frames(items)).unwrap_err();
         assert_eq!(err.to_string(), expected);
     };
-    for bad in ["max_tokens", "refusal"] {
-        let delta = format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{bad}"}}}}"#);
-        check(
-            &[start, &delta, stop],
-            &format!("model stream failed: completion ended with {bad}"),
-        );
-    }
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#;
+    check(
+        &[start, delta, stop],
+        "model stream failed: completion ended with refusal",
+    );
     check(
         &[
             start,
@@ -546,4 +583,181 @@ fn temperature_is_emitted_without_thinking_and_guarded_with_thinking() {
     let body = anthropic_request(&input).expect("temperature 1.0 allowed with thinking");
     assert!(body.get("temperature").is_none());
     assert!(body.get("thinking").is_some());
+}
+
+#[tokio::test]
+async fn runner_continues_automatically_after_length_truncation_without_running_partial_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LengthThenFinishGateway {
+        calls: usize,
+        captured_requests: Vec<Map<String, Value>>,
+        repeat_length_forever: bool,
+    }
+    impl ModelGateway for LengthThenFinishGateway {
+        fn generate<'a>(
+            &'a mut self,
+            input: &'a ModelInput,
+            _request: &'a ModelRequest,
+            _observer: &'a mut dyn AgentObserver,
+            _abort: &'a dyn AbortSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<ModelOutput, AgentError>> + 'a>> {
+            self.calls += 1;
+            let call = self.calls;
+            let body = anthropic_request(input).expect("valid anthropic request");
+            self.captured_requests.push(body);
+            let repeat = self.repeat_length_forever;
+            Box::pin(async move {
+                if call == 1 || repeat {
+                    return Ok(ModelOutput {
+                        message: msg(
+                            r#"{"role":"assistant","content":"","_anthropic_thinking":[{"type":"thinking","thinking":"Deep math reasoning","signature":"sig_long_1"}],"tool_calls":[{"id":"toolu_cut","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo tru"}}]}"#,
+                        ),
+                        telemetry: msg(
+                            r#"{"id":"msg_cut","model":"claude-opus-5-5","stop_reason":"max_tokens","finish_reason":"length","usage":{"prompt_tokens":2000,"completion_tokens":128000,"total_tokens":130000}}"#,
+                        ),
+                        streamed_content: false,
+                    });
+                }
+                Ok(ModelOutput {
+                    message: msg(r#"{"role":"assistant","content":"Solved."}"#),
+                    telemetry: msg(
+                        r#"{"id":"msg_done","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"prompt_tokens":130500,"completion_tokens":42,"total_tokens":130542}}"#,
+                    ),
+                    streamed_content: true,
+                })
+            })
+        }
+    }
+    struct PanicIfExecuted(AtomicUsize);
+    impl crate::CapabilityExecutor for PanicIfExecuted {
+        fn execute<'a>(
+            &'a mut self,
+            _invocation: &'a crate::CapabilityInvocation,
+            _abort: &'a dyn AbortSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<Map<String, Value>, AgentError>> + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(AgentError::tool("truncated tool_call must not execute")) })
+        }
+    }
+    struct NoopObserver;
+    impl AgentObserver for NoopObserver {
+        fn observe(&mut self, _observation: Observation) {}
+    }
+    struct NoopRecorder;
+    impl crate::DraftRecorder for NoopRecorder {
+        fn record(
+            &mut self,
+            event_id: &str,
+            _draft: &ansi_journal::DraftEvent,
+        ) -> Result<String, AgentError> {
+            Ok(event_id.to_owned())
+        }
+    }
+    struct SeqIds(usize);
+    impl crate::IdSource for SeqIds {
+        fn next_id(&mut self) -> Result<String, AgentError> {
+            self.0 += 1;
+            Ok(format!("evt-{}", self.0))
+        }
+    }
+    struct NoAbort;
+    impl AbortSignal for NoAbort {
+        fn reason(&self) -> Option<crate::AbortReason> {
+            None
+        }
+    }
+    struct ZeroClock;
+    impl crate::Clock for ZeroClock {
+        fn now_millis(&self) -> i64 {
+            0
+        }
+    }
+
+    let caps = vec![crate::bash_capability()];
+    let inv = crate::AgentInvocation {
+        objective: "Solve routing.".into(),
+        allowed_capabilities: vec![caps[0].id.clone()],
+        max_model_calls: 10,
+        model_name: Some("claude-opus-5-5".into()),
+        model_api: Some(ModelApi::AnthropicMessages),
+        thinking: Some("high".into()),
+        max_tokens: 8_192,
+        environment: crate::PromptEnvironment {
+            working_directory: "/workspace".into(),
+            calendar_date: "2026-12-06".into(),
+        },
+        ..crate::AgentInvocation::default()
+    };
+
+    // Case 1: recovers after length truncation without executing partial tool call.
+    let mut gw = LengthThenFinishGateway {
+        calls: 0,
+        captured_requests: Vec::new(),
+        repeat_length_forever: false,
+    };
+    let mut exec = PanicIfExecuted(AtomicUsize::new(0));
+    let mut obs = NoopObserver;
+    let mut rec = NoopRecorder;
+    let mut ids = SeqIds(0);
+    let run = crate::AgentRunner::new(
+        &caps, &mut gw, &mut exec, &mut obs, &mut rec, &mut ids, &NoAbort, &ZeroClock,
+    )
+    .run(&inv)
+    .await
+    .expect("run recovers after length continuation");
+    assert_eq!(run.final_answer, "Solved.");
+    assert_eq!(exec.0.load(Ordering::SeqCst), 0);
+    assert_eq!(run.model_telemetry_calls.len(), 2);
+    assert_eq!(
+        run.model_telemetry_calls[0]["usage"]["completion_tokens"],
+        128000
+    );
+    let second_messages = gw.captured_requests[1]["messages"]
+        .as_array()
+        .expect("messages");
+    assert_eq!(second_messages[1]["role"], "assistant");
+    assert_eq!(
+        second_messages[1]["content"],
+        val(r#"[{"type":"thinking","thinking":"Deep math reasoning","signature":"sig_long_1"}]"#)
+    );
+    assert_eq!(second_messages[2]["role"], "user");
+    assert!(
+        second_messages[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Output token limit hit")
+    );
+    assert!(
+        run.events
+            .iter()
+            .any(|e| e.event_type == "ansi.agent.length_continuation"
+                && e.payload["model_telemetry"]["usage"]["completion_tokens"] == 128000)
+    );
+
+    // Case 2: repeated consecutive length truncations fail cleanly instead of looping.
+    let mut gw_loop = LengthThenFinishGateway {
+        calls: 0,
+        captured_requests: Vec::new(),
+        repeat_length_forever: true,
+    };
+    let mut exec_loop = PanicIfExecuted(AtomicUsize::new(0));
+    let mut obs_loop = NoopObserver;
+    let mut rec_loop = NoopRecorder;
+    let mut ids_loop = SeqIds(0);
+    let err = crate::AgentRunner::new(
+        &caps,
+        &mut gw_loop,
+        &mut exec_loop,
+        &mut obs_loop,
+        &mut rec_loop,
+        &mut ids_loop,
+        &NoAbort,
+        &ZeroClock,
+    )
+    .run(&inv)
+    .await
+    .expect_err("repeated length truncations must fail cleanly");
+    assert!(err.to_string().contains("output token limit"));
+    assert_eq!(gw_loop.calls, 4);
 }

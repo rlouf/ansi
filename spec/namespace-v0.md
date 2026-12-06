@@ -91,6 +91,7 @@ session's VM sees at `/`.
 | `context/pins.json` | file | active harness-required pins (`created_by: "harness"`) and agent-authored pins (`created_by: "agent"`), with scope, authority, and reason |
 | `context/ctl` | control | one JSON command per line (at most 64 KiB): `compact`, `restore`, `pin`, or `unpin`; refused lines fail with no partial effect (§4.5) |
 | `context/objects/{object}` | file | one immutable trace object belonging to this session's prompt history. The directory is not listable: a client asks for a `b3:...` id it holds |
+| `context/outputs/` | directory | full `stdout`/`stderr` files spilled from oversized `bash` outputs truncated inline during this session (`{seq}-{stream}.log`) |
 | `events/` | directory | triggering event, publishable schemas, and staged event/wait/cancel proposals (§4.4) |
 | `skills/help` | file | index of the skills the session's agent may use |
 | `skills/{name}/` | directory | read-only tree of one skill (`SKILL.md` and companion files), mounted while the session's agent may use it |

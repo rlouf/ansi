@@ -64,7 +64,7 @@ fn event_types(result: &AgentRunResult) -> Vec<String> {
     types
 }
 
-fn tool_result_from_request(request: &Value) -> Value {
+fn tool_result_from_request(request: &Value) -> String {
     let messages = request["messages"]
         .as_array()
         .expect("the model request must contain messages");
@@ -72,10 +72,10 @@ fn tool_result_from_request(request: &Value) -> Value {
         if message["role"] != "tool" {
             continue;
         }
-        let content = message["content"]
+        return message["content"]
             .as_str()
-            .expect("the tool message content must be text");
-        return serde_json::from_str(content).expect("the tool message must contain JSON");
+            .expect("the tool message content must be text")
+            .to_owned();
     }
     panic!("the follow-up model request must contain a tool result")
 }
@@ -189,13 +189,8 @@ async fn runner_streams_http_reads_native_file_and_finishes() {
     assert_eq!(requests[0]["tools"].as_array().map(Vec::len), Some(1));
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "bash");
     let tool_result = tool_result_from_request(&requests[1]);
-    assert_eq!(tool_result["ok"], true);
-    assert!(
-        tool_result["content"][0]["text"]
-            .as_str()
-            .expect("the native read must return text")
-            .contains("ready")
-    );
+    assert!(tool_result.contains("exit 0"), "{tool_result}");
+    assert!(tool_result.contains("ready"), "{tool_result}");
     assert_eq!(
         event_types(&result),
         [

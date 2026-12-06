@@ -20,6 +20,14 @@ const THINKING_LOW_BUDGET: u64 = 2_048;
 const THINKING_MEDIUM_BUDGET: u64 = 8_192;
 const THINKING_HIGH_BUDGET: u64 = 16_384;
 const THINKING_OUTPUT_HEADROOM: u64 = 1_024;
+const ADAPTIVE_THINKING_MIN_MAX_TOKENS: u64 = 128_000;
+
+enum ThinkingConfig {
+    Omit,
+    Disabled,
+    EnabledBudget(u64),
+    AdaptiveEffort(String),
+}
 
 /// Builds one streaming Anthropic Messages request.
 ///
@@ -38,11 +46,12 @@ pub fn anthropic_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
             "model request failed: an anthropic-messages profile must name its model",
         ));
     };
-    let thinking_budget = resolve_thinking_budget(input.thinking.as_deref())?;
-    let max_tokens = match thinking_budget {
-        Some(budget) if input.max_tokens <= budget => {
+    let thinking = resolve_thinking_config(model, input.thinking.as_deref())?;
+    let max_tokens = match &thinking {
+        ThinkingConfig::EnabledBudget(budget) if input.max_tokens <= *budget => {
             budget.saturating_add(THINKING_OUTPUT_HEADROOM)
         }
+        ThinkingConfig::AdaptiveEffort(_) => input.max_tokens.max(ADAPTIVE_THINKING_MIN_MAX_TOKENS),
         _ => input.max_tokens,
     };
 
@@ -65,20 +74,42 @@ pub fn anthropic_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
             json!([{"type": "text", "text": system, "cache_control": ephemeral_cache_control()}]),
         );
     }
-    if let Some(budget) = thinking_budget {
-        if let Some(temperature) = input.temperature
-            && (temperature - 1.0).abs() > f64::EPSILON
-        {
-            return Err(AgentError::model(
-                "model request failed: anthropic-messages requires temperature 1.0 (or omitted) when thinking is enabled",
-            ));
+    match thinking {
+        ThinkingConfig::EnabledBudget(budget) => {
+            if let Some(temperature) = input.temperature
+                && (temperature - 1.0).abs() > f64::EPSILON
+            {
+                return Err(AgentError::model(
+                    "model request failed: anthropic-messages requires temperature 1.0 (or omitted) when thinking is enabled",
+                ));
+            }
+            body.insert(
+                "thinking".to_owned(),
+                json!({"type": "enabled", "budget_tokens": budget}),
+            );
         }
-        body.insert(
-            "thinking".to_owned(),
-            json!({"type": "enabled", "budget_tokens": budget}),
-        );
-    } else if let Some(temperature) = input.temperature {
-        body.insert("temperature".to_owned(), json!(temperature));
+        ThinkingConfig::AdaptiveEffort(effort) => {
+            if let Some(temperature) = input.temperature
+                && (temperature - 1.0).abs() > f64::EPSILON
+            {
+                return Err(AgentError::model(
+                    "model request failed: anthropic-messages requires temperature 1.0 (or omitted) when thinking is enabled",
+                ));
+            }
+            body.insert("thinking".to_owned(), json!({"type": "adaptive"}));
+            body.insert("output_config".to_owned(), json!({"effort": effort}));
+        }
+        ThinkingConfig::Disabled => {
+            body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+            if let Some(temperature) = input.temperature {
+                body.insert("temperature".to_owned(), json!(temperature));
+            }
+        }
+        ThinkingConfig::Omit => {
+            if let Some(temperature) = input.temperature {
+                body.insert("temperature".to_owned(), json!(temperature));
+            }
+        }
     }
     if !input.tools.is_empty() {
         let mut tools: Vec<Value> = input.tools.iter().map(translate_tool).collect();
@@ -99,8 +130,8 @@ pub fn anthropic_request(input: &ModelInput) -> Result<Map<String, Value>, Agent
 /// # Errors
 ///
 /// Returns [`AgentError`] when a frame is invalid, the provider reports an
-/// error, `message_stop` is missing, or `stop_reason` is not `end_turn` or
-/// `tool_use`.
+/// error, `message_stop` is missing, or `stop_reason` is not `end_turn`,
+/// `tool_use`, or `max_tokens`.
 #[cfg(test)]
 pub fn decode_anthropic_stream(frames: &[String]) -> Result<DecodedModelStream, AgentError> {
     let mut decoder = AnthropicStreamDecoder::default();
@@ -450,6 +481,7 @@ impl AnthropicStreamDecoder {
         let finish_reason = match stop_reason.as_str() {
             "end_turn" => "stop",
             "tool_use" => "tool_calls",
+            "max_tokens" => "length",
             other => {
                 return Err(AgentError::model(format!(
                     "model stream failed: completion ended with {other}"
@@ -601,18 +633,56 @@ fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
     map.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn resolve_thinking_budget(thinking: Option<&str>) -> Result<Option<u64>, AgentError> {
+fn uses_adaptive_thinking(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower
+        .find("claude-")
+        .map_or(lower.as_str(), |i| &lower[i..]);
+    if !name.starts_with("claude-") {
+        return false;
+    }
+    const LEGACY_PREFIXES: &[&str] = &[
+        "claude-3",
+        "claude-2",
+        "claude-instant",
+        "claude-sonnet-4-0",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-haiku-4-5",
+        "claude-sonnet-4-5",
+        "claude-opus-4-5",
+    ];
+    !LEGACY_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn resolve_thinking_config(
+    model: &str,
+    thinking: Option<&str>,
+) -> Result<ThinkingConfig, AgentError> {
     let Some(raw) = thinking.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(None);
+        return Ok(ThinkingConfig::Omit);
     };
+    if uses_adaptive_thinking(model) {
+        return match raw {
+            "none" | "off" | "0" => Ok(ThinkingConfig::Disabled),
+            "low" | "medium" | "high" | "xhigh" | "max" => {
+                Ok(ThinkingConfig::AdaptiveEffort(raw.to_owned()))
+            }
+            other => Err(AgentError::model(format!(
+                "model request failed: unsupported anthropic thinking value {other:?}"
+            ))),
+        };
+    }
     match raw {
-        "none" => Ok(None),
-        "low" => Ok(Some(THINKING_LOW_BUDGET)),
-        "medium" => Ok(Some(THINKING_MEDIUM_BUDGET)),
-        "high" => Ok(Some(THINKING_HIGH_BUDGET)),
+        "none" => Ok(ThinkingConfig::Omit),
+        "low" => Ok(ThinkingConfig::EnabledBudget(THINKING_LOW_BUDGET)),
+        "medium" => Ok(ThinkingConfig::EnabledBudget(THINKING_MEDIUM_BUDGET)),
+        "high" => Ok(ThinkingConfig::EnabledBudget(THINKING_HIGH_BUDGET)),
         other => match other.parse::<u64>() {
-            Ok(0) => Ok(None),
-            Ok(budget) => Ok(Some(budget)),
+            Ok(0) => Ok(ThinkingConfig::Omit),
+            Ok(budget) => Ok(ThinkingConfig::EnabledBudget(budget)),
             Err(_) => Err(AgentError::model(format!(
                 "model request failed: unsupported anthropic thinking value {other:?}"
             ))),

@@ -164,15 +164,30 @@ fn project_message(
     if event_type == "tool_result" {
         let call_id = event_text(event, "tool_call_id");
         if !call_id.is_empty() && tool_call_ids.contains(call_id) {
-            let result = event
+            let mut result = event
                 .get("result")
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            let content = match render_plain_tool_result(&result) {
+                Some(plain) => plain,
+                None => {
+                    if let Some(metadata) =
+                        result.get_mut("metadata").and_then(Value::as_object_mut)
+                        && let Some(command) = metadata.get("command").and_then(Value::as_str)
+                    {
+                        let preview = crate::executor::command_preview(command);
+                        if preview != command {
+                            metadata.insert("command".to_owned(), Value::String(preview));
+                        }
+                    }
+                    runtime_json_object(&result)?
+                }
+            };
             return Ok(Some(object(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
-                "content": runtime_json_object(&result)?,
+                "content": content,
             }))));
         }
         let mut rendered = event.clone();
@@ -192,6 +207,98 @@ fn project_message(
         }))));
     }
     Ok(None)
+}
+
+fn render_plain_tool_result(result: &Map<String, Value>) -> Option<String> {
+    const ALLOWED_TOP_KEYS: &[&str] = &["ok", "content", "metadata", "error", "stop"];
+    const SHELL_META_KEYS: &[&str] = &[
+        "command",
+        "status",
+        "duration_ms",
+        "timed_out",
+        "stdout_truncated",
+        "stderr_truncated",
+        "stdout_output_path",
+        "stderr_output_path",
+    ];
+    if result
+        .keys()
+        .any(|key| !ALLOWED_TOP_KEYS.contains(&key.as_str()))
+    {
+        return None;
+    }
+    if let Some(meta) = result.get("metadata")
+        && !meta.is_null()
+    {
+        let meta_obj = meta.as_object()?;
+        if meta_obj
+            .keys()
+            .any(|key| !SHELL_META_KEYS.contains(&key.as_str()))
+        {
+            return None;
+        }
+    }
+    let items = result.get("content")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        if obj.len() != 2 || obj.get("type").and_then(Value::as_str) != Some("text") {
+            return None;
+        }
+        parts.push(obj.get("text")?.as_str()?);
+    }
+    let mut error_line: Option<String> = None;
+    if result.get("ok") == Some(&Value::Bool(false))
+        && let Some(err) = result.get("error").and_then(Value::as_object)
+    {
+        let code = err.get("code").and_then(Value::as_str).unwrap_or("");
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+        // `bash-failed` and `bash-timeout` derive `error.message` directly from the
+        // rendered text content (sometimes flattening all of stdout/stderr onto one
+        // line), so appending it would duplicate output already shown in `parts`.
+        if !matches!(code, "bash-failed" | "bash-timeout")
+            && !msg.is_empty()
+            && !parts.iter().any(|part| part.contains(msg))
+        {
+            error_line = Some(if code.is_empty() {
+                format!("error: {msg}")
+            } else {
+                format!("error ({code}): {msg}")
+            });
+        }
+    }
+    let mut rendered = String::new();
+    let last_is_meter = parts
+        .last()
+        .is_some_and(|part| part.starts_with("[meter] "));
+    let body_len = if error_line.is_some() && last_is_meter {
+        parts.len().saturating_sub(1)
+    } else {
+        parts.len()
+    };
+    for part in &parts[..body_len] {
+        append_plain_part(&mut rendered, part);
+    }
+    if let Some(err_line) = &error_line {
+        append_plain_part(&mut rendered, err_line);
+        if last_is_meter && let Some(meter) = parts.last() {
+            append_plain_part(&mut rendered, meter);
+        }
+    }
+    Some(rendered)
+}
+
+fn append_plain_part(rendered: &mut String, part: &str) {
+    if part.is_empty() {
+        return;
+    }
+    if !rendered.is_empty() && !rendered.ends_with('\n') && !part.starts_with('\n') {
+        rendered.push('\n');
+    }
+    rendered.push_str(part);
 }
 
 fn repair_tool_calls(tool_calls: &[Value]) -> Vec<Value> {

@@ -195,8 +195,9 @@ pub(crate) struct DecodedModelTurn {
 
 impl DecodedModelTurn {
     pub(crate) fn into_model_output(self) -> Result<ModelOutput, AgentError> {
-        match self.finish_reason.as_deref() {
-            Some("stop" | "tool_calls") => {}
+        let is_length = match self.finish_reason.as_deref() {
+            Some("stop" | "tool_calls") => false,
+            Some("length") => true,
             Some(reason) => {
                 return Err(AgentError::model(format!(
                     "model stream failed: completion ended with {reason}"
@@ -207,10 +208,16 @@ impl DecodedModelTurn {
                     "model stream failed: completion finish reason is missing",
                 ));
             }
-        }
+        };
         let mut telemetry = Map::new();
         if let Some(usage) = self.usage {
             telemetry.insert("usage".to_owned(), Value::Object(usage.to_wire_map()));
+        }
+        if is_length {
+            telemetry.insert(
+                "finish_reason".to_owned(),
+                Value::String("length".to_owned()),
+            );
         }
         if let Some(stop_reason) = self.stop_reason {
             telemetry.insert("stop_reason".to_owned(), Value::String(stop_reason));

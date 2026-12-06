@@ -311,20 +311,42 @@ pub fn matching_agent_pin<'a>(
 ///
 /// Returns [`AgentError`] when the component cannot be canonically encoded.
 pub fn estimated_component_tokens(component: &PromptComponent) -> Result<usize, AgentError> {
-    let text = if let Some(message) = &component.message {
+    let char_count = if let Some(message) = &component.message {
         match message.get("content").and_then(Value::as_str) {
-            Some(content) => content.to_owned(),
-            None => compact_json(&Value::Object(message.clone()))?,
+            Some(content) => {
+                let mut count = content.chars().count();
+                if let Some(tool_calls) = message.get("tool_calls") {
+                    count = count.saturating_add(compact_json(tool_calls)?.chars().count());
+                }
+                if let Some(thinking_blocks) =
+                    message.get("_anthropic_thinking").and_then(Value::as_array)
+                {
+                    for block in thinking_blocks {
+                        if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
+                            count = count.saturating_add(thinking.chars().count());
+                        } else if let Some(data) = block.get("data").and_then(Value::as_str) {
+                            count = count.saturating_add(data.chars().count());
+                        }
+                    }
+                }
+                count
+            }
+            None => compact_json(&Value::Object(message.clone()))?
+                .chars()
+                .count(),
         }
     } else {
         let bytes = canonical_json(&Value::Object(component.data.clone()))
             .map_err(|error| AgentError::prompt(error.to_string()))?;
-        String::from_utf8(bytes).map_err(|error| AgentError::prompt(error.to_string()))?
+        String::from_utf8(bytes)
+            .map_err(|error| AgentError::prompt(error.to_string()))?
+            .chars()
+            .count()
     };
-    if text.is_empty() {
+    if char_count == 0 {
         return Ok(0);
     }
-    Ok(text.chars().count().div_ceil(4).max(1))
+    Ok(char_count.div_ceil(4).max(1))
 }
 
 fn estimated_prompt_tokens(components: &[PromptComponent]) -> Result<usize, AgentError> {
