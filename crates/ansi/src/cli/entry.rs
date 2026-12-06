@@ -224,7 +224,7 @@ pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Res
         .filter(|subcommand| !subcommand.is_hide_set())
     {
         let name = subcommand.get_name();
-        let distance = edit_distance(prompt, name);
+        let distance = ansi_transport::action::cli::levenshtein(prompt, name);
         if distance <= tolerated_distance(name) && distance < best_distance {
             suggestion = Some(name.to_owned());
             best_distance = distance;
@@ -250,31 +250,6 @@ const fn tolerated_distance(name: &str) -> usize {
     } else {
         2
     }
-}
-
-fn edit_distance(left: &str, right: &str) -> usize {
-    let left = left.chars().collect::<Vec<_>>();
-    let right = right.chars().collect::<Vec<_>>();
-    let mut previous = Vec::with_capacity(right.len().saturating_add(1));
-    for index in 0..=right.len() {
-        previous.push(index);
-    }
-    for (left_index, left_character) in left.iter().enumerate() {
-        let mut current = Vec::with_capacity(right.len().saturating_add(1));
-        current.push(left_index.saturating_add(1));
-        for (right_index, right_character) in right.iter().enumerate() {
-            let substitution = if left_character == right_character {
-                previous[right_index]
-            } else {
-                previous[right_index].saturating_add(1)
-            };
-            let deletion = previous[right_index.saturating_add(1)].saturating_add(1);
-            let insertion = current[right_index].saturating_add(1);
-            current.push(substitution.min(deletion).min(insertion));
-        }
-        previous = current;
-    }
-    previous[right.len()]
 }
 
 fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {

@@ -8,6 +8,18 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+/// Resolves a local store from the explicit path, environment or home directory.
+pub fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, &'static str> {
+    if let Some(path) =
+        explicit.or_else(|| std::env::var_os("ANSI_SESSION_STORE").map(PathBuf::from))
+    {
+        return Ok(path);
+    }
+    let home = std::env::var_os("HOME")
+        .ok_or("HOME is not set; pass --session-store to choose the runtime database")?;
+    Ok(PathBuf::from(home).join(".ansi/ansi.sqlite"))
+}
+
 /// Local options understood by the runtime launcher.
 #[derive(Serialize, Deserialize)]
 pub struct Prepare {

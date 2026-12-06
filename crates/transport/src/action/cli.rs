@@ -914,7 +914,8 @@ fn did_you_mean<'a>(unknown: &str, candidates: &[&'a str]) -> Option<&'a str> {
     best.map(|(cand, _)| cand)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// Counts single-character edits for command and option suggestions.
+pub fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() {

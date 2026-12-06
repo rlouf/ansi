@@ -3,7 +3,7 @@ use crate::{AcpArgs, AcpError, serve_stdio};
 use ansi_protocol::SessionIndexEntry;
 use ansi_remote::{
     Endpoint, Runtime, Session, endpoint,
-    local::{Owner, Prepare, discover},
+    local::{Owner, Prepare, database_path, discover},
 };
 use std::path::{Path, PathBuf};
 
@@ -46,14 +46,8 @@ pub fn serve_local(
     }
     let database = if args.ephemeral {
         None
-    } else if let Some(path) =
-        store.or_else(|| std::env::var_os("ANSI_SESSION_STORE").map(PathBuf::from))
-    {
-        Some(path)
     } else {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| AcpError::Session("HOME is not set; pass --session-store".into()))?;
-        Some(PathBuf::from(home).join(".ansi/ansi.sqlite"))
+        Some(database_path(store).map_err(|error| AcpError::Session(error.into()))?)
     };
     let local = Local {
         args,

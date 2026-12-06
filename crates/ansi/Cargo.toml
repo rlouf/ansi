@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 ansi-journal = { path = "../journal", optional = true }
-ansi-transport = { path = "../transport", optional = true }
+ansi-transport = { path = "../transport", features = ["invoke"], optional = true }
 ansi-plugin = { path = "../plugin", optional = true }
 clap = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

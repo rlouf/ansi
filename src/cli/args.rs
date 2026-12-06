@@ -130,18 +130,7 @@ impl SharedArgs {
 }
 
 pub fn database_path(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    if let Some(path) = std::env::var_os("ANSI_SESSION_STORE") {
-        return Ok(PathBuf::from(path));
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return Err(super::usage_error(
-            "HOME is not set; pass --session-store to choose the runtime database",
-        ));
-    };
-    Ok(PathBuf::from(home).join(".ansi").join("ansi.sqlite"))
+    ansi_remote::local::database_path(explicit).map_err(super::usage_error)
 }
 
 #[derive(Debug, Subcommand)]

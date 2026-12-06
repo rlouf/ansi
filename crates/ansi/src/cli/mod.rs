@@ -1,31 +1,27 @@
-//! Composes the `ansi` binary from the interpreter, the line interface, and the runtime client.
-//!
-//! Each command owns its argument struct and runner. This module keeps only
-//! the shared error type and the helpers every runner needs.
+//! Workspace commands and runtime startup after the local CLI handoff.
 
 mod delegation;
 mod entry;
 mod init;
 mod inspect;
 mod new;
-
 mod observer;
 mod ops;
-
 mod plugins;
 mod repl;
 mod run;
 mod serve;
 mod session;
 mod shell;
-
 mod terminal;
+
 use ansi_frontend::setup as vm;
 
 pub use self::entry::run_coding_cli;
 
 use ansi_cli::cli::{CliError, args, io_error, output, session_backend_error, usage_error};
 use std::future::Future;
+
 /// How a command prints what it found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OutputFormat {
