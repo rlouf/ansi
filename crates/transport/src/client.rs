@@ -1,6 +1,6 @@
 //! A synchronous client for host-side access to the same mounted files.
 
-use rs9p::{Data, FCall, GetAttrMask, Msg};
+use rs9p::{Data, FCall, GetAttrMask};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -199,11 +199,7 @@ impl Client {
         Ok(())
     }
     fn exchange(&mut self, body: FCall) -> io::Result<FCall> {
-        let mut bytes = Vec::new();
-        rs9p::serialize::write_msg(&mut bytes, &Msg { tag: 1, body }).map_err(io::Error::other)?;
-        self.stream
-            .write_all(&(bytes.len() as u32 + 4).to_le_bytes())?;
-        self.stream.write_all(&bytes)?;
+        self.stream.write_all(&crate::encode_frame(1, body)?)?;
         let mut size = [0; 4];
         self.stream.read_exact(&mut size)?;
         let size = u32::from_le_bytes(size) as usize;

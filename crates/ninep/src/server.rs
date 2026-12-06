@@ -194,10 +194,9 @@ async fn send(
         (Dialect::Plain, FCall::RlOpen { qid, iounit }) => FCall::ROpen { qid, iounit },
         (_dialect, body) => body,
     };
-    let mut bytes = Vec::new();
-    rs9p::serialize::write_msg(&mut bytes, &Msg { tag, body }).map_err(io::Error::other)?;
-    output.write_u32_le(bytes.len() as u32 + 4).await?;
-    output.write_all(&bytes).await
+    output
+        .write_all(&ansi_transport::encode_frame(tag, body)?)
+        .await
 }
 
 /// An error as the dialect carries it: a Linux errno, or its text.
