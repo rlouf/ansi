@@ -2,35 +2,32 @@
 //! model server and the host-side test shell controller.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 
 mod support;
 use support::{scripted_model, sse_frames};
 
-struct AcpClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
+#[path = "support/acp.rs"]
+mod acp;
+use acp::AcpClient;
 
-impl AcpClient {
-    fn spawn(home: &std::path::Path, workspace: &std::path::Path, standalone: bool) -> Self {
-        let cli = std::path::Path::new(env!("CARGO_BIN_EXE_ansi"));
-        let mut command = if standalone {
-            Command::new(cli.with_file_name("ansi-acp"))
-        } else {
-            Command::new(cli)
-        };
-        command.arg("-C").arg(workspace);
-        if !standalone {
-            command.arg("acp");
-        }
-        let mut child = command
+fn spawn(home: &std::path::Path, workspace: &std::path::Path, standalone: bool) -> AcpClient {
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_ansi"));
+    let mut command = if standalone {
+        Command::new(cli.with_file_name("ansi-acp"))
+    } else {
+        Command::new(cli)
+    };
+    command.arg("-C").arg(workspace);
+    if !standalone {
+        command.arg("acp");
+    }
+    AcpClient::spawn(
+        command
             .env("HOME", home)
             .env("ZDOTDIR", home)
             .env(
@@ -38,67 +35,12 @@ impl AcpClient {
                 env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
             )
             .env_remove("ANSI_SESSION")
-            .arg("--ephemeral")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn ansi acp");
-        let stdin = child.stdin.take().expect("acp stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("acp stdout"));
-        Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-        }
-    }
-
-    fn send(&mut self, value: &Value) {
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        writeln!(stdin, "{value}").expect("write jsonrpc");
-        stdin.flush().expect("flush jsonrpc");
-    }
-
-    /// Reads messages until the response with `id` arrives, collecting any
-    /// interleaved notifications along the way.
-    fn request(&mut self, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-        let mut notifications = Vec::new();
-        loop {
-            let mut line = String::new();
-            let count = self.stdout.read_line(&mut line).expect("read jsonrpc line");
-            assert!(count > 0, "ansi acp exited before replying to id={id}");
-            let message: Value = serde_json::from_str(line.trim()).expect("valid jsonrpc");
-            if message.get("id") == Some(&json!(id)) {
-                return (message, notifications);
-            }
-            notifications.push(message);
-        }
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let status = self.child.wait().expect("wait ansi acp");
-        assert!(status.success(), "ansi acp exited with {status}");
-    }
+            .arg("--ephemeral"),
+    )
 }
 
 #[test]
 fn acp_lifecycle_streams_thoughts_tools_and_replays_history() {
-    exercise_lifecycle(false);
-}
-
-#[test]
-fn standalone_acp_streams_tools_and_replays_history() {
-    exercise_lifecycle(true);
-}
-
-fn exercise_lifecycle(standalone: bool) {
     let (endpoint, model) = scripted_model(
         vec![
             sse_frames(&[
@@ -125,7 +67,7 @@ fn exercise_lifecycle(standalone: bool) {
     )
     .expect("write ansi.toml");
 
-    let mut client = AcpClient::spawn(home.path(), &workspace, standalone);
+    let mut client = spawn(home.path(), &workspace, false);
 
     // 1. initialize
     let (init, _) = client.request(
@@ -234,5 +176,53 @@ fn exercise_lifecycle(standalone: bool) {
     assert_eq!(unknown["error"]["code"], -32601);
 
     client.finish();
-    model.join().expect("mock model thread finished");
+    let requests = model.join().expect("mock model thread finished");
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn standalone_ephemeral_sessions_share_one_private_runtime_until_eof() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let (url, model) = scripted_model(
+        vec![
+            support::answer_stream(&["one"]),
+            support::answer_stream(&["two"]),
+        ],
+        Duration::ZERO,
+    );
+    fs::write(
+        root.path().join("ansi.toml"),
+        format!("[[models]]\nname = 'default'\nmodel = 'mock'\nurl = '{url}'\ndefault = true\n"),
+    )
+    .unwrap();
+    let mut client = spawn(home.path(), root.path(), true);
+    client.request(1, "initialize", json!({"protocolVersion":1}));
+    let mut ids = Vec::new();
+    for seq in [2, 4] {
+        let (new, _) = client.request(seq, "session/new", json!({"cwd":root.path()}));
+        let id = new["result"]["sessionId"].as_str().expect("session id");
+        let (reply, _) = client.request(
+            seq + 1,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"hello"}]}),
+        );
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        ids.push(id.to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let (_, history) = client.request(
+        6,
+        "session/load",
+        json!({"sessionId":ids[0],"cwd":root.path()}),
+    );
+    assert!(
+        history
+            .iter()
+            .any(|item| item["params"]["update"]["content"]["text"] == "one"),
+        "{history:?}"
+    );
+    client.finish();
+    model.join().unwrap();
+    assert!(!home.path().join(".ansi/ansi.sqlite").exists());
 }

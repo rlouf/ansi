@@ -14,7 +14,7 @@ clap = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 shell-words = { workspace = true, optional = true }
 signal-hook = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 
 ansi-frontend = { path = "../frontend" }
 ansi-remote = { path = "../remote" }
@@ -31,7 +31,7 @@ uuid.workspace = true
 
 [features]
 default = ["tui"]
-tui = ["dep:ansi-cli", "dep:ansi-ui", "dep:ansi-journal", "dep:ansi-transport", "dep:ansi-plugin", "dep:clap", "dep:serde", "dep:shell-words", "dep:signal-hook", "dep:tempfile"]
+tui = ["dep:ansi-cli", "dep:ansi-ui", "dep:ansi-journal", "dep:ansi-transport", "dep:ansi-plugin", "dep:clap", "dep:serde", "dep:shell-words", "dep:signal-hook"]
 
 [[bin]]
 name = "ansi-runtime"

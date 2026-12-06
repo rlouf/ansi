@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 
 struct Local {
     args: AcpArgs,
-    database: PathBuf,
+    database: Option<PathBuf>,
     owner: Option<Owner>,
-    _guard: Option<tempfile::TempDir>,
 }
 pub(super) struct Sessions {
     runtime: Option<Runtime>,
@@ -45,28 +44,21 @@ pub fn serve_local(
             ));
         }
     }
-    let guard = if args.ephemeral {
-        Some(tempfile::tempdir()?)
-    } else {
+    let database = if args.ephemeral {
         None
-    };
-    let database = match (
-        &guard,
-        store.or_else(|| std::env::var_os("ANSI_SESSION_STORE").map(PathBuf::from)),
-    ) {
-        (Some(dir), _) => dir.path().join("ansi.sqlite"),
-        (_, Some(path)) => path,
-        _ => PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| AcpError::Session("HOME is not set; pass --session-store".into()))?,
-        )
-        .join(".ansi/ansi.sqlite"),
+    } else if let Some(path) =
+        store.or_else(|| std::env::var_os("ANSI_SESSION_STORE").map(PathBuf::from))
+    {
+        Some(path)
+    } else {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| AcpError::Session("HOME is not set; pass --session-store".into()))?;
+        Some(PathBuf::from(home).join(".ansi/ansi.sqlite"))
     };
     let local = Local {
         args,
         database,
         owner: None,
-        _guard: guard,
     };
     serve_stdio(Sessions {
         runtime: None,
@@ -102,19 +94,15 @@ impl Sessions {
     ) -> Result<Session, AcpError> {
         let session = if let Some(local) = &mut self.local {
             let args = &local.args;
-            let (runtime, session, owner) = Prepare {
+            let (runtime, session) = Prepare {
                 workspace: workspace.to_owned(),
                 database: local.database.clone(),
-                ephemeral: args.ephemeral,
                 agent: args.agent.clone(),
                 model: args.model.clone(),
                 max_steps: args.max_steps,
                 resume,
             }
-            .open()?;
-            if owner.is_some() {
-                local.owner = owner;
-            }
+            .open(&mut local.owner)?;
             self.runtime = Some(runtime);
             session
         } else {
@@ -133,8 +121,8 @@ impl Sessions {
             return Ok(runtime.sessions()?);
         }
         if let Some(local) = &self.local
-            && !local.args.ephemeral
-            && let Some(socket) = discover(&local.database)?
+            && let Some(database) = &local.database
+            && let Some(socket) = discover(database)?
         {
             return Ok(Runtime::connect(Endpoint::Unix(socket))?.sessions()?);
         }

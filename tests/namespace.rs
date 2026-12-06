@@ -22,6 +22,8 @@ use ansi_ninep::{ActionReply, ActionRequest, Client, Endpoint};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/acp.rs"]
+mod acp;
 mod support;
 
 const VECTOR: &str = concat!(
@@ -469,7 +471,6 @@ asyncio.run(main())
 
 #[test]
 fn standalone_clients_share_sessions_without_a_local_runtime_or_workspace() {
-    use std::io::Write;
     let (url, model) = support::scripted_model(
         [
             "ready",
@@ -541,39 +542,18 @@ fn standalone_clients_share_sessions_without_a_local_runtime_or_workspace() {
         "first prompt",
     ]);
     assert_eq!(serde_json::from_str::<Value>(&retry).unwrap(), receipt);
-    let mut acp = command("ansi-acp")
-        .args([
-            "--connect",
-            &tcp,
-            "--agent",
-            "researcher",
-            "-C",
-            "/nonexistent/editor/path",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = acp.stdin.take().unwrap();
-    let mut replies = BufReader::new(acp.stdout.take().unwrap());
-    let mut request = |id: u64, method: &str, params: Value| {
-        writeln!(
-            input,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )
-        .unwrap();
-        let mut updates = Vec::new();
-        loop {
-            let mut line = String::new();
-            assert!(replies.read_line(&mut line).unwrap() > 0);
-            let reply: Value = serde_json::from_str(&line).unwrap();
-            if reply["id"] == id {
-                assert!(reply.get("error").is_none(), "{reply}");
-                break (reply["result"].clone(), updates);
-            }
-            updates.push(reply);
-        }
+    let mut acp = acp::AcpClient::spawn(command("ansi-acp").args([
+        "--connect",
+        &tcp,
+        "--agent",
+        "researcher",
+        "-C",
+        "/nonexistent/editor/path",
+    ]));
+    let mut request = |id, method: &str, params| {
+        let (reply, updates) = acp.request(id, method, params);
+        assert!(reply.get("error").is_none(), "{reply}");
+        (reply["result"].clone(), updates)
     };
     request(1, "initialize", json!({"protocolVersion":1}));
     let (_, history) = request(
@@ -591,8 +571,7 @@ fn standalone_clients_share_sessions_without_a_local_runtime_or_workspace() {
     let other = created["sessionId"].as_str().unwrap();
     let (result, _) = request(5, "session/prompt", prompt(other));
     assert_eq!(result["stopReason"], "end_turn");
-    drop(input);
-    assert!(acp.wait().unwrap().success());
+    acp.finish();
     let history = run(&["--connect", &unix, "show", id]);
     assert!(history.contains("second answer"), "{history}");
     assert!(run(&["--connect", &tcp, "show", other]).contains("third answer"));

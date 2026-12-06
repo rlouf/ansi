@@ -7,44 +7,68 @@ use ansi_remote::local::{Prepare, Prepared};
 use std::io::{self, BufRead, Write};
 
 pub(super) fn session() -> Result<u8, CliError> {
-    let mut input = io::stdin().lock();
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    let request: Prepare = serde_json::from_str(&line)?;
-    let result = open(request);
-    let reply = result
-        .as_ref()
-        .map(|(host, owner)| Prepared {
-            socket: host.socket().to_owned(),
-            id: host.session_name().to_owned(),
-            agent: host.agent_slug().to_owned(),
-            revision: host.revision_id().to_owned(),
-            owner: *owner,
-        })
-        .map_err(ToString::to_string);
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &reply)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    drop(out);
-    if matches!(result, Ok((_, true))) {
-        io::copy(&mut input, &mut io::sink())?;
+    let mut temporary = None;
+    let mut owner = None;
+    for line in io::stdin().lock().lines() {
+        let request: Prepare = serde_json::from_str(&line?)?;
+        let ephemeral = request.database.is_none();
+        let database = match &request.database {
+            Some(path) => path.clone(),
+            None => {
+                let dir = match &temporary {
+                    Some(dir) => dir,
+                    None => temporary.insert(tempfile::tempdir()?),
+                };
+                dir.path().join("ansi.sqlite")
+            }
+        };
+        let result = open(
+            request,
+            database,
+            owner.as_ref().map(InteractiveHost::socket),
+        );
+        let reply = result
+            .as_ref()
+            .map(|host| Prepared {
+                socket: host.socket().to_owned(),
+                id: host.session_name().to_owned(),
+                agent: host.agent_slug().to_owned(),
+                revision: host.revision_id().to_owned(),
+            })
+            .map_err(ToString::to_string);
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, &reply)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        if !ephemeral {
+            break;
+        }
+        if owner.is_none() {
+            owner = result.ok();
+        }
     }
-    drop(result);
     Ok(0)
 }
 
-fn open(options: Prepare) -> Result<(InteractiveHost, bool), CliError> {
+fn open(
+    options: Prepare,
+    database: std::path::PathBuf,
+    owned: Option<&std::path::Path>,
+) -> Result<InteractiveHost, CliError> {
+    let ephemeral = options.database.is_none();
     let Prepare {
         workspace,
-        database,
         agent,
         model,
         max_steps,
         resume,
-        ephemeral,
+        ..
     } = options;
-    let mut socket = served_socket(&database)?;
+    let mut socket = if ephemeral {
+        owned.map(std::path::Path::to_owned)
+    } else {
+        served_socket(&database)?
+    };
     if socket.is_none() {
         if ephemeral && resume.is_some() {
             return Err("no active temporary runtime".into());
@@ -58,7 +82,7 @@ fn open(options: Prepare) -> Result<(InteractiveHost, bool), CliError> {
     }
     if let Some(selector) = resume {
         let socket = socket.ok_or("missing session runtime")?;
-        return Ok((InteractiveHost::connect_session(&socket, &selector)?, false));
+        return Ok(InteractiveHost::connect_session(&socket, &selector)?);
     }
     let agent = match agent {
         Some(slug) => InteractiveAgent::Declared(slug),
@@ -74,7 +98,7 @@ fn open(options: Prepare) -> Result<(InteractiveHost, bool), CliError> {
         step_budget: max_steps.map(StepBudget::Limited).unwrap_or_default(),
     };
     match socket {
-        Some(socket) => Ok((InteractiveHost::attach(config, &socket)?, false)),
-        None => Ok((InteractiveHost::open(config)?, true)),
+        Some(socket) => Ok(InteractiveHost::attach(config, &socket)?),
+        None => Ok(InteractiveHost::open(config)?),
     }
 }

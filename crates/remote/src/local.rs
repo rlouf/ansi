@@ -12,8 +12,8 @@ use std::process::{Child, Command, Stdio};
 #[derive(Serialize, Deserialize)]
 pub struct Prepare {
     pub workspace: PathBuf,
-    pub database: PathBuf,
-    pub ephemeral: bool,
+    /// The runtime owns temporary storage when this is absent.
+    pub database: Option<PathBuf>,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub max_steps: Option<NonZeroUsize>,
@@ -27,7 +27,6 @@ pub struct Prepared {
     pub id: String,
     pub agent: String,
     pub revision: String,
-    pub owner: bool,
 }
 pub(super) struct Binding {
     pub revision: String,
@@ -70,15 +69,18 @@ pub fn discover(database: &Path) -> io::Result<Option<PathBuf>> {
 
 impl Prepare {
     /// Prepares one local binding and connects to the runtime's public socket.
-    pub fn open(self) -> io::Result<(Runtime, Session, Option<Owner>)> {
-        let mut child = Owner(
-            launcher()?
-                .arg("prepare-session")
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
+    pub fn open(self, owner: &mut Option<Owner>) -> io::Result<(Runtime, Session)> {
+        if owner.is_none() {
+            *owner = Some(Owner(
+                launcher()?
+                    .arg("prepare-session")
+                    .process_group(0)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?,
+            ));
+        }
+        let child = owner.as_mut().expect("launcher started");
         let input = child
             .0
             .stdin
@@ -89,10 +91,13 @@ impl Prepare {
         let output = child
             .0
             .stdout
-            .take()
+            .as_mut()
             .ok_or_else(|| invalid("missing launch reply"))?;
         let mut line = String::new();
         BufReader::new(output).read_line(&mut line)?;
+        if self.database.is_some() {
+            *owner = None;
+        }
         let reply: Result<Prepared, String> = serde_json::from_str(&line).map_err(invalid)?;
         let prepared = reply.map_err(io::Error::other)?;
         let runtime = Runtime::connect(Endpoint::Unix(prepared.socket))?;
@@ -110,6 +115,6 @@ impl Prepare {
                 frontend: format!("frontend-{}", uuid::Uuid::new_v4()),
             }),
         };
-        Ok((runtime, session, prepared.owner.then_some(child)))
+        Ok((runtime, session))
     }
 }

@@ -13,10 +13,11 @@ ansi-protocol = { path = "../protocol" }
 clap.workspace = true
 ansi-interpreter = { path = "../interpreter" }
 uuid.workspace = true
-tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
