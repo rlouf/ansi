@@ -2008,9 +2008,30 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
     let (events_socket, events_session) = (socket.clone(), session.clone());
     let events = thread::spawn(move || {
         let mut client = Client::attach(&events_socket, &events_session).expect("attach");
+        // Transient observations can arrive before the next durable cursor.
+        let fid = client.open_for_reading("sessions/self/events").unwrap();
         client
-            .read_at("sessions/self/events", last_cursor)
-            .expect("the parked read completes")
+            .set_reply_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = client
+                .read_fid_at(&fid, last_cursor + bytes.len() as u64)
+                .expect("the parked read completes");
+            assert!(
+                !chunk.is_empty(),
+                "event stream closed before the next commit"
+            );
+            bytes.extend(chunk);
+            if bytes.ends_with(b"\n")
+                && bytes.split(|byte| *byte == b'\n').any(|line| {
+                    serde_json::from_slice::<Value>(line)
+                        .is_ok_and(|event| event["cursor"].is_u64())
+                })
+            {
+                break bytes;
+            }
+        }
     });
     let (progress_socket, progress_session) = (socket.clone(), session.clone());
     let progress = thread::spawn(move || {

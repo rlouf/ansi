@@ -2969,14 +2969,14 @@ fn a_spawned_session_can_be_cancelled_by_name_and_resumed() {
     let (started, running) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let mut first = true;
-    let server = FakeServer::routed(2, move |_request| {
+    let server = FakeServer::routed_optional(2, move |_request| {
         if first {
             first = false;
             started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(15)).unwrap();
-            assistant_stream("Interrupted answer")
+            None
         } else {
-            assistant_stream("Resumed answer")
+            Some(assistant_stream("Resumed answer"))
         }
     });
     let workspace = Workspace::new(&server);
