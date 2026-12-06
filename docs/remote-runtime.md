@@ -30,6 +30,45 @@ Later sends inherit the pinned configuration. Explicit revision/context
 supplied by existing frontends continue to work. A repeated keyed send returns
 the retained queue item, turn number and run ID.
 
+## CLI and ACP
+
+Run the server in a workspace that declares an agent named `researcher`.
+Keep the listener on loopback or reach it through a trusted tunnel. Anyone
+who can connect has full runtime access.
+
+```sh
+ansi runtime serve --listen 127.0.0.1:5640
+```
+
+On the client, put `--connect` first. The binaries can run without a local
+runtime installation. The same commands accept `unix:///absolute/socket`.
+
+```sh
+endpoint=tcp://127.0.0.1:5640
+ansi --connect "$endpoint" status
+ansi --connect "$endpoint" --agent researcher 'Summarize recent changes'
+ansi --connect "$endpoint" ls
+ansi --connect "$endpoint" --resume SESSION 'What changed last week?'
+ansi --connect "$endpoint" show SESSION
+ansi-acp --connect "$endpoint" --agent researcher
+```
+
+Omit the prompt in a terminal to enter the remote REPL. It supports plain
+prompts, `/show TURN` and `/fork TURN`. Local model selection, workspace
+inspection and shell attachment stay local. Use `--jsonl` for interpreter
+events, or `--no-wait` for a receipt containing the session, key, turn,
+queue item and run. A retry needs the same session ID, key, text and
+structured input. Pass `--input '{"number":42}'` for an agent that accepts
+this object. Use `ansi --connect "$endpoint" cancel SESSION RUN` to cancel
+one run.
+
+Editors can also launch `ansi acp --connect ENDPOINT --agent NAME`.
+The editor's working directory is metadata in remote mode. Agent selection
+and workspace access stay under the runtime's control. An explicit agent is
+required for a new remote ACP session. Loading an existing session uses the
+retained agent. Remote ACP rejects local model, step-budget, database and
+ephemeral overrides.
+
 ## SDK
 
 See [Python SDK](../sdk/python/README.md). The minimal high-level types are
@@ -49,8 +88,7 @@ binding must be limited to a trusted isolated network.
 
 ## Follow-ups
 
-The Rust 9P client and server now share a transport-neutral endpoint and codec.
-Remote CLI and ACP still need endpoint plumbing above the client library. Interactive PTY attachment requires a
+Interactive PTY attachment requires a
 separate terminal transport or a namespace-backed terminal stream. Workspace
 and agent provisioning, TypeScript, browser transport, identity, per-client
 authorization and multi-tenancy are outside this first implementation.

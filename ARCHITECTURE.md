@@ -17,21 +17,31 @@ the Agent Client Protocol server (**acp**, `crates/acp`, `src/cli/acp.rs`,
 which connects editors such as Zed, Toad, JetBrains, and Neovim over stdio)
 all drive it the same way, and it has no opinion about terminals.
 
-The terminal (`ansi-cli`) and editor (`ansi-acp`) binaries use the same
-interactive client in `crates/frontend/src/client`. Its backend reads and
-writes the versioned namespace through `ansi-client`. The `ansi-session`
-crate defines the shared records, session requests, journal reader interface,
-and projections. Both the server and the clients use those definitions.
+The terminal (`ansi-cli`) and editor (`ansi-acp`) share the typed session
+client in `ansi-remote`. It speaks the versioned namespace via `ansi-client`
+and the synchronous 9P codec in `ansi-transport`. Wire records and pure
+transcript projections live in `ansi-protocol`. Both the host's journal
+readers and the clients use the same projection functions.
 
-The sibling `ansi-runtime` executable owns the actor, listeners, plugin
-service, guest bindings, and database writer. The launcher resolves it beside
-the running executable and clears inherited session and plugin credentials.
-Foreground serving replaces the CLI process so signals and exit status reach
-the owner. A detached runtime outlives its clients. For an ephemeral session,
-the frontend passes the initial revision over a private pipe and keeps the
-pipe open until shutdown. EOF releases the child even if the frontend exits
-abruptly. Once ready, the child serves the same 9P files as a detached runtime.
-Rust embedders can still use `ansi_host::InteractiveHost` with `LocalServer`.
+With `--connect`, neither frontend opens a store, loads a project, or starts
+a companion process. The first send names a declared agent. The runtime
+pins the revision and resolves the working directory. The client subscribes
+to progress before submission and cancels by the reserved run ID.
+
+The default `ansi-runtime` also contains local workspace handlers. The CLI
+parses the command, handles namespace operations, ACP and remote sessions
+directly, and replaces itself with its sibling for workspace-dependent work.
+This preserves local onboarding, offline inspection, plugin management, the
+full local REPL and shell integration. The local handlers use the existing
+project and launch machinery in `crates/frontend`. The headless build omits
+these CLI handlers.
+
+Local ACP asks the sibling runtime to prepare a session. Its private startup
+pipe carries launch settings and a pinned binding. All prompts, progress,
+cancellation and history use 9P. Closing the pipe releases an ephemeral
+owner. Detached runtimes outlive clients. Runtime startup strips inherited
+session and plugin credentials. Rust embedders can still use
+`ansi_host::InteractiveHost` with `LocalServer`.
 
 ## The socket
 
@@ -298,12 +308,12 @@ client of it without reading anything of ours but the `help` files.
   Internal implementation protocols (such as the VM shell
   controller) are not public runtime APIs and are outside this rule.
 - **Keep frontends independently buildable.** CI builds each binary alone
-  and checks the normal and build dependency graphs for `ansi-host`.
+  and rejects execution, storage, provider, validation and provisioning
+  dependencies in the normal and build graphs of both clients and shared libraries.
   The CLI integration tests use the host as a development dependency.
   The `ansi` library in `crates/ansi` preserves the embedding API.
-- **Keep runtime writes with the owner.** Session clients read with
-  `JournalRead` and `Projection` over 9P. Live mutations go through the
-  actor. Offline inspection and export can read a local database directly.
+- **Keep runtime writes with the owner.** Session clients read through 9P. Live mutations go through the
+  actor. Offline inspection and export run in the runtime companion with read-only access.
   Offline import runs in `ansi-runtime` under the exclusive database lease
   and refuses a database served by another runtime.
 - **Every module opens with why.** The first comment says what the module
