@@ -329,33 +329,6 @@ async fn sessions_preserve_independent_shell_state() {
 }
 
 #[tokio::test]
-async fn slow_session_does_not_block_another_session() {
-    let directory = TestDirectory::create();
-    let TestDirectory { root } = &directory;
-    create_workspace(root, "alpha");
-    create_workspace(root, "beta");
-    let requests =
-        b"{\"type\":\"open\",\"id\":\"1\",\"session\":\"alpha\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
-{\"type\":\"open\",\"id\":\"2\",\"session\":\"beta\",\"actor\":\"p-42\",\"workspace\":\"beta\"}\n\
-{\"type\":\"exec\",\"id\":\"slow\",\"session\":\"alpha\",\"command\":\"sleep 0.2; printf slow\"}\n\
-{\"type\":\"exec\",\"id\":\"fast\",\"session\":\"beta\",\"command\":\"printf fast\"}\n";
-
-    let responses = run_protocol(root, requests, ProtocolLimits::default()).await;
-
-    let mut fast = None;
-    let mut slow = None;
-    for (index, response) in responses.iter().enumerate() {
-        match response.id() {
-            Some("fast") => fast = Some(index),
-            Some("slow") => slow = Some(index),
-            Some(_) => {}
-            None => {}
-        }
-    }
-    assert!(fast.unwrap() < slow.unwrap());
-}
-
-#[tokio::test]
 async fn commands_remain_ordered_within_a_session() {
     let directory = TestDirectory::create();
     let TestDirectory { root } = &directory;
@@ -427,20 +400,11 @@ async fn abort_terminates_active_and_queued_commands_before_shutdown() {
     assert!(!alpha.join("queued-ran").exists());
 }
 
-#[tokio::test]
-async fn abort_acknowledgement_allows_a_fresh_session() {
+async fn reopen_after_ack(first_requests: &[u8], second_requests: &[u8]) -> Vec<CommandResponse> {
     let directory = TestDirectory::create();
     let TestDirectory { root } = &directory;
     create_workspace(root, "alpha");
     create_actor(root, "p-42");
-    let first_requests =
-        b"{\"type\":\"open\",\"id\":\"1\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
-{\"type\":\"exec\",\"id\":\"2\",\"session\":\"agent\",\"command\":\"sleep 30\"}\n\
-{\"type\":\"abort\",\"id\":\"3\",\"session\":\"agent\"}\n";
-    let second_requests =
-        b"{\"type\":\"open\",\"id\":\"4\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
-{\"type\":\"exec\",\"id\":\"5\",\"session\":\"agent\",\"command\":\"printf fresh\"}\n\
-{\"type\":\"shutdown\"}\n";
     let (mut request_writer, request_reader) = tokio::io::duplex(64 * 1024);
     let (response_writer, response_reader) = tokio::io::duplex(64 * 1024);
     let protocol = run_with_limits(
@@ -470,13 +434,27 @@ async fn abort_acknowledgement_allows_a_fresh_session() {
         tokio::join!(protocol, client)
     })
     .await
-    .expect("abort acknowledgement did not release the workspace");
+    .expect("acknowledgement did not release the workspace");
 
     protocol_result.unwrap();
     let mut responses = Vec::new();
     for line in output.lines() {
         responses.push(serde_json::from_str::<CommandResponse>(line).unwrap());
     }
+    responses
+}
+
+#[tokio::test]
+async fn abort_acknowledgement_allows_a_fresh_session() {
+    let first_requests =
+        b"{\"type\":\"open\",\"id\":\"1\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
+{\"type\":\"exec\",\"id\":\"2\",\"session\":\"agent\",\"command\":\"sleep 30\"}\n\
+{\"type\":\"abort\",\"id\":\"3\",\"session\":\"agent\"}\n";
+    let second_requests =
+        b"{\"type\":\"open\",\"id\":\"4\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
+{\"type\":\"exec\",\"id\":\"5\",\"session\":\"agent\",\"command\":\"printf fresh\"}\n\
+{\"type\":\"shutdown\"}\n";
+    let responses = reopen_after_ack(first_requests, second_requests).await;
     assert_eq!(
         response_error(response(&responses, "2")),
         Some("session aborted")
@@ -553,10 +531,6 @@ async fn abort_rejects_later_session_requests() {
 
 #[tokio::test]
 async fn close_allows_a_clean_reopen_after_acknowledgement() {
-    let directory = TestDirectory::create();
-    let TestDirectory { root } = &directory;
-    create_workspace(root, "alpha");
-    create_actor(root, "p-42");
     let first_requests =
         b"{\"type\":\"open\",\"id\":\"1\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
 {\"type\":\"exec\",\"id\":\"2\",\"session\":\"agent\",\"command\":\"export VALUE=old\"}\n\
@@ -564,39 +538,7 @@ async fn close_allows_a_clean_reopen_after_acknowledgement() {
     let second_requests = b"{\"type\":\"open\",\"id\":\"4\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
 {\"type\":\"exec\",\"id\":\"5\",\"session\":\"agent\",\"command\":\"printf '%s' \\\"${VALUE-unset}\\\"\"}\n\
 {\"type\":\"shutdown\"}\n";
-    let (mut request_writer, request_reader) = tokio::io::duplex(64 * 1024);
-    let (response_writer, response_reader) = tokio::io::duplex(64 * 1024);
-    let protocol = run_with_limits(
-        request_reader,
-        response_writer,
-        root.to_path_buf(),
-        root.join("actors"),
-        test_shell_command,
-        ProtocolLimits::default(),
-        |_| Ok(()),
-    );
-    let client = async {
-        request_writer.write_all(V1_HELLO_REQUEST).await.unwrap();
-        request_writer.write_all(first_requests).await.unwrap();
-        let mut response_reader = BufReader::new(response_reader);
-        let mut output = String::new();
-        for _index in 0..4 {
-            response_reader.read_line(&mut output).await.unwrap();
-        }
-        request_writer.write_all(second_requests).await.unwrap();
-        request_writer.shutdown().await.unwrap();
-        response_reader.read_to_string(&mut output).await.unwrap();
-        output
-    };
-
-    let (protocol_result, output) = tokio::join!(protocol, client);
-
-    protocol_result.unwrap();
-    let mut responses = Vec::new();
-    for line in output.lines() {
-        responses.push(serde_json::from_str::<CommandResponse>(line).unwrap());
-    }
-
+    let responses = reopen_after_ack(first_requests, second_requests).await;
     assert!(matches!(
         response(&responses, "3"),
         CommandResponse::Closed { .. }
@@ -618,25 +560,23 @@ async fn closing_a_slow_session_does_not_block_another_session() {
         b"{\"type\":\"open\",\"id\":\"1\",\"session\":\"alpha\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
 {\"type\":\"open\",\"id\":\"2\",\"session\":\"beta\",\"actor\":\"p-42\",\"workspace\":\"beta\"}\n\
 {\"type\":\"exec\",\"id\":\"slow\",\"session\":\"alpha\",\"command\":\"sleep 0.2; printf slow\"}\n\
+{\"type\":\"exec\",\"id\":\"before\",\"session\":\"beta\",\"command\":\"printf before\"}\n\
 {\"type\":\"close\",\"id\":\"close\",\"session\":\"alpha\"}\n\
 {\"type\":\"exec\",\"id\":\"fast\",\"session\":\"beta\",\"command\":\"printf fast\"}\n";
 
     let responses = run_protocol(root, requests, ProtocolLimits::default()).await;
 
-    let mut fast = None;
-    let mut slow = None;
-    let mut close = None;
-    for (index, response) in responses.iter().enumerate() {
-        match response.id() {
-            Some("fast") => fast = Some(index),
-            Some("slow") => slow = Some(index),
-            Some("close") => close = Some(index),
-            Some(_) => {}
-            None => {}
-        }
-    }
-    assert!(fast.unwrap() < slow.unwrap());
-    assert!(slow.unwrap() < close.unwrap());
+    let position = |id| {
+        responses
+            .iter()
+            .position(|reply| reply.id() == Some(id))
+            .unwrap()
+    };
+    assert_eq!(result_output(response(&responses, "before")), "before");
+    assert_eq!(result_output(response(&responses, "fast")), "fast");
+    assert!(position("before") < position("slow"));
+    assert!(position("fast") < position("slow"));
+    assert!(position("slow") < position("close"));
 }
 
 #[tokio::test]
