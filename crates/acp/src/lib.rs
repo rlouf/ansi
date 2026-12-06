@@ -21,8 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use ansi_interpreter::{InterpreterEvent, TurnInspection};
-use ansi_protocol::SessionIndexEntry;
+use ansi_remote::Session;
 mod remote;
 pub use remote::{serve_local, serve_remote};
 use serde_json::{Value, json};
@@ -33,29 +32,6 @@ use protocol::{
     PromptParams, TurnTranslator, error_response, extract_prompt_text, initialize_result,
     ok_response, parse_message, session_update,
 };
-
-/// Supplies sessions to the ACP wire adapter without coupling it to a store.
-pub trait SessionBackend {
-    /// Resolves editor metadata under the selected workspace policy.
-    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf, String>;
-    /// Opens a new session or resumes a selector and returns its interrupt flag.
-    fn open_session(
-        &mut self,
-        workspace: &Path,
-        resume: Option<String>,
-    ) -> Result<(String, Arc<AtomicBool>), AcpError>;
-    /// Returns the transcript for a loaded session.
-    fn history(&self, id: &str) -> Result<Vec<TurnInspection>, AcpError>;
-    /// Lists the runtime's retained sessions.
-    fn sessions(&self) -> Result<Vec<SessionIndexEntry>, AcpError>;
-    /// Submits a prompt and emits interpreter events until the turn ends.
-    fn submit(
-        &mut self,
-        id: &str,
-        prompt: String,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<(), AcpError>;
-}
 
 /// Failures reported while running the ACP stdio server.
 #[derive(Debug)]
@@ -107,7 +83,7 @@ type CancellationMap = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 /// # Errors
 ///
 /// Returns [`AcpError`] on stdio framing failures or unrecoverable startup errors.
-pub fn serve_stdio(backend: impl SessionBackend) -> Result<(), AcpError> {
+fn serve_stdio(backend: remote::Sessions) -> Result<(), AcpError> {
     let cancellations: CancellationMap = Arc::new(Mutex::new(BTreeMap::new()));
     let (tx, rx) = mpsc::channel::<ReaderEvent>();
     let reader_cancellations = Arc::clone(&cancellations);
@@ -188,12 +164,18 @@ fn read_stdin_loop(tx: mpsc::Sender<ReaderEvent>, cancellations: CancellationMap
     }
 }
 
-struct AcpServer<B> {
-    backend: B,
-    sessions: BTreeMap<String, (PathBuf, Arc<AtomicBool>)>,
+struct OpenSession {
+    session: Session,
+    workspace: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+struct AcpServer {
+    backend: remote::Sessions,
+    sessions: BTreeMap<String, OpenSession>,
     cancellations: CancellationMap,
 }
-impl<B: SessionBackend> AcpServer<B> {
+impl AcpServer {
     fn handle_message(
         &mut self,
         message: IncomingMessage,
@@ -350,27 +332,38 @@ impl<B: SessionBackend> AcpServer<B> {
             Err(message) => return Ok(error_response(Some(id), ERR_INVALID_PARAMS, message)),
         };
         let session_id = params.session_id;
-        let Some((_, flag)) = self.sessions.get(&session_id) else {
+        let Some(open) = self.sessions.get_mut(&session_id) else {
             return Ok(error_response(
                 Some(id),
                 ERR_INVALID_PARAMS,
                 format!("unknown session `{session_id}`; call session/new or session/load first"),
             ));
         };
-        flag.store(false, Ordering::SeqCst);
+        open.cancel.store(false, Ordering::SeqCst);
         let mut translator = TurnTranslator::default();
         let mut write_failure: Option<AcpError> = None;
-        let result = self.backend.submit(&session_id, prompt, &mut |event| {
-            if write_failure.is_some() {
-                return;
-            }
-            for update in translator.translate(&event) {
-                if let Err(error) = write_json_line(writer, &session_update(&session_id, update)) {
-                    write_failure = Some(error);
-                    break;
+        let disconnected = open.session.disconnection_flag();
+        let result = self.backend.runtime()?.prompt(
+            &mut open.session,
+            &prompt,
+            None,
+            &uuid::Uuid::new_v4().to_string(),
+            &open.cancel,
+            &mut |event| {
+                if write_failure.is_some() {
+                    return;
                 }
-            }
-        });
+                for update in translator.translate(&event) {
+                    if let Err(error) =
+                        write_json_line(writer, &session_update(&session_id, update))
+                    {
+                        disconnected.store(true, Ordering::SeqCst);
+                        write_failure = Some(error);
+                        break;
+                    }
+                }
+            },
+        );
         if let Some(error) = write_failure {
             return Err(error);
         }
@@ -388,18 +381,30 @@ impl<B: SessionBackend> AcpServer<B> {
         workspace: &Path,
         resume: Option<String>,
     ) -> Result<String, AcpError> {
-        let (id, flag) = self.backend.open_session(workspace, resume)?;
+        let session = self.backend.open_session(workspace, resume)?;
+        let id = session.id().to_owned();
+        let flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut flags) = self.cancellations.lock() {
             flags.insert(id.clone(), flag.clone());
         }
-        self.sessions
-            .insert(id.clone(), (workspace.to_owned(), flag));
+        self.sessions.insert(
+            id.clone(),
+            OpenSession {
+                workspace: workspace.to_owned(),
+                session,
+                cancel: flag,
+            },
+        );
         Ok(id)
     }
     fn replay_session_history(&self, session_id: &str) -> Result<Vec<Value>, AcpError> {
         let mut translator = TurnTranslator::default();
         let mut updates = Vec::new();
-        for inspection in self.backend.history(session_id)? {
+        let open = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| AcpError::Session("unknown session".into()))?;
+        for inspection in self.backend.runtime()?.history(&open.session)? {
             updates.extend(translator.replay_turn(&inspection));
         }
         Ok(updates)
@@ -428,7 +433,8 @@ impl<B: SessionBackend> AcpServer<B> {
             });
         }
         // Include newly opened sessions that have not submitted a turn yet.
-        for (session_id, (workspace, _)) in &self.sessions {
+        for (session_id, open) in &self.sessions {
+            let workspace = &open.workspace;
             if seen.contains(session_id) {
                 continue;
             }

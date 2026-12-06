@@ -1,14 +1,11 @@
 //! Only local sessions consult a workspace. Both modes use the same 9P client.
-use crate::{AcpArgs, AcpError, SessionBackend, serve_stdio};
-use ansi_interpreter::{InterpreterEvent, TurnInspection};
+use crate::{AcpArgs, AcpError, serve_stdio};
 use ansi_protocol::SessionIndexEntry;
 use ansi_remote::{
     Endpoint, Runtime, Session, endpoint,
     local::{Owner, Prepare, discover},
 };
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::AtomicBool};
 
 struct Local {
     args: AcpArgs,
@@ -16,12 +13,11 @@ struct Local {
     owner: Option<Owner>,
     _guard: Option<tempfile::TempDir>,
 }
-struct Sessions {
+pub(super) struct Sessions {
     runtime: Option<Runtime>,
     local: Option<Local>,
     agent: Option<String>,
     cwd: PathBuf,
-    sessions: BTreeMap<String, (Session, Arc<AtomicBool>)>,
 }
 
 /// Serves ACP against a trusted runtime without inspecting the editor's filesystem.
@@ -32,7 +28,6 @@ pub fn serve_remote(address: &str, agent: Option<String>, cwd: PathBuf) -> Resul
         local: None,
         agent,
         cwd,
-        sessions: BTreeMap::new(),
     })
 }
 
@@ -78,18 +73,16 @@ pub fn serve_local(
         local: Some(local),
         agent: None,
         cwd: cwd.canonicalize()?,
-        sessions: BTreeMap::new(),
     })
 }
 impl Sessions {
-    fn runtime(&self) -> Result<&Runtime, AcpError> {
+    pub(super) fn runtime(&self) -> Result<&Runtime, AcpError> {
         self.runtime
             .as_ref()
             .ok_or_else(|| AcpError::Session("no active runtime".into()))
     }
-}
-impl SessionBackend for Sessions {
-    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf, String> {
+
+    pub(super) fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf, String> {
         let path = cwd.map(Path::new).unwrap_or(&self.cwd);
         if self.local.is_none() {
             return Ok(path.to_owned());
@@ -102,11 +95,11 @@ impl SessionBackend for Sessions {
         }
         path.canonicalize().map_err(|error| error.to_string())
     }
-    fn open_session(
+    pub(super) fn open_session(
         &mut self,
         workspace: &Path,
         resume: Option<String>,
-    ) -> Result<(String, Arc<AtomicBool>), AcpError> {
+    ) -> Result<Session, AcpError> {
         let session = if let Some(local) = &mut self.local {
             let args = &local.args;
             let (runtime, session, owner) = Prepare {
@@ -132,12 +125,10 @@ impl SessionBackend for Sessions {
                 })?)?,
             }
         };
-        let id = session.id().to_owned();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.sessions.insert(id.clone(), (session, cancel.clone()));
-        Ok((id, cancel))
+        Ok(session)
     }
-    fn sessions(&self) -> Result<Vec<SessionIndexEntry>, AcpError> {
+
+    pub(super) fn sessions(&self) -> Result<Vec<SessionIndexEntry>, AcpError> {
         if let Some(runtime) = &self.runtime {
             return Ok(runtime.sessions()?);
         }
@@ -148,36 +139,5 @@ impl SessionBackend for Sessions {
             return Ok(Runtime::connect(Endpoint::Unix(socket))?.sessions()?);
         }
         Ok(Vec::new())
-    }
-    fn history(&self, id: &str) -> Result<Vec<TurnInspection>, AcpError> {
-        let (session, _) = self
-            .sessions
-            .get(id)
-            .ok_or_else(|| AcpError::Session("unknown session".into()))?;
-        Ok(self.runtime()?.history(session)?)
-    }
-    fn submit(
-        &mut self,
-        id: &str,
-        prompt: String,
-        emit: &mut dyn FnMut(InterpreterEvent),
-    ) -> Result<(), AcpError> {
-        let (session, flag) = self
-            .sessions
-            .get_mut(id)
-            .ok_or_else(|| AcpError::Session("unknown session".into()))?;
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| AcpError::Session("no active runtime".into()))?;
-        runtime.prompt(
-            session,
-            &prompt,
-            None,
-            &uuid::Uuid::new_v4().to_string(),
-            flag,
-            emit,
-        )?;
-        Ok(())
     }
 }
