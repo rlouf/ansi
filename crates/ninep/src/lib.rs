@@ -136,12 +136,17 @@ impl Server {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (ready, readiness) = mpsc::sync_channel(1);
         let socket = path.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let handle = runtime.handle().clone();
         let served = filesystem.clone();
         let thread = std::thread::Builder::new().name("ansi-ninep".into()).spawn(move || {
+            // Construct and drop the runtime on the serving thread. If spawning fails,
+            // the caller may itself be inside an async runtime.
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _sent = ready.send(Err(error));
+                    return;
+                }
+            };
             runtime.block_on(async move {
                 let serving = server::serve(served, &socket);
                 tokio::pin!(serving);
@@ -154,17 +159,20 @@ impl Server {
                 };
                 tokio::select! {
                     result = &mut serving => { let _sent = ready.send(Err(io::Error::other(format!("9P server stopped: {result:?}")))); return; }
-                    result = startup => { if result.is_err() { let _sent = ready.send(result); return; } }
+                    result = startup => { if let Err(error) = result { let _sent = ready.send(Err(error)); return; } }
                 }
-                let _sent = ready.send(Ok(()));
+                let _sent = ready.send(Ok(tokio::runtime::Handle::current()));
                 tokio::select! { _result = &mut serving => {}, _result = stopped => {} }
             });
         })?;
         let startup = readiness.recv().map_err(io::Error::other)?;
-        if let Err(error) = startup {
-            let _joined = thread.join();
-            return Err(error);
-        }
+        let handle = match startup {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _joined = thread.join();
+                return Err(error);
+            }
+        };
         Ok(Self {
             tree,
             filesystem,
