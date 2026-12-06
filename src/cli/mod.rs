@@ -1,35 +1,26 @@
-//! Composes the `ansi` binary from the interpreter, the line interface, and the runtime client.
-//!
-//! Each command owns its argument struct and runner. This module keeps only
-//! the shared error type and the helpers every runner needs.
-
-mod acp;
-
-mod args;
-mod delegation;
-mod entry;
-mod init;
-mod inspect;
-mod new;
-mod ninep;
-mod observer;
-mod ops;
-mod output;
-mod plugins;
-mod repl;
-mod run;
-mod serve;
-mod session;
-mod shell;
+//! Command grammar, namespace clients and the local launcher boundary.
+pub mod acp;
+pub mod args;
+pub mod init;
+pub mod inspect;
+pub mod new;
+pub mod ninep;
+pub mod ops;
+pub mod output;
+pub mod plugins;
+mod remote;
+pub mod repl;
+pub mod serve;
 mod shim;
-mod terminal;
-use ansi_frontend::setup as vm;
-
-pub use self::entry::run_coding_cli;
-
+use args::{Cli, Command, root_command};
+use clap::FromArgMatches;
+use std::os::unix::process::CommandExt;
+use std::process::ExitCode;
+const SOCKET_VARIABLE: &str = "ANSI_PLUGIN_SOCKET";
+const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
+
 use std::io;
 
 /// Reports a failed command-line invocation.
@@ -55,14 +46,14 @@ pub enum CliError {
 }
 
 /// The exit code of a run whose reader went away, as the shell reports SIGPIPE.
-const EXIT_BROKEN_PIPE: u8 = 141;
+pub const EXIT_BROKEN_PIPE: u8 = 141;
 /// The exit code of an invalid command line.
-const EXIT_USAGE: u8 = 2;
+pub const EXIT_USAGE: u8 = 2;
 /// The exit code of any other failure.
-const EXIT_FAILURE: u8 = 1;
+pub const EXIT_FAILURE: u8 = 1;
 
 impl CliError {
-    const fn exit_code(&self) -> u8 {
+    pub const fn exit_code(&self) -> u8 {
         match self {
             Self::BrokenPipe => EXIT_BROKEN_PIPE,
             Self::Usage { message: _message } => EXIT_USAGE,
@@ -94,55 +85,118 @@ impl From<io::Error> for CliError {
     }
 }
 
-/// How a command prints what it found.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OutputFormat {
-    /// Lines for a person.
-    Text,
-    /// One JSON document.
-    Json,
-}
-
-impl OutputFormat {
-    const fn from_json_flag(json: bool) -> Self {
-        if json { Self::Json } else { Self::Text }
-    }
-}
-
-fn usage_error(message: impl Into<String>) -> CliError {
+pub fn usage_error(message: impl Into<String>) -> CliError {
     CliError::Usage {
         message: message.into(),
     }
 }
 
-fn session_backend_error(error: impl fmt::Display) -> CliError {
+pub fn session_backend_error(error: impl fmt::Display) -> CliError {
     CliError::Session {
         message: error.to_string(),
     }
 }
 
-fn io_error(error: impl fmt::Display) -> CliError {
+pub fn io_error(error: impl fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
     }
 }
 
 /// Runs `future` to completion on a fresh single-threaded async runtime.
-fn block_on<T>(future: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| io_error(format!("cannot start the async runtime: {error}")))?;
-    runtime.block_on(future)
+/// Recognizes the shell helpers by the name the binary was run as. Only
+/// `ansi` and `ansi-*` run the command line: any other name is taken as a
+/// helper, so a plugin alias left on a PATH is refused with guidance and
+/// never read as a prompt.
+fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
+    let program = arguments.first()?;
+    let program = std::path::Path::new(program).file_name()?.to_str()?;
+    if program == "ansi-invoke" {
+        return Some(program.to_owned());
+    }
+    if program == "ansi" || program.starts_with("ansi-") {
+        return None;
+    }
+    Some(program.to_owned())
 }
 
-/// Returns the active runtime socket for `shared`, starting a durable runtime
-/// if none is currently serving its database.
-fn ensure_runtime_socket(shared: &args::SharedArgs) -> Result<std::path::PathBuf, CliError> {
-    let database = shared.database()?;
-    let workspace = shared.workspace()?;
-    match ansi_frontend::served_socket(&database).map_err(session_backend_error)? {
-        Some(socket) => Ok(socket),
-        None => ansi_frontend::ensure_runtime(&workspace, &database).map_err(session_backend_error),
+/// Handles namespace-only commands directly and hands local work to the installed runtime.
+pub fn run_coding_cli() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(program) = helper_program(&args) {
+        return shim::run_shell_helper(
+            &program,
+            args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        );
     }
+    let first = args.get(1).and_then(|a| a.to_str()).unwrap_or_default();
+    let result = if first == "--connect" || first.starts_with("--connect=") {
+        remote::run(args)
+    } else if first.starts_with("__shell-") {
+        launch(args)
+    } else {
+        let matches = root_command().get_matches_from(&args);
+        let cli = Cli::from_arg_matches(&matches).expect("matches validated by clap");
+        match cli.command {
+            Some(Command::Acp(acp)) => {
+                reject_run_options(&matches).and_then(|()| acp::run_acp(acp, cli.shared))
+            }
+            Some(Command::NineP(ninep)) => {
+                reject_run_options(&matches).and_then(|()| ninep::run_ninep(ninep, cli.shared))
+            }
+            _ => launch(args),
+        }
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+fn launch(args: Vec<std::ffi::OsString>) -> Result<u8, CliError> {
+    let sibling = std::env::current_exe()?.with_file_name("ansi-runtime");
+    let error = std::process::Command::new(sibling)
+        .arg("local-cli")
+        .args(args)
+        .exec();
+    Err(session_backend_error(format!(
+        "cannot launch sibling ansi-runtime for a local command: {error}"
+    )))
+}
+use args::SharedArgs;
+use clap::{ArgMatches, Args as _, CommandFactory, parser::ValueSource};
+pub fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
+    reject_run_options_except(matches, &[])
+}
+
+pub fn reject_non_spawn_run_options(matches: &ArgMatches) -> Result<(), CliError> {
+    reject_run_options_except(matches, &["model", "agent", "name"])
+}
+
+fn reject_run_options_except(matches: &ArgMatches, allowed: &[&str]) -> Result<(), CliError> {
+    let command = Cli::command();
+    let shared = SharedArgs::group_id();
+    let shared: Vec<&str> = command
+        .get_groups()
+        .filter(|group| Some(group.get_id()) == shared.as_ref())
+        .flat_map(|group| group.get_args())
+        .map(clap::Id::as_str)
+        .collect();
+    let given = command
+        .get_arguments()
+        .filter(|argument| !argument.is_hide_set())
+        .map(|argument| argument.get_id().as_str())
+        .filter(|id| !shared.contains(id) && !allowed.contains(id))
+        .any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
+    if given {
+        return Err(usage_error(
+            "session options cannot be used with an administrative command",
+        ));
+    }
+    Ok(())
 }

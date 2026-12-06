@@ -4,8 +4,7 @@ use std::env;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
-use clap::parser::ValueSource;
-use clap::{ArgMatches, Args as _, CommandFactory, FromArgMatches};
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use clap_complete::Shell;
 
 use super::acp::run_acp;
@@ -23,30 +22,12 @@ use super::plugins::run_plugins;
 use super::serve::{run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_shell_control};
-use super::shim::run_shell_helper;
+
 use super::{CliError, OutputFormat, io_error, usage_error};
 use crate::ui::terminal::{stderr_is_terminal, zsh};
 
-/// Runs the `ansi` command line and returns the process exit code.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::process::ExitCode;
-///
-/// fn main() -> ExitCode {
-///     ansi_cli::run_coding_cli()
-/// }
-/// ```
-pub fn run_coding_cli() -> ExitCode {
-    let arguments = env::args_os().collect::<Vec<_>>();
-    if let Some(program) = helper_program(&arguments) {
-        let mut argv = Vec::with_capacity(arguments.len().saturating_sub(1));
-        for argument in arguments.iter().skip(1) {
-            argv.push(argument.to_string_lossy().into_owned());
-        }
-        return run_shell_helper(&program, argv);
-    }
+/// Executes a local workspace command after the frontend process handoff.
+pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     let literal_prompt = arguments.iter().any(|argument| argument == "--");
     if let Some(command) = arguments.get(1).and_then(|argument| argument.to_str())
         && command.starts_with("__shell-")
@@ -246,22 +227,6 @@ fn report_result(result: Result<u8, CliError>) -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-/// Recognizes the shell helpers by the name the binary was run as. Only
-/// `ansi` and `ansi-*` run the command line: any other name is taken as a
-/// helper, so a plugin alias left on a PATH is refused with guidance and
-/// never read as a prompt.
-fn helper_program(arguments: &[std::ffi::OsString]) -> Option<String> {
-    let program = arguments.first()?;
-    let program = std::path::Path::new(program).file_name()?.to_str()?;
-    if program == "ansi-invoke" {
-        return Some(program.to_owned());
-    }
-    if program == "ansi" || program.starts_with("ansi-") {
-        return None;
-    }
-    Some(program.to_owned())
-}
-
 /// A prompt within [`tolerated_distance`] of a command name is almost
 /// always a typo; the person can force the literal prompt with `--`.
 pub(super) fn protect_root_command_typos(cli: &Cli, literal_prompt: bool) -> Result<(), CliError> {
@@ -440,37 +405,7 @@ fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliEr
 /// but the shared ones is a run option, and clap records which ones the
 /// command line set, so an option added to [`CliSessionArgs`] is refused
 /// without being listed here.
-pub(super) fn reject_run_options(matches: &ArgMatches) -> Result<(), CliError> {
-    reject_run_options_except(matches, &[])
-}
-
-fn reject_non_spawn_run_options(matches: &ArgMatches) -> Result<(), CliError> {
-    reject_run_options_except(matches, &["model", "agent", "name"])
-}
-
-fn reject_run_options_except(matches: &ArgMatches, allowed: &[&str]) -> Result<(), CliError> {
-    let command = Cli::command();
-    let shared = SharedArgs::group_id();
-    let shared: Vec<&str> = command
-        .get_groups()
-        .filter(|group| Some(group.get_id()) == shared.as_ref())
-        .flat_map(|group| group.get_args())
-        .map(clap::Id::as_str)
-        .collect();
-    let given = command
-        .get_arguments()
-        .filter(|argument| !argument.is_hide_set())
-        .map(|argument| argument.get_id().as_str())
-        .filter(|id| !shared.contains(id) && !allowed.contains(id))
-        .any(|id| matches.value_source(id) == Some(ValueSource::CommandLine));
-    if given {
-        return Err(usage_error(
-            "session options cannot be used with an administrative command",
-        ));
-    }
-    Ok(())
-}
-
+pub(super) use ansi_cli::cli::{reject_non_spawn_run_options, reject_run_options};
 pub(super) fn completion_script(shell: Shell) -> Vec<u8> {
     let mut command = Cli::command();
     let mut completion = Vec::new();

@@ -1,39 +1,13 @@
-//! The `ansi plugins` commands: add, configure, doctor, install, connect, inspect, and remove.
-
-mod add;
-mod auth;
-mod cache;
-mod configure;
-mod doctor;
-mod inspect;
-mod inventory;
-mod lifecycle;
-mod live;
-mod manifest_io;
-mod picker;
-
 use clap::{Args, Subcommand, ValueEnum};
-
-use super::{CliError, OutputFormat};
-pub(super) use inventory::{offline_plugin_checks, ready_mcp_plugins};
-
-/// The plugins that ship with ansi.
-pub(super) const BUNDLED: &[(&str, &str)] = &[
-    ("drive", include_str!("../../plugins/drive/plugin.yaml")),
-    ("gmail", include_str!("../../plugins/gmail/plugin.yaml")),
-    ("granola", include_str!("../../plugins/granola/plugin.yaml")),
-    ("linear", include_str!("../../plugins/linear/plugin.yaml")),
-];
-
 /// `ansi plugins` arguments.
 #[derive(Debug, Args)]
-pub(super) struct PluginsArgs {
+pub struct PluginsArgs {
     #[command(subcommand)]
-    pub(super) command: PluginsCommand,
+    pub command: PluginsCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub(super) enum PluginsCommand {
+pub enum PluginsCommand {
     #[command(about = "List installed plugins and their auth status")]
     List(super::args::JsonArgs),
     #[command(
@@ -83,7 +57,7 @@ pub(super) enum PluginsCommand {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub(super) enum AddAuthMode {
+pub enum AddAuthMode {
     #[default]
     Auto,
     None,
@@ -93,358 +67,315 @@ pub(super) enum AddAuthMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub(super) enum StdioCwdArg {
+pub enum StdioCwdArg {
     #[default]
     Workspace,
     Plugin,
 }
 
-impl From<StdioCwdArg> for ansi_plugin::StdioCwd {
-    fn from(value: StdioCwdArg) -> Self {
-        match value {
-            StdioCwdArg::Workspace => Self::Workspace,
-            StdioCwdArg::Plugin => Self::Plugin,
-        }
-    }
-}
-
 #[derive(Debug, Args)]
-pub(super) struct AddArgs {
+pub struct AddArgs {
     #[arg(
         value_name = "NAME_OR_URL",
         help = "Plugin name, or an HTTP MCP URL when omitting the name"
     )]
-    pub(super) target: Option<String>,
+    pub target: Option<String>,
     #[arg(
         value_name = "URL",
         help = "Streamable HTTP MCP URL (when an explicit name is given first)"
     )]
-    pub(super) url: Option<String>,
+    pub url: Option<String>,
     #[arg(
         last = true,
         value_name = "COMMAND",
         help = "Host-side stdio MCP command after `--` (e.g. `-- npx -y @modelcontextprotocol/server-postgres`)"
     )]
-    pub(super) command: Vec<String>,
+    pub command: Vec<String>,
     #[arg(long, value_enum, default_value_t = AddAuthMode::Auto, help = "Authentication mode for HTTP MCPs")]
-    pub(super) auth: AddAuthMode,
+    pub auth: AddAuthMode,
     #[arg(
         long,
         value_name = "HEADER",
         help = "HTTP header name for API-key auth (implies --auth header)"
     )]
-    pub(super) auth_header: Option<String>,
+    pub auth_header: Option<String>,
     #[arg(
         long,
         value_name = "PREFIX",
         help = "Prefix prepended to the API key for --auth-header (e.g. 'Key ')"
     )]
-    pub(super) auth_prefix: Option<String>,
+    pub auth_prefix: Option<String>,
     #[arg(
         long,
         value_name = "VAR",
         help = "Host environment variable holding the bearer token or API key"
     )]
-    pub(super) auth_env: Option<String>,
+    pub auth_env: Option<String>,
     #[arg(
         long,
         value_name = "TOKEN",
         conflicts_with = "token_stdin",
         help = "Static bearer token or API key to store"
     )]
-    pub(super) token: Option<String>,
+    pub token: Option<String>,
     #[arg(
         long,
         conflicts_with = "token",
         help = "Read static bearer token or API key from stdin"
     )]
-    pub(super) token_stdin: bool,
+    pub token_stdin: bool,
     #[arg(
         long = "header",
         value_name = "NAME=VALUE",
         help = "Static non-secret HTTP header sent on every MCP request (repeatable)"
     )]
-    pub(super) headers: Vec<String>,
+    pub headers: Vec<String>,
     #[arg(
         long = "scope",
         value_name = "SCOPE",
         help = "OAuth scope to request (repeatable)"
     )]
-    pub(super) scopes: Vec<String>,
+    pub scopes: Vec<String>,
     #[arg(
         long,
         value_name = "ID",
         conflicts_with = "client_id_env",
         help = "Pre-registered OAuth client ID"
     )]
-    pub(super) client_id: Option<String>,
+    pub client_id: Option<String>,
     #[arg(
         long,
         value_name = "VAR",
         conflicts_with = "client_id",
         help = "Env var holding a pre-registered OAuth client ID"
     )]
-    pub(super) client_id_env: Option<String>,
+    pub client_id_env: Option<String>,
     #[arg(
         long,
         value_name = "VAR",
         help = "Env var holding a pre-registered OAuth client secret"
     )]
-    pub(super) client_secret_env: Option<String>,
+    pub client_secret_env: Option<String>,
     #[arg(
         long = "env",
         value_name = "VAR",
         help = "Host environment variable name forwarded to a stdio MCP process (repeatable)"
     )]
-    pub(super) env: Vec<String>,
+    pub env: Vec<String>,
     #[arg(long, value_enum, default_value_t = StdioCwdArg::Workspace, help = "Working directory for a stdio MCP process")]
-    pub(super) cwd: StdioCwdArg,
+    pub cwd: StdioCwdArg,
     #[arg(
         long,
         value_name = "TEXT",
         help = "One-line plugin description (defaults to server metadata)"
     )]
-    pub(super) description: Option<String>,
+    pub description: Option<String>,
     #[arg(
         long,
         help = "Write the plugin under <workspace>/plugins/<name> instead of ~/.ansi/plugins/<name>"
     )]
-    pub(super) project: bool,
+    pub project: bool,
     #[arg(long, conflicts_with_all = ["read_write", "all"], help = "Select only read-only tools without opening the picker")]
-    pub(super) read_only: bool,
+    pub read_only: bool,
     #[arg(long, conflicts_with_all = ["read_only", "all"], help = "Select read and write tools without opening the picker")]
-    pub(super) read_write: bool,
+    pub read_write: bool,
     #[arg(long, conflicts_with_all = ["read_only", "read_write"], help = "Select all discovered tools without opening the picker")]
-    pub(super) all: bool,
+    pub all: bool,
     #[arg(
         long = "allow",
         value_name = "TOOL[:PERM]",
         help = "Explicitly allow a tool (e.g. list_issues:read); repeatable"
     )]
-    pub(super) allow: Vec<String>,
+    pub allow: Vec<String>,
     #[arg(
         short = 'y',
         long,
         help = "Accept default read-only (or all) selection without prompting"
     )]
-    pub(super) yes: bool,
+    pub yes: bool,
     #[arg(
         long,
         help = "Overwrite an existing plugin manifest with the same name"
     )]
-    pub(super) force: bool,
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct ConfigureArgs {
+pub struct ConfigureArgs {
     #[arg(value_name = "PLUGIN", help = "The plugin name")]
-    pub(super) name: String,
+    pub name: String,
     #[arg(
         long = "allow",
         value_name = "TOOL[:PERM]",
         help = "Enable or update a tool's permission (e.g. save_issue:write); repeatable"
     )]
-    pub(super) allow: Vec<String>,
+    pub allow: Vec<String>,
     #[arg(
         long = "deny",
         value_name = "TOOL",
         help = "Disable a tool (repeatable)"
     )]
-    pub(super) deny: Vec<String>,
+    pub deny: Vec<String>,
     #[arg(
         long,
         help = "Remove tools from plugin.yaml that no longer exist on the remote MCP server"
     )]
-    pub(super) prune: bool,
+    pub prune: bool,
     #[arg(long, conflicts_with_all = ["read_write", "all"], help = "Replace tool selection with all read-only remote tools")]
-    pub(super) read_only: bool,
+    pub read_only: bool,
     #[arg(long, conflicts_with_all = ["read_only", "all"], help = "Replace tool selection with read and write remote tools")]
-    pub(super) read_write: bool,
+    pub read_write: bool,
     #[arg(long, conflicts_with_all = ["read_only", "read_write"], help = "Replace tool selection with all remote tools")]
-    pub(super) all: bool,
+    pub all: bool,
     #[arg(
         long = "scope",
         value_name = "SCOPE",
         help = "Add an OAuth scope (repeatable)"
     )]
-    pub(super) add_scopes: Vec<String>,
+    pub add_scopes: Vec<String>,
     #[arg(
         long = "header",
         value_name = "NAME=VALUE",
         help = "Set or update a static HTTP header (repeatable)"
     )]
-    pub(super) headers: Vec<String>,
+    pub headers: Vec<String>,
     #[arg(
         long = "remove-header",
         value_name = "NAME",
         help = "Remove a static HTTP header (repeatable)"
     )]
-    pub(super) remove_headers: Vec<String>,
+    pub remove_headers: Vec<String>,
     #[arg(
         long = "env",
         value_name = "VAR",
         help = "Forward an additional host env var to a stdio MCP (repeatable)"
     )]
-    pub(super) add_env: Vec<String>,
+    pub add_env: Vec<String>,
     #[arg(
         long = "remove-env",
         value_name = "VAR",
         help = "Stop forwarding a host env var to a stdio MCP (repeatable)"
     )]
-    pub(super) remove_env: Vec<String>,
+    pub remove_env: Vec<String>,
     #[arg(
         long,
         value_name = "TEXT",
         help = "Update the plugin's one-line description"
     )]
-    pub(super) description: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct DoctorArgs {
+pub struct DoctorArgs {
     #[arg(
         value_name = "PLUGIN",
         help = "Check a single plugin (omit to check all)"
     )]
-    pub(super) name: Option<String>,
+    pub name: Option<String>,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct ShowArgs {
+pub struct ShowArgs {
     #[arg(value_name = "PLUGIN", help = "The plugin name")]
-    pub(super) name: String,
+    pub name: String,
     #[arg(
         long,
         help = "Query the live MCP server and also show available (disabled) remote tools"
     )]
-    pub(super) all: bool,
+    pub all: bool,
     #[arg(
         long,
         help = "Refresh cached tool descriptions from the live MCP server"
     )]
-    pub(super) refresh: bool,
+    pub refresh: bool,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct PluginNameArgs {
+pub struct PluginNameArgs {
     #[arg(value_name = "PLUGIN", help = "The plugin name")]
-    pub(super) name: String,
+    pub name: String,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
-    pub(super) json: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct InstallArgs {
+pub struct InstallArgs {
     #[arg(
         value_name = "PLUGIN",
         help = "A bundled plugin name, a directory holding plugin.yaml, or a manifest YAML file"
     )]
-    pub(super) source: String,
+    pub source: String,
     #[arg(long, help = "Install without opening the browser to connect")]
-    pub(super) no_connect: bool,
+    pub no_connect: bool,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct ConnectArgs {
+pub struct ConnectArgs {
     #[arg(value_name = "PLUGIN", help = "The plugin name")]
-    pub(super) name: String,
+    pub name: String,
     #[arg(
         long,
         value_name = "EMAIL",
         help = "The account, when the plugin holds several"
     )]
-    pub(super) account: Option<String>,
+    pub account: Option<String>,
     #[arg(
         long,
         help = "Set the connected account as the default for this provider"
     )]
-    pub(super) default: bool,
+    pub default: bool,
     #[arg(
         long,
         value_name = "TOKEN",
         conflicts_with = "token_stdin",
         help = "Static bearer token or API key for bearer/header auth plugins"
     )]
-    pub(super) token: Option<String>,
+    pub token: Option<String>,
     #[arg(
         long,
         conflicts_with = "token",
         help = "Read the static bearer token or API key from stdin"
     )]
-    pub(super) token_stdin: bool,
+    pub token_stdin: bool,
     #[arg(
         long,
         value_name = "SECRET",
         help = "Signing or bearer secret for a plugin's declarative webhook"
     )]
-    pub(super) webhook_secret: Option<String>,
+    pub webhook_secret: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct AccountArgs {
+pub struct AccountArgs {
     #[arg(
         value_name = "PLUGIN",
         help = "The plugin name or credential provider key (e.g. google, mcp.linear.app)"
     )]
-    pub(super) name: String,
+    pub name: String,
     #[arg(
         long,
         value_name = "EMAIL",
         help = "The account, when the provider holds several"
     )]
-    pub(super) account: Option<String>,
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub(super) struct DefaultAccountArgs {
+pub struct DefaultAccountArgs {
     #[arg(
         value_name = "PLUGIN",
         help = "The plugin name or credential provider key"
     )]
-    pub(super) name: String,
+    pub name: String,
     #[arg(
         value_name = "ACCOUNT",
         help = "Connected account to use by default (omit to show current default)"
     )]
-    pub(super) account: Option<String>,
+    pub account: Option<String>,
     #[arg(long, conflicts_with = "account", help = "Clear the default account")]
-    pub(super) clear: bool,
-}
-
-pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
-    match args.command {
-        PluginsCommand::List(args) => inspect::list(OutputFormat::from_json_flag(args.json)),
-        PluginsCommand::Show(args) => inspect::show(&args),
-        PluginsCommand::Add(args) => add::run_add(args),
-        PluginsCommand::Configure(args) => configure::run_configure(args),
-        PluginsCommand::Doctor(args) => doctor::run_doctor(args),
-        PluginsCommand::Install(args) => {
-            let then = if args.no_connect {
-                lifecycle::AfterInstall::Stop
-            } else {
-                lifecycle::AfterInstall::Connect
-            };
-            lifecycle::install(&args.source, then)
-        }
-        PluginsCommand::Remove(args) => lifecycle::remove(&args.name),
-        PluginsCommand::Connect(args) => auth::connect(
-            &args.name,
-            args.account.as_deref(),
-            args.token.as_deref(),
-            args.token_stdin,
-            args.webhook_secret.as_deref(),
-            args.default,
-        ),
-        PluginsCommand::Disconnect(args) => auth::disconnect(&args.name, args.account.as_deref()),
-        PluginsCommand::Accounts(args) => {
-            auth::accounts(&args.name, OutputFormat::from_json_flag(args.json))
-        }
-        PluginsCommand::Default(args) => {
-            auth::default_account(&args.name, args.account.as_deref(), args.clear)
-        }
-    }
+    pub clear: bool,
 }

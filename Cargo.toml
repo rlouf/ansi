@@ -68,27 +68,17 @@ vt100 = "0.16.2"
 yaml_serde = "0.10"
 
 [dependencies]
-ansi-protocol = { path = "crates/protocol" }
+ansi-remote = { path = "crates/remote" }
+ansi-transport = { path = "crates/transport", features = ["invoke"] }
 ansi-acp = { path = "crates/acp", optional = true }
-ansi-dispatch = { path = "crates/dispatch" }
-ansi-frontend = { path = "crates/frontend" }
 ansi-interpreter = { path = "crates/interpreter" }
-ansi-journal = { path = "crates/journal" }
-ansi-manifest = { path = "crates/manifest" }
-ansi-ninep = { path = "crates/ninep" }
-ansi-plugin = { path = "crates/plugin" }
 ansi-shell-protocol = { path = "crates/shell-protocol" }
 ansi-ui = { path = "crates/ui", optional = true }
-blake3.workspace = true
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "term", "user"] }
-serde.workspace = true
 serde_json.workspace = true
-shell-words = { workspace = true, optional = true }
 signal-hook = { workspace = true, optional = true }
-tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid.workspace = true
 
 [features]
@@ -99,11 +89,23 @@ tui = [
     "dep:ansi-ui",
     "dep:clap",
     "dep:clap_complete",
-    "dep:shell-words",
+
     "dep:signal-hook",
 ]
 
 [dev-dependencies]
+ansi-dispatch = { path = "crates/dispatch" }
+ansi-frontend = { path = "crates/frontend" }
+ansi-journal = { path = "crates/journal" }
+ansi-manifest = { path = "crates/manifest" }
+ansi-ninep = { path = "crates/ninep" }
+ansi-plugin = { path = "crates/plugin" }
+blake3.workspace = true
+serde.workspace = true
+shell-words = { workspace = true }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
 ansi = { path = "crates/ansi" }
 ansi-host = { path = "crates/host" }
 ansi-agent = { path = "crates/agent" }
@@ -111,7 +113,6 @@ jiff.workspace = true
 rs9p.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["termios"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 vt100.workspace = true
 
 [[bin]]

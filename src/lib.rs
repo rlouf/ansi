@@ -1,6 +1,6 @@
 //! Terminal frontend to the ansi namespace.
 #[cfg(feature = "tui")]
-mod cli;
+pub mod cli;
 pub use ansi_interpreter as interpreter;
 #[cfg(feature = "tui")]
 pub use ansi_ui as ui;

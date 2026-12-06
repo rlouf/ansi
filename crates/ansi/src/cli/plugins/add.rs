@@ -151,7 +151,10 @@ fn connect_stdio_target(
             "--header only applies to HTTP MCP servers, not stdio",
         ));
     }
-    let cwd_mode: StdioCwd = args.cwd.into();
+    let cwd_mode: StdioCwd = match args.cwd {
+        super::StdioCwdArg::Workspace => StdioCwd::Workspace,
+        super::StdioCwdArg::Plugin => StdioCwd::Plugin,
+    };
     let current_dir = std::env::current_dir().ok();
     let env_pairs: Vec<(String, String)> = args
         .env

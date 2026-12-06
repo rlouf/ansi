@@ -1,6 +1,6 @@
 //! CLI wiring for `ansi acp`, delegating the ACP v1 stdio server to `ansi-acp`.
 
-pub(super) use ansi_acp::AcpArgs;
+pub use ansi_acp::AcpArgs;
 use std::path::PathBuf;
 
 use ansi_acp::{AcpError, serve_local};
@@ -9,7 +9,7 @@ use super::args::SharedArgs;
 use super::{CliError, io_error, session_backend_error, usage_error};
 
 /// Runs the ACP JSON-RPC 2.0 server until stdin closes.
-pub(super) fn run_acp(args: AcpArgs, shared: SharedArgs) -> Result<u8, CliError> {
+pub fn run_acp(args: AcpArgs, shared: SharedArgs) -> Result<u8, CliError> {
     if let Some(address) = args.connect {
         if shared.session_store.is_some() {
             return Err(usage_error("--session-store is local only"));

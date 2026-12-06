@@ -146,6 +146,28 @@ impl Runtime {
         session.agent = None;
         Ok(reply.queued)
     }
+    /// Returns the next one-based turn without walking the retained transcript.
+    pub fn next_turn(&self, session: &Session) -> io::Result<u64> {
+        if session.agent.is_some() {
+            return Ok(1);
+        }
+        let names = self.actor(session)?.list("sessions/self/turns")?;
+        Ok(names.len() as u64 + 1)
+    }
+
+    /// Forks at the selected retained turn using the session control file.
+    pub fn fork(&self, session: &Session, turn: u64) -> io::Result<Session> {
+        let reply: Value = decode(
+            &self
+                .actor(session)?
+                .call("sessions/self/ctl", &json!({"op":"fork","turn":turn}))?,
+        )?;
+        self.resume(
+            reply["session"]
+                .as_str()
+                .ok_or_else(|| invalid("missing fork identity"))?,
+        )
+    }
     /// Cancels only the named run. Never escalates to session-wide cancellation.
     pub fn cancel(&self, session: &Session, run: &str) -> io::Result<()> {
         if run.trim().is_empty() {

@@ -23,7 +23,11 @@ pub(super) enum SessionChoice {
     Resume(String),
 }
 
-impl PersistenceArgs {
+trait Persistence {
+    fn request(&self) -> SessionChoice;
+    fn runtime(&self) -> RuntimeChoice;
+}
+impl Persistence for PersistenceArgs {
     fn request(&self) -> SessionChoice {
         if self.continue_session {
             return SessionChoice::Continue;
@@ -146,14 +150,18 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
         let workspace_path = backend.workspace().to_path_buf();
         let frontend = backend.frontend_id().to_owned();
         let journal = backend.observer_journal().map_err(session_backend_error)?;
-        super::repl::run_interactive(
+        ansi_cli::cli::repl::run_interactive(
             &mut backend,
-            &workspace_path,
+            Some(&workspace_path),
             header.to_string(),
             &mut output,
             prompt,
             &received,
-            Some((journal, &frontend)),
+            |selected| {
+                Ok(Some(Box::new(super::observer::Observer::new(
+                    journal, &frontend, selected,
+                )?)))
+            },
         )?;
         output.finish()?;
         return Ok(0);

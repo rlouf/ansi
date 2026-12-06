@@ -1,4 +1,10 @@
 //! Owns foreground, detached and session-only runtimes.
+#[cfg(feature = "tui")]
+mod cli;
+#[cfg(feature = "tui")]
+use ansi_interpreter as interpreter;
+#[cfg(feature = "tui")]
+use ansi_ui as ui;
 mod import;
 mod prepare;
 mod serve;
@@ -14,6 +20,15 @@ use std::process::ExitCode;
 type CliError = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
+    #[cfg(feature = "tui")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("local-cli")) {
+        let mut args: Vec<_> = std::env::args_os().skip(2).collect();
+        if args.is_empty() {
+            return ExitCode::from(2);
+        }
+        args[0] = "ansi".into();
+        return cli::run_coding_cli(args);
+    }
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {

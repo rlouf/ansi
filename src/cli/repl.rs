@@ -6,22 +6,22 @@ use crate::ui::line::{LineAction, PresentationMode, ReplEvent, ReplSession, Term
 use super::CliError;
 use super::output::{CliOutput, submit_interpreter_request};
 
-pub(super) fn run_interactive(
+pub fn run_interactive(
     backend: &mut dyn SessionHost,
-    workspace: &std::path::Path,
+    workspace: Option<&std::path::Path>,
     header: String,
     output: &mut CliOutput,
     mut initial: Option<String>,
     received: &std::sync::atomic::AtomicUsize,
-    observation: Option<(Box<dyn ansi_frontend::JournalRead + Send>, &str)>,
+    observe: impl FnOnce(
+        std::sync::Arc<std::sync::Mutex<String>>,
+    ) -> Result<Option<Box<dyn crate::ui::line::BackgroundObserver>>, CliError>,
 ) -> Result<(), CliError> {
     let mut session = ReplSession::new(header, backend.next_turn());
-    let mut terminal = TerminalRepl::with_context(&backend.skill_names(), Some(workspace));
+    let mut terminal = TerminalRepl::with_context(&backend.skill_names(), workspace);
     let selected = std::sync::Arc::new(std::sync::Mutex::new(backend.session_name().to_owned()));
-    if let Some((journal, frontend)) = observation {
-        let observer =
-            super::observer::Observer::new(journal, frontend, std::sync::Arc::clone(&selected))?;
-        terminal.observe(Box::new(observer));
+    if let Some(observer) = observe(std::sync::Arc::clone(&selected))? {
+        terminal.observe(observer);
     }
     loop {
         *selected
@@ -96,65 +96,4 @@ fn terminal_input_error(error: impl std::fmt::Display) -> CliError {
     CliError::Io {
         message: error.to_string(),
     }
-}
-
-pub(super) fn attach(
-    args: super::args::AttachArgs,
-    shared: super::args::SharedArgs,
-) -> Result<u8, CliError> {
-    use super::session::{CancellationSignal, Signals};
-    use std::sync::{Arc, atomic::AtomicUsize};
-    let session_selector = match args.session {
-        Some(session) => session,
-        None => match super::inspect::pick_workspace_session(&shared, "Attach to session")? {
-            Some(session) => session,
-            None => return Ok(130),
-        },
-    };
-    let database =
-        super::session::attachment_database(shared.session_store.clone(), &session_selector)?;
-    let workspace = shared.workspace()?;
-    let socket =
-        match ansi_frontend::served_socket(&database).map_err(super::session_backend_error)? {
-            Some(socket) => socket,
-            None => ansi_frontend::ensure_runtime(&workspace, &database)
-                .map_err(super::session_backend_error)?,
-        };
-    let mut host = ansi_frontend::InteractiveHost::connect_session(&socket, &session_selector)
-        .map_err(super::session_backend_error)?;
-    let received = Arc::new(AtomicUsize::new(0));
-    let _signals = CancellationSignal::register(
-        host.cancellation_flag(),
-        Arc::clone(&received),
-        Signals::Interrupt,
-    )?;
-    let mut output = CliOutput::new(
-        host.next_turn(),
-        super::output::EventEncoding::Rendered,
-        crate::ui::DetailHint::ReplShow,
-    );
-    let mut header = format!(
-        "{} · {}",
-        host.workspace().display(),
-        host.session_display_name()
-    );
-    if let Some(model) = host.model_name() {
-        header.push_str(&format!(" · {model}"));
-    }
-    let workspace_path = host.workspace().to_path_buf();
-    let frontend = host.frontend_id().to_owned();
-    let journal = host
-        .observer_journal()
-        .map_err(super::session_backend_error)?;
-    run_interactive(
-        &mut host,
-        &workspace_path,
-        header,
-        &mut output,
-        None,
-        &received,
-        Some((journal, &frontend)),
-    )?;
-    output.finish()?;
-    Ok(0)
 }

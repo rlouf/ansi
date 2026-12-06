@@ -5,9 +5,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ansi_ninep::invoke::{InvokeTransport, run_invoke_process};
+use ansi_transport::invoke::{InvokeTransport, run_invoke_process};
 
-use ansi_frontend::{SOCKET_VARIABLE, TOKEN_VARIABLE};
+use super::{SOCKET_VARIABLE, TOKEN_VARIABLE};
 
 /// Dispatches `ansi-invoke` and rejects stale per-plugin or legacy helper names
 /// with guidance.
