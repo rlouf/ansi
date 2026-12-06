@@ -7,10 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["llm-mux"]
+llm-mux = ["dep:tokio"]
+
 [dependencies]
 base64.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { workspace = true, optional = true, features = ["io-util", "macros", "net", "rt", "sync"] }
 
 [dev-dependencies]
 serde_json.workspace = true

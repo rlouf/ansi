@@ -72,7 +72,7 @@ ansi-remote = { path = "crates/remote" }
 ansi-transport = { path = "crates/transport", features = ["invoke"] }
 ansi-acp = { path = "crates/acp", optional = true }
 ansi-interpreter = { path = "crates/interpreter" }
-ansi-shell-protocol = { path = "crates/shell-protocol" }
+ansi-shell-protocol = { path = "crates/shell-protocol", default-features = false }
 ansi-ui = { path = "crates/ui", optional = true }
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
@@ -89,7 +89,6 @@ tui = [
     "dep:ansi-ui",
     "dep:clap",
     "dep:clap_complete",
-
     "dep:signal-hook",
 ]
 
