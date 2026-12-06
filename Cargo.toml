@@ -94,13 +94,10 @@ tui = [
 
 [dev-dependencies]
 ansi-dispatch = { path = "crates/dispatch" }
-ansi-frontend = { path = "crates/frontend" }
 ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-ninep = { path = "crates/ninep" }
 ansi-plugin = { path = "crates/plugin" }
-blake3.workspace = true
-serde.workspace = true
 shell-words = { workspace = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
@@ -109,7 +106,6 @@ ansi = { path = "crates/ansi" }
 ansi-host = { path = "crates/host" }
 ansi-agent = { path = "crates/agent" }
 jiff.workspace = true
-rs9p.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["termios"] }
 vt100.workspace = true

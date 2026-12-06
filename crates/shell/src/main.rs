@@ -59,8 +59,8 @@ fn run_mounted_invoke(arguments: impl Iterator<Item = std::ffi::OsString>) -> ! 
     let root = std::env::var_os("ANSI_INVOKE_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/agent"));
-    let transport = ansi_ninep::invoke::InvokeTransport::Mounted { root };
-    let code = ansi_ninep::invoke::run_invoke_process(&transport, &argv);
+    let transport = ansi_transport::invoke::InvokeTransport::Mounted { root };
+    let code = ansi_transport::invoke::run_invoke_process(&transport, &argv);
     std::process::exit(i32::from(code));
 }
 

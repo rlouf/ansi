@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 jsonschema.workspace = true
 rs9p.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 ansi-transport = { path = "../transport", features = ["invoke"] }
 tokio = { workspace = true, features = ["rt", "io-util", "net", "sync", "time", "macros"] }

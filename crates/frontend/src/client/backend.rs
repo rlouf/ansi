@@ -34,7 +34,7 @@ pub use root_client::RootClient;
 use serde_json::Value;
 
 use crate::session_request::{Message, SessionRequest};
-use ansi_ninep::Client;
+use ansi_client::Namespace;
 
 /// What a running turn reports back while it runs, whether it was observed
 /// live or read back from the journal.
@@ -140,7 +140,7 @@ pub struct Backend {
     followed: RefCell<Option<Followed>>,
     /// The connection the last `ctl` line went over, kept for the next one
     /// to the same session.
-    control: RefCell<Option<(String, Client)>>,
+    control: RefCell<Option<(String, Namespace)>>,
 }
 
 /// The session this backend follows: its `events` file, read from the
@@ -306,13 +306,13 @@ impl Backend {
         {
             *held = Some((
                 session.to_owned(),
-                Client::attach(&self.namespace, session)?,
+                Namespace::attach(&self.namespace, session)?,
             ));
         }
         let (_session, client) = held
             .as_mut()
             .expect("a control connection was just attached");
-        let reply = match client.call("sessions/self/ctl", format!("{record}\n").as_bytes()) {
+        let reply = match client.call("sessions/self/ctl", &record) {
             Ok(reply) => reply,
             Err(error) => {
                 // A connection that failed is not trusted with the next line.

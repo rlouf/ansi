@@ -44,7 +44,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 uuid.workspace = true
 
 [dev-dependencies]
-rs9p.workspace = true
 rusqlite.workspace = true
 
 [lints]

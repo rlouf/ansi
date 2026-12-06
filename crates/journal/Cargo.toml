@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 ansi-protocol = { path = "../protocol" }
-serde.workspace = true
 serde_json.workspace = true
 ansi-substrate = { path = "../substrate" }
 

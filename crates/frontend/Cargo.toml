@@ -18,7 +18,6 @@ ansi-dispatch = { path = "../dispatch" }
 ansi-interpreter = { path = "../interpreter" }
 ansi-journal = { path = "../journal" }
 ansi-manifest = { path = "../manifest" }
-ansi-ninep = { path = "../ninep" }
 ansi-plugin-client = { path = "../plugin-client" }
 ansi-substrate = { path = "../substrate" }
 base64.workspace = true

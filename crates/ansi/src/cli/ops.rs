@@ -17,7 +17,7 @@ pub(super) use models::run_models;
 pub(super) use workspace::{run_agents, run_doctor};
 
 pub(super) use ansi_cli::cli::ops::*;
-fn connect_root_client(shared: &SharedArgs) -> Result<ansi_ninep::Client, CliError> {
+fn connect_root_client(shared: &SharedArgs) -> Result<ansi_transport::Client, CliError> {
     let socket = super::ensure_runtime_socket(shared)?;
-    ansi_ninep::Client::attach(&socket, "").map_err(session_backend_error)
+    ansi_transport::Client::attach(&socket, "").map_err(session_backend_error)
 }

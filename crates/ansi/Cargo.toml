@@ -8,9 +8,8 @@ publish = false
 
 [dependencies]
 ansi-journal = { path = "../journal", optional = true }
-ansi-ninep = { path = "../ninep", optional = true }
+ansi-transport = { path = "../transport", optional = true }
 ansi-plugin = { path = "../plugin", optional = true }
-ansi-shell-protocol = { path = "../shell-protocol", optional = true }
 clap = { workspace = true, optional = true }
 clap_complete = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -33,7 +32,7 @@ uuid.workspace = true
 
 [features]
 default = ["tui"]
-tui = ["dep:ansi-cli", "dep:ansi-ui", "dep:ansi-journal", "dep:ansi-ninep", "dep:ansi-plugin", "dep:ansi-shell-protocol", "dep:clap", "dep:clap_complete", "dep:serde", "dep:shell-words", "dep:signal-hook", "dep:tempfile"]
+tui = ["dep:ansi-cli", "dep:ansi-ui", "dep:ansi-journal", "dep:ansi-transport", "dep:ansi-plugin", "dep:clap", "dep:clap_complete", "dep:serde", "dep:shell-words", "dep:signal-hook", "dep:tempfile"]
 
 [[bin]]
 name = "ansi-runtime"
