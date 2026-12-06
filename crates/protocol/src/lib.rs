@@ -2,7 +2,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{fmt, path::PathBuf};
+pub mod dispatch_types;
+mod event;
+pub mod event_types;
 mod tools;
+pub use event::*;
+mod projection;
+pub use projection::*;
 pub use tools::*;
 /// Identifies the layout served by the root and session directories.
 pub const NAMESPACE_VERSION: &str = "ansi-namespace-v1";

@@ -126,6 +126,7 @@ name = "ansi-dispatch"
 version = "0.7.0"
 dependencies = [
  "ansi-journal",
+ "ansi-protocol",
  "ansi-substrate",
  "jiff",
  "rusqlite",
@@ -220,6 +221,7 @@ dependencies = [
 name = "ansi-journal"
 version = "0.7.0"
 dependencies = [
+ "ansi-protocol",
  "ansi-substrate",
  "serde",
  "serde_json",

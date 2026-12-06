@@ -18,25 +18,14 @@ use serde_json::Value;
 
 use crate::timeline::{NAME_EVENT, SHELL_BINDING_EVENT, SHELL_COMMAND_EVENT};
 use crate::{InvocationContext, ShellCommandRecord};
-use ansi_interpreter::{
-    CommandOutputInspection, RecordedOutput, RequestInspection, TurnInspection, TurnSummary,
+use ansi_interpreter::{CommandOutputInspection, RequestInspection, TurnInspection, TurnSummary};
+
+pub use ansi_protocol::{command_finished, recorded_output, tool_finished, tool_started};
+
+pub use ansi_protocol::{
+    MODEL_CALL_EVENT, TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT,
+    TURN_FAILED_EVENT,
 };
-
-mod tools;
-pub use tools::{command_finished, recorded_output, tool_finished, tool_started};
-
-use crate::event_types;
-/// The agent runner's model-call event.
-pub const MODEL_CALL_EVENT: &str = event_types::MODEL_CALL_COMPLETED;
-/// The agent runner's accepted-tool-call event.
-pub const TOOL_STARTED_EVENT: &str = event_types::TOOL_CALL_STARTED;
-/// The agent runner's successful tool-result event.
-pub const TOOL_COMPLETED_EVENT: &str = event_types::TOOL_CALL_COMPLETED;
-/// The agent runner's failed tool-result event.
-pub const TOOL_FAILED_EVENT: &str = event_types::TOOL_CALL_FAILED;
-/// The agent runner's aborted-turn event.
-pub const TURN_FAILED_EVENT: &str = event_types::TURN_FAILED;
-
 /// Reads one dispatch database as transcripts.
 pub struct Projection<'a> {
     dispatch: &'a dyn JournalRead,
@@ -288,44 +277,7 @@ impl<'a> Projection<'a> {
                 field: "invocation context",
             })?;
             let shell = context.is_some_and(|context| context.is_shell());
-            let mut pending = Vec::new();
-            for event in &events {
-                if shell && event.event_type == MODEL_CALL_EVENT {
-                    pending.extend(recorded_output(event));
-                    continue;
-                }
-                if shell && event.event_type == TOOL_STARTED_EVENT {
-                    output.append(&mut pending);
-                }
-                output.extend(recorded_output(event));
-                if shell {
-                    match event.event_type.as_str() {
-                        ansi_dispatch::event_types::ATTEMPT_FAILED => {
-                            output.push(RecordedOutput::Error(
-                                event
-                                    .payload
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("The run failed.")
-                                    .to_owned(),
-                            ))
-                        }
-                        ansi_dispatch::event_types::ATTEMPT_CANCELLED => {
-                            output.push(RecordedOutput::Notice("The run was cancelled.".to_owned()))
-                        }
-                        _other => {}
-                    }
-                }
-            }
-            if shell {
-                match completed_answer(&events) {
-                    Ok(Some(answer)) if !answer.is_empty() => {
-                        output.push(RecordedOutput::AssistantText(answer.to_owned()))
-                    }
-                    Ok(_answer) => {}
-                    Err(error) => output.push(RecordedOutput::Error(error.to_owned())),
-                }
-            }
+            output = ansi_protocol::turn_output(&events, shell);
         }
         Ok(TurnInspection {
             turn: number,
@@ -577,41 +529,6 @@ pub fn reached_model_call_limit(events: &[Event]) -> bool {
     completed_answer(events) == Err(MODEL_CALL_LIMIT)
 }
 
-/// Publishes only the final text committed by a normally finished model run.
-pub fn completed_answer(events: &[Event]) -> Result<Option<&str>, &'static str> {
-    let mut terminal = None;
-    for event in events {
-        match event.event_type.as_str() {
-            ansi_dispatch::event_types::ATTEMPT_COMPLETED
-            | ansi_dispatch::event_types::ATTEMPT_FAILED
-            | ansi_dispatch::event_types::ATTEMPT_CANCELLED => terminal = Some(event),
-            _other => {}
-        }
-    }
-    let Some(terminal) = terminal else {
-        return Ok(None);
-    };
-    if terminal.event_type != ansi_dispatch::event_types::ATTEMPT_COMPLETED {
-        return Ok(None);
-    }
-    let result = terminal
-        .payload
-        .get("result")
-        .ok_or("The completed run has no retained result.")?;
-    match result.get("stop_reason").and_then(Value::as_str) {
-        Some("finished") => {}
-        Some("max_model_calls") => return Err(MODEL_CALL_LIMIT),
-        _reason => return Err("The run stopped before a final answer was completed."),
-    }
-    let answer = result
-        .get("final_answer")
-        .and_then(Value::as_str)
-        .ok_or("The completed run has no retained final answer.")?;
-    if answer.len() > 1024 * 1024 {
-        return Err("The final answer exceeds the 1 MiB output limit.");
-    }
-    Ok(Some(answer))
-}
-
+pub use ansi_protocol::completed_answer;
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,7 @@ use ansi_journal::DraftEvent;
 use serde_json::json;
 
 use super::*;
+use ansi_interpreter::RecordedOutput;
 use ansi_interpreter::{ActionSummary, CommandOutcome, InterpreterEvent};
 use ansi_protocol::CapabilityId;
 
