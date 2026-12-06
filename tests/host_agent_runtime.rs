@@ -1,54 +1,21 @@
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ansi::host::{CancellationToken, ProjectRevision, Scheduler, SystemClock, UuidIdSource};
 use ansi_agent::{
-    AbortSignal, AgentError, AgentInvocation, AgentObserver, AgentRunResult, AgentRunner,
-    CommandOutput, CommandRunner, DraftRecorder, HttpModelGateway, HttpModelGatewayConfig,
-    ModelHttpEndpoint, ModelTransportTimeouts, Observation, PromptEnvironment, RunStopReason,
-    ShellContext, ShellExecutor, bash_capability,
+    AgentError, AgentInvocation, AgentObserver, AgentRunResult, AgentRunner, DraftRecorder,
+    HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelTransportTimeouts,
+    Observation, PromptEnvironment, RunStopReason, ShellExecutor, bash_capability,
 };
 use ansi_dispatch::{Dispatch, QueueItemStatus, RuntimeEventIdentity, route_event};
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-struct LocalBashRunner;
-
-impl CommandRunner for LocalBashRunner {
-    fn run_shell(
-        &mut self,
-        command: &str,
-        base_directory: &Path,
-        context: &ShellContext,
-        _timeout: Duration,
-        abort: &dyn AbortSignal,
-    ) -> io::Result<CommandOutput> {
-        if let Some(reason) = abort.reason() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("tool execution aborted: {reason}"),
-            ));
-        }
-        let started = Instant::now();
-        let output = Command::new("bash")
-            .arg("-c")
-            .arg(command)
-            .current_dir(base_directory)
-            .envs(&context.environment)
-            .output()?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            duration_ms: started.elapsed().as_millis() as u64,
-        })
-    }
-}
+#[path = "support/bash.rs"]
+mod bash;
+use bash::LocalBashRunner;
 
 mod support;
 use support::{answer_stream, object, scripted_model, tool_call_stream};

@@ -5,9 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
 
 use ansi_agent::{
     AbortReason, AbortSignal, AgentErrorKind, AgentInvocation, AgentObserver, AgentRunError,
@@ -392,16 +391,8 @@ struct ScriptedRun {
     ids: ScriptedIds,
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+mod support;
+use support::block_on;
 
 fn vectors(name: &str) -> Value {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

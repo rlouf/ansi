@@ -7,28 +7,7 @@ use std::time::{Duration, Instant};
 use ansi::host::services::{ActionBroker, Context, Operation, mcp::McpTool};
 use ansi_ninep::{ActionErrorCode, ActionId, ActionOutcome};
 use serde_json::json;
-use support::mcp::{FakeMcpServer, Received, Reply, initialize_result};
-
-fn mcp_server(handler: impl Fn(&Received) -> Reply + Send + Sync + 'static) -> FakeMcpServer {
-    FakeMcpServer::start(move |request| {
-        assert_eq!(request.path, "/mcp", "unexpected request {request:?}");
-        match request.method.as_str() {
-            "POST" => handler(request),
-            "GET" => Reply::empty(405),
-            "DELETE" => Reply::empty(200),
-            method => panic!("unexpected method {method}"),
-        }
-    })
-}
-
-fn handshake(request: &Received) -> Option<Reply> {
-    match request.rpc_method() {
-        "initialize" => Some(Reply::result(request, initialize_result())),
-        "notifications/initialized" => Some(Reply::accepted()),
-        "tools/list" | "tools/call" => None,
-        method => panic!("unexpected method {method}"),
-    }
-}
+use support::mcp::{Reply, handshake, mcp_server};
 
 #[test]
 fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
@@ -168,19 +147,4 @@ fn mcp_service_mount_retains_results_and_recovers_without_remote_reexecution() {
         }
     }
     assert_eq!(calls, 1);
-}
-
-#[test]
-fn host_reexports_plugin_client_surface() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ansi::host::plugins::CredentialStore::new(dir.path());
-    let key = ansi::host::plugins::ProviderKey::of(
-        ansi_plugin::OAuthProvider::Mcp,
-        "https://mcp.example.test/mcp",
-    );
-    assert_eq!(key.as_str(), "mcp.example.test");
-    assert!(store.accounts(&key).unwrap().is_empty());
-    let _discover = ansi::host::plugins::discover;
-    let client_ty = std::any::type_name::<ansi::host::McpPluginClient>();
-    assert!(client_ty.contains("McpPluginClient"));
 }

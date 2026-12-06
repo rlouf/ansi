@@ -202,3 +202,27 @@ fn serve_one(mut stream: TcpStream, log: &Mutex<Vec<Received>>, handler: &Handle
     stream.flush().expect("flush the response");
     let _ = stream.shutdown(Shutdown::Both);
 }
+
+/// Serves MCP at `/mcp` as the Streamable HTTP transport does: the
+/// handler answers each POST, a GET for a server stream is refused, and a
+/// DELETE ends the session.
+pub fn mcp_server(handler: impl Fn(&Received) -> Reply + Send + Sync + 'static) -> FakeMcpServer {
+    FakeMcpServer::start(move |request| {
+        assert_eq!(request.path, "/mcp", "unexpected request {request:?}");
+        match request.method.as_str() {
+            "POST" => handler(request),
+            "GET" => Reply::empty(405),
+            "DELETE" => Reply::empty(200),
+            method => panic!("unexpected method {method}"),
+        }
+    })
+}
+
+pub fn handshake(request: &Received) -> Option<Reply> {
+    match request.rpc_method() {
+        "initialize" => Some(Reply::result(request, initialize_result())),
+        "notifications/initialized" => Some(Reply::accepted()),
+        "tools/list" | "tools/call" => None,
+        method => panic!("unexpected method {method}"),
+    }
+}
