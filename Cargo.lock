@@ -299,6 +299,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-remote"
+version = "0.7.0"
+dependencies = [
+ "ansi-client",
+ "ansi-interpreter",
+ "ansi-protocol",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "ansi-session"
 version = "0.7.0"
 dependencies = [

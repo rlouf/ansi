@@ -1,0 +1,19 @@
+[package]
+name = "ansi-remote"
+description = "Typed interactive sessions over the public ansi namespace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-client = { path = "../client" }
+ansi-protocol = { path = "../protocol" }
+ansi-interpreter = { path = "../interpreter" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
