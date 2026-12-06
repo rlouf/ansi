@@ -68,6 +68,7 @@ vt100 = "0.16.2"
 yaml_serde = "0.10"
 
 [dependencies]
+ansi-protocol = { path = "crates/protocol" }
 ansi-acp = { path = "crates/acp", optional = true }
 ansi-dispatch = { path = "crates/dispatch" }
 ansi-frontend = { path = "crates/frontend" }

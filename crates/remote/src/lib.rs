@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod local;
 pub use ansi_client::Endpoint;
 use ansi_client::{Namespace, follow_endpoint};
 use ansi_interpreter::{InterpreterEvent, TurnInspection, TurnOutcome};
@@ -75,7 +76,11 @@ impl Runtime {
             sessions.iter().map(|s| (s.id.as_str(), s.name.as_deref())),
             selector,
         ) {
-            Selection::Unique(id) => Ok(Session { id, agent: None }),
+            Selection::Unique(id) => Ok(Session {
+                id,
+                agent: None,
+                local: None,
+            }),
             Selection::None => Err(io::Error::new(io::ErrorKind::NotFound, "session not found")),
             Selection::Ambiguous => Err(invalid("ambiguous session selector")),
         }
@@ -92,6 +97,7 @@ impl Runtime {
         Ok(Session {
             id: Uuid::new_v4().to_string(),
             agent: Some(agent.to_owned()),
+            local: None,
         })
     }
     fn actor(&self, session: &Session) -> io::Result<Namespace> {
@@ -114,6 +120,11 @@ impl Runtime {
         let mut record = json!({"op":"send","text":text,"key":key});
         if let Some(agent) = &session.agent {
             record["agent"] = json!(agent);
+        }
+        if let Some(binding) = &session.local {
+            record["revision_id"] = json!(binding.revision);
+            record["context"] =
+                json!({"mode":"standalone","cwd":binding.cwd,"frontend_id":binding.frontend});
         }
         if let Some(input) = input {
             if !input.is_object() {
@@ -308,6 +319,7 @@ impl Runtime {
 pub struct Session {
     id: String,
     agent: Option<String>,
+    local: Option<local::Binding>,
 }
 impl Session {
     /// Returns the public session identifier.

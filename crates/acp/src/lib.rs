@@ -21,11 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use ansi_frontend::{
-    InteractiveAgent, InteractiveConfig, InteractiveHost, InvocationContext, Projection,
-    RootClient, ensure_runtime, ensure_runtime_with_exe, served_socket,
-};
-use ansi_interpreter::{InterpreterRequest, SessionHost, StepBudget};
+use ansi_interpreter::{InterpreterEvent, TurnInspection};
+use ansi_protocol::SessionIndexEntry;
+mod remote;
+pub use remote::{serve_local, serve_remote};
 use serde_json::{Value, json};
 
 use protocol::{
@@ -35,23 +34,27 @@ use protocol::{
     ok_response, parse_message, session_update,
 };
 
-/// Configuration for running an ACP v1 stdio server.
-pub struct AcpConfig {
-    /// Default workspace directory when a client omits `cwd`.
-    pub default_workspace: PathBuf,
-    /// Durable SQLite database path (ignored when `ephemeral` is `true`).
-    pub database: PathBuf,
-    /// When `true`, isolate sessions in a temporary directory deleted on shutdown.
-    pub ephemeral: bool,
-    /// Default agent selection for newly created ACP sessions.
-    pub agent: InteractiveAgent,
-    /// Optional explicit model profile override for new ACP sessions.
-    pub model: Option<ansi_manifest::ModelSpec>,
-    /// Maximum model calls per turn.
-    pub step_budget: StepBudget,
-    /// Optional explicit `ansi` executable path used to spawn a detached
-    /// durable runtime when none is running (defaults to the sibling `ansi-runtime`).
-    pub daemon_executable: Option<PathBuf>,
+/// Supplies sessions to the ACP wire adapter without coupling it to a store.
+pub trait SessionBackend {
+    /// Resolves editor metadata under the selected workspace policy.
+    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf, String>;
+    /// Opens a new session or resumes a selector and returns its interrupt flag.
+    fn open_session(
+        &mut self,
+        workspace: &Path,
+        resume: Option<String>,
+    ) -> Result<(String, Arc<AtomicBool>), AcpError>;
+    /// Returns the transcript for a loaded session.
+    fn history(&self, id: &str) -> Result<Vec<TurnInspection>, AcpError>;
+    /// Lists the runtime's retained sessions.
+    fn sessions(&self) -> Result<Vec<SessionIndexEntry>, AcpError>;
+    /// Submits a prompt and emits interpreter events until the turn ends.
+    fn submit(
+        &mut self,
+        id: &str,
+        prompt: String,
+        emit: &mut dyn FnMut(InterpreterEvent),
+    ) -> Result<(), AcpError>;
 }
 
 /// Failures reported while running the ACP stdio server.
@@ -104,15 +107,7 @@ type CancellationMap = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 /// # Errors
 ///
 /// Returns [`AcpError`] on stdio framing failures or unrecoverable startup errors.
-pub fn serve_stdio(config: AcpConfig) -> Result<(), AcpError> {
-    let (database, ephemeral_guard) = if config.ephemeral {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("ansi.sqlite");
-        (path, Some(dir))
-    } else {
-        (config.database, None)
-    };
-
+pub fn serve_stdio(backend: impl SessionBackend) -> Result<(), AcpError> {
     let cancellations: CancellationMap = Arc::new(Mutex::new(BTreeMap::new()));
     let (tx, rx) = mpsc::channel::<ReaderEvent>();
     let reader_cancellations = Arc::clone(&cancellations);
@@ -121,19 +116,10 @@ pub fn serve_stdio(config: AcpConfig) -> Result<(), AcpError> {
         .spawn(move || read_stdin_loop(tx, reader_cancellations))?;
 
     let mut server = AcpServer {
-        default_workspace: config.default_workspace,
-        database,
-        ephemeral: config.ephemeral,
-        ephemeral_socket: None,
-        _ephemeral_guard: ephemeral_guard,
-        agent: config.agent,
-        model: config.model,
-        step_budget: config.step_budget,
-        daemon_executable: config.daemon_executable,
+        backend,
         sessions: BTreeMap::new(),
         cancellations,
     };
-
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     for event in rx {
@@ -147,7 +133,7 @@ pub fn serve_stdio(config: AcpConfig) -> Result<(), AcpError> {
             }
         }
     }
-    server.shutdown();
+    drop(server);
     drop(reader_thread);
     Ok(())
 }
@@ -202,21 +188,12 @@ fn read_stdin_loop(tx: mpsc::Sender<ReaderEvent>, cancellations: CancellationMap
     }
 }
 
-struct AcpServer {
-    default_workspace: PathBuf,
-    database: PathBuf,
-    ephemeral: bool,
-    ephemeral_socket: Option<PathBuf>,
-    _ephemeral_guard: Option<tempfile::TempDir>,
-    agent: InteractiveAgent,
-    model: Option<ansi_manifest::ModelSpec>,
-    step_budget: StepBudget,
-    daemon_executable: Option<PathBuf>,
-    sessions: BTreeMap<String, InteractiveHost>,
+struct AcpServer<B> {
+    backend: B,
+    sessions: BTreeMap<String, (PathBuf, Arc<AtomicBool>)>,
     cancellations: CancellationMap,
 }
-
-impl AcpServer {
+impl<B: SessionBackend> AcpServer<B> {
     fn handle_message(
         &mut self,
         message: IncomingMessage,
@@ -270,7 +247,7 @@ impl AcpServer {
                 );
             }
         };
-        let workspace = match self.resolve_cwd(params.cwd.as_deref()) {
+        let workspace = match self.backend.resolve_cwd(params.cwd.as_deref()) {
             Ok(workspace) => workspace,
             Err(message) => return error_response(Some(id), ERR_INVALID_PARAMS, message),
         };
@@ -296,7 +273,7 @@ impl AcpServer {
                 ));
             }
         };
-        let workspace = match self.resolve_cwd(params.cwd.as_deref()) {
+        let workspace = match self.backend.resolve_cwd(params.cwd.as_deref()) {
             Ok(workspace) => workspace,
             Err(message) => return Ok(error_response(Some(id), ERR_INVALID_PARAMS, message)),
         };
@@ -334,7 +311,7 @@ impl AcpServer {
             }
         };
         let cwd_filter = match params.cwd.as_deref() {
-            Some(cwd) => match std::fs::canonicalize(cwd) {
+            Some(cwd) => match self.backend.resolve_cwd(Some(cwd)) {
                 Ok(path) => Some(path),
                 Err(error) => {
                     return error_response(
@@ -373,17 +350,17 @@ impl AcpServer {
             Err(message) => return Ok(error_response(Some(id), ERR_INVALID_PARAMS, message)),
         };
         let session_id = params.session_id;
-        let Some(host) = self.sessions.get_mut(&session_id) else {
+        let Some((_, flag)) = self.sessions.get(&session_id) else {
             return Ok(error_response(
                 Some(id),
                 ERR_INVALID_PARAMS,
                 format!("unknown session `{session_id}`; call session/new or session/load first"),
             ));
         };
-        host.cancellation_flag().store(false, Ordering::SeqCst);
+        flag.store(false, Ordering::SeqCst);
         let mut translator = TurnTranslator::default();
         let mut write_failure: Option<AcpError> = None;
-        let result = host.submit(InterpreterRequest::Text(prompt), &mut |event| {
+        let result = self.backend.submit(&session_id, prompt, &mut |event| {
             if write_failure.is_some() {
                 return;
             }
@@ -406,113 +383,29 @@ impl AcpServer {
         }
     }
 
-    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf, String> {
-        let candidate = match cwd {
-            Some(path) => PathBuf::from(path),
-            None => self.default_workspace.clone(),
-        };
-        require_directory(&candidate)?;
-        std::fs::canonicalize(&candidate)
-            .map_err(|error| format!("cannot resolve cwd `{}`: {error}", candidate.display()))
-    }
-
     fn open_session(
         &mut self,
         workspace: &Path,
         resume: Option<String>,
     ) -> Result<String, AcpError> {
-        let mut host = if let Some(selector) = resume {
-            let socket = if self.ephemeral {
-                self.ephemeral_socket
-                    .clone()
-                    .or_else(|| served_socket(&self.database).ok().flatten())
-                    .ok_or_else(|| {
-                        AcpError::Session(format!("session `{selector}` is not available"))
-                    })?
-            } else {
-                match served_socket(&self.database).map_err(AcpError::Session)? {
-                    Some(socket) => socket,
-                    None => self.ensure_durable_runtime(workspace)?,
-                }
-            };
-            InteractiveHost::connect_session(&socket, &selector).map_err(session_err)?
-        } else {
-            let config = InteractiveConfig {
-                workspace: workspace.to_path_buf(),
-                database: self.database.clone(),
-                agent: self.agent.clone(),
-                model: self.model.clone(),
-                session: None,
-                name: None,
-                step_budget: self.step_budget,
-            };
-            if self.ephemeral {
-                if let Some(socket) = self
-                    .ephemeral_socket
-                    .clone()
-                    .or_else(|| served_socket(&self.database).ok().flatten())
-                {
-                    InteractiveHost::attach(config, &socket).map_err(session_err)?
-                } else {
-                    let host = InteractiveHost::open(config).map_err(session_err)?;
-                    self.ephemeral_socket = Some(host.socket().to_path_buf());
-                    host
-                }
-            } else {
-                let socket = match served_socket(&self.database).map_err(AcpError::Session)? {
-                    Some(socket) => socket,
-                    None => self.ensure_durable_runtime(workspace)?,
-                };
-                InteractiveHost::attach(config, &socket).map_err(session_err)?
-            }
-        };
-        host.configure_invocation(
-            InvocationContext::Standalone {
-                cwd: workspace.to_path_buf(),
-            },
-            None,
-        )
-        .map_err(session_err)?;
-        let session_id = host.session_name().to_owned();
+        let (id, flag) = self.backend.open_session(workspace, resume)?;
         if let Ok(mut flags) = self.cancellations.lock() {
-            flags.insert(session_id.clone(), host.cancellation_flag());
+            flags.insert(id.clone(), flag.clone());
         }
-        self.sessions.insert(session_id.clone(), host);
-        Ok(session_id)
+        self.sessions
+            .insert(id.clone(), (workspace.to_owned(), flag));
+        Ok(id)
     }
-
     fn replay_session_history(&self, session_id: &str) -> Result<Vec<Value>, AcpError> {
-        let Some(host) = self.sessions.get(session_id) else {
-            return Err(AcpError::Session(format!(
-                "session `{session_id}` is not loaded"
-            )));
-        };
-        let journal = host.observer_journal().map_err(session_err)?;
-        let projection = Projection::new(journal.as_ref());
-        let turns = projection.turns(session_id).map_err(session_err)?;
         let mut translator = TurnTranslator::default();
         let mut updates = Vec::new();
-        for (index, item) in turns.iter().enumerate() {
-            let number = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
-            let inspection = projection
-                .turn_inspection_for_item(item, number)
-                .map_err(session_err)?;
+        for inspection in self.backend.history(session_id)? {
             updates.extend(translator.replay_turn(&inspection));
         }
         Ok(updates)
     }
-
     fn list_sessions(&self, cwd_filter: Option<&Path>) -> Result<Vec<AcpSessionInfo>, AcpError> {
-        let socket = self
-            .ephemeral_socket
-            .clone()
-            .or(served_socket(&self.database).map_err(AcpError::Session)?);
-        let entries = if let Some(socket) = socket {
-            let root = RootClient::attach(&socket).map_err(session_err)?;
-            root.session_index().map_err(session_err)?
-        } else {
-            Vec::new()
-        };
+        let entries = self.backend.sessions()?;
         let mut results = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for entry in entries {
@@ -520,7 +413,7 @@ impl AcpServer {
                 .workspace
                 .as_deref()
                 .map(|path| path.to_path_buf())
-                .unwrap_or_else(|| self.default_workspace.clone());
+                .unwrap_or(self.backend.resolve_cwd(None).map_err(AcpError::Session)?);
             if let Some(filter) = cwd_filter
                 && workspace.as_path() != filter
             {
@@ -535,58 +428,24 @@ impl AcpServer {
             });
         }
         // Include newly opened sessions that have not submitted a turn yet.
-        for (session_id, host) in &self.sessions {
+        for (session_id, (workspace, _)) in &self.sessions {
             if seen.contains(session_id) {
                 continue;
             }
             if let Some(filter) = cwd_filter
-                && host.workspace() != filter
+                && workspace != filter
             {
                 continue;
             }
             results.push(AcpSessionInfo {
                 session_id: session_id.clone(),
-                cwd: host.workspace().display().to_string(),
+                cwd: workspace.display().to_string(),
                 title: None,
             });
         }
         Ok(results)
     }
-
-    fn ensure_durable_runtime(&self, workspace: &Path) -> Result<PathBuf, AcpError> {
-        match &self.daemon_executable {
-            Some(exe) => {
-                ensure_runtime_with_exe(workspace, &self.database, exe).map_err(AcpError::Session)
-            }
-            None => ensure_runtime(workspace, &self.database).map_err(AcpError::Session),
-        }
-    }
-
-    fn shutdown(&mut self) {
-        // Dropping attached hosts disconnects from a shared runtime without
-        // stopping it, while dropping any ephemeral runtime process.
-        self.sessions.clear();
-    }
 }
-
-fn require_directory(path: &Path) -> Result<(), String> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(format!(
-            "workspace path is not a directory: {}",
-            path.display()
-        )),
-        Err(error) => Err(format!(
-            "could not resolve workspace {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-fn session_err(error: impl fmt::Display) -> AcpError {
-    AcpError::Session(error.to_string())
-}
-
 fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<(), AcpError> {
     serde_json::to_writer(&mut *writer, value)
         .map_err(|error| AcpError::Io(io::Error::other(error)))?;

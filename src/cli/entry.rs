@@ -58,6 +58,11 @@ pub fn run_coding_cli() -> ExitCode {
     if let Err(error) = protect_root_command_typos(&cli, literal_prompt) {
         return report_result(Err(error));
     }
+    if let Some(Command::Acp(args)) = &cli.command
+        && args.connect.is_some()
+    {
+        return report_result(execute(cli, &matches));
+    }
     let automatic = match &cli.command {
         None => true,
         Some(

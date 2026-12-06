@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-frontend = { path = "../frontend" }
+ansi-remote = { path = "../remote" }
+ansi-manifest = { path = "../manifest" }
 ansi-dispatch = { path = "../dispatch" }
 ansi-host = { path = "../host" }
 ansi-cli = { path = "../..", optional = true }

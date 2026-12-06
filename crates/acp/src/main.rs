@@ -1,5 +1,5 @@
 //! Standalone ACP server. Protocol output exclusively owns stdout.
-use ansi_acp::{AcpArgs, AcpError, serve_stdio};
+use ansi_acp::{AcpArgs, AcpError, serve_remote};
 use clap::Parser;
 use std::{path::PathBuf, process::ExitCode};
 
@@ -31,26 +31,11 @@ fn run(options: Options) -> Result<(), AcpError> {
         session_store,
         acp,
     } = options;
-    let workspace = workspace.canonicalize()?;
-    let database = match (acp.ephemeral, session_store) {
-        (true, _store) => PathBuf::new(),
-        (false, Some(path)) => path,
-        (false, None) => PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| AcpError::Session("HOME is not set; pass --session-store".into()))?,
-        )
-        .join(".ansi/ansi.sqlite"),
-    };
-    let config = acp
-        .config(workspace, database)
-        .map_err(|message| AcpError::Session(message.into()))?;
-    if std::env::var_os("ANSI_SHELL_CONTROLLER").is_none_or(|value| value.is_empty())
-        && (config.ephemeral
-            || ansi_frontend::served_socket(&config.database)
-                .map_err(AcpError::Session)?
-                .is_none())
-    {
-        ansi_frontend::setup::prepare(&config.default_workspace, &[])?;
+    if let Some(address) = acp.connect {
+        if session_store.is_some() {
+            return Err(AcpError::Session("--session-store is local only".into()));
+        }
+        return serve_remote(&address, acp.agent, workspace);
     }
-    serve_stdio(config)
+    ansi_acp::serve_local(acp, workspace, session_store)
 }

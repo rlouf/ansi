@@ -8,13 +8,15 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-frontend = { path = "../frontend" }
+ansi-remote = { path = "../remote" }
+ansi-protocol = { path = "../protocol" }
 clap.workspace = true
 ansi-interpreter = { path = "../interpreter" }
-ansi-manifest = { path = "../manifest" }
+uuid.workspace = true
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
+
 
 [lints]
 workspace = true
