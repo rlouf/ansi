@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-ninep = { path = "../ninep" }
+ansi-transport = { path = "../transport" }
 serde_json.workspace = true
 
 [lints]

@@ -116,7 +116,7 @@ dependencies = [
 name = "ansi-client"
 version = "0.7.0"
 dependencies = [
- "ansi-ninep",
+ "ansi-transport",
  "serde_json",
 ]
 
@@ -239,11 +239,11 @@ dependencies = [
 name = "ansi-ninep"
 version = "0.7.0"
 dependencies = [
+ "ansi-transport",
  "jsonschema",
  "rs9p",
  "serde",
  "serde_json",
- "signal-hook",
  "tempfile",
  "tokio",
  "uuid",
@@ -331,6 +331,18 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ansi-transport"
+version = "0.7.0"
+dependencies = [
+ "rs9p",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

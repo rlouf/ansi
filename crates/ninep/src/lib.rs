@@ -19,10 +19,9 @@ pub use action::{
     ActionOutcome, ActionReply, ActionRequest, ActionSpec, CompiledSchema, InvocationState,
     action_entry, validate_input,
 };
-mod client;
-pub use client::{Client, Endpoint, Fid, Interrupter};
+pub use ansi_transport::{Client, Endpoint, Fid, Interrupter, invoke};
 mod filesystem;
-pub mod invoke;
+
 mod server;
 mod service;
 pub use service::{
