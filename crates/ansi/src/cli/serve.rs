@@ -1,4 +1,4 @@
-//! CLI presentation wrapper for `ansi runtime serve`, `status`, `stop`, and `restart`.
+//! CLI presentation wrapper for `ansi runtime serve`, `status`, `stop`, `reload`, and `restart`.
 //!
 //! All lease probing, detached startup, health checks, graceful shutdown, and
 //! stale artifact cleanup live in `ansi_frontend::launcher`.
@@ -11,8 +11,8 @@ use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
 use ansi_frontend::runtime_services::RuntimePaths;
 use ansi_frontend::{
-    DaemonStatus, StatusReport, ensure_runtime, probe_runtime, runtime_command, status_report,
-    stop_runtime,
+    DaemonStatus, ReloadReport, StatusReport, ensure_runtime, probe_runtime, reload_runtime,
+    runtime_command, status_report, stop_runtime,
 };
 
 pub(super) use ansi_cli::cli::serve::*;
@@ -60,6 +60,25 @@ pub(super) fn run_stop(shared: SharedArgs) -> Result<u8, CliError> {
     })
 }
 
+pub(super) fn run_reload(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
+    let paths = runtime_paths(&shared)?;
+    let expected_workspace = if shared.workspace.is_some() {
+        Some(shared.workspace()?)
+    } else {
+        None
+    };
+    let report = block_on(async {
+        reload_runtime(&paths, expected_workspace.as_deref())
+            .await
+            .map_err(session_backend_error)
+    })?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string(&report).map_err(io_error)?),
+        OutputFormat::Text => print_reloaded(&report)?,
+    }
+    Ok(0)
+}
+
 pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(probe_runtime(&paths).await) })?;
@@ -95,6 +114,25 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
 
 fn runtime_paths(shared: &SharedArgs) -> Result<RuntimePaths, CliError> {
     Ok(RuntimePaths::for_database(shared.database()?)?)
+}
+
+fn print_reloaded(report: &ReloadReport) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "Runtime reloaded.")?;
+    if let Some(project_root) = &report.project_root {
+        writeln!(stdout, "Workspace: {}", project_root.display())?;
+    }
+    writeln!(stdout, "Revision: {}", report.project.revision_id)?;
+    for agent in &report.project.agents {
+        writeln!(stdout, "  {}  {}", agent.slug, agent.description)?;
+    }
+    if !report.serving_background {
+        writeln!(
+            stdout,
+            "Note: runtime is in interactive-only mode; run `ansi runtime serve` to activate schedules and event routing."
+        )?;
+    }
+    Ok(())
 }
 
 fn print_status(report: &StatusReport) -> Result<(), CliError> {

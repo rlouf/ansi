@@ -32,6 +32,9 @@ pub struct RuntimeStatus {
     pub pending_publications: usize,
     /// Contains the next durable maintenance deadline when one exists.
     pub next_deadline_ms: Option<i64>,
+    /// Reports whether background schedules and event routing are active.
+    #[serde(default)]
+    pub serving_background: bool,
 }
 
 /// Keeps maintenance failures observable when the database cannot answer status queries.

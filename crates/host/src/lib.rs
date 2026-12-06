@@ -52,8 +52,9 @@ pub use runtime_services::{
 };
 pub use server::{
     ApplicationState, DaemonStatus, LocalServer, OwnedRuntime, OwnedRuntimeStart, OwnershipError,
-    Server, StatusReport, ensure_runtime, ensure_runtime_with_exe, lease_is_held, probe_runtime,
-    runtime_status, served_socket, status_report, stop_runtime, wait_for_shutdown,
+    ReloadReport, Server, StatusReport, ensure_runtime, ensure_runtime_with_exe, lease_is_held,
+    probe_runtime, reload_runtime, runtime_status, served_socket, status_report, stop_runtime,
+    wait_for_shutdown,
 };
 pub use services::WebSearchConfig;
 pub use session_control::{SessionControlClient, SessionReply};

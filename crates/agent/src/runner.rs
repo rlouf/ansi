@@ -274,6 +274,8 @@ impl<'a> AgentRunner<'a> {
                 content_components: Vec::new(),
                 transform: invocation.prompt_transform.clone(),
                 context_state,
+                output_schema: invocation.output_schema.clone(),
+                force_output_schema: state.output_schema_rejections > 0,
             },
             &invocation.environment,
         )?;
@@ -418,6 +420,7 @@ impl<'a> AgentRunner<'a> {
                 }
             }
             if self.drain_steer_inbox(invocation, result, state)? > 0 {
+                state.output_schema_rejections = 0;
                 return Ok(RunLoopControl::Continue);
             }
             if let Some(schema) = &invocation.output_schema {

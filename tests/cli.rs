@@ -366,7 +366,9 @@ fn help_surface_and_scoping() {
     let ninep = stdout_of(&command().args(["9p", "--help"]).output().unwrap());
     assert!(ninep.contains("follow"), "{ninep}");
     let runtime = stdout_of(&command().args(["runtime", "--help"]).output().unwrap());
-    for expected in ["serve", "status", "stop", "restart", "queue", "journal"] {
+    for expected in [
+        "serve", "status", "stop", "reload", "restart", "queue", "journal",
+    ] {
         assert!(runtime.contains(expected), "missing {expected}\n{runtime}");
     }
     let completions = stdout_of(&command().args(["completions", "--help"]).output().unwrap());

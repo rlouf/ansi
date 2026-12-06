@@ -44,6 +44,8 @@ fn base_input() -> ModelInput {
         session_id: Some("session-1".to_owned()),
         thinking: None,
         temperature: None,
+        output_schema: None,
+        force_output_schema: false,
     }
 }
 

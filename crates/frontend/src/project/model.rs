@@ -623,6 +623,8 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         session_id: Some("ansi-check".to_owned()),
         thinking: selection.thinking.clone(),
         temperature: None,
+        output_schema: None,
+        force_output_schema: false,
     };
     let request = ModelRequest {
         api: Some(selection.api),

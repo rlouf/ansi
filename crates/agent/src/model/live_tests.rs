@@ -149,6 +149,8 @@ fn input() -> ModelInput {
         session_id: Some("session-vector".to_owned()),
         thinking: None,
         temperature: None,
+        output_schema: None,
+        force_output_schema: false,
     }
 }
 
@@ -686,5 +688,67 @@ fn sse_byte_decoder_bounds_partial_events_and_preserves_split_utf8() {
     assert_eq!(
         error.to_string(),
         "model stream failed: SSE event exceeded 8 bytes"
+    );
+}
+
+#[tokio::test]
+async fn http_gateway_sends_response_format_for_chat_completions_output_schema() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["noop", "reply"]},
+            "text": {"type": "string"},
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let chunks = vec![ResponseChunk {
+        delay: Duration::ZERO,
+        bytes: concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"action\\\":\\\"reply\\\"}\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    }];
+    let (url, server) = fake_server(chunks).await;
+    let mut gateway =
+        HttpModelGateway::new(config(ModelApi::ChatCompletions, url, generous_timeouts())).unwrap();
+    let mut model_input = input();
+    model_input.tools = vec![json!({
+        "type": "function",
+        "function": {"name": "bash", "parameters": {"type": "object"}},
+    })];
+    model_input.output_schema = Some(schema.clone());
+    model_input.force_output_schema = true;
+    let output = gateway
+        .generate(
+            &model_input,
+            &request(ModelApi::ChatCompletions),
+            &mut RecordingObserver::default(),
+            &AtomicAbort::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.message["content"], "{\"action\":\"reply\"}");
+
+    let raw_request = server.await.unwrap();
+    let headers_end = find_bytes(&raw_request, b"\r\n\r\n").expect("HTTP header terminator");
+    let body: Value =
+        serde_json::from_slice(&raw_request[headers_end + 4..]).expect("JSON request body");
+    assert!(body.get("tools").is_none());
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(
+        body["response_format"],
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "agent_output",
+                "schema": Value::Object(schema),
+            },
+        })
     );
 }

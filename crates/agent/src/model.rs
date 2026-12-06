@@ -24,9 +24,9 @@ mod live_tests;
 #[cfg(test)]
 mod vector_tests;
 
-pub(crate) use chat_completions::http_error_detail;
 #[cfg(test)]
 pub(crate) use chat_completions::{chat_completions_request, decode_chat_completions_stream};
+pub(crate) use chat_completions::{chat_response_format, http_error_detail};
 pub(crate) use http::retry::{RetryableStreamError, classify_provider_error};
 pub use http::{
     HttpModelGateway, HttpModelGatewayConfig, ModelHttpEndpoint, ModelRetryPolicy,
@@ -106,6 +106,14 @@ pub struct ModelInput {
     /// Carries an optional sampling temperature override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Optional Draft 2020-12 JSON Schema constraining the final assistant response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Map<String, Value>>,
+    /// Forces `response_format` constrained decoding on chat-completions
+    /// endpoints even when `tools` are declared (suppressing `tools` for that
+    /// turn so local servers can compile the JSON grammar cleanly).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_output_schema: bool,
 }
 
 /// Carries provider selection metadata beside a normalized model input.

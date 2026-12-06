@@ -33,8 +33,9 @@ mod owned;
 mod root;
 
 pub use lifecycle::{
-    DaemonStatus, StatusReport, ensure_runtime, ensure_runtime_with_exe, lease_is_held,
-    probe_runtime, runtime_status, served_socket, status_report, stop_runtime, wait_for_shutdown,
+    DaemonStatus, ReloadReport, StatusReport, ensure_runtime, ensure_runtime_with_exe,
+    lease_is_held, probe_runtime, reload_runtime, runtime_status, served_socket, status_report,
+    stop_runtime, wait_for_shutdown,
 };
 pub use local::LocalServer;
 pub use owned::{OwnedRuntime, OwnedRuntimeStart, OwnershipError};
@@ -272,8 +273,8 @@ impl ApplicationState {
             .revision
             .lock()
             .map_err(|_poisoned| RuntimeError::new("the active project state is unavailable"))?;
-        replacement.write(&self.active_project)?;
         self.runtime.reload(replacement.clone())?;
+        replacement.write(&self.active_project)?;
         *revision = replacement;
         Ok(serde_json::to_value(revision.status())?)
     }
