@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-protocol = { path = "../protocol" }
 ansi-oci = { path = "../oci" }
 async-trait.workspace = true
 ansi-session = { path = "../session" }

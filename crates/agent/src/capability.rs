@@ -1,6 +1,5 @@
 //! Capability declarations, validated calls, and execution boundaries.
 
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -16,63 +15,7 @@ use crate::trace::TraceBatch;
 pub type CapabilityFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Map<String, Value>, AgentError>> + 'a>>;
 
-/// Identifies one canonical capability independently of its model-facing name.
-///
-/// # Examples
-///
-/// ```
-/// let id: ansi_agent::CapabilityId = "web_search".parse().unwrap();
-/// assert_eq!(id.as_str(), "web_search");
-/// assert_eq!(id.model_name(), "web_search");
-/// ```
-#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct CapabilityId(String);
-
-impl CapabilityId {
-    /// Returns the complete canonical capability id.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns the model-facing name after a namespace prefix.
-    pub fn model_name(&self) -> &str {
-        match self.0.split_once('.') {
-            Some((_provider, name)) => name,
-            None => self.0.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for CapabilityId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl std::str::FromStr for CapabilityId {
-    type Err = AgentError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if !valid_capability_id(value) {
-            return Err(AgentError::invocation(
-                "capability id must use lower-case names separated by dots",
-            ));
-        }
-        Ok(CapabilityId(value.to_owned()))
-    }
-}
-
-fn valid_capability_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('.').all(|segment| {
-            let mut bytes = segment.bytes();
-            matches!(bytes.next(), Some(byte) if byte.is_ascii_lowercase())
-                && bytes
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        })
-}
-
+pub use ansi_protocol::CapabilityId;
 /// Names how a side effect may be retried after an interrupted call.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

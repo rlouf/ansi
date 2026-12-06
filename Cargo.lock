@@ -67,6 +67,7 @@ name = "ansi-agent"
 version = "0.7.0"
 dependencies = [
  "ansi-journal",
+ "ansi-protocol",
  "ansi-substrate",
  "futures-util",
  "jiff",
@@ -146,6 +147,7 @@ dependencies = [
  "ansi-ninep",
  "ansi-oci",
  "ansi-plugin-client",
+ "ansi-protocol",
  "ansi-session",
  "ansi-substrate",
  "async-trait",
@@ -286,14 +288,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-protocol"
+version = "0.7.0"
+dependencies = [
+ "ansi-interpreter",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ansi-session"
 version = "0.7.0"
 dependencies = [
- "ansi-agent",
  "ansi-dispatch",
  "ansi-interpreter",
  "ansi-journal",
  "ansi-manifest",
+ "ansi-protocol",
  "ansi-substrate",
  "serde",
  "serde_json",

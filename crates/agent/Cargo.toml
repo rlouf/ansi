@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ansi-protocol = { path = "../protocol" }
 jiff.workspace = true
 futures-util.workspace = true
 jsonschema.workspace = true

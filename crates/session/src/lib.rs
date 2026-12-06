@@ -9,26 +9,12 @@ pub mod session_facts;
 pub mod session_index;
 pub mod session_request;
 pub mod timeline;
+pub use ansi_protocol::AgentProgress;
 pub use journal_read::JournalRead;
 pub use projection::Projection;
 pub use session_facts::{ShellCommandRecord, validate_session_name};
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use session_request::{SessionEnvelope, SessionRequest};
-/// Reports one transient observation from an active agent run.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct AgentProgress {
-    /// Durable queue item that owns this run.
-    pub queue_item_id: String,
-    /// Active agent slug.
-    pub agent_slug: String,
-    /// Resolved durable session.
-    pub session_id: String,
-    /// Active invocation run.
-    pub run_id: String,
-    /// Transient model observation.
-    pub observation: ansi_agent::Observation,
-}
-
 /// Reports durable work that the runtime can observe.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct RuntimeStatus {
@@ -68,9 +54,7 @@ pub struct RuntimeHealth {
 pub mod invocation;
 pub use invocation::InvocationContext;
 
-/// Identifies the layout served by the root and session directories.
-pub const NAMESPACE_VERSION: &str = "ansi-namespace-v1";
-
+pub use ansi_protocol::NAMESPACE_VERSION;
 /// Shared Plan 9 OS environment summary injected into external runner prompts.
 pub const PLAN9_RUNNER_GUIDE: &str = "You are running inside an ANSI Plan 9 OS (a sandboxed Linux micro-VM with no general internet access; provider credentials stay on the host). Everything is a file mounted at `/`.\n\
 - You start at `/`. Read `/help` for the runtime map and `/workspace/AGENTS.md` (when present) for project instructions.\n\

@@ -6,9 +6,10 @@ use std::pin::Pin;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
-use crate::capability::CapabilityId;
 use crate::error::AgentError;
 
 mod anthropic;
@@ -84,104 +85,7 @@ impl FromStr for ModelApi {
     }
 }
 
-/// Provider-neutral token usage normalized across Chat Completions, Responses, and Anthropic.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct NormalizedUsage {
-    /// Total prompt/input tokens (including cached reads and cache creation).
-    #[serde(default)]
-    pub input_tokens: u64,
-    /// Output/completion tokens.
-    #[serde(default)]
-    pub output_tokens: u64,
-    /// Total tokens (`input_tokens + output_tokens` when omitted by the provider).
-    #[serde(default)]
-    pub total_tokens: u64,
-    /// Cached input tokens read from prompt cache.
-    #[serde(default)]
-    pub cached_input_tokens: u64,
-    /// Cache creation input tokens (e.g. Anthropic prompt caching).
-    #[serde(default)]
-    pub cache_creation_input_tokens: u64,
-    /// Reasoning tokens when reported separately by the provider.
-    #[serde(default)]
-    pub reasoning_tokens: u64,
-}
-
-impl NormalizedUsage {
-    /// Extracts normalized token usage from any provider or journal usage JSON object.
-    ///
-    /// Returns `None` when the object contains none of the recognized token count fields.
-    #[must_use]
-    pub fn from_json(map: &Map<String, Value>) -> Option<Self> {
-        let u64_field = |key: &str| map.get(key).and_then(Value::as_u64);
-        let nested_u64 = |outer: &str, inner: &str| {
-            map.get(outer)
-                .and_then(Value::as_object)
-                .and_then(|details| details.get(inner))
-                .and_then(Value::as_u64)
-        };
-        let input = u64_field("input_tokens").or_else(|| u64_field("prompt_tokens"));
-        let output = u64_field("output_tokens").or_else(|| u64_field("completion_tokens"));
-        let total = u64_field("total_tokens");
-        let cached = u64_field("cache_read_input_tokens")
-            .or_else(|| u64_field("cached_input_tokens"))
-            .or_else(|| u64_field("cached_tokens"))
-            .or_else(|| nested_u64("input_tokens_details", "cached_tokens"))
-            .or_else(|| nested_u64("prompt_tokens_details", "cached_tokens"));
-        let cache_creation = u64_field("cache_creation_input_tokens");
-        let reasoning = u64_field("reasoning_tokens")
-            .or_else(|| nested_u64("output_tokens_details", "reasoning_tokens"))
-            .or_else(|| nested_u64("completion_tokens_details", "reasoning_tokens"));
-
-        if input.is_none()
-            && output.is_none()
-            && total.is_none()
-            && cached.is_none()
-            && cache_creation.is_none()
-            && reasoning.is_none()
-        {
-            return None;
-        }
-        let input_tokens = input.unwrap_or(0);
-        let output_tokens = output.unwrap_or(0);
-        let total_tokens = total.unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-        Some(Self {
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cached_input_tokens: cached.unwrap_or(0),
-            cache_creation_input_tokens: cache_creation.unwrap_or(0),
-            reasoning_tokens: reasoning.unwrap_or(0),
-        })
-    }
-
-    /// Serializes normalized usage into the canonical telemetry JSON object shape.
-    #[must_use]
-    pub fn to_wire_map(self) -> Map<String, Value> {
-        let mut usage = Map::from_iter([
-            ("prompt_tokens".to_owned(), json!(self.input_tokens)),
-            ("completion_tokens".to_owned(), json!(self.output_tokens)),
-            ("total_tokens".to_owned(), json!(self.total_tokens)),
-        ]);
-        if self.cache_creation_input_tokens > 0 {
-            usage.insert(
-                "cache_creation_input_tokens".to_owned(),
-                json!(self.cache_creation_input_tokens),
-            );
-        }
-        if self.cached_input_tokens > 0 {
-            usage.insert(
-                "cache_read_input_tokens".to_owned(),
-                json!(self.cached_input_tokens),
-            );
-        }
-        if self.reasoning_tokens > 0 {
-            usage.insert("reasoning_tokens".to_owned(), json!(self.reasoning_tokens));
-        }
-        usage
-    }
-}
-
+pub use ansi_protocol::NormalizedUsage;
 /// Carries a model-ready request without provider transport details.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ModelInput {
@@ -365,42 +269,7 @@ pub(crate) struct DecodedModelStream {
     pub observations: Vec<Observation>,
 }
 
-/// Reports transient output without turning it into a durable event proposal.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Observation {
-    /// Carries one streamed answer fragment.
-    TextDelta { text: String },
-    /// Carries one streamed reasoning fragment.
-    ReasoningDelta { text: String },
-    /// Carries a transient run status.
-    Status { status: String, text: String },
-    /// Reports that one tool call was accepted and is about to run.
-    ToolCallStarted {
-        /// Names the tool as the model called it.
-        name: String,
-        /// Identifies the canonical capability the name resolved to, absent
-        /// when the call named no known tool.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        capability_id: Option<CapabilityId>,
-        /// Carries the parsed arguments.
-        input: Map<String, Value>,
-    },
-    /// Reports that one tool call returned.
-    ToolCallFinished {
-        /// Names the tool as the model called it.
-        name: String,
-        /// Identifies the canonical capability that ran, absent when the
-        /// call was rejected before any capability ran.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        capability_id: Option<CapabilityId>,
-        /// Carries the tool's status word.
-        status: String,
-        /// Carries the tool's result object.
-        result: Map<String, Value>,
-    },
-}
-
+pub use ansi_protocol::Observation;
 /// Receives transient observations while a run is active.
 pub trait AgentObserver {
     /// Observes the assembled context before a model call starts.

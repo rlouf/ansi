@@ -1,0 +1,16 @@
+[package]
+name = "ansi-protocol"
+description = "Session wire records and pure projections for ansi clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ansi-interpreter = { path = "../interpreter" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

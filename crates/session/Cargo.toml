@@ -8,7 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ansi-agent = { path = "../agent" }
+ansi-protocol = { path = "../protocol" }
+
 ansi-dispatch = { path = "../dispatch" }
 ansi-interpreter = { path = "../interpreter" }
 ansi-journal = { path = "../journal" }

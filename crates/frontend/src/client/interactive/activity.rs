@@ -123,29 +123,7 @@ impl ActivityTracker {
     }
 }
 
-/// Turns a live observation into the events the REPL renders.
-pub(super) fn progress_events(observation: Observation) -> Vec<InterpreterEvent> {
-    match observation {
-        Observation::TextDelta { text } => vec![InterpreterEvent::AssistantDelta(text)],
-        Observation::ReasoningDelta { text } if !text.is_empty() => {
-            vec![InterpreterEvent::ReasoningDelta(text)]
-        }
-        Observation::ReasoningDelta { text: _ } => Vec::new(),
-        Observation::Status { status: _, text } => vec![InterpreterEvent::Status(text)],
-        Observation::ToolCallStarted {
-            name,
-            capability_id,
-            input,
-        } => vec![tool_started(capability_id.as_ref(), &name, &input)],
-        Observation::ToolCallFinished {
-            name,
-            capability_id,
-            status: _,
-            result,
-        } => tool_finished(capability_id.as_ref(), &name, &result),
-    }
-}
-
+pub(super) use ansi_protocol::progress_events;
 pub(super) fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }

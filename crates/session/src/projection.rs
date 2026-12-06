@@ -552,7 +552,7 @@ pub fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
     }
     let result = event.payload.get("result")?;
     let usage = result.get("usage").and_then(Value::as_object)?;
-    let normalized = ansi_agent::NormalizedUsage::from_json(usage).unwrap_or_default();
+    let normalized = ansi_protocol::NormalizedUsage::from_json(usage).unwrap_or_default();
     let context_window_tokens = result
         .get("context_window_tokens")
         .or_else(|| usage.get("context_window_tokens"))
@@ -570,7 +570,7 @@ pub fn parse_attempt_usage(event: &Event) -> Option<AttemptUsage> {
 
 /// Why a completed run stopped before a final answer, when it reached its
 /// model-call limit: the step budget a turn was given.
-pub const MODEL_CALL_LIMIT: &str = "The run reached its model-call limit before finishing.";
+pub use ansi_protocol::MODEL_CALL_LIMIT;
 
 /// Whether the run's completed attempt stopped at its model-call limit.
 pub fn reached_model_call_limit(events: &[Event]) -> bool {
