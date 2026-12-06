@@ -679,3 +679,14 @@ fn prompt_propagates_output_schema_into_model_input_and_response_format() {
         forced.model_input.messages[0]
     );
 }
+
+#[test]
+fn default_invocation_has_no_step_cap() {
+    assert_eq!(
+        ansi_agent::AgentInvocation::default().max_model_calls,
+        usize::MAX
+    );
+    let deserialized: ansi_agent::AgentInvocation =
+        serde_json::from_value(json!({})).expect("default invocation deserializes");
+    assert_eq!(deserialized.max_model_calls, usize::MAX);
+}

@@ -164,7 +164,7 @@ pub(super) fn agent_invocation(
         .agent
         .effective_max_model_calls()
         .and_then(|calls| usize::try_from(calls).ok())
-        .unwrap_or(25);
+        .unwrap_or(usize::MAX);
     let max_tokens = task
         .agent
         .model
