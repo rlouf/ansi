@@ -20,6 +20,8 @@ const RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNTIME_START_POLL: Duration = Duration::from_millis(25);
 /// How long status probing waits for the runtime's `status` file to answer.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long project reload waits for the runtime's `ctl` file to answer.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long graceful stop waits for the runtime to release its lease.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often lease release is checked during stop.
@@ -483,6 +485,85 @@ pub async fn stop_runtime(paths: &RuntimePaths) -> Result<(), String> {
             wait_until_stopped(paths).await
         }
         DaemonStatus::Stopping => wait_until_stopped(paths).await,
+        DaemonStatus::Degraded => Err(report
+            .detail
+            .unwrap_or_else(|| "the runtime is degraded".to_owned())),
+    }
+}
+
+/// Structured result returned by [`reload_runtime`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReloadReport {
+    /// Workspace served by the reloaded runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<PathBuf>,
+    /// Whether background schedules and event routing are active (`ansi runtime serve`).
+    pub serving_background: bool,
+    /// Active project status after reloading.
+    #[serde(flatten)]
+    pub project: ActiveProjectStatus,
+}
+
+/// Hot-reloads the running runtime's project revision without restarting it.
+///
+/// When `expected_workspace` is provided, verifies that the running daemon
+/// serves that workspace before sending the reload request.
+///
+/// # Errors
+///
+/// Returns an error when no runtime is running, the runtime is stopping or
+/// degraded, `expected_workspace` does not match the running runtime's
+/// workspace, or reloading the workspace fails validation.
+pub async fn reload_runtime(
+    paths: &RuntimePaths,
+    expected_workspace: Option<&Path>,
+) -> Result<ReloadReport, String> {
+    let (report, status) = probe_runtime_with_status(paths).await;
+    match report.status {
+        DaemonStatus::Running => {
+            if let (Some(expected), Some(actual)) =
+                (expected_workspace, report.project_root.as_deref())
+            {
+                let expected_canon =
+                    fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+                let actual_canon =
+                    fs::canonicalize(actual).unwrap_or_else(|_| actual.to_path_buf());
+                if expected_canon != actual_canon {
+                    return Err(format!(
+                        "the running runtime serves '{}', not '{}'; omit --workspace to reload it or select another --session-store",
+                        actual.display(),
+                        expected.display()
+                    ));
+                }
+            }
+            let serving_background = status
+                .and_then(|value| parse_running_runtime(value).ok())
+                .and_then(|running| running.runtime)
+                .is_some_and(|runtime| runtime.serving_background);
+            let socket = report
+                .socket
+                .ok_or_else(|| "running metadata has no socket".to_owned())?;
+            let reply = tokio::task::spawn_blocking(move || {
+                let client = RootClient::attach_with_timeout(&socket, RELOAD_TIMEOUT)
+                    .map_err(|error| error.to_string())?;
+                client
+                    .call("ctl", &serde_json::json!({"op": "reload"}))
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            let project: ActiveProjectStatus = serde_json::from_value(reply)
+                .map_err(|error| format!("the runtime's reload status is invalid: {error}"))?;
+            Ok(ReloadReport {
+                project_root: report.project_root,
+                serving_background,
+                project,
+            })
+        }
+        DaemonStatus::Stopped | DaemonStatus::Stale => {
+            Err("no runtime is running; start one with `ansi runtime serve`".to_owned())
+        }
+        DaemonStatus::Stopping => Err("the runtime is stopping".to_owned()),
         DaemonStatus::Degraded => Err(report
             .detail
             .unwrap_or_else(|| "the runtime is degraded".to_owned())),

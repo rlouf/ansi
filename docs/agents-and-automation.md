@@ -151,7 +151,7 @@ ansi runtime serve
 `ansi runtime serve` runs in the foreground for your workspace, firing cron `schedules:` and routing events to `subscribes:` agents. Stop it cleanly with `Ctrl-C` or `ansi runtime stop` from another terminal.
 
 - **Interactive turns always get priority.** Even while `ansi runtime serve` is running scheduled or event-driven agents, running `ansi` in another terminal attaches to the same runtime on a dedicated interactive lane so you never wait behind background jobs.
-- **Check runtime status anytime:** `ansi runtime status`, `ansi runtime queue`, `ansi runtime restart`, `ansi runtime stop`.
+- **Check or update runtime status anytime:** `ansi runtime status`, `ansi runtime reload`, `ansi runtime queue`, `ansi runtime restart`, `ansi runtime stop`.
 
 ### Event-driven agent choreography
 

@@ -11,6 +11,20 @@ use super::{DecodedModelTurn, ModelInput, NormalizedUsage, Observation, StreamFr
 use crate::error::AgentError;
 
 const METADATA_FIELDS: [&str; 5] = ["id", "object", "created", "model", "system_fingerprint"];
+const RESPONSE_FORMAT_NAME: &str = "agent_output";
+
+/// Formats an authored JSON Schema as an OpenAI-compatible `response_format`
+/// payload for chat-completions endpoints (including local vLLM, llama.cpp,
+/// SGLang, Ollama, and MLX servers).
+pub(crate) fn chat_response_format(schema: &Map<String, Value>) -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": RESPONSE_FORMAT_NAME,
+            "schema": Value::Object(schema.clone()),
+        },
+    })
+}
 
 /// Builds one OpenAI-compatible chat-completions request.
 ///
@@ -52,9 +66,14 @@ pub fn chat_completions_request(input: &ModelInput) -> Result<Map<String, Value>
             Value::String(thinking.clone()),
         );
     }
-    if !input.tools.is_empty() {
+    let constrain_output =
+        input.output_schema.is_some() && (input.tools.is_empty() || input.force_output_schema);
+    if !constrain_output && !input.tools.is_empty() {
         body.insert("tools".to_owned(), Value::Array(input.tools.clone()));
         body.insert("tool_choice".to_owned(), input.tool_choice.clone());
+    }
+    if constrain_output && let Some(schema) = &input.output_schema {
+        body.insert("response_format".to_owned(), chat_response_format(schema));
     }
     Ok(body)
 }

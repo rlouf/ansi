@@ -630,5 +630,6 @@ pub(in crate::runtime) fn status(
         active_waits,
         pending_publications,
         next_deadline_ms: dispatch.next_deadline_ms(now_ms)?,
+        serving_background: state.lanes.background > 0,
     })
 }

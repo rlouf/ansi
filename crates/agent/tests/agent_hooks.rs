@@ -304,3 +304,65 @@ fn pre_finish_check_rejects_journals_event_feeds_back_and_enforces_retry_cap() {
             .is_some_and(|c| c.contains("lint warning remains"))
     }));
 }
+
+#[test]
+fn runner_forwards_output_schema_to_model_gateway_on_initial_and_retry_turns() {
+    let schema = object(json!({
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["noop", "reply"]},
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    }));
+    let capabilities = [bash_capability()];
+    let mut gateway = ScriptedGateway {
+        replies: vec![
+            object(json!({"role": "assistant", "content": "not json"})),
+            object(json!({"role": "assistant", "content": "{\"action\":\"reply\"}"})),
+        ],
+        seen_inputs: Vec::new(),
+    };
+    let mut executor = ShellExecutor::new(StubRunner {
+        calls: Vec::new(),
+        stdout: String::new(),
+    });
+    let mut observer = NoopObserver;
+    let mut recorder = RecordingDrafts(Vec::new());
+    let mut ids = SeqIds(0);
+
+    let invocation = AgentInvocation {
+        objective: "Decide action".to_owned(),
+        allowed_capabilities: vec![bash_capability().id],
+        max_model_calls: 5,
+        output_schema: Some(schema.clone()),
+        environment: PromptEnvironment {
+            working_directory: "/workspace".to_owned(),
+            calendar_date: "2026-12-06".to_owned(),
+        },
+        ..AgentInvocation::default()
+    };
+
+    let result = block_on(
+        AgentRunner::new(
+            &capabilities,
+            &mut gateway,
+            &mut executor,
+            &mut observer,
+            &mut recorder,
+            &mut ids,
+            &NeverAbort,
+            &FixedClock,
+        )
+        .run(&invocation),
+    )
+    .expect("run finishes after schema retry");
+
+    assert_eq!(result.stop_reason, Some(RunStopReason::Finished));
+    assert_eq!(result.final_answer, "{\"action\":\"reply\"}");
+    assert_eq!(gateway.seen_inputs.len(), 2);
+    assert_eq!(gateway.seen_inputs[0].output_schema.as_ref(), Some(&schema));
+    assert!(!gateway.seen_inputs[0].force_output_schema);
+    assert_eq!(gateway.seen_inputs[1].output_schema.as_ref(), Some(&schema));
+    assert!(gateway.seen_inputs[1].force_output_schema);
+}

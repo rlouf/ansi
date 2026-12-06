@@ -64,6 +64,14 @@ fn model_input(value: &Value) -> ModelInput {
             .and_then(Value::as_str)
             .map(str::to_owned),
         temperature: value.get("temperature").and_then(Value::as_f64),
+        output_schema: value
+            .get("output_schema")
+            .and_then(Value::as_object)
+            .cloned(),
+        force_output_schema: value
+            .get("force_output_schema")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -99,6 +107,71 @@ fn chat_completion_requests_match_python_vectors() {
         let request = chat_completions_request(&input).unwrap();
         assert_eq!(Value::Object(request), case["expected"], "{}", case["name"]);
     }
+}
+
+#[test]
+fn chat_completions_request_passes_through_output_schema_as_response_format() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": { "enum": ["noop", "reply"] },
+            "text": { "type": "string" }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    });
+    let mut input = ModelInput {
+        messages: vec![
+            serde_json::json!({"role": "user", "content": "Decide."})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ],
+        tools: Vec::new(),
+        tool_choice: serde_json::json!("auto"),
+        max_tokens: 256,
+        selected_model: Some("qwen3-4b".to_owned()),
+        session_id: None,
+        thinking: None,
+        temperature: None,
+        output_schema: None,
+        force_output_schema: false,
+    };
+
+    let without_schema = chat_completions_request(&input).unwrap();
+    assert!(!without_schema.contains_key("response_format"));
+
+    // Tool-less agents receive `response_format` immediately.
+    input.output_schema = schema.as_object().cloned();
+    let with_schema = chat_completions_request(&input).unwrap();
+    let expected_response_format = serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "agent_output",
+            "schema": schema,
+        },
+    });
+    assert_eq!(with_schema["response_format"], expected_response_format);
+    assert!(!with_schema.contains_key("tools"));
+
+    // Tool-using agents defer `response_format` during normal turns so local
+    // servers' JSON grammars never block tool calls.
+    input.tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "bash", "parameters": {"type": "object"}}
+    })];
+    let with_tools = chat_completions_request(&input).unwrap();
+    assert!(with_tools.contains_key("tools"));
+    assert!(with_tools.contains_key("tool_choice"));
+    assert!(!with_tools.contains_key("response_format"));
+
+    // Forced formatting turns (schema-rejection retries) suppress `tools` and
+    // enable constrained decoding via `response_format`.
+    input.force_output_schema = true;
+    let forced = chat_completions_request(&input).unwrap();
+    assert!(!forced.contains_key("tools"));
+    assert!(!forced.contains_key("tool_choice"));
+    assert_eq!(forced["response_format"], expected_response_format);
 }
 
 #[test]

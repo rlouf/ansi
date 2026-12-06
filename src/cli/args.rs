@@ -364,6 +364,11 @@ pub enum RuntimeCommand {
     #[command(about = "Stop the runtime serving this database")]
     Stop,
     #[command(
+        about = "Hot-reload declared agents, event schemas, and schedules in a running runtime",
+        long_about = "Reload the workspace's agents, event schemas, subscriptions, and schedules without restarting the runtime or its VM. In-flight turns and already-queued items stay pinned to their previous revision; future routed events and schedules use the new revision."
+    )]
+    Reload(JsonArgs),
+    #[command(
         about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
     )]
     Restart,

@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::capability::CapabilityId;
 use crate::error::AgentError;
 use crate::invocation::{PromptEnvironment, default_max_tokens, default_tool_choice};
-use crate::model::ModelInput;
+use crate::model::{ModelInput, chat_response_format};
 use crate::trace::{AddressedDerivation, AddressedObject, TraceBatch};
 
 mod compaction;
@@ -82,6 +82,13 @@ pub struct PromptInput {
     /// Carries active agent-authored compactions and pins.
     #[serde(default, skip_serializing_if = "ContextState::is_empty")]
     pub context_state: ContextState,
+    /// Optional Draft 2020-12 JSON Schema constraining the final assistant response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Map<String, Value>>,
+    /// Forces `response_format` constrained decoding on chat-completions
+    /// endpoints even when `tools` are declared (used on schema-rejection retries).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_output_schema: bool,
 }
 
 impl Default for PromptInput {
@@ -103,6 +110,8 @@ impl Default for PromptInput {
             content_components: Vec::new(),
             transform: PromptTransform::None,
             context_state: ContextState::default(),
+            output_schema: None,
+            force_output_schema: false,
         }
     }
 }
@@ -197,6 +206,8 @@ pub fn build_prompt(
         content_components,
         transform,
         context_state,
+        output_schema,
+        force_output_schema,
     } = input;
     let system_content =
         render_system_prompt(system.as_deref(), tools, &environment.calendar_date)?;
@@ -326,6 +337,8 @@ pub fn build_prompt(
         session_id: None,
         thinking: thinking.clone(),
         temperature: *temperature,
+        output_schema: output_schema.clone(),
+        force_output_schema: *force_output_schema,
     };
     let request_payload = request_payload(&model_input);
     let payload_bytes = canonical_json(&Value::Object(request_payload.clone()))
@@ -348,6 +361,12 @@ pub fn build_prompt(
     }
     if let Some(tail_limit) = timeline_tail_limit {
         derivation_params.insert("timeline_tail_limit".to_owned(), json!(tail_limit));
+    }
+    if let Some(schema) = output_schema {
+        derivation_params.insert("output_schema".to_owned(), Value::Object(schema.clone()));
+    }
+    if *force_output_schema {
+        derivation_params.insert("force_output_schema".to_owned(), json!(true));
     }
     trace.insert_derivation(Derivation {
         producer: "PromptBuilder".to_owned(),
@@ -415,6 +434,8 @@ fn request_payload(input: &ModelInput) -> Map<String, Value> {
         session_id: _session_id,
         thinking,
         temperature,
+        output_schema,
+        force_output_schema,
     } = input;
     let mut payload = object(json!({
         "model": selected_model.clone().unwrap_or_default(),
@@ -438,9 +459,13 @@ fn request_payload(input: &ModelInput) -> Map<String, Value> {
         }
         None => {}
     }
-    if !tools.is_empty() {
+    let constrain_output = output_schema.is_some() && (tools.is_empty() || *force_output_schema);
+    if !constrain_output && !tools.is_empty() {
         payload.insert("tools".to_owned(), Value::Array(tools.clone()));
         payload.insert("tool_choice".to_owned(), tool_choice.clone());
+    }
+    if constrain_output && let Some(schema) = output_schema {
+        payload.insert("response_format".to_owned(), chat_response_format(schema));
     }
     payload
 }

@@ -765,9 +765,47 @@ Decide whether to reply to the incoming Slack message.
     assert_eq!(payload["action"], "reply");
     assert_eq!(payload["text"], "All checks passed.");
 
-    // Verify the model was retried with schema feedback after its invalid first answer.
+    // Verify turn 1 kept `tools` without `response_format` (so local servers do
+    // not block tool calls with token-0 JSON grammars), while the schema-rejection
+    // retry turn suppressed `tools` and enabled `response_format` JSON Schema.
     let requests = model.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].get("tools").is_some(),
+        "initial turn should keep tools enabled: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].get("response_format").is_none(),
+        "initial tool-enabled turn should defer response_format: {}",
+        requests[0]
+    );
+    assert!(
+        requests[1].get("tools").is_none(),
+        "schema retry turn should suppress tools: {}",
+        requests[1]
+    );
+    assert!(
+        requests[1].get("tool_choice").is_none(),
+        "schema retry turn should suppress tool_choice: {}",
+        requests[1]
+    );
+    assert_eq!(
+        requests[1]["response_format"]["type"], "json_schema",
+        "retry request missing json_schema response_format: {}",
+        requests[1]
+    );
+    assert_eq!(
+        requests[1]["response_format"]["json_schema"]["name"], "agent_output",
+        "retry request unexpected response_format name: {}",
+        requests[1]
+    );
+    assert_eq!(
+        requests[1]["response_format"]["json_schema"]["schema"]["required"],
+        serde_json::json!(["action"]),
+        "retry request missing output schema in response_format: {}",
+        requests[1]
+    );
     let second_req = serde_json::to_string(&requests[1]).unwrap();
     assert!(
         second_req.contains("JSON output schema"),
@@ -874,5 +912,229 @@ fn send_steer_injects_message_mid_turn_before_next_model_step() {
         serde_json::to_string(&requests[2])
             .unwrap()
             .contains("FOLLOWUP_WHEN_IDLE")
+    );
+}
+
+#[test]
+fn runtime_reload_hot_swaps_agents_and_preserves_revision_on_invalid_edit() {
+    let model = FakeModelServer::start(vec![assistant_sse(r#"{"status":"announced"}"#)]);
+    let mut env = ServedEnv::new(&model.endpoint);
+
+    // Reloading before any runtime is serving fails cleanly with a helpful message.
+    let stopped = env.cmd().args(["runtime", "reload"]).output().unwrap();
+    assert!(!stopped.status.success());
+    let stopped_stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        stopped_stderr.contains("no runtime is running"),
+        "expected stopped runtime error, got: {stopped_stderr}"
+    );
+
+    env.start_server();
+
+    let status_before: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["runtime", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let initial_pid = status_before["pid"].as_u64().expect("running pid");
+    let initial_revision = status_before["project"]["revision_id"]
+        .as_str()
+        .expect("initial revision")
+        .to_owned();
+
+    // Add a new event-subscribed agent on disk and hot-reload without restarting.
+    fs::create_dir_all(env.root.path().join("agents")).unwrap();
+    fs::write(
+        env.root.path().join("agents/notifier.md"),
+        r#"---
+description: Announce completed deployments
+subscribes:
+  - event: deploy.completed
+output:
+  event: deploy.announced
+  schema:
+    type: object
+    properties:
+      status:
+        type: string
+    required: [status]
+---
+Announce the completed deployment.
+"#,
+    )
+    .unwrap();
+
+    let reload_json = env
+        .cmd()
+        .args(["runtime", "reload", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        reload_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reload_json.stderr)
+    );
+    let reloaded: Value = serde_json::from_slice(&reload_json.stdout).unwrap();
+    let new_revision = reloaded["revision_id"]
+        .as_str()
+        .expect("reloaded revision_id")
+        .to_owned();
+    assert_ne!(new_revision, initial_revision);
+    assert_eq!(reloaded["serving_background"], json!(true));
+    assert!(reloaded["project_root"].is_string(), "{reloaded}");
+    assert!(
+        reloaded["agents"]
+            .as_array()
+            .expect("agents list")
+            .iter()
+            .any(|agent| agent["slug"] == "notifier"),
+        "reloaded agents missing notifier: {reloaded}"
+    );
+
+    // Passing an explicit mismatched --workspace refuses to silently reload another workspace.
+    let other_workspace = TempDir::new().unwrap();
+    let mismatch = env
+        .cmd()
+        .arg("--workspace")
+        .arg(other_workspace.path())
+        .args(["runtime", "reload"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_stderr.contains("the running runtime serves"),
+        "expected workspace mismatch error, got: {mismatch_stderr}"
+    );
+
+    // Same daemon PID is still serving, now on the new revision.
+    let status_after: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["runtime", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(status_after["pid"].as_u64(), Some(initial_pid));
+    assert_eq!(
+        status_after["project"]["revision_id"].as_str(),
+        Some(new_revision.as_str())
+    );
+
+    // Newly added subscription routes future events immediately.
+    let auth_header = format!("Bearer {}", env.token);
+    let (status, body) = http_request(
+        &env.http_addr,
+        "POST",
+        "/events/deploy.completed",
+        &[("Authorization", &auth_header)],
+        r#"{"release":"v0.7.0"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut announced = None;
+    while Instant::now() < deadline {
+        if let Ok(dispatch) = Dispatch::open_read_only(&env.database)
+            && let Ok(events) = dispatch.list_events(&EventFilter {
+                event_type: Some("deploy.announced".to_owned()),
+                ..EventFilter::default()
+            })
+            && let Some(event) = events.first()
+        {
+            announced = Some(event.payload.clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        announced.expect("reloaded notifier agent should publish deploy.announced")["status"],
+        "announced"
+    );
+
+    // An invalid agent edit rejects the reload and preserves the previous revision.
+    let broken_path = env.root.path().join("agents/broken.md");
+    fs::write(&broken_path, "---\nsubscribes: [not: valid: yaml\n---\n").unwrap();
+    let failed_reload = env.cmd().args(["runtime", "reload"]).output().unwrap();
+    assert!(!failed_reload.status.success());
+    let status_still_valid: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["runtime", "status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(status_still_valid["pid"].as_u64(), Some(initial_pid));
+    assert_eq!(
+        status_still_valid["project"]["revision_id"].as_str(),
+        Some(new_revision.as_str())
+    );
+
+    // Removing the broken file restores clean text reload output.
+    fs::remove_file(&broken_path).unwrap();
+    let text_reload = env.cmd().args(["runtime", "reload"]).output().unwrap();
+    assert!(
+        text_reload.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_reload.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_reload.stdout);
+    assert!(stdout.contains("Runtime reloaded."), "{stdout}");
+    assert!(stdout.contains("Workspace: "), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Revision: {new_revision}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("notifier"), "{stdout}");
+    assert!(!stdout.contains("interactive-only"), "{stdout}");
+}
+
+#[test]
+fn runtime_reload_notes_interactive_only_daemon() {
+    let model = FakeModelServer::start(vec![assistant_sse("hi")]);
+    let env = ServedEnv::new(&model.endpoint);
+
+    // A one-shot prompt auto-starts a detached interactive-only daemon (background lane = 0).
+    let prompt = env.cmd().arg("say hi").output().unwrap();
+    assert!(
+        prompt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prompt.stderr)
+    );
+
+    let reload_text = env.cmd().args(["runtime", "reload"]).output().unwrap();
+    assert!(
+        reload_text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reload_text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&reload_text.stdout);
+    assert!(stdout.contains("Runtime reloaded."), "{stdout}");
+    assert!(stdout.contains("Workspace: "), "{stdout}");
+    assert!(stdout.contains("interactive-only"), "{stdout}");
+
+    let reload_json = env
+        .cmd()
+        .args(["runtime", "reload", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        reload_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reload_json.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&reload_json.stdout).unwrap();
+    assert_eq!(parsed["serving_background"], json!(false));
+
+    let stop = env.cmd().args(["runtime", "stop"]).output().unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
     );
 }

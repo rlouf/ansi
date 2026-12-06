@@ -325,3 +325,89 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
         "unexpected meter line: {meter}"
     );
 }
+
+#[test]
+fn prompt_propagates_output_schema_into_model_input_and_response_format() {
+    let schema = object(json!({
+        "type": "object",
+        "properties": {
+            "verdict": { "enum": ["pass", "fail"] }
+        },
+        "required": ["verdict"],
+        "additionalProperties": false
+    }));
+    let env = PromptEnvironment {
+        working_directory: "/workspace".to_owned(),
+        calendar_date: "2026-12-06".to_owned(),
+    };
+    let without = build_prompt(
+        &PromptInput {
+            objective: "Evaluate.".to_owned(),
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt without schema");
+    assert!(without.model_input.output_schema.is_none());
+    assert!(!without.request_payload.contains_key("response_format"));
+
+    let with = build_prompt(
+        &PromptInput {
+            objective: "Evaluate.".to_owned(),
+            output_schema: Some(schema.clone()),
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt with schema");
+    assert_eq!(with.model_input.output_schema.as_ref(), Some(&schema));
+    let expected_format = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "agent_output",
+            "schema": Value::Object(schema.clone()),
+        },
+    });
+    assert_eq!(with.request_payload["response_format"], expected_format);
+    assert_ne!(without.prompt_object_id, with.prompt_object_id);
+
+    // When tools are present, `response_format` stays deferred until forced.
+    let bash_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "parameters": {"type": "object"},
+        },
+    });
+    let with_tools = build_prompt(
+        &PromptInput {
+            objective: "Evaluate.".to_owned(),
+            tools: vec![bash_tool.clone()],
+            output_schema: Some(schema.clone()),
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("prompt with tools and schema");
+    assert!(with_tools.request_payload.contains_key("tools"));
+    assert!(!with_tools.request_payload.contains_key("response_format"));
+
+    let forced = build_prompt(
+        &PromptInput {
+            objective: "Evaluate.".to_owned(),
+            tools: vec![bash_tool],
+            output_schema: Some(schema),
+            force_output_schema: true,
+            ..PromptInput::default()
+        },
+        &env,
+    )
+    .expect("forced schema prompt");
+    assert!(!forced.request_payload.contains_key("tools"));
+    assert_eq!(forced.request_payload["response_format"], expected_format);
+    // System prompt prefix stays identical across tool and forced-schema turns for KV-cache reuse.
+    assert_eq!(
+        with_tools.model_input.messages[0],
+        forced.model_input.messages[0]
+    );
+}

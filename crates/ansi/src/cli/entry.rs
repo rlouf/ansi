@@ -16,7 +16,7 @@ use super::new::run_new;
 use super::ops::{EventsCommand, run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
-use super::serve::{run_restart, run_serve, run_status, run_stop};
+use super::serve::{run_reload, run_restart, run_serve, run_status, run_stop};
 use super::session::run_session;
 use super::shell::{run_history, run_shell_control};
 
@@ -64,6 +64,7 @@ pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
                 command:
                     RuntimeCommand::Status(_)
                     | RuntimeCommand::Stop
+                    | RuntimeCommand::Reload(_)
                     | RuntimeCommand::Queue(_)
                     | RuntimeCommand::Journal(_),
             })
@@ -305,6 +306,9 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
                 run_status(shared, OutputFormat::from_json_flag(args.json))
             }
             RuntimeCommand::Stop => run_stop(shared),
+            RuntimeCommand::Reload(args) => {
+                run_reload(shared, OutputFormat::from_json_flag(args.json))
+            }
             RuntimeCommand::Restart => run_restart(shared),
             RuntimeCommand::Queue(args) => {
                 run_queue(shared, OutputFormat::from_json_flag(args.json))
