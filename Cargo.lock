@@ -50,7 +50,6 @@ dependencies = [
  "ansi-transport",
  "ansi-ui",
  "clap",
- "clap_complete",
  "nix",
  "serde",
  "serde_json",

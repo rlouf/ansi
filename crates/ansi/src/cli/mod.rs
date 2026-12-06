@@ -24,9 +24,7 @@ use ansi_frontend::setup as vm;
 
 pub use self::entry::run_coding_cli;
 
-use ansi_cli::cli::{
-    CliError, acp, args, io_error, ninep, output, session_backend_error, usage_error,
-};
+use ansi_cli::cli::{CliError, args, io_error, output, session_backend_error, usage_error};
 use std::future::Future;
 /// How a command prints what it found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,6 +1,7 @@
 //! Command grammar, namespace clients and the local launcher boundary.
 pub mod acp;
 pub mod args;
+mod completions;
 pub mod init;
 pub mod inspect;
 pub mod new;
@@ -21,7 +22,7 @@ const TOKEN_VARIABLE: &str = "ANSI_PLUGIN_TOKEN";
 use std::error::Error;
 use std::fmt;
 
-use std::io;
+use std::io::{self, Write as _};
 
 /// Reports a failed command-line invocation.
 #[derive(Debug)]
@@ -146,17 +147,34 @@ pub fn run_coding_cli() -> ExitCode {
             Some(Command::NineP(ninep)) => {
                 reject_run_options(&matches).and_then(|()| ninep::run_ninep(ninep, cli.shared))
             }
+            Some(Command::Completions(options)) => reject_run_options(&matches)
+                .and_then(|()| completions::run(options.shell, cli.shared)),
             _ => launch(args),
         }
     };
-    match result {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::from(error.exit_code())
-        }
-    }
+    report_result(result)
 }
+
+pub fn report_result(result: Result<u8, CliError>) -> ExitCode {
+    let exit_code = match result {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            let _result = writeln!(io::stderr().lock(), "error: {error}");
+            error.exit_code()
+        }
+    };
+    ExitCode::from(exit_code)
+}
+
+pub fn reject_shared_options(shared: &SharedArgs, command: &str) -> Result<(), CliError> {
+    if shared.workspace.is_some() || shared.session_store.is_some() {
+        return Err(usage_error(format!(
+            "{command} does not accept workspace or session-store selection"
+        )));
+    }
+    Ok(())
+}
+
 fn launch(args: Vec<std::ffi::OsString>) -> Result<u8, CliError> {
     let sibling = std::env::current_exe()?.with_file_name("ansi-runtime");
     let error = std::process::Command::new(sibling)
