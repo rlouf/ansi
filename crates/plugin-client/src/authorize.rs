@@ -498,17 +498,6 @@ pub struct RedirectCallback {
     pub issuer: Option<String>,
 }
 
-/// Blocks on the loopback listener until the redirect carrying the code for
-/// `state` arrives, answering the browser on the way.
-///
-/// # Errors
-///
-/// Returns [`OAuthError`] when the wait times out, the provider reports an
-/// error, the state mismatches, or the redirect carries no code.
-pub fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, OAuthError> {
-    wait_for_callback(listener, state).map(|callback| callback.code)
-}
-
 /// Blocks on the loopback listener until the redirect for `state` arrives,
 /// preserving the optional RFC 9207 `iss` parameter.
 ///

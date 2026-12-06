@@ -8,13 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::args::{CliSessionArgs, SharedArgs};
 use super::output::{CliOutput, EventEncoding};
 use super::session::{
-    CancellationSignal, EXIT_BLOCKED, Signals, exit_code, interruption_exit_code, open_host,
-    resolve_launch,
+    CancellationSignal, Signals, exit_code, interruption_exit_code, open_host, resolve_launch,
 };
 use super::{CliError, OutputFormat, session_backend_error, usage_error};
-use crate::interpreter::{
-    InterpreterError, SessionErrorKind, SessionHost, StepBudget, TurnOutcome,
-};
+use crate::interpreter::{SessionHost, StepBudget, TurnOutcome};
 use crate::ui::terminal::background_process;
 use ansi_frontend::session_request::Admission;
 use ansi_frontend::{InteractiveAgent, InteractiveConfig, InteractiveHost, SessionRequest};
@@ -181,15 +178,7 @@ fn follow_session_client(
     output.finish_turn(completion)?;
     output.finish()?;
     rendering?;
-    if let Err(error) = result {
-        if let InterpreterError::Session(cause) = &error
-            && cause.kind() == SessionErrorKind::NeedsInput
-        {
-            eprintln!("{error}");
-            return Ok(EXIT_BLOCKED);
-        }
-        return Err(session_backend_error(error));
-    }
+    result.map_err(session_backend_error)?;
     if cancelled.load(Ordering::SeqCst) || received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(received));
     }
