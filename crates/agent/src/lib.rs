@@ -22,8 +22,8 @@ pub use capability::{
 };
 pub use error::{AgentError, AgentErrorKind, AgentRunAborted, AgentRunError};
 pub use executor::{
-    BashLimits, BashTruncation, CommandOutput, CommandRunner, ExecutionError, ShellContext,
-    bounded_output_with_mode,
+    BashLimits, BashTruncation, CommandOutput, CommandRunner, ExecutionError, NoopOutputSpill,
+    OutputSpill, ShellContext, bounded_output_with_mode,
 };
 pub use hooks::{
     CommandHooks, NoopCommandHooks, NoopPreFinishCheck, PRE_FINISH_REJECTED_EVENT,

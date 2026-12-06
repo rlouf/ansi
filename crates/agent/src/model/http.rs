@@ -100,7 +100,7 @@ impl Default for ModelTransportTimeouts {
         ModelTransportTimeouts {
             first_output: Duration::from_secs(600),
             idle: Duration::from_secs(120),
-            total: Duration::from_secs(1800),
+            total: Duration::from_secs(2400),
         }
     }
 }

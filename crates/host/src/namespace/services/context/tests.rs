@@ -417,3 +417,28 @@ fn context_ctl_accepts_indices_inclusive_ranges_and_unique_prefixes() {
     assert_eq!(restore_reply["ok"], true);
     assert_eq!(restore_reply["object_id"], sum_id);
 }
+
+#[test]
+fn context_outputs_serves_spilled_streams_per_session() {
+    let ns = Namespace::new().unwrap();
+    let own_binding = ns.binding("sess-out-own").unwrap();
+    let peer_binding = ns.binding("sess-out-peer").unwrap();
+
+    let path = ns
+        .record_context_output("sess-out-own", "stdout", "full output body\nline 2\n")
+        .unwrap();
+    assert_eq!(path, "/context/outputs/001-stdout.txt");
+
+    let mut own = ansi_ninep::Client::connect(ns.server.socket(), &own_binding).unwrap();
+    let entries = own.list("context/outputs").unwrap();
+    assert_eq!(entries, vec!["001-stdout.txt".to_owned()]);
+    assert_eq!(
+        own.read("context/outputs/001-stdout.txt").unwrap(),
+        b"full output body\nline 2\n"
+    );
+
+    // Peer session has its own isolated /context/outputs directory.
+    let mut peer = ansi_ninep::Client::connect(ns.server.socket(), &peer_binding).unwrap();
+    assert!(peer.list("context/outputs").unwrap().is_empty());
+    assert!(peer.read("context/outputs/001-stdout.txt").is_err());
+}

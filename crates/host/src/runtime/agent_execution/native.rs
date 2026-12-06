@@ -107,9 +107,14 @@ impl SessionRunner for NativeRunner {
             timeout,
             path_prelude: path_prelude.clone(),
         };
+        let output_spill = ContextOutputSpill {
+            environment: Arc::clone(turn.environment),
+            session: task.session_id.clone(),
+        };
         let mut executor = ansi_agent::ShellExecutor::new(commands)
             .with_limits(bash_limits)
-            .with_hooks(command_hooks);
+            .with_hooks(command_hooks)
+            .with_output_spill(output_spill);
         let mut observer = RuntimeAgentObserver::new(task, Arc::clone(turn.environment));
         let mut recorder = RuntimeDraftRecorder::new(task.event_sink.clone());
         let mut ids = UuidIdSource::new("agent");
@@ -166,6 +171,19 @@ impl SessionRunner for NativeRunner {
             structured_output: result.structured_output,
             cancelled,
         })
+    }
+}
+
+struct ContextOutputSpill {
+    environment: Arc<crate::environment::Environment>,
+    session: String,
+}
+
+impl ansi_agent::OutputSpill for ContextOutputSpill {
+    fn spill(&mut self, stream: &str, content: &str) -> Option<String> {
+        self.environment
+            .record_context_output(&self.session, stream, content)
+            .ok()
     }
 }
 

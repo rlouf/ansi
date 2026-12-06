@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::executor::{BashLimits, CommandOutput, CommandRunner, ShellContext, bash_with_limits};
+use crate::executor::{
+    BashLimits, CommandOutput, CommandRunner, NoopOutputSpill, OutputSpill, ShellContext,
+    bash_with_limits_and_spill,
+};
 use crate::{
     AbortSignal, AgentError, Capability, CapabilityExecutor, CapabilityFuture,
     CapabilityInvocation, CommandHooks, DeliverySemantics, NoopCommandHooks, PreCommandDecision,
@@ -56,13 +59,14 @@ pub fn bash_capability_with_max_timeout(max_timeout_seconds: f64) -> Capability 
 }
 
 /// Executes `bash` calls through one command runner.
-pub struct ShellExecutor<C, H = NoopCommandHooks> {
+pub struct ShellExecutor<C, H = NoopCommandHooks, S = NoopOutputSpill> {
     commands: C,
     limits: BashLimits,
     hooks: H,
+    spill: S,
 }
 
-impl<C> ShellExecutor<C, NoopCommandHooks> {
+impl<C> ShellExecutor<C, NoopCommandHooks, NoopOutputSpill> {
     /// Creates an executor over one explicit shell boundary, such as a
     /// runner that adds an environment and records each command.
     pub fn new(commands: C) -> Self {
@@ -70,11 +74,12 @@ impl<C> ShellExecutor<C, NoopCommandHooks> {
             commands,
             limits: BashLimits::default(),
             hooks: NoopCommandHooks,
+            spill: NoopOutputSpill,
         }
     }
 }
 
-impl<C, H> ShellExecutor<C, H> {
+impl<C, H, S> ShellExecutor<C, H, S> {
     /// Configures per-agent Bash execution and output capture limits.
     pub fn with_limits(mut self, limits: BashLimits) -> Self {
         self.limits = limits;
@@ -82,19 +87,31 @@ impl<C, H> ShellExecutor<C, H> {
     }
 
     /// Attaches lifecycle hooks around shell command execution.
-    pub fn with_hooks<H2: CommandHooks>(self, hooks: H2) -> ShellExecutor<C, H2> {
+    pub fn with_hooks<H2: CommandHooks>(self, hooks: H2) -> ShellExecutor<C, H2, S> {
         ShellExecutor {
             commands: self.commands,
             limits: self.limits,
             hooks,
+            spill: self.spill,
+        }
+    }
+
+    /// Attaches a spill sink for oversized command output streams.
+    pub fn with_output_spill<S2: OutputSpill>(self, spill: S2) -> ShellExecutor<C, H, S2> {
+        ShellExecutor {
+            commands: self.commands,
+            limits: self.limits,
+            hooks: self.hooks,
+            spill,
         }
     }
 }
 
-impl<C, H> CapabilityExecutor for ShellExecutor<C, H>
+impl<C, H, S> CapabilityExecutor for ShellExecutor<C, H, S>
 where
     C: CommandRunner,
     H: CommandHooks,
+    S: OutputSpill,
 {
     fn execute<'a>(
         &'a mut self,
@@ -105,10 +122,11 @@ where
     }
 }
 
-impl<C, H> ShellExecutor<C, H>
+impl<C, H, S> ShellExecutor<C, H, S>
 where
     C: CommandRunner,
     H: CommandHooks,
+    S: OutputSpill,
 {
     fn execute_now(
         &mut self,
@@ -143,13 +161,14 @@ where
             hooks: &mut self.hooks,
             post_error: None,
         };
-        let outcome = bash_with_limits(
+        let outcome = bash_with_limits_and_spill(
             &invocation.params,
             &base_directory,
             &context,
             &mut runner,
             abort,
             &self.limits,
+            &mut self.spill,
         );
         if let Some(error) = runner.post_error {
             return Err(error);

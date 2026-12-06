@@ -88,6 +88,16 @@ impl Environment {
         self.namespace.context_state(id)
     }
 
+    /// Saves an oversized command output stream under the session's `/context/outputs/`.
+    pub(crate) fn record_context_output(
+        &self,
+        id: &str,
+        stream: &str,
+        content: &str,
+    ) -> io::Result<String> {
+        self.namespace.record_context_output(id, stream, content)
+    }
+
     /// Configures the triggering event and publishable schemas for the session's
     /// `/events/` directory and clears prior staged proposals.
     pub(crate) fn begin_events(

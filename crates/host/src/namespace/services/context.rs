@@ -9,7 +9,7 @@
 //! effect on the very next model call in the same turn as well as across turns
 //! and forks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,9 @@ use crate::runtime::AgentEventSink;
 mod ctl;
 use ctl::{ContextControl, CtlCommand};
 
+const MAX_SESSION_OUTPUT_FILES: usize = 64;
+const MAX_SESSION_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 const HELP: &str = "ANSI context namespace (/context)\n\n\
 Inspect and manage this session's working memory without mutating the underlying journal.\n\n\
 Files:\n\
@@ -41,6 +44,7 @@ Files:\n\
   /context/pins              Tab-separated list of active harness and agent-authored pins.\n\
   /context/current.json      Last prepared model prompt JSON: components (with b3:... object_id and estimated_tokens), active compactions, history selection, and token summary.\n\
   /context/pins.json         Active harness pins (created_by: \"harness\", inviolable) and agent pins (created_by: \"agent\").\n\
+  /context/outputs/<id>      Full untruncated stdout/stderr logs spilled when a command exceeds the inline preview limit.\n\
   /context/objects/<b3:...>  Non-listable directory serving immutable trace objects belonging to this session.\n\
   /context/ctl               Raw JSONL control file (one JSON command per line, max 64 KiB/line).\n\n\
 Executable commands (run any with --help or --describe):\n\
@@ -87,6 +91,11 @@ pub(super) struct ContextInner {
     /// Used only when no durable backend is attached (unit-test namespaces);
     /// live runtimes read immutable trace objects on demand from SQLite.
     pub(super) memory_objects: BTreeMap<String, Object>,
+    /// Session-local spilled command outputs readable under `/context/outputs/`.
+    pub(super) outputs: BTreeMap<String, Arc<[u8]>>,
+    pub(super) output_order: VecDeque<String>,
+    pub(super) output_bytes: usize,
+    pub(super) next_output_seq: u64,
 }
 
 pub(super) struct PreparedSnapshot {
@@ -117,6 +126,10 @@ impl ContextView {
                 allowed_objects: BTreeSet::new(),
                 allowed_objects_cursor: None,
                 memory_objects: BTreeMap::new(),
+                outputs: BTreeMap::new(),
+                output_order: VecDeque::new(),
+                output_bytes: 0,
+                next_output_seq: 0,
             })),
             ctl_lock: Arc::new(Mutex::new(())),
         }
@@ -147,6 +160,34 @@ impl ContextView {
         ensure_hydrated(&self.inner)?;
         let inner = self.inner.lock().map_err(super::poison)?;
         Ok(inner.context_state.clone())
+    }
+
+    /// Stores an oversized command output stream under `/context/outputs/` and
+    /// returns its guest-visible path.
+    pub(crate) fn record_output(&self, stream: &str, content: &str) -> io::Result<String> {
+        let mut inner = self.inner.lock().map_err(super::poison)?;
+        inner.next_output_seq = inner.next_output_seq.saturating_add(1);
+        let safe_stream = match stream {
+            "stdout" | "stderr" => stream,
+            _ => "output",
+        };
+        let name = format!("{:03}-{safe_stream}.txt", inner.next_output_seq);
+        let bytes: Arc<[u8]> = Arc::from(content.as_bytes());
+        let len = bytes.len();
+        while !inner.output_order.is_empty()
+            && (inner.outputs.len() >= MAX_SESSION_OUTPUT_FILES
+                || inner.output_bytes.saturating_add(len) > MAX_SESSION_OUTPUT_BYTES)
+        {
+            if let Some(oldest) = inner.output_order.pop_front()
+                && let Some(evicted) = inner.outputs.remove(&oldest)
+            {
+                inner.output_bytes = inner.output_bytes.saturating_sub(evicted.len());
+            }
+        }
+        inner.output_bytes = inner.output_bytes.saturating_add(len);
+        inner.output_order.push_back(name.clone());
+        inner.outputs.insert(name.clone(), bytes);
+        Ok(format!("/context/outputs/{name}"))
     }
 
     /// Replaces `current.json` and `pins.json` with one prepared prompt and
@@ -452,6 +493,12 @@ impl Listing for ContextView {
                 })),
             ),
             (
+                "outputs".to_owned(),
+                Entry::Directory(Arc::new(OutputsDir {
+                    inner: Arc::clone(&self.inner),
+                })),
+            ),
+            (
                 "objects".to_owned(),
                 Entry::Directory(Arc::new(ObjectsDir {
                     inner: Arc::clone(&self.inner),
@@ -508,6 +555,29 @@ impl View for Document {
             DocumentKind::StatusTable => Ok(prepared.status_bytes.clone()),
             DocumentKind::PinsTable => Ok(prepared.pins_table_bytes.clone()),
         }
+    }
+}
+
+struct OutputsDir {
+    inner: Arc<Mutex<ContextInner>>,
+}
+
+impl Listing for OutputsDir {
+    fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let inner = self.inner.lock().map_err(super::poison)?;
+        Ok(inner
+            .outputs
+            .iter()
+            .map(|(name, bytes)| (name.clone(), Entry::File(Arc::clone(bytes))))
+            .collect())
+    }
+
+    fn lookup(&self, name: &str) -> io::Result<Option<Entry>> {
+        let inner = self.inner.lock().map_err(super::poison)?;
+        Ok(inner
+            .outputs
+            .get(name)
+            .map(|bytes| Entry::File(Arc::clone(bytes))))
     }
 }
 
@@ -738,16 +808,7 @@ fn render_documents(
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let pin = pin_by_index.get(idx).copied().unwrap_or("-");
-        let raw_preview = comp
-            .pointer("/message/content")
-            .or_else(|| comp.pointer("/data/summary"))
-            .or_else(|| comp.pointer("/data/content"))
-            .or_else(|| comp.get("representation"))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_default();
+        let raw_preview = component_preview(comp);
         let preview = sanitize_preview(&raw_preview);
         let _ = writeln!(status_table, "{idx}\t{id}\t{kind}\t{tok}\t{pin}\t{preview}");
     }
@@ -790,6 +851,44 @@ fn render_documents(
         status_bytes: status_table.into_bytes(),
         pins_table_bytes: pins_table.into_bytes(),
     })
+}
+
+fn component_preview(comp: &Value) -> String {
+    if let Some(text) = comp
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return text.to_owned();
+    }
+    if let Some(calls) = comp
+        .pointer("/message/tool_calls")
+        .and_then(Value::as_array)
+        && !calls.is_empty()
+    {
+        let names: Vec<&str> = calls
+            .iter()
+            .filter_map(|c| c.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        if !names.is_empty() {
+            return format!("[tool_calls: {}]", names.join(", "));
+        }
+    }
+    if comp
+        .pointer("/message/_anthropic_thinking")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| !blocks.is_empty())
+    {
+        return "[thinking]".to_owned();
+    }
+    comp.pointer("/data/summary")
+        .or_else(|| comp.pointer("/data/content"))
+        .or_else(|| comp.get("representation"))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
 }
 
 fn sanitize_preview(raw: &str) -> String {

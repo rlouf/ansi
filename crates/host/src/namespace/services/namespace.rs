@@ -280,6 +280,20 @@ impl Namespace {
         }
     }
 
+    /// Saves an oversized command output stream under the session's `/context/outputs/`.
+    pub(crate) fn record_context_output(
+        &self,
+        id: &str,
+        stream: &str,
+        content: &str,
+    ) -> io::Result<String> {
+        let context = {
+            let mut actors = self.actors.lock().map_err(poison)?;
+            self.ensure_context(&mut actors, id)?
+        };
+        context.record_output(stream, content)
+    }
+
     fn ensure_context(
         &self,
         actors: &mut BTreeMap<String, Actor>,
