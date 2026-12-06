@@ -1078,8 +1078,7 @@ fn directory_agent_bins_private_skills_and_hooks_run_end_to_end() {
         .iter()
         .find(|m| m["tool_call_id"] == "call_2")
         .expect("call_2 tool result");
-    let tool_payload: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
-    let tool_text = tool_payload["content"][0]["text"].as_str().unwrap();
+    let tool_text = tool_msg["content"].as_str().unwrap();
     let stdout_section = tool_text.split_once("stdout:\n").expect("stdout section").1;
     assert!(
         stdout_section.contains("GREET_FROM_AGENT_BIN"),
@@ -2482,8 +2481,10 @@ fn shell_runtime_failures_and_unfinished_turns_do_not_publish_partial_answers() 
         ),
         (
             "incomplete completion",
-            assistant_stream("Partial length-limited answer")
-                .replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\""),
+            assistant_stream("Partial length-limited answer").replace(
+                "\"finish_reason\":\"stop\"",
+                "\"finish_reason\":\"content_filter\"",
+            ),
             "100",
         ),
         (
@@ -2524,6 +2525,48 @@ fn shell_runtime_failures_and_unfinished_turns_do_not_publish_partial_answers() 
         assert_eq!(stdout_of(&second), "Recovered\n", "{failure}");
         server.finish(2);
     }
+
+    // Repeated output-token truncation exhausts the bounded continuation cap without
+    // publishing partial text, while leaving the session healthy for a later turn.
+    let truncated = assistant_stream("Partial length-limited answer")
+        .replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"");
+    let server = FakeServer::new(vec![
+        truncated.clone(),
+        truncated.clone(),
+        truncated.clone(),
+        truncated,
+        assistant_stream("Recovered"),
+    ]);
+    let workspace = Workspace::new(&server);
+    let first = workspace
+        .native_command()
+        .args(["--max-steps", "100", "Complete the work"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "length continuation exhaustion: {}",
+        stderr_of(&first)
+    );
+    assert!(first.stdout.is_empty(), "length continuation exhaustion");
+    let activity = stderr_of(&first);
+    assert!(
+        !activity.contains("Partial length-limited answer"),
+        "length continuation exhaustion: {activity}"
+    );
+    let second = workspace
+        .native_command()
+        .arg("Try a new request")
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "length continuation exhaustion: {}",
+        stderr_of(&second)
+    );
+    assert_eq!(stdout_of(&second), "Recovered\n");
+    server.finish(5);
 }
 
 #[test]
