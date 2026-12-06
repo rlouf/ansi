@@ -32,7 +32,7 @@ struct Options {
     #[arg(long)]
     resume: Option<String>,
     /// Send a JSON object alongside the first prompt.
-    #[arg(long)]
+    #[arg(long, value_parser = |s: &str| serde_json::from_str::<Value>(s))]
     input: Option<Value>,
     /// Retry key for this prompt.
     #[arg(long)]
@@ -133,7 +133,6 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<u8, CliError> {
         key: options.key,
         input: options.input,
         cancel: Arc::default(),
-        disconnected: Arc::default(),
     };
     let format = EventEncoding::from_jsonl_flag(options.jsonl);
     let signal =
@@ -190,7 +189,6 @@ struct Host {
     key: Option<String>,
     input: Option<Value>,
     cancel: Arc<AtomicBool>,
-    disconnected: Arc<AtomicBool>,
 }
 fn failure(error: io::Error) -> SessionError {
     SessionError::io(error.to_string())
@@ -203,6 +201,7 @@ impl SessionHost for Host {
     ) -> Result<InterpreterOutcome, InterpreterError> {
         match request {
             InterpreterRequest::Text(text) => {
+                self.cancel.store(false, Ordering::SeqCst);
                 let key = self
                     .key
                     .take()
@@ -257,7 +256,7 @@ impl SessionHost for Host {
         self.cancel.clone()
     }
     fn disconnection_flag(&self) -> Arc<AtomicBool> {
-        self.disconnected.clone()
+        self.session.disconnection_flag()
     }
     fn skill_names(&self) -> Vec<String> {
         Vec::new()

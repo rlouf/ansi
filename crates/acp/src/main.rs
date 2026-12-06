@@ -8,7 +8,7 @@ use std::{path::PathBuf, process::ExitCode};
 struct Options {
     #[arg(short = 'C', long, default_value = ".")]
     workspace: PathBuf,
-    #[arg(long, env = "ANSI_SESSION_STORE")]
+    #[arg(long)]
     session_store: Option<PathBuf>,
     #[command(flatten)]
     acp: AcpArgs,

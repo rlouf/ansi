@@ -3,6 +3,7 @@
 use std::io;
 use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,7 @@ impl Runtime {
                 id,
                 agent: None,
                 local: None,
+                disconnected: Arc::default(),
             }),
             Selection::None => Err(io::Error::new(io::ErrorKind::NotFound, "session not found")),
             Selection::Ambiguous => Err(invalid("ambiguous session selector")),
@@ -98,6 +100,7 @@ impl Runtime {
             id: Uuid::new_v4().to_string(),
             agent: Some(agent.to_owned()),
             local: None,
+            disconnected: Arc::default(),
         })
     }
     fn actor(&self, session: &Session) -> io::Result<Namespace> {
@@ -274,6 +277,9 @@ impl Runtime {
         let mut check = Instant::now();
         let mut streamed = false;
         let outcome = loop {
+            if session.disconnected.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             if !cancelled && cancel.load(Ordering::SeqCst) {
                 self.cancel(session, &receipt.run_id)?;
                 cancelled = true;
@@ -342,8 +348,14 @@ pub struct Session {
     id: String,
     agent: Option<String>,
     local: Option<local::Binding>,
+    disconnected: Arc<AtomicBool>,
 }
 impl Session {
+    /// Stops observing a turn when its output closes. The runtime keeps the run.
+    pub fn disconnection_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.disconnected)
+    }
+
     /// Returns the public session identifier.
     pub fn id(&self) -> &str {
         &self.id

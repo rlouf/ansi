@@ -1,8 +1,7 @@
 //! Resolves local ACP options inside the runtime installation.
 use super::CliError;
-use ansi_frontend::{
-    InteractiveAgent, InteractiveConfig, InteractiveHost, ensure_runtime, served_socket,
-};
+use ansi_frontend::{InteractiveAgent, InteractiveConfig, ensure_runtime, served_socket};
+use ansi_host::InteractiveHost;
 use ansi_interpreter::{SessionHost, StepBudget};
 use ansi_remote::local::{Prepare, Prepared};
 use std::io::{self, BufRead, Write};

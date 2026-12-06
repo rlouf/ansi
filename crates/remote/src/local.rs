@@ -98,6 +98,7 @@ impl Prepare {
         let runtime = Runtime::connect(Endpoint::Unix(prepared.socket))?;
         let session = Session {
             id: prepared.id,
+            disconnected: Default::default(),
             agent: if self.resume.is_none() {
                 Some(prepared.agent)
             } else {

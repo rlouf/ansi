@@ -74,7 +74,7 @@ pub fn root_command() -> clap::Command {
     version,
     about = "An inspectable agent in your shell, backed by a durable runtime",
     long_about = "ansi is a terminal agent for interactive and one-shot work.\n\nRun it without a prompt to start an interactive session in the current workspace, or provide a prompt for one submission. Every turn is recorded in the shared runtime database, so a session can be resumed, inspected turn by turn, and forked.",
-    after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi\n  ansi 'Explain this repository'\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
+    after_long_help = "Examples:\n  ansi\n  ansi 'Explain this repository'\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi --continue\n  ansi --resume SESSION\n  ansi --agent map 'Refresh the map'\n\nModels:\n  Model profiles are read from ansi.toml in the workspace, then ~/.ansi/models.toml.\n\nEnvironment:\n  XDG_STATE_HOME    Holds interactive input history at $XDG_STATE_HOME/ansi/history [default: ~/.local/state]\n\nRun `ansi <COMMAND> --help` for command-specific workflows.",
     override_usage = "ansi [OPTIONS]\n       ansi [OPTIONS] 'PROMPT'\n       ansi <COMMAND> [OPTIONS]",
     subcommand_precedence_over_arg = true
 )]
@@ -153,7 +153,7 @@ pub enum Command {
     #[command(
         about = "Run Claude Code, Codex, or Bash interactively inside the sandboxed Plan 9 VM",
         long_about = "Launch Claude Code, Codex, or Bash directly inside the sandboxed Linux VM PTY with /workspace mounted read/write, unified /tools (MCP plugins), /skills, /sessions, and host-side LLM credential proxying (zero general network inside the VM).",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi run claude\n  ansi run codex\n  ansi run bash\n  ansi run claude -- --model claude-sonnet-4-5"
+        after_long_help = "Examples:\n  ansi run claude\n  ansi run codex\n  ansi run bash\n  ansi run claude -- --model claude-sonnet-4-5"
     )]
     Run(RunArgs),
     #[command(about = "Start a new background agent session and print its ID")]
@@ -167,7 +167,7 @@ pub enum Command {
     #[command(
         about = "Generate a shell completion script",
         long_about = "Generate ansi command and option completions for a supported shell.",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n  ansi completions fish > ~/.config/fish/completions/ansi.fish\n  ansi completions zsh > ~/.zfunc/_ansi\n  ansi completions powershell > ansi.ps1\n\nBash scripts may also be loaded for the current shell with:\n  source <(ansi completions bash)"
+        after_long_help = "Examples:\n  ansi completions bash > ~/.local/share/bash-completion/completions/ansi\n  ansi completions fish > ~/.config/fish/completions/ansi.fish\n  ansi completions zsh > ~/.zfunc/_ansi\n  ansi completions powershell > ansi.ps1\n\nBash scripts may also be loaded for the current shell with:\n  source <(ansi completions bash)"
     )]
     Completions(CompletionArgs),
     #[command(
@@ -178,37 +178,37 @@ pub enum Command {
     #[command(
         about = "Manage the background runtime daemon, dispatch queue, and journal",
         long_about = "Start, inspect, restart, or stop the durable runtime daemon, inspect its dispatch queue, or export and import the hash-chained journal.",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi runtime serve\n  ansi runtime status\n  ansi runtime stop\n  ansi runtime restart\n  ansi runtime queue\n  ansi runtime journal export > backup.jsonl"
+        after_long_help = "Examples:\n  ansi runtime serve\n  ansi runtime status\n  ansi runtime stop\n  ansi runtime restart\n  ansi runtime queue\n  ansi runtime journal export > backup.jsonl"
     )]
     Runtime(RuntimeArgs),
     #[command(
         about = "List the sessions of this workspace, most recent first",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi ls\n  ansi ls --children SESSION\n  ansi ls --json"
+        after_long_help = "Examples:\n  ansi ls\n  ansi ls --children SESSION\n  ansi ls --json"
     )]
     Ls(ListArgs),
     #[command(
         about = "Replay a session, turn, model request, or command output",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi show\n  ansi show SESSION\n  ansi show --last\n  ansi show request --last\n  ansi show request SESSION --turn 2\n  ansi show output --last"
+        after_long_help = "Examples:\n  ansi show\n  ansi show SESSION\n  ansi show --last\n  ansi show request --last\n  ansi show request SESSION --turn 2\n  ansi show output --last"
     )]
     Show(ShowArgs),
     #[command(
         about = "Name a session so it can be resumed by name",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi rename SESSION NAME"
+        after_long_help = "Examples:\n  ansi rename SESSION NAME"
     )]
     Rename(RenameArgs),
     #[command(
         about = "Configure a model provider (~/.ansi/models.toml) or initialize ./ansi.toml",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi init\n  ansi init --project\n  ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY\n  ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder"
+        after_long_help = "Examples:\n  ansi init\n  ansi init --project\n  ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY\n  ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder"
     )]
     Init(InitArgs),
     #[command(
         about = "Create a new agent or skill from a validated starter template",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi new agent reviewer\n  ansi new agent nightly --schedule \"0 9 * * 1\"\n  ansi new agent default --global\n  ansi new skill code-review"
+        after_long_help = "Examples:\n  ansi new agent reviewer\n  ansi new agent nightly --schedule \"0 9 * * 1\"\n  ansi new agent default --global\n  ansi new skill code-review"
     )]
     New(NewArgs),
     #[command(
         about = "List configured model profiles or verify them with doctor",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi models\n  ansi models --json\n  ansi models doctor\n  ansi models doctor claude"
+        after_long_help = "Examples:\n  ansi models\n  ansi models --json\n  ansi models doctor\n  ansi models doctor claude"
     )]
     Models(ModelsArgs),
     #[command(about = "List declared agents or render their event choreography graph")]
@@ -226,7 +226,7 @@ pub enum Command {
     #[command(
         about = "Add, configure, inspect, and check external-service plugins",
         long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Add any HTTP or stdio MCP server interactively without writing YAML, install bundled plugins, connect credentials once, inspect tools and permissions, or run live health checks; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi plugins add https://mcp.example.com/mcp\n  ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres\n  ansi plugins install linear\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins show linear --all\n  ansi plugins configure linear\n  ansi plugins doctor\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
+        after_long_help = "Examples:\n  ansi plugins add https://mcp.example.com/mcp\n  ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres\n  ansi plugins install linear\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins show linear --all\n  ansi plugins configure linear\n  ansi plugins doctor\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
     )]
     Plugins(super::plugins::PluginsArgs),
 }
@@ -382,7 +382,7 @@ pub enum RuntimeCommand {
     Queue(JsonArgs),
     #[command(
         about = "Export or import the hash-chained journal as JSONL",
-        after_long_help = "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi runtime journal export > backup.jsonl\n  ansi runtime journal export --output backup.jsonl\n  ansi --session-store new.sqlite runtime journal import backup.jsonl\n  ansi --session-store new.sqlite runtime journal import < backup.jsonl"
+        after_long_help = "Examples:\n  ansi runtime journal export > backup.jsonl\n  ansi runtime journal export --output backup.jsonl\n  ansi --session-store new.sqlite runtime journal import backup.jsonl\n  ansi --session-store new.sqlite runtime journal import < backup.jsonl"
     )]
     Journal(JournalArgs),
 }
@@ -525,7 +525,7 @@ mod tests {
             "Sessions:",
             "Output:",
             "Environment:",
-            "Examples:\n  ansi --connect tcp://127.0.0.1:5640 --agent reviewer 'Review changes'\n  ansi --connect ENDPOINT --help\n  ansi\n",
+            "Examples:\n  ansi\n",
         ] {
             assert!(
                 long_help.contains(heading),

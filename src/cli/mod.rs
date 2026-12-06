@@ -103,7 +103,6 @@ pub fn io_error(error: impl fmt::Display) -> CliError {
     }
 }
 
-/// Runs `future` to completion on a fresh single-threaded async runtime.
 /// Recognizes the shell helpers by the name the binary was run as. Only
 /// `ansi` and `ansi-*` run the command line: any other name is taken as a
 /// helper, so a plugin alias left on a PATH is refused with guidance and
