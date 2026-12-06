@@ -149,28 +149,24 @@ fn real_vm_reuses_controller_preserves_sessions_and_recovers_from_abort() {
     let first = run(
         "first",
         &a,
-        "pwd; cat /help; cat /self; cat /skills/help; export TOKEN=retained; cd /tmp; printf alpha > /workspace/proof",
+        "pwd; cat /help /self /skills/help && export TOKEN=retained && cd /tmp && printf alpha > /workspace/proof",
     );
     assert_eq!(first.status, 0);
-    assert_eq!(
-        run(
-            "first",
-            &a,
-            "test ! -e /run/agent-workspaces && test ! -e /run/agent-9p-mount"
-        )
-        .status,
-        0
-    );
     assert!(first.stdout.starts_with("/workspace\n"));
     let toolset = run(
         "first",
         &a,
         r#"(set -e
-for path in /boot /sys /mnt /media /opt /root /srv /var /lost+found /etc/shadow /run/agent-toolset; do
-    test ! -e "$path"
+# The OCI image supplies ordinary directories. They must stay read-only,
+# and the guest kernel and private controller mounts must remain hidden.
+for path in / /boot /sys /mnt /media /opt /root /srv /var /lost+found; do
+    test ! -w "$path" || { echo "writable image path: $path" >&2; exit 1; }
 done
-for name in bash cat ls jq rg fd ast-grep git python3 patch call context; do
-    command -v "$name" >/dev/null
+for path in /sys/kernel /etc/shadow /etc/gshadow /run/agent-toolset /run/agent-workspaces /run/agent-9p-mount; do
+    test ! -e "$path" || { echo "exposed private path: $path" >&2; exit 1; }
+done
+for name in bash cat ls jq rg git python3 patch ansi-invoke; do
+    command -v "$name" >/dev/null || { echo "missing tool: $name" >&2; exit 1; }
 done
 test "$CARGO_TARGET_DIR" = /cache/cargo-target
 test -w /cache
@@ -180,7 +176,7 @@ printf 'printf script-ok' > /tmp/toolset-script
 /bin/bash /tmp/toolset-script
 test ! -w /bin/bash
 test ! -w /etc/passwd
-ls -1 /)"#,
+)"#,
     );
     assert_eq!(toolset.status, 0, "{}\n{}", toolset.stdout, toolset.stderr);
     assert!(
@@ -195,7 +191,7 @@ ls -1 /)"#,
     );
     assert_eq!(shared.status, 0);
     assert_eq!(shared.stdout, "unset:/workspace\nalpha");
-    assert!(first.stdout.contains("ANSI environment"));
+    assert!(first.stdout.contains("/tools/"));
     assert_eq!(std::fs::read_to_string(a.join("proof")).unwrap(), "alpha");
     drop(ansi_dispatch::Dispatch::open(&database).unwrap());
     let terminal = crate::terminal::Server::start(Arc::downgrade(&backend), &database).unwrap();
@@ -388,7 +384,7 @@ cat "/agent$invocation/status""#;
         &b,
         "printf '%s:' \"${TOKEN-unset}\"; pwd; cat /self",
     );
-    assert!(peer.stdout.starts_with("unset:/\n"));
+    assert!(peer.stdout.starts_with("unset:/workspace\n"));
     assert_eq!(run("second", &b, "true").stdout, "");
     assert_ne!(run("second", &b, "printf bad > /help").status, 0);
     let submit = r#"exec 3<> /agent/.actions/web/search/call
@@ -445,7 +441,7 @@ printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
         "first",
         &a,
         &format!(
-            "set -euo pipefail\n{command}\ncat \"$invocation/result\" > /workspace/search-copy.json\nansi_missing_test_command"
+            "set -euo pipefail\n{command}\ncat \"/agent$invocation/result\" > /workspace/search-copy.json\nansi_missing_test_command"
         ),
     );
     assert_ne!(failed.status, 0);
@@ -462,25 +458,18 @@ printf '/agent%s' "$(printf '%s\n' "$reply" | jq -r '.resource_path')""#;
             .unwrap()
             .contains("VM result")
     );
-    let tools = run(
-        "second",
-        &b,
-        "jq --version && rg --version && fd --version && ast-grep --version && sg --version",
-    );
-    assert_eq!(tools.status, 0, "{} {}", tools.stdout, tools.stderr);
-    eprintln!("{}", tools.stdout);
+    // Debian ships fd-find as fdfind. Exercise the image's search tools
+    // against the same workspace that is visible to the host.
+    std::fs::write(b.join("example.rs"), "fn main() {}\n").unwrap();
     let filtered = run(
         "second",
         &b,
-        "printf '{\"answer\":42}' | jq -r .answer; printf 'fn main() {}\\n' | ast-grep run --lang rust --pattern 'fn $NAME() { $$$BODY }' --stdin",
+        r#"(set -eo pipefail
+finder=$(command -v fdfind || command -v fd)
+"$finder" --type f '^example[.]rs$' /workspace | xargs rg --color never --no-line-number --no-filename -F 'fn main()')"#,
     );
-    assert_eq!(
-        filtered.status, 0,
-        "{} {}",
-        filtered.stdout, filtered.stderr
-    );
-    assert!(filtered.stdout.contains("42"));
-    assert!(filtered.stdout.contains("fn main()"));
+    assert_eq!(filtered.status, 0, "{}", filtered.stderr);
+    assert_eq!(filtered.stdout, "fn main() {}\n");
 
     let web = run(
         "first",
@@ -599,14 +588,15 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
         std::fs::read_to_string(a.join("helper.json")).unwrap(),
         "{\"saved\":true}\n"
     );
+    let resumed = run(
+        "first",
+        &a,
+        r#"printf '{"slow":true}' | /tools/test/echo --ansi-input - --ansi-key slow-helper"#,
+    );
+    assert_eq!(resumed.status, 0, "{}", resumed.stderr);
     assert_eq!(
-        run(
-            "first",
-            &a,
-            r#"printf '{"slow":true}' | /tools/test/echo --ansi-input - --ansi-key slow-helper"#
-        )
-        .stdout,
-        "{\"slow\":true}\n"
+        serde_json::from_str::<serde_json::Value>(&resumed.stdout).unwrap(),
+        serde_json::json!({"slow": true})
     );
 
     let worker = Arc::clone(&backend);
@@ -649,7 +639,7 @@ test "$code" = 4 && test ! -s /tmp/helper-out && grep -q 'slow-helper' /tmp/help
     assert_eq!(aborted.kind(), io::ErrorKind::Interrupted);
     assert!(!a.join("should-not-exist").exists());
     let reopened = run("first", &a, "printf '%s:' \"${TOKEN-unset}\"; pwd");
-    assert_eq!(reopened.stdout, "unset:/\n");
+    assert_eq!(reopened.stdout, "unset:/workspace\n");
     assert!(reopened.stderr.contains("state were lost"));
     retired();
     assert_eq!(
