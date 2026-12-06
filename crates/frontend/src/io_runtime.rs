@@ -8,7 +8,7 @@
 //! own theirs, because dropping it is how they stop.
 
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tokio::runtime::{Builder, Runtime};
 
@@ -24,11 +24,17 @@ pub fn io_runtime() -> io::Result<&'static Runtime> {
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime);
     }
+    // A competing builder would drop its unused runtime inside the caller's
+    // async context, which Tokio forbids. Allow another attempt if startup fails.
+    static START: Mutex<()> = Mutex::new(());
+    let _guard = START.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
     let built = Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("ansi-io")
         .enable_all()
         .build()?;
-    // Two threads may build one each; the loser's is dropped unused.
     Ok(RUNTIME.get_or_init(|| built))
 }
