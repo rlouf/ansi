@@ -8,7 +8,7 @@ use crate::model::ModelApi;
 use crate::prompt::PromptTransform;
 
 fn default_max_model_calls() -> usize {
-    25
+    usize::MAX
 }
 
 pub(crate) fn default_max_tokens() -> u64 {
@@ -61,6 +61,7 @@ pub struct AgentInvocation {
     /// Grants canonical capability ids in caller order.
     pub allowed_capabilities: Vec<CapabilityId>,
     /// Bounds model requests while allowing a final pending tool batch.
+    /// Defaults to unlimited (`usize::MAX`) unless explicitly capped.
     pub max_model_calls: usize,
     /// Selects the resolved provider model name.
     pub model_name: Option<String>,

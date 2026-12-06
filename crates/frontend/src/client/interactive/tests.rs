@@ -110,3 +110,16 @@ fn a_declared_agent_sees_only_the_skills_it_names() {
     assert_eq!(unknown.len(), 1);
     assert!(unknown[0].contains("relaese"), "{unknown:?}");
 }
+
+#[test]
+fn built_in_agent_is_uncapped_by_default_and_honors_explicit_step_limits() {
+    let unlimited = built_in_agent(None, StepBudget::Unlimited).expect("unlimited agent parses");
+    assert_eq!(unlimited.effective_max_model_calls(), None);
+
+    let limited = built_in_agent(
+        None,
+        StepBudget::Limited(std::num::NonZeroUsize::new(7).unwrap()),
+    )
+    .expect("limited agent parses");
+    assert_eq!(limited.effective_max_model_calls(), Some(7));
+}

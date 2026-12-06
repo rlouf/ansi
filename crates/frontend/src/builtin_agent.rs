@@ -22,12 +22,12 @@ pub fn built_in_agent(
         .unwrap_or(DEFAULT_INSTRUCTIONS)
         .trim()
         .to_owned();
-    let max_model_calls = match step_budget {
-        StepBudget::Unlimited => usize::MAX,
-        StepBudget::Limited(limit) => limit.get(),
+    let max_model_calls_line = match step_budget {
+        StepBudget::Unlimited => String::new(),
+        StepBudget::Limited(limit) => format!("max_model_calls: {}\n", limit.get()),
     };
     let source = format!(
-        "---\nname: Interactive\ndescription: Answers a person in an ansi session.\nsession: shared\nmax_model_calls: {max_model_calls}\nretry:\n  max_attempts: 1\n---\n{body}\n"
+        "---\nname: Interactive\ndescription: Answers a person in an ansi session.\nsession: shared\n{max_model_calls_line}retry:\n  max_attempts: 1\n---\n{body}\n"
     );
     parse_agent(INTERACTIVE_AGENT, source.as_bytes()).map_err(|error| {
         SessionError::io(format!("cannot build the interactive agent: {error}")).into()
