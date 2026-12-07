@@ -463,6 +463,45 @@ async fn terminal_attachment_preserves_shell_state_and_returns_control() {
 }
 
 #[tokio::test]
+async fn attaching_to_a_direct_pty_keeps_the_output_printed_before_the_attach() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root: _, mount } = &directory;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "printf 'EARLY\\n'; touch printed; sleep 5"])
+        .current_dir(mount);
+    let mut shell = PersistentShell::spawn_with_mode(command, ShellMode::DirectPty)
+        .await
+        .unwrap();
+    let printed = mount.join("printed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !printed.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the program never printed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut transcript = Vec::new();
+    let mut action = TerminalAction::Attach;
+    for _attempt in 0..100 {
+        let response = shell.terminal(action, &[], 24, 80).await.unwrap();
+        transcript.extend(
+            ansi_shell_protocol::decode_bytes(std::str::from_utf8(&response.output).unwrap())
+                .unwrap(),
+        );
+        if String::from_utf8_lossy(&transcript).contains("EARLY") {
+            break;
+        }
+        action = TerminalAction::Poll;
+    }
+
+    assert_eq!(String::from_utf8_lossy(&transcript), "EARLY\r\n");
+    shell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn persistent_shell_timeout_terminates_the_session() {
     let directory = TestDirectory::create();
     let mut shell = persistent_shell(&directory).await;
