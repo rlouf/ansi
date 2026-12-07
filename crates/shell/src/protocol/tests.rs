@@ -10,7 +10,7 @@ use support::{
     response_code, response_error, result_exit_code, result_output, run_protocol,
     run_protocol_exact, run_protocol_with_defaults, test_shell_command,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
 const V1_HAPPY_PATH_REQUESTS: &[u8] = b"{\"type\":\"hello\",\"version\":1}\n\
 {\"type\":\"open\",\"id\":\"1\",\"session\":\"agent\",\"actor\":\"p-42\",\"workspace\":\"alpha\"}\n\
@@ -704,61 +704,124 @@ async fn malformed_and_oversized_lines_are_non_terminal() {
     ));
 }
 
+/// Sends one request and returns its reply, so a test can choose its next
+/// request from what the last one answered.
+async fn exchange(
+    requests: &mut DuplexStream,
+    responses: &mut Lines<BufReader<DuplexStream>>,
+    request: &str,
+) -> CommandResponse {
+    requests.write_all(request.as_bytes()).await.unwrap();
+    requests.write_all(b"\n").await.unwrap();
+    let response = responses.next_line().await.unwrap().unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
+/// Polls until the program's output has arrived instead of sending a fixed
+/// number of polls: the program starts on its own schedule, and a poll waits
+/// only a few milliseconds for output.
 #[tokio::test]
 async fn direct_pty_session_injects_env_streams_io_and_refuses_exec() {
     let directory = TestDirectory::create();
     let TestDirectory { root } = &directory;
     create_workspace(root, "alpha");
-
-    let requests = b"{\"type\":\"open\",\"id\":\"open\",\"session\":\"direct\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"command\":[\"/bin/sh\",\"-c\",\"printf 'ENV=%s\\n' \\\"$CUSTOM_TOKEN\\\"; IFS= read -r line; printf 'ECHO=%s\\n' \\\"$line\\\"; sleep 5\"],\"env\":{\"CUSTOM_TOKEN\":\"secret-9p\"}}\n\
-{\"type\":\"terminal\",\"id\":\"attach\",\"session\":\"direct\",\"action\":\"attach\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
-{\"type\":\"terminal\",\"id\":\"send\",\"session\":\"direct\",\"action\":\"poll\",\"data\":[104,105,10],\"rows\":24,\"columns\":80,\"generation\":1}\n\
-{\"type\":\"terminal\",\"id\":\"poll\",\"session\":\"direct\",\"action\":\"poll\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
-{\"type\":\"terminal\",\"id\":\"detach\",\"session\":\"direct\",\"action\":\"detach\",\"data\":[],\"rows\":24,\"columns\":80,\"generation\":1}\n\
-{\"type\":\"exec\",\"id\":\"exec-refused\",\"session\":\"direct\",\"command\":\"printf nope\",\"generation\":1}\n\
-{\"type\":\"close\",\"id\":\"close\",\"session\":\"direct\"}\n\
-{\"type\":\"shutdown\"}\n";
-
-    let limits = ProtocolLimits {
-        session_queue_capacity: 8,
-        ..ProtocolLimits::default()
-    };
-    let responses = run_protocol(root, requests, limits).await;
-    assert!(matches!(
-        response(&responses, "open"),
-        CommandResponse::Opened { .. }
-    ));
-
-    let mut combined = Vec::new();
-    for id in ["attach", "send", "poll", "detach"] {
-        let reply = response(&responses, id);
-        assert_eq!(result_exit_code(reply), Some(0), "{id}: {reply:?}");
-        let bytes = ansi_shell_protocol::decode_bytes(result_output(reply))
-            .expect("base64 terminal output");
-        combined.extend(bytes);
-    }
-    let text = String::from_utf8_lossy(&combined);
-    assert!(text.contains("ENV=secret-9p"), "got: {text:?}");
-    assert!(text.contains("ECHO=hi"), "got: {text:?}");
-
-    let exec_refused = response(&responses, "exec-refused");
-    assert!(matches!(
-        exec_refused,
-        CommandResponse::Error {
-            code: Some(ErrorCode::InvalidRequest),
-            ..
-        }
-    ));
-    assert!(
-        response_error(exec_refused)
-            .unwrap_or("")
-            .contains("direct PTY"),
-        "unexpected error: {exec_refused:?}"
+    create_actor(root, "p-42");
+    let (mut requests, request_reader) = tokio::io::duplex(64 * 1024);
+    let (response_writer, response_reader) = tokio::io::duplex(64 * 1024);
+    let protocol = run_with_limits(
+        request_reader,
+        response_writer,
+        root.to_path_buf(),
+        root.join("actors"),
+        test_shell_command,
+        ProtocolLimits::default(),
+        |_| Ok(()),
     );
-    assert!(matches!(
-        response(&responses, "close"),
-        CommandResponse::Closed { .. }
-    ));
+    let client = async {
+        let mut responses = BufReader::new(response_reader).lines();
+        exchange(
+            &mut requests,
+            &mut responses,
+            r#"{"type":"hello","version":1}"#,
+        )
+        .await;
+        let opened = exchange(
+            &mut requests,
+            &mut responses,
+            r#"{"type":"open","id":"open","session":"direct","actor":"p-42","workspace":"alpha","command":["/bin/sh","-c","printf 'ENV=%s\n' \"$CUSTOM_TOKEN\"; IFS= read -r line; printf 'ECHO=%s\n' \"$line\"; sleep 5"],"env":{"CUSTOM_TOKEN":"secret-9p"}}"#,
+        )
+        .await;
+        assert!(matches!(opened, CommandResponse::Opened { .. }));
+
+        let mut output = Vec::new();
+        for attempt in 0..250 {
+            let request = match attempt {
+                0 => {
+                    r#"{"type":"terminal","id":"attach","session":"direct","action":"attach","data":[],"rows":24,"columns":80,"generation":1}"#
+                }
+                1 => {
+                    r#"{"type":"terminal","id":"send","session":"direct","action":"poll","data":[104,105,10],"rows":24,"columns":80,"generation":1}"#
+                }
+                _ => {
+                    r#"{"type":"terminal","id":"poll","session":"direct","action":"poll","data":[],"rows":24,"columns":80,"generation":1}"#
+                }
+            };
+            let reply = exchange(&mut requests, &mut responses, request).await;
+            assert_eq!(result_exit_code(&reply), Some(0), "{reply:?}");
+            output.extend(
+                ansi_shell_protocol::decode_bytes(result_output(&reply))
+                    .expect("base64 terminal output"),
+            );
+            let text = String::from_utf8_lossy(&output);
+            if text.contains("ENV=secret-9p") && text.contains("ECHO=hi") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("ENV=secret-9p"), "got: {text:?}");
+        assert!(text.contains("ECHO=hi"), "got: {text:?}");
+
+        let detached = exchange(
+            &mut requests,
+            &mut responses,
+            r#"{"type":"terminal","id":"detach","session":"direct","action":"detach","data":[],"rows":24,"columns":80,"generation":1}"#,
+        )
+        .await;
+        assert_eq!(result_exit_code(&detached), Some(0), "{detached:?}");
+
+        let exec_refused = exchange(
+            &mut requests,
+            &mut responses,
+            r#"{"type":"exec","id":"exec-refused","session":"direct","command":"printf nope","generation":1}"#,
+        )
+        .await;
+        assert!(matches!(
+            exec_refused,
+            CommandResponse::Error {
+                code: Some(ErrorCode::InvalidRequest),
+                ..
+            }
+        ));
+        assert!(
+            response_error(&exec_refused)
+                .unwrap_or("")
+                .contains("direct PTY"),
+            "unexpected error: {exec_refused:?}"
+        );
+
+        let closed = exchange(
+            &mut requests,
+            &mut responses,
+            r#"{"type":"close","id":"close","session":"direct"}"#,
+        )
+        .await;
+        assert!(matches!(closed, CommandResponse::Closed { .. }));
+        exchange(&mut requests, &mut responses, r#"{"type":"shutdown"}"#).await;
+    };
+
+    let (protocol_result, ()) = tokio::join!(protocol, client);
+
+    protocol_result.unwrap();
 }
 
 #[tokio::test]

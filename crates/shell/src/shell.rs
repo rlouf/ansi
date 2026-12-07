@@ -576,10 +576,11 @@ impl PersistentShell {
         columns: u16,
     ) -> io::Result<ShellOutput> {
         match action {
-            TerminalAction::Attach => {
-                self.terminal.human_mode(rows, columns)?;
-            }
-            TerminalAction::Poll => {
+            // Attaching only resizes: the terminal has been in human mode since
+            // the program started. Setting the modes again would undo any the
+            // program chose and, on BSD pseudo-terminals, discard output it
+            // has already written.
+            TerminalAction::Attach | TerminalAction::Poll => {
                 self.terminal.resize(rows, columns)?;
             }
             TerminalAction::Detach => {
