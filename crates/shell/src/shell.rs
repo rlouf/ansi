@@ -767,17 +767,17 @@ impl PersistentShell {
             Err(error) => Some(io::Error::from_raw_os_error(error as i32)),
         };
         let grace = Duration::from_millis(500).min(SHELL_STOP_TIMEOUT);
-        let wait_result = match timeout(grace, self.child.wait()).await {
+        let wait_result = match timeout(grace, self.wait_discarding_output()).await {
             Ok(result) => result,
             Err(_) => {
                 let _ = kill(Pid::from_raw(-id), Signal::SIGTERM);
                 let remaining = SHELL_STOP_TIMEOUT.saturating_sub(grace);
-                match timeout(remaining, self.child.wait()).await {
+                match timeout(remaining, self.wait_discarding_output()).await {
                     Ok(result) => result,
                     Err(elapsed) => {
                         let _ = kill(Pid::from_raw(-id), Signal::SIGKILL);
                         let _kill = self.child.start_kill();
-                        match timeout(Duration::from_secs(2), self.child.wait()).await {
+                        match timeout(Duration::from_secs(2), self.wait_discarding_output()).await {
                             Ok(result) => result,
                             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, elapsed)),
                         }
@@ -793,6 +793,23 @@ impl PersistentShell {
             (None, Err(error)) => Err(error),
             (Some(error), Ok(_status)) => Err(error),
             (Some(error), Err(_wait_error)) => Err(error),
+        }
+    }
+
+    /// Waits for the shell to exit while reading and discarding what its
+    /// terminal still holds. On BSD pseudo-terminals a process that leads the
+    /// terminal's session cannot finish exiting until the output it left
+    /// there has been read, so a wait that never reads would never end.
+    async fn wait_discarding_output(&mut self) -> io::Result<std::process::ExitStatus> {
+        let mut bytes = [0; 8192];
+        loop {
+            tokio::select! {
+                status = self.child.wait() => return status,
+                read = self.terminal.read(&mut bytes) => match read {
+                    Ok(0) | Err(_) => return self.child.wait().await,
+                    Ok(_count) => {}
+                },
+            }
         }
     }
 
