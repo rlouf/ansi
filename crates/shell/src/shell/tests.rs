@@ -473,15 +473,7 @@ async fn attaching_to_a_direct_pty_keeps_the_output_printed_before_the_attach() 
     let mut shell = PersistentShell::spawn_with_mode(command, ShellMode::DirectPty)
         .await
         .unwrap();
-    let printed = mount.join("printed");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !printed.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the program never printed"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until_exists(&mount.join("printed")).await;
 
     let mut transcript = Vec::new();
     let mut action = TerminalAction::Attach;
@@ -626,6 +618,36 @@ async fn persistent_shell_shutdown_finishes_a_cancelled_execution() {
     wait_until_running(process, "sleep");
     shell.shutdown().await.unwrap();
     assert_process_exits(process);
+}
+
+#[tokio::test]
+async fn persistent_shell_shutdown_reaps_a_shell_whose_output_was_never_read() {
+    let directory = TestDirectory::create();
+    let TestDirectory { root: _, mount } = &directory;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "printf UNREAD; touch printed; sleep 30"])
+        .current_dir(mount);
+    let mut shell = PersistentShell::spawn_with_mode(command, ShellMode::DirectPty)
+        .await
+        .unwrap();
+    wait_until_exists(&mount.join("printed")).await;
+
+    shell.shutdown().await.unwrap();
+}
+
+/// Waits until `path` exists, so a test acts only once the program it started
+/// has reached the step that creates the file.
+async fn wait_until_exists(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Waits until `process` is running `command`. Bash prints `$!` as soon as
