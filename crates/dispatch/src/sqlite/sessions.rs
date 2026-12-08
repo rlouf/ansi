@@ -27,7 +27,7 @@ use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
     Attempt, QueueItem, ResourceKind, RuntimeEventIdentity, Session, SessionActiveWait,
     SessionActivityStatus, SessionLatestAttempt, SessionMessageIdentities, SessionMessageRequest,
-    SubmittedSessionMessage, Wait, WaitStatus,
+    SubmittedSessionMessage, Wait, WaitMode, WaitStatus,
 };
 use crate::identity::{SessionId, queue_item_id};
 use crate::state::{AttemptStatus, QueueItemStatus};
@@ -383,6 +383,12 @@ fn session_from_sources(
         fields: wait.fields.clone(),
         filter: wait.filter.clone(),
         deadline_ms: wait.deadline_ms,
+        arms: if wait.arms.len() > 1 || wait.mode == WaitMode::All {
+            wait.arms.clone()
+        } else {
+            Vec::new()
+        },
+        mode: wait.mode,
     });
     let latest_attempt = latest_attempt.map(|attempt| SessionLatestAttempt {
         run_id: attempt.run_id.clone(),

@@ -7,7 +7,7 @@ use ansi_journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::RuntimeEventIdentity;
+use super::{RuntimeEventIdentity, WaitArm, WaitMode};
 use crate::identity::{QueueItemId, RunId, SessionId};
 use crate::state::AttemptStatus;
 
@@ -34,9 +34,29 @@ pub struct SessionActiveWait {
     #[serde(default, rename = "where", skip_serializing_if = "Map::is_empty")]
     pub(crate) filter: Map<String, Value>,
     pub(crate) deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) arms: Vec<WaitArm>,
+    #[serde(default, skip_serializing_if = "is_any")]
+    pub(crate) mode: WaitMode,
+}
+
+fn is_any(mode: &WaitMode) -> bool {
+    *mode == WaitMode::Any
 }
 
 impl SessionActiveWait {
+    /// Returns every arm of a wait set. It is empty for a wait on one event
+    /// type, which `event_type`, `fields` and `filter` describe in full, so
+    /// such a wait reads in the catalog as it always has.
+    pub fn arms(&self) -> &[WaitArm] {
+        &self.arms
+    }
+
+    /// Returns whether one arm or every arm must have an event.
+    pub fn mode(&self) -> WaitMode {
+        self.mode
+    }
+
     /// Returns the retry-stable wait handle.
     pub fn handle(&self) -> &str {
         &self.handle

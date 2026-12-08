@@ -8,7 +8,9 @@ use std::str::FromStr;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
-use crate::dispatch::{DeferredPublication, DeferredPublicationStatus, Wait, WaitStatus};
+use crate::dispatch::{
+    DeferredPublication, DeferredPublicationStatus, Wait, WaitArm, WaitMode, WaitStatus,
+};
 use crate::identity::{QueueItemId, RunId, SessionId};
 use crate::sqlite::{DispatchError, corrupt_projection, database_error};
 
@@ -17,7 +19,7 @@ pub(super) const WAIT_COLUMNS: &str = "wait.handle, wait.agent_id, wait.session_
     wait.source_queue_item_id, wait.project_revision,
     wait.created_event_id, wait.status, wait.matched_event_id,
     wait.terminal_event_id, wait.updated_at, wait.where_json,
-    wait.from_cursor, wait.created_cursor";
+    wait.from_cursor, wait.created_cursor, wait.arms_json, wait.mode";
 
 pub(super) fn load_wait(
     connection: &Connection,
@@ -93,6 +95,8 @@ pub(super) struct StoredWait {
     where_json: String,
     from_cursor: i64,
     created_cursor: i64,
+    arms_json: String,
+    mode: String,
 }
 
 impl StoredWait {
@@ -114,6 +118,8 @@ impl StoredWait {
             where_json: row.get(13)?,
             from_cursor: row.get(14)?,
             created_cursor: row.get(15)?,
+            arms_json: row.get(16)?,
+            mode: row.get(17)?,
         })
     }
 
@@ -156,6 +162,15 @@ impl StoredWait {
                 .map_err(|_error| corrupt_projection("waits", "from_cursor"))?,
             created_cursor: u64::try_from(self.created_cursor)
                 .map_err(|_error| corrupt_projection("waits", "created_cursor"))?,
+            arms: match serde_json::from_str::<Vec<WaitArm>>(&self.arms_json) {
+                Ok(arms) if !arms.is_empty() => arms,
+                _ => return Err(corrupt_projection("waits", "arms_json")),
+            },
+            mode: match self.mode.as_str() {
+                "any" => WaitMode::Any,
+                "all" => WaitMode::All,
+                _ => return Err(corrupt_projection("waits", "mode")),
+            },
         })
     }
 }

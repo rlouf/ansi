@@ -174,6 +174,14 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
      --deadline 2026-12-10T09:00:00Z
    ```
    `--fields` remains for exact equality on top-level payload keys. A wait listens from the moment its turn started, so a reply that arrives while the agent is still working resumes the session as soon as the turn ends; if several replies arrived, the next turn receives all of them.
+   A session can wait on several things at once. `--any` resumes it on whichever comes first, and `--all` once every one has happened; either way one deadline covers the whole wait:
+   ```sh
+   /events/wait --any '[
+     {"type": "linear.Comment", "where": {"data.issueId": "REM-78"}},
+     {"type": "training.finished", "where": {"job": "run-7"}}
+   ]' --deadline 2026-12-10T09:00:00Z
+   ```
+   The next turn receives the events under `messages`, each with the arms it satisfied. When an `--all` wait reaches its deadline first, the turn receives what did arrive and, under `unsatisfied`, the arms that got nothing. A turn stages one wait.
 4. Inspect and test your event graph from the CLI:
 
 ```sh

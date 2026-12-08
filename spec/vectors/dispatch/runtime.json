@@ -1593,6 +1593,117 @@
             "comment-after-the-wait"
           ]
         }
+      },
+      {
+        "name": "wait_set_resumes_when_every_arm_has_an_event",
+        "created_event": {
+          "id": "wait-created-set",
+          "event_type": "runtime.wait.created",
+          "source": "ansi",
+          "payload": {
+            "handle": "wait-set",
+            "agent_id": "issue-agent",
+            "session_id": "session-set",
+            "event_type": "linear.Comment",
+            "fields": {},
+            "where": {
+              "data.issueId": "REM-78"
+            },
+            "arms": [
+              {
+                "event_type": "linear.Comment",
+                "fields": {},
+                "where": {
+                  "data.issueId": "REM-78"
+                }
+              },
+              {
+                "event_type": "training.finished",
+                "fields": {
+                  "job": "run-7"
+                }
+              }
+            ],
+            "mode": "all",
+            "deadline": null,
+            "source_queue_item_id": "qi-source-set",
+            "project_revision": "revision-1"
+          },
+          "idempotency_key": "agent.wait:qi-source-set:0",
+          "caused_by": "attempt-completed-set",
+          "session_id": "session-set",
+          "run_id": "run-set",
+          "turn_id": null,
+          "timestamp_ms": 500
+        },
+        "drafts": [
+          {
+            "id": "job-other",
+            "event_type": "training.finished",
+            "source": "trainer",
+            "payload": {
+              "job": "run-6"
+            },
+            "idempotency_key": "trainer-1",
+            "resumes": false
+          },
+          {
+            "id": "job-done",
+            "event_type": "training.finished",
+            "source": "trainer",
+            "payload": {
+              "job": "run-7",
+              "loss": 0.2
+            },
+            "idempotency_key": "trainer-2",
+            "resumes": false
+          },
+          {
+            "id": "comment-reply",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78",
+                "body": "ship it"
+              }
+            },
+            "idempotency_key": "linear-delivery-20",
+            "resumes": true
+          }
+        ],
+        "expected": {
+          "wait": {
+            "status": "matched",
+            "matched_event_id": "job-done"
+          },
+          "messages": [
+            {
+              "event_id": "job-done",
+              "event_type": "training.finished",
+              "payload": {
+                "job": "run-7",
+                "loss": 0.2
+              },
+              "arms": [
+                1
+              ]
+            },
+            {
+              "event_id": "comment-reply",
+              "event_type": "linear.Comment",
+              "payload": {
+                "data": {
+                  "issueId": "REM-78",
+                  "body": "ship it"
+                }
+              },
+              "arms": [
+                0
+              ]
+            }
+          ]
+        }
       }
     ],
     "deferred_publications": [

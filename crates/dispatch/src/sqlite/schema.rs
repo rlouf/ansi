@@ -15,7 +15,7 @@ use super::{Dispatch, DispatchError, database_error};
 pub(super) const BASE_EPOCH: i64 = 2;
 /// The layout of the projection tables. They hold nothing the journal does
 /// not, so an older projection epoch is dropped and rebuilt from the journal.
-pub(super) const PROJECTION_EPOCH: i64 = 11;
+pub(super) const PROJECTION_EPOCH: i64 = 12;
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const CREATE_SCHEMA: &str = "
@@ -148,14 +148,16 @@ pub(super) const CREATE_PROJECTIONS: &str = "
         updated_at INTEGER NOT NULL,
         from_cursor INTEGER NOT NULL CHECK (from_cursor >= 0),
         created_cursor INTEGER NOT NULL CHECK (created_cursor >= from_cursor),
+        arms_json TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('any', 'all')),
         FOREIGN KEY (created_event_id) REFERENCES journal_entries(event_id),
         FOREIGN KEY (matched_event_id) REFERENCES journal_entries(event_id),
         FOREIGN KEY (terminal_event_id) REFERENCES journal_entries(event_id)
     ) STRICT;
     CREATE UNIQUE INDEX waits_one_active_per_session
         ON waits(session_id) WHERE status = 'active';
-    CREATE INDEX waits_match_order
-        ON waits(status, event_type, created_cursor, handle);
+    CREATE INDEX waits_creation_order
+        ON waits(status, created_cursor, handle);
     CREATE INDEX waits_deadline_order
         ON waits(status, deadline_ms, created_event_id, handle);
     CREATE TABLE deferred_publications (

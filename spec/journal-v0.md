@@ -331,6 +331,17 @@ more than one had arrived it also lists every one, oldest first, under
 `messages` (`event_id`, `event_type`, `payload`), and counts those beyond the
 bound of 32 in `messages_omitted`.
 
+A wait may listen on up to 16 arms. `runtime.wait.created` then lists them
+under `arms`, each with `event_type`, `fields` and an optional `where`, and
+names its `mode`: `any` when one arm with an event is enough, `all` when every
+arm needs one. The first arm is also the one at the top of the payload, so a
+wait on one event type has no `arms` and reads as mode `any`. A session still
+holds one active wait. For such a set `runtime.wait.matched` always carries
+`messages`, and each message lists the positions of the arms it satisfied
+under `arms`. When the deadline of a set passes, `runtime.wait.timed_out`
+carries the `messages` that had arrived and, under `unsatisfied`, each arm
+that had none, with its position as `arm`.
+
 ### Model and tool calls, owned by the agent runner
 
 The runner appends these while a turn runs, before the next step begins, so a

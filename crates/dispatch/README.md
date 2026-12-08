@@ -82,6 +82,11 @@ own creation. `deliver_mail` is the pass that applies this: it resumes every
 session whose wait is satisfied by what the journal holds, and can be run
 again after a crash without resuming a session twice. When several events had
 arrived for one wait, `runtime.wait.matched` lists them all under `messages`.
+A wait may have several arms (`AttemptControl::wait_set`): with `WaitMode::Any`
+it is satisfied by an event for one arm, with `WaitMode::All` by an event for
+each. What an `All` wait has received so far is read from the journal on each
+pass and is not stored; a wait that times out records the events that had
+arrived and the arms that had none.
 Deadline expiry likewise records the wait
 timeout and continuation together. Authorized resource cancellation competes
 with wait matching, expiry, and deferred publication under the same immediate

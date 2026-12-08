@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::dispatch::{
-    Attempt, AttemptCompletion, AttemptControl, QueueItem, RuntimeEventIdentity,
+    Attempt, AttemptCompletion, AttemptControl, QueueItem, RuntimeEventIdentity, WaitArm, WaitMode,
 };
 use crate::identity::{
     AttemptId, RunId, queue_item_attempt_idempotency_key, queue_item_idempotency_key,
@@ -133,6 +133,9 @@ pub(super) fn started_attempt_event(
     }
 }
 
+/// How many arms one wait may have.
+pub(in crate::sqlite) const MAX_WAIT_ARMS: usize = 16;
+
 pub(super) fn completion_controls(
     completion: &AttemptCompletion,
 ) -> Result<(Timestamp, Vec<AttemptControl>), DispatchError> {
@@ -171,16 +174,23 @@ pub(super) fn completion_controls(
             }
             AttemptControl::Wait {
                 handle,
-                event_type,
-                fields: _fields,
-                filter,
+                arms,
+                mode: _mode,
                 deadline,
                 position: _position,
             } => {
                 validate_completion_control_string(handle, "wait_requests.handle")?;
-                validate_completion_control_string(event_type, "wait_requests.event_type")?;
-                crate::routing::validate_payload_filter(filter)
-                    .map_err(|_error| invalid_completion("wait_requests.where"))?;
+                if arms.is_empty() || arms.len() > MAX_WAIT_ARMS {
+                    return Err(invalid_completion("wait_requests.arms"));
+                }
+                for arm in arms {
+                    validate_completion_control_string(
+                        &arm.event_type,
+                        "wait_requests.event_type",
+                    )?;
+                    crate::routing::validate_payload_filter(&arm.filter)
+                        .map_err(|_error| invalid_completion("wait_requests.where"))?;
+                }
                 if let Some(deadline) = deadline {
                     validate_completion_control_string(deadline, "wait_requests.deadline")?;
                     parse_completion_timestamp(deadline, "wait_requests.deadline")?;
@@ -254,30 +264,23 @@ pub(super) fn completion_result(
             }
             AttemptControl::Wait {
                 handle,
-                event_type,
-                fields,
-                filter,
+                arms,
+                mode,
                 deadline,
                 position,
             } => {
-                let mut request = json_object([
-                    ("handle", Value::String(handle.clone())),
-                    ("event_type", Value::String(event_type.clone())),
-                    ("fields", Value::Object(fields.clone())),
-                    (
-                        "deadline",
-                        deadline
-                            .as_ref()
-                            .map(|value| Value::String(value.clone()))
-                            .unwrap_or(Value::Null),
-                    ),
-                    ("position", Value::from(*position)),
-                ]);
-                // A wait without a clause keeps the request shape it always had.
-                if let (false, Value::Object(request)) = (filter.is_empty(), &mut request) {
-                    request.insert("where".to_owned(), Value::Object(filter.clone()));
-                }
-                wait_requests.push(request);
+                let mut request = Map::new();
+                request.insert("handle".to_owned(), Value::String(handle.clone()));
+                insert_wait_arms(&mut request, arms, *mode);
+                request.insert(
+                    "deadline".to_owned(),
+                    deadline
+                        .as_ref()
+                        .map(|value| Value::String(value.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                request.insert("position".to_owned(), Value::from(*position));
+                wait_requests.push(Value::Object(request));
             }
             AttemptControl::Cancel {
                 handle,
@@ -320,6 +323,34 @@ pub(super) fn completion_result(
         result.insert("cancel_requests".to_owned(), Value::Array(cancel_requests));
     }
     Ok(result)
+}
+
+/// Writes what a wait listens for into a request or a creation payload.
+///
+/// The first arm sits at the top as `event_type`, `fields` and `where`, the
+/// shape a wait on one event type has always had; `where` is absent for an
+/// arm without a clause. A wait with several arms, or one that needs every
+/// arm, also lists all of them under `arms` and names its `mode`.
+fn insert_wait_arms(target: &mut Map<String, Value>, arms: &[WaitArm], mode: WaitMode) {
+    let Some(first) = arms.first() else {
+        return;
+    };
+    target.insert(
+        "event_type".to_owned(),
+        Value::String(first.event_type.clone()),
+    );
+    target.insert("fields".to_owned(), Value::Object(first.fields.clone()));
+    if !first.filter.is_empty() {
+        target.insert("where".to_owned(), Value::Object(first.filter.clone()));
+    }
+    if arms.len() > 1 || mode == WaitMode::All {
+        let listed = arms
+            .iter()
+            .map(|arm| serde_json::to_value(arm).expect("an arm is plain JSON"))
+            .collect();
+        target.insert("arms".to_owned(), Value::Array(listed));
+        target.insert("mode".to_owned(), Value::String(mode.as_str().to_owned()));
+    }
 }
 
 fn json_object<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -494,9 +525,8 @@ pub(super) fn completion_control_event(
         AttemptControl::Wait {
             position,
             handle,
-            event_type,
-            fields,
-            filter,
+            arms,
+            mode,
             deadline,
         } => {
             let mut wait = Map::new();
@@ -509,13 +539,7 @@ pub(super) fn completion_control_event(
                 "session_id".to_owned(),
                 session_id.clone().map(Value::String).unwrap_or(Value::Null),
             );
-            wait.insert("event_type".to_owned(), Value::String(event_type.clone()));
-            wait.insert("fields".to_owned(), Value::Object(fields.clone()));
-            // Absent for a wait without a clause, so such an event is
-            // byte-identical to one written before clauses existed.
-            if !filter.is_empty() {
-                wait.insert("where".to_owned(), Value::Object(filter.clone()));
-            }
+            insert_wait_arms(&mut wait, arms, *mode);
             wait.insert(
                 "deadline".to_owned(),
                 deadline

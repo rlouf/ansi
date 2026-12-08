@@ -431,6 +431,39 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
         assert!(error.message.contains(reason), "{}", error.message);
     }
 
+    // A wait takes one event or a list of arms, and each arm is checked.
+    for (input, reason) in [
+        (
+            json!({"any": [{"type": "docs.ack"}], "all": [{"type": "docs.ack"}]}),
+            "--any or --all, not both",
+        ),
+        (
+            json!({"any": [{"type": "docs.ack"}], "type": "docs.nack"}),
+            "put it inside the --any arms",
+        ),
+        (json!({"all": []}), "between 1 and 16 arms"),
+        (json!({"any": [{"where": {}}]}), "arm 0: type must be"),
+        (
+            json!({"all": [{"type": "docs.ack", "session": "other"}]}),
+            "unknown key \"session\"",
+        ),
+        (
+            json!({"any": [{"type": "docs.ack", "where": {"a": {"matches": "b"}}}]}),
+            "arm 0: where predicate",
+        ),
+    ] {
+        let ansi_ninep::ActionReply::Refused { error, .. } = client
+            .invoke_action(
+                &format!("{actor}/.actions/events/wait"),
+                &ansi_ninep::ActionRequest { key: None, input },
+            )
+            .unwrap()
+        else {
+            panic!("expected a refusal: {reason}");
+        };
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+
     // Valid publish, wait, and cancel stage in monotonic order.
     let ansi_ninep::ActionReply::Sync { result: reply, .. } = client
         .invoke_action(
@@ -465,6 +498,24 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
         panic!("expected sync reply");
     };
     assert_eq!(wait_reply["position"], 1);
+    // A session holds one wait, so a second one in the turn is refused.
+    let ansi_ninep::ActionReply::Refused { error, .. } = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/wait"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({"type": "docs.nack"}),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a refusal");
+    };
+    assert!(
+        error.message.contains("already staged a wait"),
+        "{}",
+        error.message
+    );
     let ansi_ninep::ActionReply::Sync {
         result: cancel_reply,
         ..
@@ -499,13 +550,71 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     ));
     assert!(matches!(
         &staged[1],
-        AttemptControl::Wait { event_type, filter, position: 1, .. }
-            if event_type == "docs.ack"
-                && filter["review.state"] == json!(["approved", "changes_requested"])
+        AttemptControl::Wait { arms, mode: ansi_dispatch::WaitMode::Any, position: 1, .. }
+            if arms.len() == 1
+                && arms[0].event_type() == "docs.ack"
+                && arms[0].filter()["review.state"] == json!(["approved", "changes_requested"])
     ));
     assert!(matches!(
         &staged[2],
         AttemptControl::Cancel { handle, position: 2, .. } if handle == "wait_old"
+    ));
+
+    // A wait on several arms stages as one control and reads back whole.
+    namespace
+        .begin_events(
+            "session-events",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_next_1_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-events".to_owned(),
+                trigger: Event {
+                    id: "evt_next".to_owned(),
+                    event_type: "session.message.requested".to_owned(),
+                    source: "ansi".to_owned(),
+                    payload: Map::new(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some("session-events".to_owned()),
+                    run_id: None,
+                    turn_id: None,
+                    timestamp_ms: 42,
+                    cursor: Some(2),
+                },
+                publishable: publishable.clone(),
+                allow_publish: true,
+            },
+        )
+        .unwrap();
+    let ansi_ninep::ActionReply::Sync { result: set, .. } = client
+        .invoke_action(
+            &format!("{actor}/.actions/events/wait"),
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: json!({
+                    "all": [
+                        {"type": "docs.ack", "where": {"review.state": "approved"}},
+                        {"type": "build.finished", "fields": {"branch": "main"}},
+                    ],
+                    "deadline": "2026-12-10T09:00:00Z",
+                }),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected sync reply");
+    };
+    assert_eq!((&set["mode"], &set["arms"]), (&json!("all"), &json!(2)));
+    let pending =
+        String::from_utf8(client.read(&format!("{actor}/events/pending")).unwrap()).unwrap();
+    let pending_set: Value = serde_json::from_str(pending.lines().last().unwrap()).unwrap();
+    assert_eq!(pending_set["mode"], "all");
+    assert_eq!(pending_set["arms"][1]["event_type"], "build.finished");
+    let staged = namespace.take_staged_events("session-events").unwrap();
+    assert!(matches!(
+        staged.last(),
+        Some(AttemptControl::Wait { arms, mode: ansi_dispatch::WaitMode::All, deadline: Some(_), .. })
+            if arms.len() == 2 && arms[1].fields()["branch"] == "main"
     ));
 
     // Delegated child guardrail refuses /events/publish and /events/wait.

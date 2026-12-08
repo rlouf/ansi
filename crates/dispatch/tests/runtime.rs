@@ -11,11 +11,11 @@ use ansi_dispatch::{
     EffectDeliverySemantics, EffectStatus, EventPattern, FailureClass, MailScan, QueueClaim,
     QueueItemId, QueueItemStatus, ResourceCancellationStatus, ResourceKind, RetryPolicy, Route,
     RunId, RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest,
-    SessionRule, WaitStatus, attempt_id, attempt_idempotency_key, classify_attempt_failure_code,
-    derived_run_id, effect_key, pending_queue_item_id, publish_event_handle,
-    queue_item_attempt_idempotency_key, queue_item_id, queue_item_idempotency_key, route_event,
-    run_id_for_attempt, safe_agent_id, unhandled_queue_item_id,
-    unhandled_queue_item_idempotency_key, wait_handle,
+    SessionRule, WaitArm, WaitMode, WaitStatus, attempt_id, attempt_idempotency_key,
+    classify_attempt_failure_code, derived_run_id, effect_key, pending_queue_item_id,
+    publish_event_handle, queue_item_attempt_idempotency_key, queue_item_id,
+    queue_item_idempotency_key, route_event, run_id_for_attempt, safe_agent_id,
+    unhandled_queue_item_id, unhandled_queue_item_idempotency_key, wait_handle,
 };
 use ansi_journal::{Event, EventFilter, HeadExpectation};
 use serde::Deserialize;
@@ -3809,6 +3809,304 @@ fn a_wait_cannot_listen_from_beyond_its_own_creation() {
     assert!(error.to_string().contains("from_cursor"), "{error}");
 }
 
+fn arm(event_type: &str, filter: Value) -> WaitArm {
+    WaitArm::new(
+        event_type,
+        Map::new(),
+        serde_json::from_value(filter).unwrap(),
+    )
+}
+
+/// A reply on the issue, the end of the training job, and a review.
+fn three_arms() -> Vec<WaitArm> {
+    vec![
+        arm("linear.Comment", json!({"data.issueId": "REM-78"})),
+        arm("training.finished", json!({"job": "run-7"})),
+        arm("review.submitted", json!({})),
+    ]
+}
+
+fn message_ids(event: &Event) -> Vec<(String, Value)> {
+    event.payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            (
+                message["event_id"].as_str().unwrap().to_owned(),
+                message["arms"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_wait_on_any_arm_resumes_on_whichever_event_comes_first() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("set-any");
+    let arms = three_arms()[..2].to_vec();
+    let events = complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "set-any",
+        AttemptControl::wait_set("wait-any", arms.clone(), WaitMode::Any, None, 0),
+    );
+    // The first arm stays at the top, where a wait on one type has it.
+    let created = &events[1].payload;
+    assert_eq!(created["event_type"], "linear.Comment");
+    assert_eq!(created["where"], json!({"data.issueId": "REM-78"}));
+    assert_eq!(created["mode"], "any");
+    assert_eq!(created["arms"], serde_json::to_value(&arms).unwrap());
+    let wait = &dispatch.list_waits().unwrap()[0];
+    assert_eq!(wait.arms(), arms.as_slice());
+    assert_eq!(wait.mode(), WaitMode::Any);
+
+    let mut scan = MailScan::default();
+    ingest_external(
+        &mut dispatch,
+        "comment-elsewhere",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-79"}}),
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    ingest_external(
+        &mut dispatch,
+        "job-done",
+        "training.finished",
+        json!({"job": "run-7", "loss": 0.2}),
+    );
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[0].payload["matched_event_id"], "job-done");
+    assert_eq!(
+        message_ids(&resumed[0]),
+        [("job-done".to_owned(), json!([1]))]
+    );
+
+    // The set is over: the other arm no longer listens.
+    ingest_external(
+        &mut dispatch,
+        "comment-late",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}}),
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    assert_eq!(
+        dispatch.list_waits().unwrap()[0].status(),
+        WaitStatus::Matched
+    );
+}
+
+#[test]
+fn a_wait_on_all_arms_resumes_once_every_arm_has_an_event() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("set-all");
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "set-all",
+        AttemptControl::wait_set("wait-all", three_arms(), WaitMode::All, None, 0),
+    );
+    let session = dispatch
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|session| session.active_wait().is_some())
+        .unwrap();
+    assert_eq!(session.active_wait().unwrap().arms().len(), 3);
+    assert_eq!(session.active_wait().unwrap().mode(), WaitMode::All);
+
+    let mut scan = MailScan::default();
+    ingest_external(
+        &mut dispatch,
+        "job-done",
+        "training.finished",
+        json!({"job": "run-7"}),
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    ingest_external(
+        &mut dispatch,
+        "comment",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}}),
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    // A rebuilt store and a pass that has read nothing yet find the same
+    // two events again: what arrived is in the journal, not in the cache.
+    let before = dispatch.list_waits().unwrap();
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(dispatch.list_waits().unwrap(), before);
+    let mut scan = MailScan::default();
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    ingest_external(&mut dispatch, "review", "review.submitted", json!({}));
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[0].event_type, "runtime.wait.matched");
+    assert_eq!(resumed[0].payload["matched_event_id"], "job-done");
+    assert_eq!(
+        message_ids(&resumed[0]),
+        [
+            ("job-done".to_owned(), json!([1])),
+            ("comment".to_owned(), json!([0])),
+            ("review".to_owned(), json!([2])),
+        ]
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+}
+
+#[test]
+fn a_wait_on_all_arms_that_times_out_says_what_arrived_and_what_did_not() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("set-timeout");
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "set-timeout",
+        AttemptControl::wait_set(
+            "wait-timeout",
+            three_arms(),
+            WaitMode::All,
+            Some("2026-08-13T10:00:00Z".to_owned()),
+            0,
+        ),
+    );
+    ingest_external(
+        &mut dispatch,
+        "comment",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}}),
+    );
+    ingest_external(&mut dispatch, "review", "review.submitted", json!({}));
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+
+    let events = dispatch
+        .timeout_next_due_wait(
+            4_000_000_000_000,
+            [
+                RuntimeEventIdentity::new("deadline-fact", 900).unwrap(),
+                RuntimeEventIdentity::new("deadline-continuation", 901).unwrap(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    let timed_out = &events[0];
+    assert_eq!(timed_out.event_type, "runtime.wait.timed_out");
+    assert_eq!(
+        message_ids(timed_out),
+        [
+            ("comment".to_owned(), json!([0])),
+            ("review".to_owned(), json!([2])),
+        ]
+    );
+    assert_eq!(
+        timed_out.payload["unsatisfied"],
+        json!([{"arm": 1, "event_type": "training.finished", "fields": {}, "where": {"job": "run-7"}}])
+    );
+    assert_eq!(events[1].event_type, "runtime.queue_item.available");
+}
+
+#[test]
+fn a_wait_needs_between_one_and_sixteen_arms() {
+    for (name, arms) in [
+        ("set-none", Vec::new()),
+        ("set-many", vec![arm("work.done", json!({})); 17]),
+    ] {
+        let (mut dispatch, claim, _queue_item_id) = running_completion_attempt(name);
+        let error = dispatch
+            .complete_claimed_attempt(
+                &claim,
+                203,
+                &[
+                    RuntimeEventIdentity::new(format!("{name}-attempt"), 203).unwrap(),
+                    RuntimeEventIdentity::new(format!("{name}-wait"), 204).unwrap(),
+                    RuntimeEventIdentity::new(format!("{name}-queue"), 205).unwrap(),
+                ],
+                &AttemptCompletion::new(
+                    "2026-08-12T10:00:01Z",
+                    AttemptCompletionDisposition::Succeeded,
+                    Map::new(),
+                    vec![AttemptControl::wait_set(
+                        "wait-bad",
+                        arms,
+                        WaitMode::Any,
+                        None,
+                        0,
+                    )],
+                ),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("wait_requests.arms"), "{error}");
+    }
+}
+
+#[test]
+fn a_wait_set_in_the_journal_must_agree_with_itself() {
+    let case = scripted_case("waits", "wait_set_resumes_when_every_arm_has_an_event");
+    let refused = |edit: &dyn Fn(&mut Map<String, Value>)| {
+        let mut created = runtime_event(&case["created_event"]);
+        edit(&mut created.payload);
+        Dispatch::open_in_memory()
+            .unwrap()
+            .append_trusted_event(created)
+            .unwrap_err()
+            .to_string()
+    };
+    // The first arm is the one at the top of the payload.
+    let error = refused(&|payload| {
+        payload.insert("event_type".to_owned(), json!("something.else"));
+    });
+    assert!(error.contains("arms"), "{error}");
+    // No arm listens to the runtime's own facts.
+    let error = refused(&|payload| {
+        payload["arms"][1]["event_type"] = json!("runtime.wait.matched");
+    });
+    assert!(error.contains("arms"), "{error}");
+    // Only a listed set can require every arm.
+    let error = refused(&|payload| {
+        payload.remove("arms");
+    });
+    assert!(error.contains("mode"), "{error}");
+}
+
+#[test]
+fn wait_set_vector_resumes_when_every_arm_has_an_event() {
+    let case = scripted_case("waits", "wait_set_resumes_when_every_arm_has_an_event");
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    dispatch
+        .append_trusted_event(runtime_event(&case["created_event"]))
+        .unwrap();
+    let mut scan = MailScan::default();
+    let mut resumed = Vec::new();
+    for draft in case["drafts"].as_array().unwrap() {
+        dispatch
+            .ingest_event(Event {
+                id: draft["id"].as_str().unwrap().to_owned(),
+                event_type: draft["event_type"].as_str().unwrap().to_owned(),
+                source: draft["source"].as_str().unwrap().to_owned(),
+                payload: draft["payload"].as_object().unwrap().clone(),
+                idempotency_key: draft["idempotency_key"].as_str().map(str::to_owned),
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: 600,
+                cursor: None,
+            })
+            .unwrap();
+        resumed = deliver(&mut dispatch, &mut scan);
+        assert_eq!(
+            !resumed.is_empty(),
+            draft["resumes"].as_bool().unwrap(),
+            "{}",
+            draft["id"]
+        );
+    }
+    assert_eq!(resumed[0].payload["messages"], case["expected"]["messages"]);
+    assert_eq!(
+        resumed[0].payload["matched_event_id"],
+        case["expected"]["wait"]["matched_event_id"]
+    );
+}
+
 #[test]
 fn where_clause_vector_resumes_only_on_a_matching_payload() {
     let case = scripted_case("waits", "where_clause_matches_nested_path");
@@ -5672,7 +5970,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 11", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 12", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

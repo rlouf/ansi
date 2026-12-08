@@ -22,7 +22,7 @@ pub use self::effect::{Effect, EffectDeliverySemantics, EffectStatus};
 pub use self::queue::{LockLease, QueueClaim, QueueItem, RoutingOutcome};
 pub use self::resource::{
     DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,
-    ResourceCancellationStatus, ResourceKind, Wait, WaitStatus,
+    ResourceCancellationStatus, ResourceKind, Wait, WaitArm, WaitMode, WaitStatus,
 };
 pub use self::session::{
     Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,

@@ -10,8 +10,9 @@ use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use crate::dispatch::{DeferredPublicationStatus, WaitStatus};
+use crate::dispatch::{DeferredPublicationStatus, WaitArm, WaitMode, WaitStatus};
 use crate::identity::{QueueItemId, RunId, SessionId};
+use crate::sqlite::attempts::MAX_WAIT_ARMS;
 use crate::sqlite::{
     DispatchError, database_error, invalid_lifecycle, optional_payload_string,
     required_payload_object, required_runtime_id, validate_optional_runtime_id,
@@ -73,6 +74,17 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
             .filter(|from| (0..=created_cursor).contains(from))
             .ok_or_else(|| invalid_lifecycle(event, "from_cursor"))?,
     };
+    let first = WaitArm {
+        event_type: event_type.clone(),
+        fields,
+        filter: match serde_json::from_str(&where_json) {
+            Ok(Value::Object(filter)) => filter,
+            _ => return Err(invalid_lifecycle(event, "where")),
+        },
+    };
+    let (arms, mode) = wait_arms(event, first)?;
+    let arms_json =
+        serde_json::to_string(&arms).map_err(|_error| invalid_lifecycle(event, "arms"))?;
     connection
         .execute(
             "INSERT INTO waits (
@@ -80,9 +92,9 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 deadline_ms, source_queue_item_id, project_revision,
                 created_event_id, status, matched_event_id,
                 terminal_event_id, updated_at, where_json,
-                from_cursor, created_cursor
+                from_cursor, created_cursor, arms_json, mode
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                       'active', NULL, NULL, ?10, ?11, ?12, ?13)",
+                       'active', NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 handle,
                 agent_id,
@@ -97,10 +109,43 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 where_json,
                 from_cursor,
                 created_cursor,
+                arms_json,
+                mode.as_str(),
             ],
         )
         .map_err(|database| database_error("project wait creation", database))?;
     Ok(())
+}
+
+/// Reads the arms and mode of a created wait.
+///
+/// An event without `arms` is one arm, the one its top-level fields
+/// describe, in mode `any`. An event with `arms` lists every arm; its first
+/// must be the one at the top, and none may listen to runtime events.
+fn wait_arms(event: &Event, first: WaitArm) -> Result<(Vec<WaitArm>, WaitMode), DispatchError> {
+    let mode = match event.payload.get("mode") {
+        None => WaitMode::Any,
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_error| invalid_lifecycle(event, "mode"))?,
+    };
+    let Some(listed) = event.payload.get("arms") else {
+        if mode != WaitMode::Any {
+            return Err(invalid_lifecycle(event, "mode"));
+        }
+        return Ok((vec![first], mode));
+    };
+    let arms: Vec<WaitArm> = serde_json::from_value(listed.clone())
+        .map_err(|_error| invalid_lifecycle(event, "arms"))?;
+    if arms.is_empty() || arms.len() > MAX_WAIT_ARMS || arms[0] != first {
+        return Err(invalid_lifecycle(event, "arms"));
+    }
+    if arms
+        .iter()
+        .any(|arm| arm.event_type.is_empty() || arm.event_type.starts_with("runtime."))
+    {
+        return Err(invalid_lifecycle(event, "arms"));
+    }
+    Ok((arms, mode))
 }
 
 fn index_wait_terminal(
