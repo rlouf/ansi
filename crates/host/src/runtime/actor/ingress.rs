@@ -41,9 +41,6 @@ pub(in crate::runtime) fn ingest_and_route(
 ) -> Result<IngressResult, RuntimeError> {
     let event = Event::from_draft(&next_event_id("evt"), current_time_ms()?, draft);
     let outcome = dispatch.ingest_event(event)?;
-    if outcome.event.event_type.starts_with("ansi.") {
-        let _resumed = resume_waits_for_event_id(dispatch, &outcome.event.id)?;
-    }
     let _routed = route_unrouted(dispatch, routes)?;
     let route_count = dispatch.count_routed_queue_items_for_event(&outcome.event.id)?;
     Ok(IngressResult {

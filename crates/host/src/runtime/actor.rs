@@ -82,7 +82,8 @@ pub(super) struct ActorState {
     /// Retains exited workers until their outcome or cancellation is durable.
     pub(super) pending_completions: Vec<(QueueClaim, AgentExecution, RetryPolicy)>,
     /// Replays durable ANSI events after restart without repeating matched waits.
-    pub(super) wait_cursor: u64,
+    /// What the delivery passes have already read of the journal.
+    pub(super) mail: ansi_dispatch::MailScan,
     pub(super) steer_inboxes: BTreeMap<String, Vec<ansi_agent::SteerMessage>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
@@ -326,7 +327,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         project,
         active_agents: BTreeMap::new(),
         pending_completions: Vec::new(),
-        wait_cursor: 0,
+        mail: ansi_dispatch::MailScan::default(),
         steer_inboxes: BTreeMap::new(),
         lanes,
         index: std::cell::RefCell::default(),

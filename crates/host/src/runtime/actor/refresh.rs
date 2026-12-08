@@ -13,14 +13,14 @@ pub(in crate::runtime) fn refresh_actor_state(
 ) -> Result<bool, RuntimeError> {
     let recovered = recover_abandoned_attempts(dispatch, state)?;
     let joined = record_child_results(dispatch, state)?;
-    let mut resumed = resume_ansi_waits(dispatch, state)?;
+    let mut resumed = deliver_mail(dispatch, state)?;
     if state.stopping.is_some() {
         let routed = route_unrouted(dispatch, &state.project.routes)?;
         return Ok(joined || recovered || resumed || routed > 0);
     }
     let advanced = advance_actor_state(dispatch, &state.project.routes)?;
     if advanced {
-        resumed |= resume_ansi_waits(dispatch, state)?;
+        resumed |= deliver_mail(dispatch, state)?;
     }
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
     Ok(joined || recovered || resumed || advanced || claimed_agents)
@@ -540,37 +540,24 @@ fn persist_lease_cancellation(
     Ok(())
 }
 
-/// Keeps post-commit wakeups retryable independently of the completed claim.
-pub(in crate::runtime) fn resume_ansi_waits(
+/// Resumes every session whose wait is satisfied by what the journal holds.
+///
+/// One pass covers every way an event arrives: ingress, an agent's own
+/// publication, a deferred publication that came due, and whatever was
+/// journaled while the waiting turn was still running. A pass that follows a
+/// crash finds the same events again, so nothing depends on having run at
+/// the moment one was written.
+pub(in crate::runtime) fn deliver_mail(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
 ) -> Result<bool, RuntimeError> {
-    let events = dispatch.list_events(&EventFilter {
-        after_cursor: Some(state.wait_cursor),
-        event_type_prefix: Some("ansi.".to_owned()),
-        ..EventFilter::default()
-    })?;
-    let mut resumed = false;
-    for event in events {
-        resumed |= resume_waits_for_event_id(dispatch, &event.id)? > 0;
-        if let Some(cursor) = event.cursor {
-            state.wait_cursor = cursor;
-        }
-    }
-    Ok(resumed)
-}
-
-pub(in crate::runtime) fn resume_waits_for_event_id(
-    dispatch: &mut Dispatch,
-    event_id: &str,
-) -> Result<usize, RuntimeError> {
-    let resumed = dispatch.resume_waits_for_event_with(event_id, || {
+    let resumed = dispatch.deliver_mail(&mut state.mail, || {
         let now_ms = current_time_ms().map_err(|_error| {
             ansi_dispatch::DispatchError::InvalidCoordinationInput { field: "clock" }
         })?;
         Ok(runtime_identity(now_ms))
     })?;
-    Ok(resumed.len() / 2)
+    Ok(!resumed.is_empty())
 }
 
 pub(in crate::runtime) fn route_unrouted(
@@ -580,7 +567,6 @@ pub(in crate::runtime) fn route_unrouted(
     let event_ids = dispatch.unrouted_ingress_events()?;
     let mut route_count: usize = 0;
     for event_id in event_ids {
-        route_count = route_count.saturating_add(resume_waits_for_event_id(dispatch, &event_id)?);
         let event = dispatch
             .get_event(&event_id)?
             .ok_or_else(|| RuntimeError::new("an unrouted event is absent from the journal"))?;

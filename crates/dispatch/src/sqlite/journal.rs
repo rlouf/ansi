@@ -493,7 +493,7 @@ pub(super) fn load_entries(
 /// literal prefix bounds, cursor bounds, and `LIMIT` in SQL so a filtered read
 /// never parses the whole journal. [`event_matches`] still double-checks every
 /// returned row in Rust.
-fn load_entries_matching(
+pub(super) fn load_entries_matching(
     connection: &Connection,
     filter: &EventFilter,
 ) -> Result<Vec<JournalEntry>, DispatchError> {

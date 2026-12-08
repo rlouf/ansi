@@ -321,6 +321,16 @@ trusted adapter. Their payloads and transitions are the Dispatch vectors'
 concern. A *turn* in ansi's transcript is one queue item on a session, numbered
 in queue order; an *attempt* is one execution of that item.
 
+`runtime.wait.created` carries `from_cursor`, the cursor of the input of the
+turn that created the wait. An event satisfies the wait only when it lies
+after that position; an event of the waiting session itself, only when it
+lies after the wait's creation. A wait recorded without `from_cursor` listens
+from its own creation. `runtime.wait.matched` names the first event that
+satisfied the wait in `matched_event_id`, `event_type` and `payload`; when
+more than one had arrived it also lists every one, oldest first, under
+`messages` (`event_id`, `event_type`, `payload`), and counts those beyond the
+bound of 32 in `messages_omitted`.
+
 ### Model and tool calls, owned by the agent runner
 
 The runner appends these while a turn runs, before the next step begins, so a

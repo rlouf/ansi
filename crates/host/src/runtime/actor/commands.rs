@@ -230,11 +230,11 @@ pub(super) fn finish_pending_agents(
     match failure {
         Some(error) => Err(error),
         None => {
-            batch.wake |= resume_ansi_waits(dispatch, state)
-                .map_err(|error| error.context("resume waits for completed agent events"))?;
             batch.wake |= route_unrouted(dispatch, &state.project.routes)
                 .map_err(|error| error.context("route completed agent events"))?
                 > 0;
+            batch.wake |= deliver_mail(dispatch, state)
+                .map_err(|error| error.context("resume waits for completed agent events"))?;
             Ok(())
         }
     }

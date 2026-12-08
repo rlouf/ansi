@@ -16,7 +16,8 @@ pub(super) const WAIT_COLUMNS: &str = "wait.handle, wait.agent_id, wait.session_
     wait.event_type, wait.fields_json, wait.deadline_ms,
     wait.source_queue_item_id, wait.project_revision,
     wait.created_event_id, wait.status, wait.matched_event_id,
-    wait.terminal_event_id, wait.updated_at, wait.where_json";
+    wait.terminal_event_id, wait.updated_at, wait.where_json,
+    wait.from_cursor, wait.created_cursor";
 
 pub(super) fn load_wait(
     connection: &Connection,
@@ -90,6 +91,8 @@ pub(super) struct StoredWait {
     terminal_event_id: Option<String>,
     updated_at: i64,
     where_json: String,
+    from_cursor: i64,
+    created_cursor: i64,
 }
 
 impl StoredWait {
@@ -109,6 +112,8 @@ impl StoredWait {
             terminal_event_id: row.get(11)?,
             updated_at: row.get(12)?,
             where_json: row.get(13)?,
+            from_cursor: row.get(14)?,
+            created_cursor: row.get(15)?,
         })
     }
 
@@ -147,6 +152,10 @@ impl StoredWait {
             matched_event_id: self.matched_event_id,
             terminal_event_id: self.terminal_event_id,
             updated_at: self.updated_at,
+            from_cursor: u64::try_from(self.from_cursor)
+                .map_err(|_error| corrupt_projection("waits", "from_cursor"))?,
+            created_cursor: u64::try_from(self.created_cursor)
+                .map_err(|_error| corrupt_projection("waits", "created_cursor"))?,
         })
     }
 }

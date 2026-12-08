@@ -13,11 +13,21 @@ use crate::identity::{queue_item_id, queue_item_idempotency_key};
 use crate::sqlite::{DispatchError, corrupt_projection};
 use crate::state::QueueItemStatus;
 
+/// Builds the fact that `wait` was satisfied by `messages`, oldest first.
+///
+/// The first message is the one the wait matched on: its id, type and
+/// payload sit at the top of the payload, where a wait resolved by a single
+/// event has always had them. When more than one event had arrived, every one
+/// is listed under `messages`, and `messages_omitted` counts those left out.
 pub(super) fn wait_matched_event(
     identity: &RuntimeEventIdentity,
     wait: &Wait,
-    input: &Event,
+    messages: &[Event],
+    omitted: usize,
 ) -> Event {
+    let input = messages
+        .first()
+        .expect("a wait is matched by at least one event");
     let mut payload = Map::new();
     payload.insert("handle".to_owned(), Value::String(wait.handle.clone()));
     payload.insert("agent_id".to_owned(), Value::String(wait.agent_id.clone()));
@@ -34,6 +44,25 @@ pub(super) fn wait_matched_event(
         Value::String(input.event_type.clone()),
     );
     payload.insert("payload".to_owned(), Value::Object(input.payload.clone()));
+    if messages.len() > 1 {
+        let listed = messages
+            .iter()
+            .map(|message| {
+                Value::Object(Map::from_iter([
+                    ("event_id".to_owned(), Value::String(message.id.clone())),
+                    (
+                        "event_type".to_owned(),
+                        Value::String(message.event_type.clone()),
+                    ),
+                    ("payload".to_owned(), Value::Object(message.payload.clone())),
+                ]))
+            })
+            .collect();
+        payload.insert("messages".to_owned(), Value::Array(listed));
+    }
+    if omitted > 0 {
+        payload.insert("messages_omitted".to_owned(), Value::from(omitted));
+    }
     if let Some(project_revision) = &wait.project_revision {
         payload.insert(
             "project_revision".to_owned(),

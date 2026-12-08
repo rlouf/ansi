@@ -106,6 +106,8 @@ VARIABLES
     lock,       \* locks row per key: owner token, or NoTok (PK lock_key)
     att,        \* attempts per item: <<[st, tok]>> indexed by attempt_number
     wait,       \* durable wait per session
+    mail,       \* an event the session's wait accepts lies after the
+                \* position the session listens from, and is untaken
     ws,         \* worker phase
     wItem,      \* item the worker believes it owns (0 = none)
     wTok,       \* token the worker holds (NoTok = none)
@@ -117,7 +119,8 @@ VARIABLES
     fenceBad,   \* a commit happened for a non-latest claim/attempt
     pkBad       \* a lock INSERT hit an existing lock row (PK violation)
 
-vars == <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait, ws, wItem,
+vars == <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait, mail, ws,
+          wItem,
           wTok, crashes, stalls, cancels, suspends, rebuilds, lastTok,
           permFail, fenceBad, pkBad>>
 
@@ -135,6 +138,7 @@ TypeOK ==
            att[i][n].st \in A /\ att[i][n].tok \in Tokens \cup {NoTok}
     /\ wait \in [Sessions -> {"none", "active", "matched", "timed_out",
                               "cancelled"}]
+    /\ mail \in [Sessions -> BOOLEAN]
     /\ ws \in [Workers -> WPhase]
     /\ wItem \in [Workers -> Items \cup {0}]
     /\ wTok \in [Workers -> Tokens \cup {NoTok}]
@@ -183,6 +187,7 @@ Init ==
     /\ lock = [k \in Keys |-> NoTok]
     /\ att = [i \in Items |-> << >>]
     /\ wait = [s \in Sessions |-> "none"]
+    /\ mail = [s \in Sessions |-> FALSE]
     /\ ws = [w \in Workers |-> "idle"]
     /\ wItem = [w \in Workers |-> 0]
     /\ wTok = [w \in Workers |-> NoTok]
@@ -208,7 +213,7 @@ Ingest(e) ==
     /\ st' = [st EXCEPT ![Row[e]] = "pending"]
     /\ cur' = [cur EXCEPT ![Row[e]] = nextCur]
     /\ nextCur' = nextCur + 1
-    /\ UNCHANGED <<cancelReq, due, claim, lock, att, wait, ws, wItem, wTok,
+    /\ UNCHANGED <<cancelReq, due, claim, lock, att, wait, mail, ws, wItem, wTok,
                    Ghosts>>
 
 (* route_ingress_event (routing:70-137, lifecycle_for_route 174-250).      *)
@@ -229,7 +234,7 @@ Route(e) ==
                        ELSE IF i \in Kids[e] THEN "available" ELSE st[i]]
     /\ cur' = [i \in Items |-> IF i \in Kids[e] THEN cur[Row[e]] ELSE cur[i]]
     /\ due' = [i \in Items |-> IF i \in Kids[e] THEN TRUE ELSE due[i]]
-    /\ UNCHANGED <<nextCur, cancelReq, claim, lock, att, wait, ws, wItem, wTok,
+    /\ UNCHANGED <<nextCur, cancelReq, claim, lock, att, wait, mail, ws, wItem, wTok,
                    Ghosts>>
 
 (* submit_session_message (sessions:153-229): cancels the session's active *)
@@ -242,19 +247,45 @@ SubmitDirect(i) ==
     /\ due' = [due EXCEPT ![i] = TRUE]
     /\ wait' = IF wait[Sess[i]] = "active"
                THEN [wait EXCEPT ![Sess[i]] = "cancelled"] ELSE wait
+    /\ mail' = IF wait[Sess[i]] = "active"
+               THEN [mail EXCEPT ![Sess[i]] = FALSE] ELSE mail
     /\ UNCHANGED <<cancelReq, claim, lock, att, ws, wItem, wTok, Ghosts>>
 
-(* resume_waits_for_event / timeout_next_due_wait (resources:142-226):     *)
-(* terminal wait fact and continuation item (resources:800-840) commit     *)
-(* together; the continuation gets a fresh (latest) cursor.                *)
-ResolveWait(s) ==
+(* A session listens from the position its turn took its input at: the    *)
+(* cursor of the session's first item.  An event its wait accepts may be   *)
+(* journaled at any time after that, while the turn is still running or    *)
+(* once the wait exists (ingest_event, a publication of another session).  *)
+Listening(s) ==
+    /\ wait[s] \in {"none", "active"}
+    /\ \E i \in Items : Sess[i] = s /\ i # Cont[s] /\ cur[i] # 0
+
+Arrive(s) ==
+    /\ Listening(s) /\ ~mail[s]
+    /\ mail' = [mail EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait,
+                   ws, wItem, wTok, crashes, stalls, cancels, suspends,
+                   rebuilds, Ghosts>>
+
+(* The wait's terminal fact and its continuation item commit together; the *)
+(* continuation gets a fresh (latest) cursor.                              *)
+EndWait(s, how) ==
     /\ wait[s] = "active" /\ Cont[s] # 0 /\ st[Cont[s]] = "none"
-    /\ \E how \in {"matched", "timed_out"} : wait' = [wait EXCEPT ![s] = how]
+    /\ wait' = [wait EXCEPT ![s] = how]
+    /\ mail' = [mail EXCEPT ![s] = FALSE]
     /\ st' = [st EXCEPT ![Cont[s]] = "available"]
     /\ cur' = [cur EXCEPT ![Cont[s]] = nextCur]
     /\ nextCur' = nextCur + 1
     /\ due' = [due EXCEPT ![Cont[s]] = TRUE]
     /\ UNCHANGED <<cancelReq, claim, lock, att, ws, wItem, wTok, Ghosts>>
+
+(* deliver_mail (resources): a pass resumes the session whose wait has     *)
+(* mail.  The mail may have arrived before the wait was created.           *)
+Deliver(s) == mail[s] /\ EndWait(s, "matched")
+
+(* timeout_next_due_wait (resources): the deadline passed.  A wait that    *)
+(* has mail may still time out when the deadline is reached first; the     *)
+(* untaken mail is then behind the position the next wait listens from.    *)
+TimeOutWait(s) == EndWait(s, "timed_out")
 
 -----------------------------------------------------------------------------
 (* Coordination                                                            *)
@@ -272,7 +303,7 @@ RecLock == [k \in Keys |->
 Reconcile ==
     /\ \E i \in Items : claim[i].exp
     /\ claim' = RecClaim /\ st' = RecSt /\ lock' = RecLock
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, ws, wItem, wTok,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, mail, ws, wItem, wTok,
                    Ghosts>>
 
 (* claim_candidates (coord:336-429) evaluated on the reconciled state.     *)
@@ -317,7 +348,7 @@ Claim(w) ==
            /\ wItem' = [wItem EXCEPT ![w] = i]
            /\ wTok' = [wTok EXCEPT ![w] = t]
            /\ lastTok' = [lastTok EXCEPT ![i] = t]
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, crashes, stalls,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, mail, crashes, stalls,
                    cancels, suspends, rebuilds, permFail, fenceBad>>
 
 GoIdle(w) == /\ ws' = [ws EXCEPT ![w] = "idle"]
@@ -350,7 +381,7 @@ Start(w) ==
                ELSE UNCHANGED <<claim, lock, st>>
             /\ GoIdle(w)
             /\ UNCHANGED <<att, fenceBad>>
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, wait, crashes, stalls, cancels,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, wait, mail, crashes, stalls, cancels,
                    suspends, rebuilds, lastTok, permFail, pkBad>>
 
 (* API-level release of a claim that was never started (coord:251-289).   *)
@@ -362,7 +393,7 @@ ReleaseUnstarted(w) ==
        /\ lock' = DropLocksOf(wTok[w])
        /\ st' = [st EXCEPT ![i] = IF @ = "claimed" THEN "available" ELSE @]
     /\ GoIdle(w)
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, Ghosts>>
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, att, wait, mail, Ghosts>>
 
 (* A worker whose claim is no longer current is fenced: complete/fail      *)
 (* return ClaimNotCurrent, the host's fallback fail_claimed_agent fails    *)
@@ -371,7 +402,7 @@ Fenced(w) ==
     /\ ws[w] \in {"running", "suspended"}
     /\ (~Current(w) \/ ClaimAttempt(w) = {})
     /\ GoIdle(w)
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait, mail,
                    Ghosts>>
 
 CommitGuard(w) ==
@@ -413,6 +444,7 @@ Complete(w) ==
           /\ lock' = DropLocksOf(wTok[w])
           /\ FenceCheck(w, n)
     /\ GoIdle(w)
+    /\ UNCHANGED mail
     /\ UNCHANGED <<cur, nextCur, cancelReq, due, crashes, stalls, cancels,
                    suspends, rebuilds, lastTok, permFail, pkBad>>
 
@@ -439,7 +471,7 @@ Fail(w) ==
           /\ lock' = DropLocksOf(wTok[w])
           /\ FenceCheck(w, n)
     /\ GoIdle(w)
-    /\ UNCHANGED <<cur, nextCur, cancelReq, wait, crashes, stalls, cancels,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, wait, mail, crashes, stalls, cancels,
                    suspends, rebuilds, lastTok, pkBad>>
 
 (* suspend_claim_locks (coord:125-147): a current claim deletes its lock   *)
@@ -450,7 +482,7 @@ Suspend(w) ==
     /\ suspends' = suspends + 1
     /\ lock' = IF Current(w) THEN DropLocksOf(wTok[w]) ELSE lock
     /\ ws' = [ws EXCEPT ![w] = "suspended"]
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, att, wait, wItem,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, att, wait, mail, wItem,
                    wTok, crashes, stalls, cancels, rebuilds, lastTok, permFail,
                    fenceBad, pkBad>>
 
@@ -463,7 +495,7 @@ Resume(w) ==
        /\ \A k \in Locks[i] : ~(LiveLock(k) /\ lock[k] # wTok[w])
        /\ lock' = [k \in Keys |-> IF k \in Locks[i] THEN wTok[w] ELSE lock[k]]
     /\ ws' = [ws EXCEPT ![w] = "running"]
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, att, wait, wItem,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, att, wait, mail, wItem,
                    wTok, Ghosts>>
 
 (* renew_claim (coord:204-244) succeeds only while current and then just   *)
@@ -489,7 +521,7 @@ HostRenewFails(w) ==
     /\ HostRenewCancels
     /\ ws[w] \in {"running", "suspended"} /\ ~Current(w)
     /\ CancelEffect(wItem[w])
-    /\ UNCHANGED <<cur, nextCur, due, claim, lock, att, wait, ws, wItem, wTok,
+    /\ UNCHANGED <<cur, nextCur, due, claim, lock, att, wait, mail, ws, wItem, wTok,
                    Ghosts>>
 
 (* External cancel_queue_item (user / session cancellation).               *)
@@ -497,7 +529,7 @@ CancelItem(i) ==
     /\ cancels < MaxCancels /\ FaultOK /\ st[i] # "none"
     /\ cancels' = cancels + 1
     /\ CancelEffect(i)
-    /\ UNCHANGED <<cur, nextCur, due, claim, lock, att, wait, ws, wItem, wTok,
+    /\ UNCHANGED <<cur, nextCur, due, claim, lock, att, wait, mail, ws, wItem, wTok,
                    crashes, stalls, suspends, rebuilds, lastTok, permFail,
                    fenceBad, pkBad>>
 
@@ -522,7 +554,7 @@ FinalizeEffect(i) ==
 Finalize(i) ==
     /\ FinalizeEnabled(i)
     /\ FinalizeEffect(i)
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, claim, lock, wait, ws, wItem,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, claim, lock, wait, mail, ws, wItem,
                    wTok, Ghosts>>
 
 (* recover_next_abandoned_attempt (abandoned:52-182), one IMMEDIATE        *)
@@ -558,7 +590,7 @@ Decides(i) == RecSt[i] \in {"available", "claimed"} /\ LatestRunning(i) = Len(at
 
 RecoverCommon ==
     /\ claim' = RecClaim /\ lock' = RecLock
-    /\ UNCHANGED <<cur, nextCur, cancelReq, wait, ws, wItem, wTok, crashes,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, wait, mail, ws, wItem, wTok, crashes,
                    stalls, cancels, suspends, rebuilds, lastTok, fenceBad,
                    pkBad>>
 
@@ -623,7 +655,7 @@ Rebuild ==
                /\ ws' = [w \in Workers |-> "idle"]
                /\ wItem' = [w \in Workers |-> 0]
                /\ wTok' = [w \in Workers |-> NoTok]
-    /\ UNCHANGED <<cur, nextCur, cancelReq, due, wait, crashes, stalls, cancels,
+    /\ UNCHANGED <<cur, nextCur, cancelReq, due, wait, mail, crashes, stalls, cancels,
                    suspends, lastTok, permFail, fenceBad, pkBad>>
 
 -----------------------------------------------------------------------------
@@ -634,7 +666,7 @@ Crash(w) ==
     /\ ws[w] # "idle" /\ crashes < MaxCrashes /\ FaultOK
     /\ crashes' = crashes + 1
     /\ GoIdle(w)
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, claim, lock, att, wait, mail,
                    stalls, cancels, suspends, rebuilds, lastTok, permFail,
                    fenceBad, pkBad>>
 
@@ -647,7 +679,7 @@ HeldByLiveWorker(i) ==
 ExpireOrphan(i) ==
     /\ HasClaim(i) /\ ~claim[i].exp /\ ~HeldByLiveWorker(i)
     /\ claim' = [claim EXCEPT ![i].exp = TRUE]
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, lock, att, wait, ws, wItem,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, lock, att, wait, mail, ws, wItem,
                    wTok, Ghosts>>
 
 ExpireStalled(i) ==
@@ -655,7 +687,7 @@ ExpireStalled(i) ==
     /\ stalls < MaxStalls /\ FaultOK
     /\ stalls' = stalls + 1
     /\ claim' = [claim EXCEPT ![i].exp = TRUE]
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, lock, att, wait, ws, wItem,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, due, lock, att, wait, mail, ws, wItem,
                    wTok, crashes, cancels, suspends, rebuilds, lastTok,
                    permFail, fenceBad, pkBad>>
 
@@ -663,7 +695,7 @@ ExpireStalled(i) ==
 BecomeDue(i) ==
     /\ ~due[i]
     /\ due' = [due EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<st, cur, nextCur, cancelReq, claim, lock, att, wait, ws,
+    /\ UNCHANGED <<st, cur, nextCur, cancelReq, claim, lock, att, wait, mail, ws,
                    wItem, wTok, Ghosts>>
 
 -----------------------------------------------------------------------------
@@ -676,7 +708,7 @@ Next ==
     \/ \E e \in Events : Ingest(e) \/ Route(e)
     \/ \E i \in Items : SubmitDirect(i) \/ CancelItem(i) \/ Finalize(i)
                         \/ ExpireOrphan(i) \/ ExpireStalled(i) \/ BecomeDue(i)
-    \/ \E s \in Sessions : ResolveWait(s)
+    \/ \E s \in Sessions : Arrive(s) \/ Deliver(s) \/ TimeOutWait(s)
     \/ \E w \in Workers : WorkerStep(w)
     \/ Reconcile
     \/ RecoverAbandoned
@@ -694,6 +726,7 @@ Fairness ==
     /\ \A e \in Events : WF_vars(Route(e))
     /\ \A i \in Items : WF_vars(ExpireOrphan(i)) /\ WF_vars(BecomeDue(i))
                         /\ WF_vars(Finalize(i))
+    /\ \A s \in Sessions : WF_vars(Deliver(s))
     /\ \A w \in Workers : /\ WF_vars(Claim(w)) /\ WF_vars(Start(w))
                           /\ WF_vars(Complete(w) \/ Fail(w) \/ Fenced(w))
                           /\ WF_vars(Resume(w))
@@ -837,5 +870,11 @@ TerminalAbsorbing ==
 \* (6) Every queue item that exists eventually becomes terminal.
 EventuallyTerminal ==
     \A i \in Items : (st[i] # "none") ~> (st[i] \in Terminal)
+
+\* (7) Mail is not lost: once a session's wait is active and an event it
+\* accepts has arrived, the wait ends, whether the event came before the wait
+\* was created or after.
+MailResolves ==
+    \A s \in Sessions : (wait[s] = "active" /\ mail[s]) ~> (wait[s] # "active")
 
 =============================================================================

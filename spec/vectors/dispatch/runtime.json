@@ -1507,6 +1507,92 @@
             "matched_event_id": "comment-reply"
           }
         }
+      },
+      {
+        "name": "mail_since_the_turns_input_resumes_the_wait",
+        "before": [
+          {
+            "id": "comment-before-the-turn",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78"
+              }
+            },
+            "idempotency_key": "linear-delivery-10"
+          },
+          {
+            "id": "comment-during-the-turn",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78"
+              }
+            },
+            "idempotency_key": "linear-delivery-11"
+          },
+          {
+            "id": "comment-on-another-issue",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-79"
+              }
+            },
+            "idempotency_key": "linear-delivery-12"
+          }
+        ],
+        "created_event": {
+          "id": "wait-created-mail",
+          "event_type": "runtime.wait.created",
+          "source": "ansi",
+          "payload": {
+            "handle": "wait-mail",
+            "agent_id": "issue-agent",
+            "session_id": "session-mail",
+            "event_type": "linear.Comment",
+            "fields": {},
+            "where": {
+              "data.issueId": "REM-78"
+            },
+            "deadline": null,
+            "source_queue_item_id": "qi-source-mail",
+            "from_cursor": 1,
+            "project_revision": "revision-1"
+          },
+          "idempotency_key": "agent.wait:qi-source-mail:0",
+          "caused_by": "attempt-completed-mail",
+          "session_id": "session-mail",
+          "run_id": "run-mail",
+          "turn_id": null,
+          "timestamp_ms": 500
+        },
+        "after": [
+          {
+            "id": "comment-after-the-wait",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78"
+              }
+            },
+            "idempotency_key": "linear-delivery-13"
+          }
+        ],
+        "expected": {
+          "wait": {
+            "status": "matched",
+            "matched_event_id": "comment-during-the-turn"
+          },
+          "messages": [
+            "comment-during-the-turn",
+            "comment-after-the-wait"
+          ]
+        }
       }
     ],
     "deferred_publications": [

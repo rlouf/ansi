@@ -527,6 +527,12 @@ pub(super) fn completion_control_event(
                 "source_queue_item_id".to_owned(),
                 Value::String(queue_item.id.to_string()),
             );
+            // The wait listens from where its turn took its input, so an
+            // event that arrived while the turn ran is not missed.
+            wait.insert(
+                "from_cursor".to_owned(),
+                Value::from(queue_item.input_cursor),
+            );
             wait.insert(
                 "project_revision".to_owned(),
                 queue_item

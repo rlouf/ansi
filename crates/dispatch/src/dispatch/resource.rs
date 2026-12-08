@@ -40,9 +40,27 @@ pub struct Wait {
     pub(crate) matched_event_id: Option<String>,
     pub(crate) terminal_event_id: Option<String>,
     pub(crate) updated_at: i64,
+    #[serde(default)]
+    pub(crate) from_cursor: u64,
+    #[serde(default)]
+    pub(crate) created_cursor: u64,
 }
 
 impl Wait {
+    /// Returns the journal position the wait listens from: an event after it
+    /// can satisfy the wait. It is where the turn that created the wait took
+    /// its input, so nothing that arrived while that turn ran is missed. A
+    /// wait recorded before this position existed listens from its own
+    /// creation.
+    pub fn from_cursor(&self) -> u64 {
+        self.from_cursor
+    }
+
+    /// Returns the journal position of the event that created the wait.
+    pub fn created_cursor(&self) -> u64 {
+        self.created_cursor
+    }
+
     /// Returns the retry-stable request handle.
     pub fn handle(&self) -> &str {
         &self.handle

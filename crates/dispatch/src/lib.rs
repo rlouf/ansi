@@ -28,7 +28,9 @@ pub use routing::{
     EventPattern, PayloadFilterError, Route, RouteDecision, SessionError, SessionRule,
     render_event_template, route_event, validate_payload_filter,
 };
-pub use sqlite::{Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, QueueLane};
+pub use sqlite::{
+    Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, MailScan, QueueLane,
+};
 pub use state::{
     AttemptFailureCode, AttemptStatus, FailureClass, QueueItemStatus, RetryPolicy,
     RetryPolicyError, StateParseError, TransitionError, classify_attempt_failure_code,
