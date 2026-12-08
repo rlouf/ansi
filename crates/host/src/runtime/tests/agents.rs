@@ -210,6 +210,7 @@ fn completion_before_reload_routes_with_the_previous_revision() {
             lanes: Lanes::server(),
             plugins,
             health,
+            blocked: Arc::new(crate::agents::BlockedReads::new(|| {})),
         });
     });
     blocking.recv_timeout(Duration::from_secs(5)).unwrap();

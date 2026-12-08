@@ -15,15 +15,19 @@ pub(in crate::runtime) fn refresh_actor_state(
     let joined = record_child_results(dispatch, state)?;
     let mut resumed = resume_ansi_waits(dispatch, state)?;
     if state.stopping.is_some() {
+        let settled = settle_blocked_reads(dispatch, state)?;
         let routed = route_unrouted(dispatch, &state.project.routes)?;
-        return Ok(joined || recovered || resumed || routed > 0);
+        return Ok(joined || recovered || resumed || settled || routed > 0);
     }
     let advanced = advance_actor_state(dispatch, &state.project.routes)?;
     if advanced {
         resumed |= resume_ansi_waits(dispatch, state)?;
     }
+    // A turn that no longer waits takes its locks back before the lanes are
+    // filled, so nothing queued for the same locks slips in ahead of it.
+    let settled = settle_blocked_reads(dispatch, state)?;
     let claimed_agents = fill_agent_lane(dispatch, state, sender, agent_runner)?;
-    Ok(joined || recovered || resumed || advanced || claimed_agents)
+    Ok(joined || recovered || resumed || advanced || settled || claimed_agents)
 }
 
 pub(in crate::runtime) fn advance_actor_state(
@@ -62,7 +66,14 @@ pub(in crate::runtime) fn fill_agent_lane(
                 active_in_lane(state, QueueLane::Background),
                 state.lanes.background,
             ),
-            QueueLane::Any => (state.active_agents.len(), state.lanes.capacity()),
+            QueueLane::Any => (
+                state
+                    .active_agents
+                    .values()
+                    .filter(|active| !active.lent)
+                    .count(),
+                state.lanes.capacity(),
+            ),
         };
         if active >= capacity {
             if lane == QueueLane::Interactive {
@@ -184,6 +195,9 @@ pub(in crate::runtime) fn fill_agent_lane(
                 session,
                 run,
                 lease_failure: None,
+                lent: false,
+                locks_suspended: false,
+                lock_waiters: Vec::new(),
             },
         );
     }
@@ -197,14 +211,14 @@ fn saturated_delegated_sessions(
     if !state
         .active_agents
         .values()
-        .any(|active| active.lane == QueueLane::Delegated)
+        .any(|active| active.lane == QueueLane::Delegated && !active.lent)
     {
         return Ok(BTreeSet::new());
     }
     let children = state.children(dispatch)?;
     let mut active_per_root: BTreeMap<&str, usize> = BTreeMap::new();
     for active in state.active_agents.values() {
-        if active.lane != QueueLane::Delegated {
+        if active.lane != QueueLane::Delegated || active.lent {
             continue;
         }
         if let Some(child) = children
@@ -227,11 +241,13 @@ fn saturated_delegated_sessions(
     Ok(excluded)
 }
 
+/// How many running turns count against `lane`. A turn that waits for work
+/// it delegated has lent its slot and is not one of them.
 pub(in crate::runtime) fn active_in_lane(state: &ActorState, lane: QueueLane) -> usize {
     state
         .active_agents
         .values()
-        .filter(|active| active.lane == lane)
+        .filter(|active| active.lane == lane && !active.lent)
         .count()
 }
 

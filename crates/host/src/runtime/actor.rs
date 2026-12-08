@@ -1,7 +1,8 @@
 //! The runtime actor: its mailbox, its state, and the loop that drains the
 //! one and refreshes the other. What each command does is in `commands`;
 //! what enters from outside is in `ingress`; the refresh pass that claims,
-//! renews, commits, and reports is in `refresh`.
+//! renews, commits, and reports is in `refresh`; what a turn lends while it
+//! waits for work it delegated is in `lending`.
 
 use super::*;
 use std::io::Write;
@@ -9,9 +10,11 @@ use std::time::Instant;
 
 mod commands;
 mod ingress;
+mod lending;
 mod refresh;
 use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
 pub(super) use ingress::*;
+use lending::{hold_locks, settle_blocked_reads};
 pub(super) use refresh::*;
 
 #[allow(clippy::large_enum_variant)]
@@ -67,6 +70,14 @@ pub(super) enum RuntimeCommand {
         session_id: String,
         reply: mpsc::Sender<Vec<ansi_agent::SteerMessage>>,
     },
+    /// A read started or stopped waiting for another session's answer.
+    BlockedReads,
+    /// The session's turn is about to run a command and must hold its locks
+    /// first; `reply` is answered once it does.
+    HoldLocks {
+        session_id: String,
+        reply: mpsc::Sender<()>,
+    },
     Query {
         query: Box<dyn FnOnce(&mut Dispatch) + Send>,
     },
@@ -89,6 +100,8 @@ pub(super) struct ActorState {
     /// Child facts folded from the journal once, then advanced by cursor.
     pub(super) index: std::cell::RefCell<JournalIndex>,
     pub(super) stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
+    /// The reads that wait for another session's answer.
+    pub(super) blocked: Arc<crate::agents::BlockedReads>,
 }
 
 /// The revision the actor serves and what is compiled from it, replaced
@@ -248,6 +261,13 @@ pub(super) struct ActiveAgent {
     pub(super) session: String,
     pub(super) run: String,
     pub(super) lease_failure: Option<String>,
+    /// Whether the turn waits for work it delegated and so does not count
+    /// against its lane or its tree's executing limit.
+    pub(super) lent: bool,
+    /// Whether the turn has given up its locks to the work it waits for.
+    pub(super) locks_suspended: bool,
+    /// Commands of the turn held back until it has its locks again.
+    pub(super) lock_waiters: Vec<mpsc::Sender<()>>,
 }
 
 /// What the actor thread starts with: its store, the project it serves, its
@@ -263,6 +283,7 @@ pub(super) struct ActorConfig {
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     pub(super) health: watch::Sender<RuntimeHealth>,
+    pub(super) blocked: Arc<crate::agents::BlockedReads>,
 }
 
 struct Maintenance {
@@ -321,6 +342,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         lanes,
         plugins,
         health,
+        blocked,
     } = config;
     let mut state = ActorState {
         project,
@@ -332,6 +354,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         index: std::cell::RefCell::default(),
         stopping: None,
         plugins,
+        blocked,
     };
     let mut maintenance = Maintenance {
         health,

@@ -194,27 +194,81 @@ pub(super) struct Answer {
     pub(super) turn: usize,
 }
 
-impl Stream for Answer {
-    fn open(&self) -> io::Result<Box<dyn Reader>> {
-        Ok(Box::new(AnswerReader {
+impl Answer {
+    fn reader(&self, lends: bool) -> Box<dyn Reader> {
+        Box::new(AnswerReader {
             agents: Arc::clone(&self.agents),
             session: self.session.clone(),
             turn: self.turn,
-        }))
+            lends,
+            parked: None,
+            released: false,
+        })
     }
+}
+
+impl Stream for Answer {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(self.reader(false))
+    }
+
+    /// A read from the session's own shell of another session's answer is
+    /// how a turn waits for work it delegated, so the runtime is told while
+    /// it waits. A trusted client watching the same file is not the turn.
+    fn open_with_trust(&self, trusted: bool) -> io::Result<Box<dyn Reader>> {
+        Ok(self.reader(!trusted && self.session != self.agents.root_session))
+    }
+}
+
+/// Whether a turn in `status` will produce nothing more.
+pub(crate) fn turn_is_over(status: QueueItemStatus) -> bool {
+    matches!(
+        status,
+        QueueItemStatus::Completed
+            | QueueItemStatus::Cancelled
+            | QueueItemStatus::Failed
+            | QueueItemStatus::DeadLettered
+            | QueueItemStatus::Unhandled
+    )
 }
 
 struct AnswerReader {
     agents: Arc<Agents>,
     session: String,
     turn: usize,
+    /// Whether the runtime is told while this read waits, so the reading
+    /// turn lends its lane slot and its locks to the work it waits for.
+    lends: bool,
+    /// This read among the parked ones, while it waits.
+    parked: Option<u64>,
+    /// Whether the read has returned part of the answer. What follows is the
+    /// rest of the same answer and waits for nothing.
+    released: bool,
+}
+
+impl AnswerReader {
+    /// Waits, once the answer exists, until the reading turn holds its locks
+    /// again: it gave them up so the awaited work could run, and must not go
+    /// on without them. Returns whether the answer may be returned now.
+    fn released(&mut self) -> bool {
+        if !self.released {
+            self.released = match self.parked {
+                Some(id) => self.agents.streams.blocked.arrive(id),
+                None => true,
+            };
+            if self.released {
+                self.parked = None;
+            }
+        }
+        self.released
+    }
 }
 
 impl Reader for AnswerReader {
     fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
         let session = self.session.clone();
         let number = self.turn;
-        let answer = self.agents.read(move |dispatch| {
+        let (answer, item) = self.agents.read(move |dispatch| {
             let projection = Projection::new(dispatch);
             let item = projection
                 .turns(&session)
@@ -232,23 +286,26 @@ impl Reader for AnswerReader {
                 }
                 None => None,
             };
-            let over = matches!(
-                item.status(),
-                QueueItemStatus::Completed
-                    | QueueItemStatus::Cancelled
-                    | QueueItemStatus::Failed
-                    | QueueItemStatus::DeadLettered
-                    | QueueItemStatus::Unhandled
-            );
-            Ok(match (answer, over) {
+            let answer = match (answer, turn_is_over(item.status())) {
                 (Some(answer), _over) => Some(answer),
                 (None, true) => Some(String::new()),
                 (None, false) => None,
-            })
+            };
+            Ok((answer, item.id().as_str().to_owned()))
         })?;
         let Some(answer) = answer else {
+            if self.lends && self.parked.is_none() {
+                self.parked = Some(self.agents.streams.blocked.park(
+                    &self.agents.root_session,
+                    &self.session,
+                    &item,
+                ));
+            }
             return Ok(None);
         };
+        if !self.released() {
+            return Ok(None);
+        }
         let mut bytes = answer.into_bytes();
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
@@ -262,6 +319,14 @@ impl Reader for AnswerReader {
 
     fn wake(&self) -> Wake {
         self.agents.streams.wake.clone()
+    }
+}
+
+impl Drop for AnswerReader {
+    fn drop(&mut self) {
+        if let Some(id) = self.parked.take() {
+            self.agents.streams.blocked.unpark(id);
+        }
     }
 }
 

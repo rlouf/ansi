@@ -11,6 +11,7 @@
 //! connection and never wait on the actor. The same directories are served
 //! to a trusted client under the namespace root's `sessions/`, by id.
 
+mod blocked;
 mod session;
 mod streams;
 
@@ -33,15 +34,18 @@ use crate::namespace::actions::stub_entry;
 use crate::runtime::{AgentProgress, RuntimeError};
 use crate::runtime_services::{Delegation, delegations};
 use crate::session_request::{Admission, SessionRequest};
+pub(crate) use blocked::{BlockedReads, ParkedRead};
 use session::Agent;
+pub(crate) use streams::turn_is_over;
 
 /// What the growing files are served from: the runtime's transient
-/// observations, and the signal fired when a commit or an observation
-/// arrives.
+/// observations, the signal fired when a commit or an observation arrives,
+/// and the record of the reads that wait for another session's answer.
 #[derive(Clone)]
 pub(crate) struct Streams {
     pub(crate) wake: Wake,
     pub(crate) progress: broadcast::Sender<AgentProgress>,
+    pub(crate) blocked: Arc<BlockedReads>,
 }
 
 /// Sends one session-control request to the runtime actor.
@@ -60,8 +64,9 @@ The turn is the unit. Each directory has turns/N/ for its turns, numbered from o
 input is the prompt, answer is the completed answer and a read of it waits until the \
 answer exists, status is queued, running, completed, cancelled, or failed, progress is \
 what the turn reports while it runs, item.json and attempts are the runtime's records. \
-To wait for a child's answer, read turns/N/answer. status at the top is the session's \
-one summary; config.json says how it was admitted, session.json is the runtime's \
+To wait for a child's answer, read turns/N/answer: while the read waits, the turn holds \
+no subagent slot and the child may take the locks the turn holds. status at the top is \
+the session's one summary; config.json says how it was admitted, session.json is the runtime's \
 record, and sessions/ its own children.\n\n\
 Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
 and direct 9P clients.\n";

@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// How often a command that waits for its turn's locks checks whether the
+/// turn was aborted.
+const LOCK_WAIT_POLL: Duration = Duration::from_millis(50);
+
 /// Sends one agent worker's facts and observations to the runtime actor.
 #[derive(Clone, Debug)]
 pub(crate) struct AgentEventSink {
@@ -60,6 +64,51 @@ impl AgentEventSink {
                 )
             })?
             .map_err(ansi_agent::AgentError::durability)
+    }
+
+    /// Waits until the turn of `session_id` holds its locks.
+    ///
+    /// A turn gives its locks up while it waits for work it delegated, and
+    /// has them back before the read it waits in returns. A read left in
+    /// the background, or one a timeout ended, does not hold the turn, so
+    /// every command asks here first: a turn that has its locks is answered
+    /// at once, and one that does not waits until whoever took them is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the turn is aborted while it waits, or the
+    /// runtime stops.
+    pub(in crate::runtime) fn hold_locks(
+        &self,
+        session_id: &str,
+        abort: &dyn ansi_agent::AbortSignal,
+    ) -> Result<(), ansi_agent::AgentError> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(RuntimeCommand::HoldLocks {
+                session_id: session_id.to_owned(),
+                reply,
+            })
+            .map_err(|_error| {
+                ansi_agent::AgentError::durability("the runtime actor is not running")
+            })?;
+        loop {
+            match receiver.recv_timeout(LOCK_WAIT_POLL) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(reason) = abort.reason() {
+                        return Err(ansi_agent::AgentError::tool(format!(
+                            "tool execution aborted: {reason}"
+                        )));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ansi_agent::AgentError::durability(
+                        "the runtime actor stopped before the turn had its locks back",
+                    ));
+                }
+            }
+        }
     }
 
     pub(in crate::runtime) fn drain_steer(

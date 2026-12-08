@@ -160,6 +160,10 @@ pub(super) fn handle_command(
             let drained = state.steer_inboxes.remove(&session_id).unwrap_or_default();
             let _sent = reply.send(drained);
         }
+        RuntimeCommand::BlockedReads => batch.refresh = true,
+        RuntimeCommand::HoldLocks { session_id, reply } => {
+            batch.refresh |= hold_locks(state, &session_id, reply);
+        }
         RuntimeCommand::Query { query } => {
             query(dispatch);
         }

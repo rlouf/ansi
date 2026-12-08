@@ -19,7 +19,9 @@ routes. Dispatch remains independent of the complete authoring model.
 Direct session requests can retain authored lock keys. A waiting runtime worker
 may suspend those locks while keeping its fenced invocation claim, then
 atomically reacquire all of them before continuing. Conflicting or stale claims
-cannot partially acquire locks or resume execution.
+cannot partially acquire locks or resume execution. The native host does this
+for a turn that reads the answer of a session it delegated to, when that work
+needs one of the turn's locks.
 
 The SQLite connection stays private so journal appends and runtime projections
 can share one transaction owner. File-backed databases use WAL mode,

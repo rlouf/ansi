@@ -253,6 +253,9 @@ pub struct Runtime {
     plugins: Arc<LazyPluginService>,
     readers: Arc<crate::journal_read::SharedReaders>,
     namespace: Arc<crate::services::namespace::Namespace>,
+    /// The reads that wait for another session's answer, shared with the
+    /// actor and with every session's `turns/N/answer`.
+    blocked: Arc<crate::agents::BlockedReads>,
 }
 
 impl Runtime {
@@ -520,6 +523,13 @@ impl Runtime {
             Arc::clone(&namespace),
         ));
         let (sender, receiver) = mpsc::channel();
+        // A read that starts or stops waiting for an answer tells the actor,
+        // which decides what the waiting turn lends in the meantime.
+        let blocked_sender = sender.clone();
+        let blocked = Arc::new(crate::agents::BlockedReads::new(move || {
+            let _sent = blocked_sender.send(RuntimeCommand::BlockedReads);
+        }));
+        let actor_blocked = Arc::clone(&blocked);
         // One signal wakes every read parked at the end of a session file,
         // whether a commit or an observation is what arrived.
         let readers_wake = ansi_ninep::Wake::new();
@@ -551,6 +561,7 @@ impl Runtime {
                     lanes,
                     plugins: actor_plugins,
                     health: health_sender,
+                    blocked: actor_blocked,
                 })
             })
             .map_err(|error| RuntimeError::new(format!("cannot start dispatch actor: {error}")))?;
@@ -563,6 +574,7 @@ impl Runtime {
             plugins,
             readers,
             namespace,
+            blocked,
         })
     }
 
@@ -662,6 +674,7 @@ impl Runtime {
         crate::agents::Streams {
             wake: self.wake.readers(),
             progress: self.progress.sender.clone(),
+            blocked: Arc::clone(&self.blocked),
         }
     }
 

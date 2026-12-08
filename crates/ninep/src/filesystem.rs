@@ -319,7 +319,8 @@ impl ActorFilesystem {
         }
         let opened_reader = if let Content::Stream(stream) = &content {
             let stream = Arc::clone(stream);
-            let reader = tokio::task::spawn_blocking(move || stream.open())
+            let trusted = self.resolver.is_some();
+            let reader = tokio::task::spawn_blocking(move || stream.open_with_trust(trusted))
                 .await
                 .map_err(|_error| Error::No(rs9p::errno::EIO))?
                 .map_err(service_error)?;

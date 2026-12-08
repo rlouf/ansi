@@ -122,5 +122,5 @@ retries persistence; stopping before it can save the result reports an error.
 | `ANSI_VM_IMAGE` | Override the VM's OCI base image |
 | `ANSI_VFKIT` | Explicit path to `vfkit` on macOS |
 | `ANSI_SHELL_WORKSPACE_ROOT` | Explicit host directory shared with the VM |
-| `ANSI_INTERACTIVE_SLOTS`, `ANSI_SUBAGENT_SLOTS` | Override concurrent execution slot limits (defaults: `2` interactive, `8` subagents) |
+| `ANSI_INTERACTIVE_SLOTS`, `ANSI_SUBAGENT_SLOTS` | Override concurrent execution slot limits (defaults: `2` interactive, `8` subagents). A subagent that waits for its own child's answer does not hold a slot |
 | `NO_COLOR` | Disable terminal colors when non-empty |

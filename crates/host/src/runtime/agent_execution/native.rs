@@ -100,6 +100,7 @@ impl SessionRunner for NativeRunner {
         let command_hooks = VmCommandHooks {
             environment: Arc::clone(turn.environment),
             session: task.session_id.clone(),
+            sink: task.event_sink.clone(),
             workspace: turn.workspace.to_path_buf(),
             agent_slug: task.agent.slug.clone(),
             pre_command: prepared_hooks.pre_command,

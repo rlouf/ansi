@@ -77,8 +77,8 @@ For one-off instruction overrides without creating a file in `agents/`, pass `--
 | `output` | Enforce a JSON Schema on the final answer (and optionally auto-publish it as an `event`) |
 | `session` | `per-event` *(default for event-triggered runs)*, `shared`, or a template |
 | `limits` / `max_model_calls` | Cap steps, timeouts, or hook retries |
-| `jobs` | Cap nested subagent depth and concurrency (`max_depth`, `max_outstanding`, `max_executing`) |
-| `locks` | Named locks so overlapping runs don't race on the same resource |
+| `jobs` | Cap nested subagent depth and concurrency (`max_depth`, `max_outstanding`, `max_executing`). A subagent that waits for its own child's answer does not count toward `max_executing` |
+| `locks` | Named locks so overlapping runs don't race on the same resource. A run that waits for a subagent's answer lends its locks to that subagent and has them back before it continues |
 | `mounts` | Mount another agent's `sessions`, `AGENT.md`, `bin`, `hooks`, or `skills` read-only/read-write under `/agents/<slug>/` |
 | `enabled` | Set `false` to pause an agent without deleting it |
 

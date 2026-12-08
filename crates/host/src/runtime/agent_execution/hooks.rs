@@ -15,6 +15,7 @@ use ansi_agent::{
 };
 use base64::Engine as _;
 
+use super::AgentEventSink;
 use crate::environment::Environment;
 use crate::project_revision::assets::{
     AgentAssets, AssetRef, HOOK_POST_COMMAND, HOOK_PRE_COMMAND, HOOK_PRE_FINISH,
@@ -140,6 +141,9 @@ fn read_hook_chain(refs: &[AssetRef], name: &str) -> Result<Vec<Vec<u8>>, String
 pub(super) struct VmCommandHooks {
     pub(super) environment: Arc<Environment>,
     pub(super) session: String,
+    /// Reaches the runtime actor, which answers once the turn holds its
+    /// locks; absent when the turn runs outside a runtime.
+    pub(super) sink: Option<AgentEventSink>,
     pub(super) workspace: PathBuf,
     pub(super) agent_slug: String,
     pub(super) pre_command: Vec<Vec<u8>>,
@@ -155,6 +159,11 @@ impl CommandHooks for VmCommandHooks {
         _base_directory: &Path,
         abort: &dyn AbortSignal,
     ) -> Result<PreCommandDecision, AgentError> {
+        // A turn that lent its locks to work it delegated runs nothing
+        // until it has them back.
+        if let Some(sink) = &self.sink {
+            sink.hold_locks(&self.session, abort)?;
+        }
         if self.pre_command.is_empty() {
             return Ok(PreCommandDecision::Allow);
         }
