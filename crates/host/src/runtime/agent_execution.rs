@@ -139,9 +139,11 @@ impl AgentExecutor {
             mail: Some({
                 let readers = Arc::clone(&self.readers);
                 let session = task.session_id.clone();
-                crate::services::mailbox::MailReader::new(move |staged, removed| {
+                crate::services::mailbox::MailReader::new(move |staged, removed, limit| {
                     readers.read(|dispatch| {
-                        crate::services::mailbox::read_mail(dispatch, &session, staged, removed)
+                        crate::services::mailbox::read_mail(
+                            dispatch, &session, staged, removed, limit,
+                        )
                     })
                 })
             }),

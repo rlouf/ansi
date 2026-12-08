@@ -104,9 +104,10 @@ fn a_standing_watch_delivers_what_arrived_between_two_waits() {
     let held = |runtime: &Runtime| -> Vec<String> {
         let session = session.clone();
         runtime
-            .mutate(move |dispatch| dispatch.mailbox(&session, &[], &[]))
+            .mutate(move |dispatch| dispatch.mailbox(&session, &[], &[], usize::MAX))
             .unwrap()
             .unwrap()
+            .0
             .iter()
             .map(|message| message.event().id.clone())
             .collect()

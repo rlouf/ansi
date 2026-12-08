@@ -143,14 +143,7 @@ impl SessionRunner for NativeRunner {
 
         // The footer tells the agent about mail it has not read, so it need
         // not poll its mailbox to learn that something arrived.
-        let mail_note = || {
-            turn.environment
-                .pending_mail(&task.session_id)
-                .ok()
-                .flatten()
-                .filter(|pending| *pending > 0)
-                .map(|pending| format!("mail {pending}"))
-        };
+        let mail_note = || turn.environment.mail_note(&task.session_id).ok().flatten();
         let runner = ansi_agent::AgentRunner::new(
             &capabilities,
             &mut gateway,

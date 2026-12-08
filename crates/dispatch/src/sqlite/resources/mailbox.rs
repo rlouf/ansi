@@ -141,22 +141,29 @@ pub(in crate::sqlite) fn index_mailbox_consumed(
         ids.push(event_id);
     }
     consume(connection, &session_id, ids)?;
-    let through = match event.payload.get("through") {
-        None | Some(Value::Null) => return Ok(()),
-        Some(Value::String(through)) => through,
+    match event.payload.get("through") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(through)) => {
+            if let Some(cursor) = cursor_of(connection, through)? {
+                connection
+                    .execute(
+                        "UPDATE watches SET from_cursor = MAX(from_cursor, ?1)
+                         WHERE session_id = ?2 AND status = 'active'",
+                        params![cursor, session_id],
+                    )
+                    .map_err(|database| database_error("advance watches", database))?;
+            }
+        }
         Some(_) => return Err(invalid_lifecycle(event, "through")),
-    };
-    let Some(cursor) = cursor_of(connection, through)? else {
-        return Ok(());
-    };
-    connection
-        .execute(
-            "UPDATE watches SET from_cursor = MAX(from_cursor, ?1)
-             WHERE session_id = ?2 AND status = 'active'",
-            params![cursor, session_id],
-        )
-        .map_err(|database| database_error("advance watches", database))?;
-    forget_consumed_before_every_watch(connection, &session_id)
+    }
+    advance_watches(connection, &session_id, position(event)?)
+}
+
+/// The journal position of an event that is being projected.
+fn position(event: &Event) -> Result<u64, DispatchError> {
+    event
+        .cursor
+        .ok_or_else(|| invalid_lifecycle(event, "cursor"))
 }
 
 /// Marks the events a resumed wait handed to its session as consumed, when
@@ -184,7 +191,20 @@ pub(in crate::sqlite) fn consume_delivered(
                 .filter_map(|message| message.get("event_id").and_then(Value::as_str)),
         );
     }
-    consume(connection, session_id, ids)
+    consume(connection, session_id, ids)?;
+    advance_watches(connection, session_id, position(event)?)
+}
+
+/// Moves the watches of a session forward when one of its turns ends.
+pub(in crate::sqlite) fn turn_ended(
+    connection: &Connection,
+    session_id: &str,
+    event: &Event,
+) -> Result<(), DispatchError> {
+    if !watching(connection, session_id)? {
+        return Ok(());
+    }
+    advance_watches(connection, session_id, position(event)?)
 }
 
 /// Marks the input of a turn queued for `session_id` as consumed, when the
@@ -416,15 +436,60 @@ pub(in crate::sqlite) fn consumed_events(
     Ok(consumed)
 }
 
-/// The mail `watches` hold for `session_id`, oldest first: every journaled
-/// event one of them catches and the session has not consumed.
+/// How many journal entries one read of the journal takes at a time.
+const PAGE: usize = 256;
+
+/// Visits the journal entries of `event_type` after `after` and, when
+/// `before` is given, before it, oldest first, until `visit` says to stop.
+/// The journal is read a page at a time, so a visit that stops early reads
+/// little.
+fn scan(
+    connection: &Connection,
+    event_type: &str,
+    mut after: u64,
+    before: Option<u64>,
+    mut visit: impl FnMut(Event) -> bool,
+) -> Result<(), DispatchError> {
+    loop {
+        let entries = load_entries_matching(
+            connection,
+            &EventFilter {
+                event_type: Some(event_type.to_owned()),
+                after_cursor: Some(after),
+                before_cursor: before,
+                limit: Some(PAGE),
+                ..EventFilter::default()
+            },
+        )?;
+        let full = entries.len() == PAGE;
+        for entry in entries {
+            after = entry.event.cursor.unwrap_or(after);
+            if !visit(entry.event) {
+                return Ok(());
+            }
+        }
+        if !full {
+            return Ok(());
+        }
+    }
+}
+
+/// The mail `watches` hold for `session_id` after `after`, oldest first:
+/// every journaled event one of them catches and the session has not
+/// consumed. At most `limit` messages are returned; the flag says whether
+/// there are more.
+///
+/// Each watch is read from where it listens, so a read costs what the
+/// session has not consumed yet, not what the journal holds.
 pub(in crate::sqlite) fn mail_of_watches(
     connection: &Connection,
     session_id: &SessionId,
     watches: &[Watch],
-) -> Result<Vec<MailMessage>, DispatchError> {
+    after: u64,
+    limit: usize,
+) -> Result<(Vec<MailMessage>, bool), DispatchError> {
     if watches.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let consumed = consumed_events(connection, session_id)?;
     let mut earliest: BTreeMap<&str, u64> = BTreeMap::new();
@@ -435,32 +500,88 @@ pub(in crate::sqlite) fn mail_of_watches(
             .or_insert(watch.from_cursor);
     }
     let mut mail = Vec::new();
-    for (event_type, after) in earliest {
-        let entries = load_entries_matching(
-            connection,
-            &EventFilter {
-                event_type: Some(event_type.to_owned()),
-                after_cursor: Some(after),
-                ..EventFilter::default()
-            },
-        )?;
-        for entry in entries {
-            if consumed.contains(&entry.event.id) {
-                continue;
+    let mut more = false;
+    for (event_type, from) in earliest {
+        // The oldest messages overall are among the oldest of each type, so
+        // each type is read until it has given one more than the limit.
+        let mut found = 0_usize;
+        scan(connection, event_type, from.max(after), None, |event| {
+            if consumed.contains(&event.id) {
+                return true;
             }
             let catching: Vec<String> = watches
                 .iter()
-                .filter(|watch| watch_accepts(watch, &entry.event))
+                .filter(|watch| watch_accepts(watch, &event))
                 .map(|watch| watch.handle.clone())
                 .collect();
-            if !catching.is_empty() {
-                mail.push(MailMessage {
-                    event: entry.event,
-                    watches: catching,
-                });
+            if catching.is_empty() {
+                return true;
             }
-        }
+            if found == limit {
+                more = true;
+                return false;
+            }
+            found += 1;
+            mail.push(MailMessage {
+                event,
+                watches: catching,
+            });
+            true
+        })?;
     }
     mail.sort_by_key(|message| message.event.cursor);
-    Ok(mail)
+    if mail.len() > limit {
+        mail.truncate(limit);
+        more = true;
+    }
+    Ok((mail, more))
+}
+
+/// Moves the watches of `session_id` past everything before `upto` that is
+/// not their mail any more: events they do not catch, and events the session
+/// consumed. A watch stops just before the oldest message it still holds.
+///
+/// It runs when the session consumes mail and when one of its turns ends, so
+/// reading a mailbox costs what is pending, not what the journal has
+/// gathered since the watch was added. `upto` is the position of the event
+/// being projected: only what the journal held before it is looked at, which
+/// keeps a replay identical.
+pub(in crate::sqlite) fn advance_watches(
+    connection: &Connection,
+    session_id: &str,
+    upto: u64,
+) -> Result<(), DispatchError> {
+    let Ok(session) = SessionId::from_str(session_id) else {
+        return Ok(());
+    };
+    let watches = active_watches(connection, &session)?;
+    if watches.is_empty() {
+        return Ok(());
+    }
+    let consumed = consumed_events(connection, &session)?;
+    for watch in &watches {
+        let mut clear_to = upto.saturating_sub(1);
+        scan(
+            connection,
+            &watch.event_type,
+            watch.from_cursor,
+            Some(upto),
+            |event| {
+                if consumed.contains(&event.id) || !watch_accepts(watch, &event) {
+                    return true;
+                }
+                clear_to = event.cursor.unwrap_or(upto).saturating_sub(1);
+                false
+            },
+        )?;
+        if clear_to > watch.from_cursor {
+            connection
+                .execute(
+                    "UPDATE watches SET from_cursor = ?1 WHERE handle = ?2",
+                    params![i64::try_from(clear_to).unwrap_or(i64::MAX), watch.handle],
+                )
+                .map_err(|database| database_error("advance watch", database))?;
+        }
+    }
+    forget_consumed_before_every_watch(connection, session_id)
 }

@@ -391,6 +391,14 @@ that event and every earlier one, which moves the session's watches up to it.
 The events a `runtime.wait.matched` or `runtime.wait.timed_out` hands to a
 session that holds watches are consumed as well.
 
+A watch's position moves forward, so that reading mail costs what is pending
+and not what the journal has gathered. When a session consumes mail, and when
+one of its turns ends, each of its watches moves past every earlier event
+that is not its mail any more: events it does not catch, and events the
+session consumed. It stops just before the oldest message it still holds.
+Only the journal before the event that triggers the move is looked at, so a
+replay moves the watch to the same place.
+
 An arm whose `event_type` is `ansi.mailbox` stands for the mailbox: it has an
 event when the session has mail, from wherever each watch listens, not from
 the wait's position. As for any arm, what the waiting turn wrote before the

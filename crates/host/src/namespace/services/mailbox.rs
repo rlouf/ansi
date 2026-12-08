@@ -37,21 +37,23 @@ Executable commands (committed only when this turn succeeds; run with --help):\n
 To park until mail arrives, end the turn on /events/wait --mail, or put {\"mail\": true}\n\
 among the arms of --any or --all. The next turn gets the messages and they leave the mailbox.\n";
 
-/// How many messages `/mailbox/pending` and the directory list.
+/// How many messages a turn is shown at a time: `/mailbox/pending` and the
+/// directory list this many, and the footer counts up to it. A mailbox is
+/// read no further than this, so a backlog nobody consumes stays cheap.
 const LISTED: usize = 50;
 
 /// Reads a session's watches and mail from the journal for a running turn.
 ///
-/// The arguments are the watches the turn has staged and the handles of the
-/// ones it has staged for removal.
+/// The arguments are the watches the turn has staged, the handles of the
+/// ones it has staged for removal, and how many messages to read at most.
 #[derive(Clone)]
 pub(crate) struct MailReader(Arc<MailRead>);
 
-type MailRead = dyn Fn(&[Watch], &[String]) -> io::Result<MailSnapshot> + Send + Sync;
+type MailRead = dyn Fn(&[Watch], &[String], usize) -> io::Result<MailSnapshot> + Send + Sync;
 
 impl MailReader {
     pub(crate) fn new(
-        read: impl Fn(&[Watch], &[String]) -> io::Result<MailSnapshot> + Send + Sync + 'static,
+        read: impl Fn(&[Watch], &[String], usize) -> io::Result<MailSnapshot> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(read))
     }
@@ -68,8 +70,10 @@ impl std::fmt::Debug for MailReader {
 pub(crate) struct MailSnapshot {
     /// The watches the journal holds for the session.
     pub watches: Vec<Watch>,
-    /// The mail, oldest first.
+    /// The mail, oldest first, up to the number a turn is shown.
     pub messages: Vec<MailMessage>,
+    /// Whether the session holds more mail than `messages` lists.
+    pub more: bool,
 }
 
 /// Reads the snapshot a [`MailReader`] returns from the journal.
@@ -78,15 +82,18 @@ pub(crate) fn read_mail(
     session: &str,
     staged: &[Watch],
     removed: &[String],
+    limit: usize,
 ) -> io::Result<MailSnapshot> {
     let session = session
         .parse::<ansi_dispatch::SessionId>()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let (messages, more) = dispatch
+        .mailbox(&session, staged, removed, limit)
+        .map_err(io::Error::other)?;
     Ok(MailSnapshot {
         watches: dispatch.list_watches(&session).map_err(io::Error::other)?,
-        messages: dispatch
-            .mailbox(&session, staged, removed)
-            .map_err(io::Error::other)?,
+        messages,
+        more,
     })
 }
 
@@ -95,8 +102,10 @@ pub(crate) fn read_mail(
 pub(super) struct Mailbox {
     /// Watches in force: journaled and not staged for removal, then staged.
     pub(super) watches: Vec<(Watch, bool)>,
-    /// Mail not consumed, oldest first.
+    /// Mail not consumed, oldest first, up to the number a turn is shown.
     pub(super) messages: Vec<MailMessage>,
+    /// Whether the session holds more mail than `messages` lists.
+    pub(super) more: bool,
 }
 
 /// Reads the running turn's mailbox, or `None` when no turn is running or
@@ -146,23 +155,36 @@ pub(super) fn mailbox(state: &Arc<Mutex<RunState>>) -> io::Result<Option<Mailbox
         }
         (reader, staged, removed, acked, through)
     };
-    let snapshot = (reader.0)(&staged, &removed)?;
-    let through = through.and_then(|through| {
+    // What the turn acknowledged is hidden from its view. Those messages are
+    // among the oldest, so when they hide part of what was read and there is
+    // more, the read is repeated that much further to fill the view.
+    let unread = |snapshot: &MailSnapshot| -> Vec<MailMessage> {
+        let limit = through.as_ref().and_then(|through| {
+            snapshot
+                .messages
+                .iter()
+                .find(|message| &message.event().id == through)
+                .and_then(|message| message.event().cursor)
+        });
         snapshot
             .messages
             .iter()
-            .find(|message| message.event().id == through)
-            .and_then(|message| message.event().cursor)
-    });
-    let messages = snapshot
-        .messages
-        .into_iter()
-        .filter(|message| !acked.contains(&message.event().id))
-        .filter(|message| match (through, message.event().cursor) {
-            (Some(through), Some(cursor)) => cursor > through,
-            _ => true,
-        })
-        .collect();
+            .filter(|message| !acked.contains(&message.event().id))
+            .filter(|message| match (limit, message.event().cursor) {
+                (Some(limit), Some(cursor)) => cursor > limit,
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    };
+    let mut snapshot = (reader.0)(&staged, &removed, LISTED)?;
+    let mut messages = unread(&snapshot);
+    let hidden = snapshot.messages.len() - messages.len();
+    if snapshot.more && hidden > 0 {
+        snapshot = (reader.0)(&staged, &removed, LISTED + hidden)?;
+        messages = unread(&snapshot);
+    }
+    let more = snapshot.more;
     let watches = snapshot
         .watches
         .into_iter()
@@ -170,7 +192,11 @@ pub(super) fn mailbox(state: &Arc<Mutex<RunState>>) -> io::Result<Option<Mailbox
         .map(|watch| (watch, false))
         .chain(staged.into_iter().map(|watch| (watch, true)))
         .collect();
-    Ok(Some(Mailbox { watches, messages }))
+    Ok(Some(Mailbox {
+        watches,
+        messages,
+        more,
+    }))
 }
 
 /// Serves one session's `/mailbox/` directory over the run state it shares
@@ -184,10 +210,17 @@ impl MailboxView {
         Self { state }
     }
 
-    /// How many messages the running turn has not consumed, when a turn is
-    /// running and can read its mail.
-    pub(crate) fn pending(&self) -> io::Result<Option<usize>> {
-        Ok(mailbox(&self.state)?.map(|mailbox| mailbox.messages.len()))
+    /// What the usage meter says about the running turn's mail: `mail 3`,
+    /// or `mail 50+` when there is more than a turn is shown. `None` when
+    /// there is no mail, no turn is running, or it cannot read its mail.
+    pub(crate) fn note(&self) -> io::Result<Option<String>> {
+        Ok(
+            mailbox(&self.state)?.and_then(|held| match (held.messages.len(), held.more) {
+                (0, false) => None,
+                (shown, false) => Some(format!("mail {shown}")),
+                (shown, true) => Some(format!("mail {shown}+")),
+            }),
+        )
     }
 
     /// Returns the synchronous [`Action`]s backing `/mailbox/{watch,unwatch,ack}`.
@@ -615,7 +648,7 @@ impl View for PendingMail {
         };
         let now = jiff::Timestamp::now().as_millisecond();
         let mut text = String::new();
-        for message in held.messages.iter().take(LISTED) {
+        for message in &held.messages {
             let event = message.event();
             text.push_str(&format!(
                 "{}  {}  from {}  {} ago\n",
@@ -625,11 +658,8 @@ impl View for PendingMail {
                 age(now.saturating_sub(event.timestamp_ms)),
             ));
         }
-        if held.messages.len() > LISTED {
-            text.push_str(&format!(
-                "... and {} more; acknowledge some to see them\n",
-                held.messages.len() - LISTED
-            ));
+        if held.more {
+            text.push_str("... and more; acknowledge some to see them\n");
         }
         Ok(text.into_bytes())
     }
@@ -703,7 +733,7 @@ pub(super) fn watching(state: &RunState) -> io::Result<bool> {
             _ => None,
         })
         .collect();
-    let snapshot = (reader.0)(&[], &removed)?;
+    let snapshot = (reader.0)(&[], &removed, 0)?;
     Ok(snapshot
         .watches
         .iter()

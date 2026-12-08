@@ -85,11 +85,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
     // A child parked on a wait has no item in the queue, but would resume
     // later for a parent that is gone. Its wait is cancelled with its turns,
     // and it is then joined as interrupted.
-    let parked: BTreeSet<String> = dispatch
-        .list_active_waits()?
-        .iter()
-        .map(|wait| wait.session_id().as_str().to_owned())
-        .collect();
+    let parked = dispatch.waiting_sessions()?;
     orphaned.retain(|session| {
         parked.contains(session)
             || items.iter().any(|item| {

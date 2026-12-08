@@ -3858,8 +3858,9 @@ fn comment_watch(handle: &str, position: u64) -> AttemptControl {
 
 fn mail_ids(dispatch: &Dispatch, session: &SessionId) -> Vec<String> {
     dispatch
-        .mailbox(session, &[], &[])
+        .mailbox(session, &[], &[], usize::MAX)
         .unwrap()
+        .0
         .iter()
         .map(|message| message.event().id.clone())
         .collect()
@@ -3904,8 +3905,9 @@ fn a_watch_holds_what_arrives_until_the_session_consumes_it() {
         mail_ids(&dispatch, &session),
         ["during-the-turn", "after-the-turn"]
     );
-    let mail = dispatch.mailbox(&session, &[], &[]).unwrap();
+    let (mail, more) = dispatch.mailbox(&session, &[], &[], usize::MAX).unwrap();
     assert_eq!(mail[0].watches(), ["watch-box"]);
+    assert!(!more);
     // Reading consumes nothing, and no session is resumed by mail alone.
     assert_eq!(mail_ids(&dispatch, &session).len(), 2);
     assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
@@ -4039,16 +4041,12 @@ fn acknowledging_through_a_message_consumes_every_earlier_one() {
     assert_eq!(events[1].event_type, "runtime.mailbox.consumed");
     assert_eq!(events[1].payload["through"], "second");
     assert_eq!(mail_ids(&dispatch, &session), ["fourth"]);
-    // The watch now listens from the acknowledged message on.
-    let second = dispatch
-        .list_events(&EventFilter::default())
-        .unwrap()
-        .into_iter()
-        .find(|event| event.id == "second")
-        .unwrap();
+    // The watch moved past everything that is consumed: the first two by
+    // the acknowledgement, the third on its own earlier. It now listens
+    // from just before the one message it still holds.
     assert_eq!(
-        Some(dispatch.list_watches(&session).unwrap()[0].from_cursor()),
-        second.cursor
+        watch_position(&dispatch, &session),
+        cursor_of(&dispatch, "fourth") - 1
     );
 
     // Replaying the journal leaves the same watches and the same mail.
@@ -4175,8 +4173,9 @@ fn a_removed_watch_holds_nothing() {
     // A turn sees the mailbox as its staged changes will leave it.
     assert!(
         dispatch
-            .mailbox(&session, &[], &["watch-gone".to_owned()])
+            .mailbox(&session, &[], &["watch-gone".to_owned()], usize::MAX)
             .unwrap()
+            .0
             .is_empty()
     );
     let events = complete_with(
@@ -4188,6 +4187,143 @@ fn a_removed_watch_holds_nothing() {
     assert_eq!(events[1].event_type, "runtime.watch.removed");
     assert!(dispatch.list_watches(&session).unwrap().is_empty());
     assert!(mail_ids(&dispatch, &session).is_empty());
+}
+
+fn cursor_of(dispatch: &Dispatch, event_id: &str) -> u64 {
+    dispatch
+        .get_event(event_id)
+        .unwrap()
+        .unwrap()
+        .cursor
+        .unwrap()
+}
+
+fn watch_position(dispatch: &Dispatch, session: &SessionId) -> u64 {
+    dispatch.list_watches(session).unwrap()[0].from_cursor()
+}
+
+#[test]
+fn a_watch_moves_past_what_its_session_consumed_one_message_at_a_time() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("bulk");
+    let session = mailbox_session("bulk");
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "bulk-1",
+        vec![comment_watch("watch-bulk", 0)],
+    );
+    let created = watch_position(&dispatch, &session);
+    // Two thousand replies arrive and are acknowledged one by one, not
+    // through the last of them.
+    let ids: Vec<String> = (0..2_000).map(|index| format!("reply-{index}")).collect();
+    for id in &ids {
+        comment(&mut dispatch, id);
+    }
+    comment(&mut dispatch, "still-unread");
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "bulk-2",
+        vec![AttemptControl::ack(ids.clone(), None, 0)],
+    );
+    // The watch now listens from just before its oldest unread message, so
+    // a read of the mailbox no longer walks the two thousand behind it.
+    assert_eq!(
+        watch_position(&dispatch, &session),
+        cursor_of(&dispatch, "still-unread") - 1
+    );
+    assert!(watch_position(&dispatch, &session) > created);
+    assert_eq!(mail_ids(&dispatch, &session), ["still-unread"]);
+
+    // Once that one is consumed too, the watch has nothing behind it.
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "bulk-3",
+        vec![AttemptControl::ack(
+            vec!["still-unread".to_owned()],
+            None,
+            0,
+        )],
+    );
+    assert!(watch_position(&dispatch, &session) > cursor_of(&dispatch, "still-unread"));
+    assert!(mail_ids(&dispatch, &session).is_empty());
+
+    // Replaying the journal moves the watch to the same place.
+    let moved = watch_position(&dispatch, &session);
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(watch_position(&dispatch, &session), moved);
+}
+
+#[test]
+fn a_watch_moves_past_what_it_does_not_catch_when_a_turn_ends() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("noise");
+    let session = mailbox_session("noise");
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "noise-1",
+        vec![comment_watch("watch-noise", 0)],
+    );
+    // Comments of the watched type on other issues are not this session's
+    // mail. Nothing is ever acknowledged, since there is no mail.
+    for index in 0..300 {
+        ingest_external(
+            &mut dispatch,
+            &format!("elsewhere-{index}"),
+            "linear.Comment",
+            json!({"data": {"issueId": "REM-1"}}),
+        );
+    }
+    let before = watch_position(&dispatch, &session);
+    assert!(before < cursor_of(&dispatch, "elsewhere-0"));
+    // The end of a turn moves the watch past them all the same.
+    let claim = park_then_resume(&mut dispatch, &claim, "noise-2", Vec::new());
+    assert!(watch_position(&dispatch, &session) > cursor_of(&dispatch, "elsewhere-299"));
+
+    // A message it does catch stops it: the watch never moves past mail.
+    comment(&mut dispatch, "for-me");
+    ingest_external(
+        &mut dispatch,
+        "elsewhere-again",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-1"}}),
+    );
+    complete_with(&mut dispatch, &claim, "noise-3", Vec::new());
+    assert_eq!(
+        watch_position(&dispatch, &session),
+        cursor_of(&dispatch, "for-me") - 1
+    );
+    assert_eq!(mail_ids(&dispatch, &session), ["for-me"]);
+}
+
+#[test]
+fn a_mailbox_read_stops_at_its_limit_and_says_there_is_more() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("many");
+    let session = mailbox_session("many");
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "many",
+        vec![comment_watch("watch-many", 0)],
+    );
+    for index in 0..7 {
+        comment(&mut dispatch, &format!("reply-{index}"));
+    }
+    let (mail, more) = dispatch.mailbox(&session, &[], &[], 5).unwrap();
+    let listed: Vec<&str> = mail
+        .iter()
+        .map(|message| message.event().id.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["reply-0", "reply-1", "reply-2", "reply-3", "reply-4"]
+    );
+    assert!(more);
+    let (mail, more) = dispatch.mailbox(&session, &[], &[], 7).unwrap();
+    assert_eq!(mail.len(), 7);
+    assert!(!more);
+    assert!(dispatch.waiting_sessions().unwrap().is_empty());
 }
 
 #[test]
@@ -6939,7 +7075,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 16", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 17", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

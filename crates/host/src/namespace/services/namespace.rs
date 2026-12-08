@@ -182,15 +182,15 @@ impl Namespace {
         }
     }
 
-    /// Counts the mail the session's running turn has not consumed; `None`
-    /// when no turn is running or it cannot read its mail.
-    pub(crate) fn pending_mail(&self, id: &str) -> io::Result<Option<usize>> {
+    /// What the usage meter says about the mail of the session's running
+    /// turn; `None` when there is nothing to say.
+    pub(crate) fn mail_note(&self, id: &str) -> io::Result<Option<String>> {
         let events = {
             let actors = self.actors.lock().map_err(poison)?;
             actors.get(id).map(|actor| Arc::clone(&actor.events))
         };
         match events {
-            Some(events) => events.mailbox().pending(),
+            Some(events) => events.mailbox().note(),
             None => Ok(None),
         }
     }
