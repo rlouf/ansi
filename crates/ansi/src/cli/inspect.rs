@@ -5,6 +5,8 @@
 //! projection the REPL uses, so what `ansi show` prints is what the
 //! person saw in the REPL.
 
+mod prompts;
+
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
@@ -186,11 +188,19 @@ fn list_sessions(
                     "waiting_on": status.get("waiting_on"),
                 }));
             }
-            println!("{}", serde_json::to_string(&values).map_err(io_error)?);
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string(&values).map_err(io_error)?
+            )?;
         }
         OutputFormat::Text => {
             if sessions.is_empty() {
-                println!("no sessions in {}", workspace.display());
+                writeln!(
+                    io::stdout().lock(),
+                    "no sessions in {}",
+                    workspace.display()
+                )?;
                 return Ok(0);
             }
             let styled = OutputStyle::detect(&io::stdout()) == OutputStyle::Ansi;
@@ -253,30 +263,45 @@ fn show_session(
     show: &ShowArgs,
 ) -> Result<u8, CliError> {
     let (selector, json_output) = match &show.command {
-        Some(ShowCommand::Request(args) | ShowCommand::Output(args)) => {
-            (args.session.as_deref(), args.json)
-        }
+        Some(
+            ShowCommand::Request(args) | ShowCommand::Prompts(args) | ShowCommand::Output(args),
+        ) => (args.session.as_deref(), args.json),
+        Some(ShowCommand::Diff(args)) => (args.session.as_deref(), args.json),
         None => (show.session.as_deref(), show.json),
     };
     let session = resolve_show_session(projection, revisions, workspace, selector)?;
+    match &show.command {
+        Some(ShowCommand::Prompts(args)) => {
+            return prompts::run_show_prompts(projection, &session, args);
+        }
+        Some(ShowCommand::Diff(args)) => {
+            return prompts::run_show_diff(projection, &session, args);
+        }
+        Some(ShowCommand::Request(_) | ShowCommand::Output(_)) | None => {}
+    }
     let inspection = show_inspection(projection, &session, show)?;
     // The session as a whole shows its mailbox; one turn of it does not.
     let (mail, more) = match inspection {
         InterpreterInspection::History(_) => pending_mail(dispatch, &session)?,
         _ => (Vec::new(), false),
     };
+    let mut stdout = io::stdout().lock();
     if json_output {
         let mut view = json!({"session": session, "view": inspection});
         if !mail.is_empty() {
             view["mailbox"] = Value::Array(mail);
             view["mailbox_more"] = Value::Bool(more);
         }
-        println!("{}", serde_json::to_string(&view).map_err(io_error)?);
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string(&view).map_err(io_error)?
+        )?;
         return Ok(0);
     }
-    println!("{}", render_inspection(&inspection));
+    writeln!(stdout, "{}", render_inspection(&inspection))?;
     if !mail.is_empty() {
-        print!("{}", render_mail(&mail, more));
+        write!(stdout, "{}", render_mail(&mail, more))?;
     }
     Ok(0)
 }
@@ -343,11 +368,41 @@ fn export_journal(database: &Path, output: Option<&Path>) -> Result<u8, CliError
             })?;
         }
         None => {
+            struct PipeAwareWriter<W> {
+                inner: W,
+                broken_pipe: bool,
+            }
+            impl<W: io::Write> io::Write for PipeAwareWriter<W> {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    match self.inner.write(buf) {
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                            self.broken_pipe = true;
+                            Err(error)
+                        }
+                        other => other,
+                    }
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    match self.inner.flush() {
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                            self.broken_pipe = true;
+                            Err(error)
+                        }
+                        other => other,
+                    }
+                }
+            }
             let stdout = io::stdout();
-            let mut writer = BufWriter::new(stdout.lock());
-            dispatch
-                .export_journal(&mut writer)
-                .map_err(session_backend_error)?;
+            let mut writer = PipeAwareWriter {
+                inner: BufWriter::new(stdout.lock()),
+                broken_pipe: false,
+            };
+            if let Err(error) = dispatch.export_journal(&mut writer) {
+                if writer.broken_pipe {
+                    return Err(CliError::BrokenPipe);
+                }
+                return Err(session_backend_error(error));
+            }
             writer.flush()?;
         }
     }
@@ -375,11 +430,15 @@ pub(super) fn run_queue(shared: SharedArgs, format: OutputFormat) -> Result<u8, 
         for item in &items {
             values.push(queue_item_value(item, &projection)?);
         }
-        println!("{}", serde_json::to_string(&values).map_err(io_error)?);
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string(&values).map_err(io_error)?
+        )?;
         return Ok(0);
     }
     if items.is_empty() {
-        println!("the queue is empty");
+        writeln!(io::stdout().lock(), "the queue is empty")?;
         return Ok(0);
     }
     let mut stdout = io::stdout().lock();
@@ -469,7 +528,7 @@ fn resolve_session(sessions: &[SessionRow], selector: &str) -> Result<String, Cl
     }
 }
 
-fn select_turn(
+pub(super) fn select_turn(
     projection: &Projection<'_>,
     session: &str,
     turn: Option<u64>,
@@ -515,6 +574,9 @@ fn show_inspection(
                 return Err(usage_error(format!("turn {number} has no model request")));
             };
             Ok(InterpreterInspection::Request(Box::new(request)))
+        }
+        Some(ShowCommand::Prompts(_) | ShowCommand::Diff(_)) => {
+            unreachable!("prompts and diff are handled before show_inspection")
         }
         None => {
             let Some(number) = select_turn(projection, session, show.turn, show.last)? else {

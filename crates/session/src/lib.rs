@@ -5,6 +5,7 @@ pub mod delegation;
 pub mod event_types;
 pub mod journal_read;
 pub mod projection;
+pub mod prompt_graph;
 pub mod session_facts;
 pub mod session_index;
 pub mod session_request;
@@ -13,6 +14,10 @@ pub use ansi_protocol::AgentProgress;
 pub use delegation::waiting_on;
 pub use journal_read::JournalRead;
 pub use projection::Projection;
+pub use prompt_graph::{
+    DiffRowStatus, OfflineRecompileDiff, PromptComponentRef, PromptDiffRow, PromptGraph,
+    PromptStep, StepDiff, diff_prompt_steps, recompile_step_with_instructions,
+};
 pub use session_facts::{ShellCommandRecord, validate_session_name};
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use session_request::{SessionEnvelope, SessionRequest};

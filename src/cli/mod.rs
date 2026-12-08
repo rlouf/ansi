@@ -158,6 +158,7 @@ pub fn run_coding_cli() -> ExitCode {
 pub fn report_result(result: Result<u8, CliError>) -> ExitCode {
     let exit_code = match result {
         Ok(exit_code) => exit_code,
+        Err(CliError::BrokenPipe) => EXIT_BROKEN_PIPE,
         Err(error) => {
             let _result = writeln!(io::stderr().lock(), "error: {error}");
             error.exit_code()
