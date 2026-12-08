@@ -816,3 +816,110 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
     assert_eq!(completion.metadata()["final_answer"], "Done.");
     server.join().expect("model server");
 }
+
+/// Calls `echo/inspect` from `session`'s actor and returns the `_meta.ansi`
+/// the server received for it.
+fn caller_seen_by_server(
+    environment: &crate::environment::Environment,
+    server: &crate::runtime::mcp_support::FakeMcpServer,
+    session: &str,
+) -> serde_json::Value {
+    let namespace = environment.namespace();
+    let actor = namespace.resolve(session).expect("session actor");
+    let mut client = ansi_ninep::Client::connect(namespace.socket(), &actor).expect("9p client");
+    let before = server.posted().len();
+    let reply = client
+        .invoke_action(
+            ".actions/echo/inspect",
+            &ansi_ninep::ActionRequest {
+                key: None,
+                input: serde_json::json!({}),
+            },
+        )
+        .expect("call the plugin tool");
+    assert!(
+        matches!(reply, ansi_ninep::ActionReply::Async { ok: true, .. }),
+        "the call is admitted: {reply:?}"
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(call) = server
+            .posted()
+            .into_iter()
+            .skip(before)
+            .find(|request| request.rpc_method() == "tools/call")
+        {
+            return call.message["params"]["_meta"]["ansi"].clone();
+        }
+        assert!(std::time::Instant::now() < until, "the tool was not called");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_persons_session_names_the_served_revision_to_plugin_servers() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let workspace = temporary.path().join("workspace");
+    let server = crate::runtime::mcp_support::mcp_server(|request| {
+        if let Some(reply) = crate::runtime::mcp_support::handshake(request) {
+            return reply;
+        }
+        if request.rpc_method() == "tools/list" {
+            return crate::runtime::mcp_support::Reply::result(
+                request,
+                serde_json::json!({"tools": [{
+                    "name": "inspect", "description": "Inspect.",
+                    "inputSchema": {"type": "object"}
+                }]}),
+            );
+        }
+        crate::runtime::mcp_support::Reply::result(request, serde_json::json!({"content": []}))
+    });
+    fs::create_dir_all(workspace.join("plugins").join("echo")).expect("plugin directory");
+    fs::write(
+        workspace.join("plugins").join("echo").join("plugin.yaml"),
+        format!(
+            "name: echo\nversion: 1\ndescription: Echoes.\nmcp: {}\nauth: none\ntools:\n  inspect: read\n",
+            server.url()
+        ),
+    )
+    .expect("plugin manifest");
+    let first = project(&workspace);
+    let database = temporary.path().join("ansi.sqlite");
+    let environment = crate::environment::Environment::for_test();
+    let runtime = Runtime::start_inner(
+        &database,
+        first.clone(),
+        None,
+        Lanes::server(),
+        Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
+        Arc::clone(environment.namespace()),
+    )
+    .expect("runtime");
+    runtime
+        .configure_direct_sessions(&environment, &database)
+        .expect("direct sessions");
+
+    environment
+        .prepare_direct_session("person-1", &workspace)
+        .expect("prepare a person's session");
+    assert_eq!(
+        caller_seen_by_server(&environment, &server, "person-1"),
+        serde_json::json!({
+            "session_id": "person-1",
+            "revision_id": first.revision_id(),
+            "root_session_id": "person-1",
+        })
+    );
+
+    let second = project_with_retry_backoff(&workspace, 1.0);
+    assert_ne!(second.revision_id(), first.revision_id());
+    runtime.reload(second.clone()).expect("reload");
+    environment
+        .prepare_direct_session("person-2", &workspace)
+        .expect("prepare a person's session");
+    assert_eq!(
+        caller_seen_by_server(&environment, &server, "person-2")["revision_id"],
+        second.revision_id()
+    );
+}

@@ -137,7 +137,7 @@ Every `tools/call` that ansi sends names the session it comes from, in the reque
 | --- | --- |
 | `session_id` | The session making the call. Always present. |
 | `agent` | The declared agent's slug. Absent when a person calls from their own shell. |
-| `revision_id` | The project revision the session runs under. Absent when there is none. |
+| `revision_id` | The project revision the session runs under: the agent's own, or for a person's session the revision the runtime serves when the session opens. |
 | `root_session_id` | The session at the root of the delegation tree; equal to `session_id` when the session was not delegated. |
 
 HTTP servers also receive the same values as headers, so a proxy can read them without parsing the body: `Ansi-Session-Id`, `Ansi-Agent`, `Ansi-Revision-Id` and `Ansi-Root-Session-Id`. Stdio servers get `_meta` only.

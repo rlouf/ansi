@@ -57,7 +57,13 @@ mod agent_execution;
 use agent_execution::*;
 pub(super) use agent_execution::{AgentEventSink, agent_base_directory};
 pub use agent_execution::{AgentProgress, PLAN9_RUNNER_GUIDE};
+/// The fake MCP server the integration tests use, for tests of plugin calls.
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../tests/support/mcp.rs"]
+mod mcp_support;
 mod session_control;
+
 #[cfg(test)]
 mod tests;
 use session_control::{
@@ -253,6 +259,9 @@ pub struct Runtime {
     plugins: Arc<LazyPluginService>,
     readers: Arc<crate::journal_read::SharedReaders>,
     namespace: Arc<crate::services::namespace::Namespace>,
+    /// The id of the revision the runtime serves, which a person's sessions
+    /// name to plugin servers.
+    revision_id: Arc<Mutex<String>>,
 }
 
 impl Runtime {
@@ -411,6 +420,7 @@ impl Runtime {
         };
         let readers = self.readers();
         let database = database.to_path_buf();
+        let revision_id = Arc::clone(&self.revision_id);
         environment
             .set_direct_session_preparer(Arc::new(move |session_id: &str, workspace: &Path| {
                 let Some(environment) = env_weak.upgrade() else {
@@ -434,13 +444,18 @@ impl Runtime {
                         .map_err(std::io::Error::other)?;
                 environment.configure_skills(session_id, mounted_skills)?;
 
+                let served = revision_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let context = crate::services::Context::with_runtime(
                     session_id.to_owned(),
                     format!("run-{}", Uuid::new_v4()),
                     database.clone(),
                     Some(sink.clone()),
                     Arc::clone(&readers),
-                );
+                )
+                .with_caller(None, Some(served), None);
                 environment.configure_tool("web", "search", context.clone(), None)?;
                 let mut discovered = crate::plugins::DiscoveredPlugins::default();
                 if let Ok(inventory) = plugins.inventory_for_workspace(Some(workspace))
@@ -516,6 +531,7 @@ impl Runtime {
         })?;
         let archive = ProjectRevisionStore::new(archive_parent.join("revisions"));
         archive.record(&revision)?;
+        let revision_id = Arc::new(Mutex::new(revision.revision_id().to_owned()));
         let mut dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
         recover_interrupted_children(&mut dispatch)?;
@@ -570,6 +586,7 @@ impl Runtime {
             plugins,
             readers,
             namespace,
+            revision_id,
         })
     }
 
@@ -714,7 +731,13 @@ impl Runtime {
 
     /// Replaces routes for future ingress without changing existing work.
     pub fn reload(&self, revision: ProjectRevision) -> Result<(), RuntimeError> {
-        self.request(|reply| RuntimeCommand::Reload { revision, reply })
+        let revision_id = revision.revision_id().to_owned();
+        self.request(|reply| RuntimeCommand::Reload { revision, reply })?;
+        *self
+            .revision_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = revision_id;
+        Ok(())
     }
 
     pub(crate) fn serve_project(&self) -> Result<(), RuntimeError> {
