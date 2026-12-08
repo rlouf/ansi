@@ -82,8 +82,9 @@ fn index_watch_added(connection: &Connection, event: &Event) -> Result<(), Dispa
         .execute(
             "INSERT INTO watches (
                 handle, agent_id, session_id, event_type, fields_json, where_json,
-                from_cursor, created_cursor, created_event_id, status, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10)",
+                from_cursor, created_cursor, created_event_id, status, updated_at,
+                source_run_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11)",
             params![
                 handle,
                 agent_id,
@@ -95,6 +96,7 @@ fn index_watch_added(connection: &Connection, event: &Event) -> Result<(), Dispa
                 created_cursor,
                 &event.id,
                 event.timestamp_ms,
+                &event.run_id,
             ],
         )
         .map_err(|database| database_error("project watch", database))?;
@@ -277,7 +279,7 @@ pub(in crate::sqlite) fn active_watches(
     let mut statement = connection
         .prepare(
             "SELECT handle, agent_id, event_type, fields_json, where_json, from_cursor,
-                    created_event_id
+                    created_event_id, created_cursor, source_run_id
              FROM watches
              WHERE session_id = ?1 AND status = 'active'
              ORDER BY created_cursor ASC, handle ASC",
@@ -293,13 +295,24 @@ pub(in crate::sqlite) fn active_watches(
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })
         .map_err(|database| database_error("read watches", database))?;
     let mut watches = Vec::new();
     for row in rows {
-        let (handle, agent_id, event_type, fields_json, where_json, from_cursor, created_event_id) =
-            row.map_err(|database| database_error("read watch", database))?;
+        let (
+            handle,
+            agent_id,
+            event_type,
+            fields_json,
+            where_json,
+            from_cursor,
+            created_event_id,
+            created_cursor,
+            source_run_id,
+        ) = row.map_err(|database| database_error("read watch", database))?;
         let fields = match serde_json::from_str(&fields_json) {
             Ok(Value::Object(fields)) => fields,
             _ => return Err(corrupt_projection("watches", "fields_json")),
@@ -318,33 +331,70 @@ pub(in crate::sqlite) fn active_watches(
             from_cursor: u64::try_from(from_cursor)
                 .map_err(|_error| corrupt_projection("watches", "from_cursor"))?,
             created_event_id,
+            created_cursor: u64::try_from(created_cursor)
+                .map_err(|_error| corrupt_projection("watches", "created_cursor"))?,
+            source_run_id,
         });
     }
     Ok(watches)
 }
 
-/// Whether `watch` catches `event`.
-///
-/// The event must have the watch's type, every authored field and every
-/// `where` predicate, and lie after the position the watch listens from.
-/// What the session published itself is never its own mail. An event that
-/// is not journaled yet is about to be, after everything else.
+/// Something that listens to the journal for a session: an arm of a wait,
+/// or a standing watch.
+pub(in crate::sqlite) struct Listener<'a> {
+    /// The position it listens after.
+    pub(in crate::sqlite) from: u64,
+    /// The position it was journaled at.
+    pub(in crate::sqlite) created: u64,
+    /// The run of the turn that created it, when that turn had one.
+    pub(in crate::sqlite) run: Option<&'a str>,
+    /// The session it listens for.
+    pub(in crate::sqlite) session: &'a str,
+}
+
+impl Listener<'_> {
+    /// Whether `event` lies where the listener hears it. This is the one
+    /// rule for a session's own events, for waits and watches alike.
+    ///
+    /// An event counts when it lies after the position the listener listens
+    /// from. An event the listener's own turn wrote counts only once the
+    /// listener exists: what a turn publishes before it starts listening is
+    /// not its own answer, and what it schedules for later is. The turn is
+    /// told by its run; a listener recorded without one, by its session. An
+    /// event that is not journaled yet is about to be, after everything
+    /// else.
+    pub(in crate::sqlite) fn hears(&self, event: &Event) -> bool {
+        let Some(cursor) = event.cursor else {
+            return true;
+        };
+        let own = match self.run {
+            Some(run) => event.run_id.as_deref() == Some(run),
+            None => event.session_id.as_deref() == Some(self.session),
+        };
+        cursor
+            > if own {
+                self.created.max(self.from)
+            } else {
+                self.from
+            }
+    }
+}
+
+/// Whether `watch` catches `event`: the event has the watch's type, every
+/// authored field and every `where` predicate, and the watch hears it.
 pub(in crate::sqlite) fn watch_accepts(watch: &Watch, event: &Event) -> bool {
-    if event.event_type != watch.event_type {
-        return false;
-    }
-    if event
-        .cursor
-        .is_some_and(|cursor| cursor <= watch.from_cursor)
-    {
-        return false;
-    }
-    let own = event.source.starts_with("agent:")
-        && event.session_id.as_deref() == Some(watch.session_id.as_str());
-    !own && watch
-        .fields
-        .iter()
-        .all(|(key, value)| event.payload.get(key) == Some(value))
+    let listener = Listener {
+        from: watch.from_cursor,
+        created: watch.created_cursor,
+        run: watch.source_run_id.as_deref(),
+        session: watch.session_id.as_str(),
+    };
+    event.event_type == watch.event_type
+        && listener.hears(event)
+        && watch
+            .fields
+            .iter()
+            .all(|(key, value)| event.payload.get(key) == Some(value))
         && crate::routing::payload_matches_where(&event.payload, &watch.filter)
 }
 

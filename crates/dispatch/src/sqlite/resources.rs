@@ -25,7 +25,7 @@ use self::load::{
 };
 pub(super) use self::load::{load_waits, load_waits_for_session};
 pub use self::mailbox::MAX_WATCHES;
-use self::mailbox::{active_watches, mail_of_watches, watch_accepts};
+use self::mailbox::{Listener, active_watches, mail_of_watches, watch_accepts};
 pub(super) use self::mailbox::{consume_input, index_mailbox_consumed, index_watch};
 use super::journal::{
     append_runtime_event, entry_by_field, load_entries_matching,
@@ -635,45 +635,30 @@ fn next_future_queue_deadline(
         .map_err(|database| database_error("read next queue deadline", database))
 }
 
-/// Whether `event` satisfies `arm` of `wait`.
-///
-/// The event must have the arm's type, every authored field and every
-/// `where` predicate, and it must lie after the position the arm listens
-/// from, which is the wait's unless the arm names its own. An event the
-/// waiting turn wrote itself counts only once the wait exists: what a turn
-/// publishes before it waits is not its own answer. An event that is not
-/// journaled yet is about to be, after everything else.
+/// Whether `arm` of `wait` accepts `event`: the event has the arm's type,
+/// every authored field and every `where` predicate, and the arm hears it.
+/// The arm listens from the wait's position unless it names its own.
 fn arm_accepts(wait: &Wait, arm: &WaitArm, event: &Event) -> bool {
     // The mailbox arm names no event type of its own; the session's watches
     // say what it holds.
     if arm.is_mailbox() || event.event_type != arm.event_type {
         return false;
     }
-    if let Some(cursor) = event.cursor {
-        let after = if written_by_waiting_turn(wait, event) {
-            wait.created_cursor
-        } else {
-            arm.from_cursor.unwrap_or(wait.from_cursor)
-        };
-        if cursor <= after {
-            return false;
-        }
-    }
-    arm.fields
-        .iter()
-        .all(|(key, value)| event.payload.get(key) == Some(value))
+    listener_of(wait, arm.from_cursor.unwrap_or(wait.from_cursor)).hears(event)
+        && arm
+            .fields
+            .iter()
+            .all(|(key, value)| event.payload.get(key) == Some(value))
         && crate::routing::payload_matches_where(&event.payload, &arm.filter)
 }
 
-/// Whether the turn that created `wait` wrote `event`: the event carries
-/// that turn's run. What the runtime records for the session, such as a
-/// child's join, carries no run or another one, and is mail from the moment
-/// the turn took its input. A wait whose turn had no run is told apart by
-/// its session, as every wait was before runs were recorded.
-fn written_by_waiting_turn(wait: &Wait, event: &Event) -> bool {
-    match &wait.source_run_id {
-        Some(run) => event.run_id.as_deref() == Some(run.as_str()),
-        None => event.session_id.as_deref() == Some(wait.session_id.as_str()),
+/// `wait` as a listener from `from`.
+fn listener_of(wait: &Wait, from: u64) -> Listener<'_> {
+    Listener {
+        from,
+        created: wait.created_cursor,
+        run: wait.source_run_id.as_deref(),
+        session: wait.session_id.as_str(),
     }
 }
 
@@ -841,6 +826,9 @@ fn mail_for_wait(
         let held = mail_of_watches(connection, &wait.session_id, &watches)?
             .into_iter()
             .filter(|message| message.event.cursor.is_none_or(|cursor| cursor <= until))
+            // The watches say what is mail; the wait adds that its own turn
+            // does not answer it with what it wrote before waiting.
+            .filter(|message| listener_of(wait, 0).hears(&message.event))
             .map(|message| Mail {
                 event: message.event,
                 arms: vec![mailbox],

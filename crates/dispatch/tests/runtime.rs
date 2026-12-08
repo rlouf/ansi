@@ -4058,47 +4058,132 @@ fn acknowledging_through_a_message_consumes_every_earlier_one() {
 }
 
 #[test]
-fn a_session_is_not_sent_what_it_published_and_a_removed_watch_holds_nothing() {
+fn a_wait_and_a_watch_hear_the_same_events_of_their_own_session() {
     let (mut dispatch, claim, _item) = running_completion_attempt("own");
     let session = mailbox_session("own");
-    let watch = AttemptControl::watch(
-        "watch-own",
-        WaitArm::new("note.posted", Map::new(), Map::new()),
-        0,
+    let run = running_run(&dispatch);
+    // One turn publishes a note, then starts watching notes and waits for
+    // one. What it published before it listened is not its own answer:
+    // neither the watch nor the wait hears it.
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "own",
+        vec![
+            AttemptControl::publish("pub-own", "note.posted", Map::new(), None, 0),
+            AttemptControl::watch(
+                "watch-own",
+                WaitArm::new("note.posted", Map::new(), Map::new()),
+                1,
+            ),
+            AttemptControl::wait("wait-own", "note.posted", Map::new(), None, 2),
+        ],
     );
-    // The turn that adds the watch also publishes an event of that type.
+    assert_eq!(events[1].event_type, "note.posted");
+    route_to_nobody(&mut dispatch, &events[1].id);
+    let watch = &dispatch.list_watches(&session).unwrap()[0];
+    assert_eq!(watch.handle(), "watch-own");
+    let mut scan = MailScan::default();
+    assert!(mail_ids(&dispatch, &session).is_empty());
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    // What the same turn arranged to publish later does count, for both: a
+    // note it scheduled is journaled after they exist, under its run.
+    dispatch
+        .append_trusted_event(Event {
+            id: "note-scheduled".to_owned(),
+            event_type: "note.posted".to_owned(),
+            source: "agent:worker".to_owned(),
+            payload: Map::new(),
+            idempotency_key: Some("note:scheduled".to_owned()),
+            caused_by: None,
+            session_id: Some(session.to_string()),
+            run_id: Some(run),
+            turn_id: None,
+            timestamp_ms: 900,
+            cursor: None,
+        })
+        .unwrap();
+    route_to_nobody(&mut dispatch, "note-scheduled");
+    assert_eq!(mail_ids(&dispatch, &session), ["note-scheduled"]);
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "note-scheduled");
+    // The wait handed it over, so it has left the mailbox.
+    assert!(mail_ids(&dispatch, &session).is_empty());
+}
+
+#[test]
+fn a_wait_on_the_mailbox_is_not_answered_by_what_its_turn_published() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("echo");
+    let session = mailbox_session("echo");
+    // An earlier turn starts watching notes.
     let claim = park_then_resume(
         &mut dispatch,
         &claim,
-        "own-1",
+        "echo-1",
+        vec![AttemptControl::watch(
+            "watch-echo",
+            WaitArm::new("note.posted", Map::new(), Map::new()),
+            0,
+        )],
+    );
+    // A later turn publishes a note and waits on its mailbox. The note is
+    // mail, since another turn's watch caught it, but it does not resume
+    // the turn that wrote it.
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "echo-2",
         vec![
-            watch,
-            AttemptControl::publish("pub-own", "note.posted", Map::new(), None, 1),
+            AttemptControl::publish("pub-echo", "note.posted", Map::new(), None, 0),
+            AttemptControl::wait_set(
+                "wait-echo",
+                vec![WaitArm::mailbox()],
+                WaitMode::Any,
+                None,
+                1,
+            ),
         ],
     );
-    assert!(mail_ids(&dispatch, &session).is_empty());
+    route_to_nobody(&mut dispatch, &events[1].id);
+    let mut scan = MailScan::default();
+    assert_eq!(mail_ids(&dispatch, &session), [events[1].id.clone()]);
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    // A note from somebody else does.
     ingest_external(&mut dispatch, "from-outside", "note.posted", json!({}));
-    dispatch
-        .route_ingress_event(
-            "from-outside",
-            &[],
-            &[RuntimeEventIdentity::new("from-outside-unhandled", 700).unwrap()],
-        )
-        .unwrap();
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "from-outside");
+}
+
+#[test]
+fn a_removed_watch_holds_nothing() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("gone");
+    let session = mailbox_session("gone");
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "gone-1",
+        vec![AttemptControl::watch(
+            "watch-gone",
+            WaitArm::new("note.posted", Map::new(), Map::new()),
+            0,
+        )],
+    );
+    ingest_external(&mut dispatch, "from-outside", "note.posted", json!({}));
     assert_eq!(mail_ids(&dispatch, &session), ["from-outside"]);
 
     // A turn sees the mailbox as its staged changes will leave it.
     assert!(
         dispatch
-            .mailbox(&session, &[], &["watch-own".to_owned()])
+            .mailbox(&session, &[], &["watch-gone".to_owned()])
             .unwrap()
             .is_empty()
     );
     let events = complete_with(
         &mut dispatch,
         &claim,
-        "own-2",
-        vec![AttemptControl::unwatch("watch-own", 0)],
+        "gone-2",
+        vec![AttemptControl::unwatch("watch-gone", 0)],
     );
     assert_eq!(events[1].event_type, "runtime.watch.removed");
     assert!(dispatch.list_watches(&session).unwrap().is_empty());
@@ -6854,7 +6939,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 15", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 16", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());
