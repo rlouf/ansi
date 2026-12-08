@@ -35,6 +35,9 @@ Executable commands (committed atomically only when this turn and any workspace 
   /events/wait --any '[{\"type\": \"...\", \"where\": {...}}, ...]' [--deadline <RFC3339>]\n\
       Wait on several events at once: --any resumes on the first arm that gets one,\n\
       --all once every arm has one. A turn stages one wait, so list every arm in it.\n\
+      An arm can also be a child session: {\"child\": \"<name or id>\"}, or\n\
+      {\"children\": \"all\"} for every child still working. Spawn first, then wait:\n\
+      the turn ends, holds nothing while they run, and the next turn gets their results.\n\
   /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n";
 
 /// Per-run configuration installed into a session's [`EventsView`] before its
@@ -56,6 +59,116 @@ pub(crate) struct EventRunConfig {
     /// Delegated child sessions set this to `false` so children cannot fire
     /// outbound events or waits directly and must return results to their parent.
     pub allow_publish: bool,
+    /// Looks up the session's children when a wait names them; absent when
+    /// the run has no journal to read them from.
+    pub children: Option<ChildResolver>,
+}
+
+/// One child of the waiting session, as a wait on it needs to know it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChildState {
+    /// The child's session.
+    pub session_id: String,
+    /// The name its parent gave it, when it has one.
+    pub name: Option<String>,
+    /// Whether one of its turns has not been joined into its parent yet: it
+    /// is queued, running, or finished a moment ago.
+    pub pending: bool,
+    /// The journal position of its latest join.
+    pub joined_cursor: Option<u64>,
+}
+
+/// Reads the children of the session a run belongs to.
+#[derive(Clone)]
+pub(crate) struct ChildResolver(Arc<dyn Fn() -> io::Result<Vec<ChildState>> + Send + Sync>);
+
+impl ChildResolver {
+    pub(crate) fn new(
+        resolve: impl Fn() -> io::Result<Vec<ChildState>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(resolve))
+    }
+}
+
+impl std::fmt::Debug for ChildResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ChildResolver")
+    }
+}
+
+/// The event a parent receives when a child's turn has ended.
+const CHILD_JOINED: &str = "ansi.job.joined";
+
+/// Reads the direct children of `parent` from the journal: who they are,
+/// whether a turn of theirs is still to be joined, and when the last one was.
+pub(crate) fn child_states(
+    dispatch: &ansi_dispatch::Dispatch,
+    parent: &str,
+) -> io::Result<Vec<ChildState>> {
+    let names = crate::Projection::new(dispatch)
+        .session_names()
+        .map_err(io::Error::other)?;
+    let joins = dispatch
+        .list_events(&ansi_journal::EventFilter {
+            event_type: Some(CHILD_JOINED.to_owned()),
+            session_id: Some(parent.to_owned()),
+            ..ansi_journal::EventFilter::default()
+        })
+        .map_err(io::Error::other)?;
+    let mut children = Vec::new();
+    for child in crate::runtime_services::delegations(dispatch).map_err(io::Error::other)? {
+        if child.parent_session != parent {
+            continue;
+        }
+        let mine = |event: &&Event| {
+            event.payload.get("session_id").and_then(Value::as_str) == Some(&child.session_id)
+        };
+        let joined: Vec<&str> = joins
+            .iter()
+            .filter(mine)
+            .filter_map(|event| event.payload.get("queue_item_id").and_then(Value::as_str))
+            .collect();
+        let session = child
+            .session_id
+            .parse::<ansi_dispatch::SessionId>()
+            .map_err(io::Error::other)?;
+        let pending = dispatch
+            .list_session_queue_items(&session)
+            .map_err(io::Error::other)?
+            .iter()
+            .any(|turn| !joined.contains(&turn.id().as_str()));
+        children.push(ChildState {
+            name: names.get(&child.session_id).cloned(),
+            pending,
+            joined_cursor: joins
+                .iter()
+                .filter(mine)
+                .filter_map(|event| event.cursor)
+                .max(),
+            session_id: child.session_id,
+        });
+    }
+    Ok(children)
+}
+
+/// The arm that is satisfied when `child` is next joined into its parent.
+///
+/// A child that is still working is awaited from where the wait listens. A
+/// child whose every turn was joined before the turn began has nothing more
+/// to send, so its arm listens from just before its last join and is
+/// satisfied as soon as the wait exists.
+fn child_arm(child: &ChildState, input_cursor: u64) -> WaitArm {
+    let arm = WaitArm::new(
+        CHILD_JOINED,
+        Map::from_iter([("session_id".to_owned(), json!(child.session_id))]),
+        Map::new(),
+    );
+    match child.joined_cursor {
+        Some(joined) if !child.pending && joined <= input_cursor => {
+            arm.listening_from(joined.saturating_sub(1))
+        }
+        _ => arm,
+    }
 }
 
 #[derive(Default)]
@@ -513,10 +626,6 @@ fn stage_wait(
     state: &Arc<Mutex<RunState>>,
     object: &Map<String, Value>,
 ) -> io::Result<Result<Value, ActionError>> {
-    let (arms, mode) = match wait_arms(object) {
-        Ok(arms) => arms,
-        Err(error) => return Ok(Err(error)),
-    };
     let deadline = match optional_rfc3339(object, "deadline") {
         Ok(value) => value,
         Err(error) => return Ok(Err(error)),
@@ -527,6 +636,14 @@ fn stage_wait(
             ActionErrorCode::Refused,
             "no active agent run is staging events in this session",
         )));
+    };
+    let children = Children {
+        resolver: config.children.as_ref(),
+        input_cursor: config.trigger.cursor.unwrap_or(0),
+    };
+    let (arms, mode) = match wait_arms(object, &children) {
+        Ok(arms) => arms,
+        Err(error) => return Ok(Err(error)),
     };
     if !config.allow_publish {
         return Ok(Err(ActionError::new(
@@ -574,9 +691,76 @@ fn stage_wait(
 /// How many arms one wait may list.
 const MAX_WAIT_ARMS: usize = 16;
 
+/// One arm for every child a turn that took its input at `input_cursor` has
+/// not heard from: those still working, and those joined since it began.
+pub(crate) fn arms_for_children(children: &[ChildState], input_cursor: u64) -> Vec<WaitArm> {
+    children
+        .iter()
+        .filter(|child| child.pending || child.joined_cursor.is_some_and(|at| at > input_cursor))
+        .map(|child| child_arm(child, input_cursor))
+        .collect()
+}
+
+/// What a wait needs to turn a child's name into an arm.
+struct Children<'a> {
+    resolver: Option<&'a ChildResolver>,
+    /// Where the turn took its input: a child joined before it is one the
+    /// turn already knows about.
+    input_cursor: u64,
+}
+
+impl Children<'_> {
+    fn list(&self) -> Result<Vec<ChildState>, ActionError> {
+        let Some(resolver) = self.resolver else {
+            return Err(ActionError::new(
+                ActionErrorCode::Refused,
+                "this session cannot look up its children",
+            ));
+        };
+        (resolver.0)().map_err(|error| {
+            ActionError::new(
+                ActionErrorCode::Refused,
+                format!("cannot read this session's children: {error}"),
+            )
+        })
+    }
+
+    /// The arm for the child called `wanted`, by name or session id.
+    fn named(&self, wanted: &str) -> Result<WaitArm, ActionError> {
+        let wanted = wanted.trim_start_matches("/sessions/");
+        self.list()?
+            .iter()
+            .find(|child| child.name.as_deref() == Some(wanted) || child.session_id == wanted)
+            .map(|child| child_arm(child, self.input_cursor))
+            .ok_or_else(|| {
+                ActionError::validation(
+                    format!("this session has no child {wanted:?}; list /sessions to see them"),
+                    Some("child".to_owned()),
+                )
+            })
+    }
+
+    /// One arm for every child the turn has not heard from.
+    fn all(&self) -> Result<Vec<WaitArm>, ActionError> {
+        let arms = arms_for_children(&self.list()?, self.input_cursor);
+        if arms.is_empty() {
+            return Err(ActionError::new(
+                ActionErrorCode::Refused,
+                "no child of this session is still working; their results are under \
+                 /sessions/<name>/turns/N/answer",
+            ));
+        }
+        Ok(arms)
+    }
+}
+
 /// Reads what a wait listens for: one arm from `type`, `where` and `fields`,
-/// or the arms listed under `any` or `all`.
-fn wait_arms(object: &Map<String, Value>) -> Result<(Vec<WaitArm>, WaitMode), ActionError> {
+/// or the arms listed under `any` or `all`. A listed arm is an event, a
+/// child session, or every child still working.
+fn wait_arms(
+    object: &Map<String, Value>,
+    children: &Children<'_>,
+) -> Result<(Vec<WaitArm>, WaitMode), ActionError> {
     let listed = match (object.get("any"), object.get("all")) {
         (Some(_any), Some(_all)) => {
             return Err(ActionError::validation(
@@ -607,37 +791,54 @@ fn wait_arms(object: &Map<String, Value>) -> Result<(Vec<WaitArm>, WaitMode), Ac
             Some(flag.to_owned()),
         ));
     };
-    if listed.is_empty() || listed.len() > MAX_WAIT_ARMS {
-        return Err(ActionError::validation(
-            format!("a wait takes between 1 and {MAX_WAIT_ARMS} arms"),
-            Some(flag.to_owned()),
-        ));
-    }
+    let located = |index: usize, error: ActionError| ActionError {
+        message: format!("arm {index}: {}", error.message),
+        field: Some(flag.to_owned()),
+        ..error
+    };
     let mut arms = Vec::with_capacity(listed.len());
     for (index, arm) in listed.iter().enumerate() {
         let Some(arm) = arm.as_object() else {
             return Err(ActionError::validation(
-                format!("arm {index} must be a JSON object with a type"),
+                format!("arm {index} must be a JSON object"),
                 Some(flag.to_owned()),
             ));
         };
-        if let Some(unknown) = arm
-            .keys()
-            .find(|key| !["type", "where", "fields"].contains(&key.as_str()))
-        {
-            return Err(ActionError::validation(
-                format!(
-                    "arm {index} has an unknown key {unknown:?}; an arm takes type, where and fields"
-                ),
-                Some(flag.to_owned()),
-            ));
+        let keys: Vec<&str> = arm.keys().map(String::as_str).collect();
+        match (keys.as_slice(), arm.get("child"), arm.get("children")) {
+            (["child"], Some(Value::String(child)), _) => {
+                arms.push(
+                    children
+                        .named(child)
+                        .map_err(|error| located(index, error))?,
+                );
+            }
+            (["children"], _, Some(Value::String(which))) if which == "all" => {
+                arms.extend(children.all().map_err(|error| located(index, error))?);
+            }
+            _ => {
+                if let Some(unknown) = keys
+                    .iter()
+                    .find(|key| !["type", "where", "fields"].contains(key))
+                {
+                    return Err(ActionError::validation(
+                        format!(
+                            "arm {index} has an unknown key {unknown:?}; an arm is an event \
+                             (type, where, fields), {{\"child\": \"<name>\"}} or \
+                             {{\"children\": \"all\"}}"
+                        ),
+                        Some(flag.to_owned()),
+                    ));
+                }
+                arms.push(wait_arm(arm, "type").map_err(|error| located(index, error))?);
+            }
         }
-        arms.push(wait_arm(arm, "type").map_err(|error| {
-            ActionError::validation(
-                format!("arm {index}: {}", error.message),
-                Some(flag.to_owned()),
-            )
-        })?);
+    }
+    if arms.is_empty() || arms.len() > MAX_WAIT_ARMS {
+        return Err(ActionError::validation(
+            format!("a wait takes between 1 and {MAX_WAIT_ARMS} arms"),
+            Some(flag.to_owned()),
+        ));
     }
     Ok((arms, mode))
 }
@@ -782,4 +983,117 @@ fn validate_payload_schema(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod child_arm_tests {
+    use super::*;
+
+    fn child(name: &str, pending: bool, joined_cursor: Option<u64>) -> ChildState {
+        ChildState {
+            session_id: format!("session-{name}"),
+            name: Some(name.to_owned()),
+            pending,
+            joined_cursor,
+        }
+    }
+
+    /// A turn that took its input at cursor 10, with a child still working,
+    /// one that finished since, and one that finished before the turn began.
+    fn arms(input: Value) -> Result<(Vec<WaitArm>, WaitMode), ActionError> {
+        let resolver = ChildResolver::new(|| {
+            Ok(vec![
+                child("trainer", true, None),
+                child("evaluator", false, Some(14)),
+                child("scout", false, Some(6)),
+            ])
+        });
+        let children = Children {
+            resolver: Some(&resolver),
+            input_cursor: 10,
+        };
+        wait_arms(input.as_object().unwrap(), &children)
+    }
+
+    fn joined(name: &str) -> WaitArm {
+        WaitArm::new(
+            CHILD_JOINED,
+            Map::from_iter([("session_id".to_owned(), json!(format!("session-{name}")))]),
+            Map::new(),
+        )
+    }
+
+    #[test]
+    fn every_child_the_turn_has_not_heard_from_becomes_an_arm() {
+        let (arms, mode) =
+            arms(json!({"all": [{"children": "all"}, {"type": "docs.ack"}]})).unwrap();
+        assert_eq!(mode, WaitMode::All);
+        assert_eq!(
+            arms,
+            [
+                joined("trainer"),
+                joined("evaluator"),
+                WaitArm::new("docs.ack", Map::new(), Map::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_child_is_named_by_name_path_or_session() {
+        for name in ["trainer", "/sessions/trainer", "session-trainer"] {
+            let (arms, mode) = arms(json!({"any": [{"child": name}]})).unwrap();
+            assert_eq!((arms, mode), (vec![joined("trainer")], WaitMode::Any));
+        }
+    }
+
+    #[test]
+    fn a_child_that_finished_before_the_turn_satisfies_its_arm_at_once() {
+        let (arms, _mode) = arms(json!({"any": [{"child": "scout"}]})).unwrap();
+        // The arm listens from just before the join it is waiting for.
+        assert_eq!(arms, [joined("scout").listening_from(5)]);
+        // A child that finished during the turn is found from where the
+        // wait listens, like any other mail.
+        let (arms, _mode) = arms_of("evaluator");
+        assert_eq!(arms, [joined("evaluator")]);
+    }
+
+    fn arms_of(name: &str) -> (Vec<WaitArm>, WaitMode) {
+        arms(json!({"any": [{"child": name}]})).unwrap()
+    }
+
+    #[test]
+    fn a_wait_on_children_says_when_there_is_nobody_to_wait_for() {
+        let error = arms(json!({"any": [{"child": "nobody"}]})).unwrap_err();
+        assert!(
+            error.message.contains("has no child \"nobody\""),
+            "{}",
+            error.message
+        );
+        let error = arms(json!({"any": [{"children": "some"}]})).unwrap_err();
+        assert!(
+            error.message.contains("unknown key \"children\""),
+            "{}",
+            error.message
+        );
+
+        let resolver = ChildResolver::new(|| Ok(vec![child("scout", false, Some(6))]));
+        let children = Children {
+            resolver: Some(&resolver),
+            input_cursor: 10,
+        };
+        let input = json!({"all": [{"children": "all"}]});
+        let error = wait_arms(input.as_object().unwrap(), &children).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("no child of this session is still working")
+        );
+
+        let children = Children {
+            resolver: None,
+            input_cursor: 10,
+        };
+        let error = wait_arms(input.as_object().unwrap(), &children).unwrap_err();
+        assert!(error.message.contains("cannot look up its children"));
+    }
 }

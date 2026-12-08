@@ -19,7 +19,8 @@ pub(super) const WAIT_COLUMNS: &str = "wait.handle, wait.agent_id, wait.session_
     wait.source_queue_item_id, wait.project_revision,
     wait.created_event_id, wait.status, wait.matched_event_id,
     wait.terminal_event_id, wait.updated_at, wait.where_json,
-    wait.from_cursor, wait.created_cursor, wait.arms_json, wait.mode";
+    wait.from_cursor, wait.created_cursor, wait.arms_json, wait.mode,
+    wait.source_run_id";
 
 pub(super) fn load_wait(
     connection: &Connection,
@@ -97,6 +98,7 @@ pub(super) struct StoredWait {
     created_cursor: i64,
     arms_json: String,
     mode: String,
+    source_run_id: Option<String>,
 }
 
 impl StoredWait {
@@ -120,6 +122,7 @@ impl StoredWait {
             created_cursor: row.get(15)?,
             arms_json: row.get(16)?,
             mode: row.get(17)?,
+            source_run_id: row.get(18)?,
         })
     }
 
@@ -171,6 +174,7 @@ impl StoredWait {
                 "all" => WaitMode::All,
                 _ => return Err(corrupt_projection("waits", "mode")),
             },
+            source_run_id: self.source_run_id,
         })
     }
 }

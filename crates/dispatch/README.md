@@ -86,7 +86,10 @@ A wait may have several arms (`AttemptControl::wait_set`): with `WaitMode::Any`
 it is satisfied by an event for one arm, with `WaitMode::All` by an event for
 each. What an `All` wait has received so far is read from the journal on each
 pass and is not stored; a wait that times out records the events that had
-arrived and the arms that had none.
+arrived and the arms that had none. An arm may name its own position with
+`WaitArm::listening_from`, for something that happened before the turn began.
+An event counts as the waiting turn's own, and so only after the wait exists,
+when it carries that turn's run.
 Deadline expiry likewise records the wait
 timeout and continuation together. Authorized resource cancellation competes
 with wait matching, expiry, and deferred publication under the same immediate

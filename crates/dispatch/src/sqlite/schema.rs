@@ -15,7 +15,7 @@ use super::{Dispatch, DispatchError, database_error};
 pub(super) const BASE_EPOCH: i64 = 2;
 /// The layout of the projection tables. They hold nothing the journal does
 /// not, so an older projection epoch is dropped and rebuilt from the journal.
-pub(super) const PROJECTION_EPOCH: i64 = 12;
+pub(super) const PROJECTION_EPOCH: i64 = 13;
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const CREATE_SCHEMA: &str = "
@@ -150,6 +150,7 @@ pub(super) const CREATE_PROJECTIONS: &str = "
         created_cursor INTEGER NOT NULL CHECK (created_cursor >= from_cursor),
         arms_json TEXT NOT NULL,
         mode TEXT NOT NULL CHECK (mode IN ('any', 'all')),
+        source_run_id TEXT,
         FOREIGN KEY (created_event_id) REFERENCES journal_entries(event_id),
         FOREIGN KEY (matched_event_id) REFERENCES journal_entries(event_id),
         FOREIGN KEY (terminal_event_id) REFERENCES journal_entries(event_id)

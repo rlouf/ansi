@@ -343,7 +343,7 @@ fn insert_wait_arms(target: &mut Map<String, Value>, arms: &[WaitArm], mode: Wai
     if !first.filter.is_empty() {
         target.insert("where".to_owned(), Value::Object(first.filter.clone()));
     }
-    if arms.len() > 1 || mode == WaitMode::All {
+    if arms.len() > 1 || mode == WaitMode::All || first.from_cursor.is_some() {
         let listed = arms
             .iter()
             .map(|arm| serde_json::to_value(arm).expect("an arm is plain JSON"))

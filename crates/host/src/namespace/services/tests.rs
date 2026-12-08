@@ -351,6 +351,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 trigger: trigger_event,
                 publishable: publishable.clone(),
                 allow_publish: true,
+                children: None,
             },
         )
         .unwrap();
@@ -583,6 +584,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 },
                 publishable: publishable.clone(),
                 allow_publish: true,
+                children: None,
             },
         )
         .unwrap();
@@ -640,6 +642,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 },
                 publishable,
                 allow_publish: false,
+                children: None,
             },
         )
         .unwrap();

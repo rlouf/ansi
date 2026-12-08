@@ -128,6 +128,14 @@ impl AgentExecutor {
             trigger: task.event.clone(),
             publishable: task.event_schemas.clone(),
             allow_publish: !matches!(task.invocation, InvocationContext::Delegated { .. }),
+            children: Some({
+                let readers = Arc::clone(&self.readers);
+                let session = task.session_id.clone();
+                crate::services::events::ChildResolver::new(move || {
+                    readers
+                        .read(|dispatch| crate::services::events::child_states(dispatch, &session))
+                })
+            }),
         };
         self.environment
             .begin_events(&task.session_id, event_config)

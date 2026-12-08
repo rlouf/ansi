@@ -182,6 +182,14 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
    ]' --deadline 2026-12-10T09:00:00Z
    ```
    The next turn receives the events under `messages`, each with the arms it satisfied. When an `--all` wait reaches its deadline first, the turn receives what did arrive and, under `unsatisfied`, the arms that got nothing. A turn stages one wait.
+
+   An arm can also be a child session, so a manager does not have to hold its turn open while its reports work:
+   ```sh
+   /sessions/spawn --name trainer --objective "..."
+   /sessions/spawn --name evaluator --objective "..."
+   /events/wait --all '[{"children": "all"}]' --deadline 2026-12-09T18:00:00Z
+   ```
+   `{"children": "all"}` stands for every child that is still working or finished during this turn; `{"child": "<name>"}` names one. The next turn receives each child's result as a message. Reading `/sessions/<name>/turns/N/answer` still works and suits a child that answers within seconds.
 4. Inspect and test your event graph from the CLI:
 
 ```sh
