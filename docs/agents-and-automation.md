@@ -21,6 +21,8 @@ ansi new agent default --global       # Customize your personal default interact
 
 In an interactive terminal, `ansi new` opens the file in `$VISUAL` or `$EDITOR` and validates the frontmatter as soon as you save and close (`--no-edit` skips opening the editor).
 
+Agents cannot edit `agents/` themselves: it is read-only inside the sandbox, with `skills/`, `events/`, `plugins/` and `ansi.toml`. Edit agent files from your terminal, or set `[sandbox] read_only` in `ansi.toml` ([details](models-and-environment.md#what-a-session-cannot-write-sandbox)). An agent that may edit another agent's files is given them with `mounts:`, which goes through the runtime and is unaffected.
+
 ### Example agent (`agents/map.md`)
 
 ```markdown

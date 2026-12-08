@@ -643,6 +643,8 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
             runtime_dir: temporary.path().join("run"),
             shim_executable: std::env::current_exe().expect("this executable"),
         }))),
+        project_config: None,
+        read_only: Vec::new(),
     };
     let Err(error) = discover_agent_plugins(&task) else {
         panic!("the store is broken");
@@ -794,6 +796,8 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         event_schemas: BTreeMap::new(),
         event_sink: None,
         plugins: None,
+        project_config: None,
+        read_only: Vec::new(),
     };
     let database = temporary.path().join("ansi.sqlite");
     let execution = AgentExecutor {

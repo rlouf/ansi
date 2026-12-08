@@ -337,6 +337,8 @@ pub(in crate::runtime) fn build_agent_task(
         event_schemas,
         event_sink: None,
         plugins: None,
+        project_config: revision.project_config().map(str::to_owned),
+        read_only: revision.read_only_paths(),
     })
 }
 

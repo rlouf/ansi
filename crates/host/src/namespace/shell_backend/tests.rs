@@ -42,7 +42,7 @@ impl AbortSignal for Active {
 
 #[test]
 fn replacement_preserves_binding_but_retires_process_identity() {
-    let mut session = Session::new("actor".into(), "workspace".into());
+    let mut session = Session::new("actor".into(), "workspace".into(), Vec::new());
     session.opened = true;
     session.attached = true;
     let retired = session.incarnation.clone();
@@ -167,4 +167,102 @@ fn explicit_workspace_root_shares_one_vm_and_rejects_outside_paths() {
         .err()
         .expect("workspace outside explicit root must fail");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// A controller that records every `open` and `close` frame in `log`.
+fn write_recording_controller(path: &Path, log: &Path) {
+    std::fs::write(
+        path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+log = open({log:?}, "a")
+for line in sys.stdin:
+    frame = json.loads(line)
+    kind = frame["type"]
+    if kind == "hello":
+        out = {{"type": "ready", "version": 1}}
+    elif kind == "open":
+        log.write(json.dumps({{"open": frame.get("read_only", [])}}) + "\n"); log.flush()
+        out = {{"type": "opened", "id": frame["id"], "session": frame["session"]}}
+    elif kind == "close":
+        log.write(json.dumps({{"close": frame["session"]}}) + "\n"); log.flush()
+        out = {{"type": "closed", "id": frame["id"], "session": frame["session"]}}
+    elif kind == "exec":
+        out = {{"type": "result", "id": frame["id"], "session": frame["session"], "exit_code": 0, "output": ""}}
+    elif kind == "shutdown":
+        print(json.dumps({{"type": "shutdown_complete"}}), flush=True)
+        break
+    else:
+        raise RuntimeError(f"unexpected frame: {{frame}}")
+    print(json.dumps(out), flush=True)
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn logged(log: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn shells_open_with_the_configured_read_only_paths_and_reopen_when_they_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let controller = root.join("controller");
+    let log = root.join("frames.jsonl");
+    write_recording_controller(&controller, &log);
+    let workspace = root.join("projects/alpha");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let backend = ShellBackend::with_root(controller, root.join("unused.sock"), None, None);
+    let run = |id: &str| {
+        backend
+            .run(
+                id,
+                &workspace,
+                "true",
+                Duration::from_secs(5),
+                &Active,
+                &mut || Ok(()),
+            )
+            .unwrap()
+    };
+
+    run("never-configured");
+    assert_eq!(
+        logged(&log),
+        [serde_json::json!({"open": ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]})],
+        "a shell no revision configured protects the default paths"
+    );
+
+    backend
+        .configure_read_only("configured", &["agents".to_owned()])
+        .unwrap();
+    run("configured");
+    assert_eq!(logged(&log)[1], serde_json::json!({"open": ["agents"]}));
+
+    backend
+        .configure_read_only("configured", &["agents".to_owned()])
+        .unwrap();
+    assert_eq!(logged(&log).len(), 2, "the same list keeps the open shell");
+
+    backend.configure_read_only("configured", &[]).unwrap();
+    assert!(
+        logged(&log)[2].get("close").is_some(),
+        "a new list closes the shell"
+    );
+    let output = run("configured");
+    assert_eq!(logged(&log)[3], serde_json::json!({"open": []}));
+    assert!(
+        output.stderr.contains("A fresh Bash session"),
+        "{}",
+        output.stderr
+    );
 }

@@ -129,6 +129,11 @@ pub enum Request {
         /// Optional environment variables injected into the session sandbox.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// Paths relative to the workspace that the sandbox mounts read-only,
+        /// such as `agents` or `ansi.toml`. A path that does not exist is not
+        /// mounted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        read_only: Vec<String>,
     },
     /// Runs one command in a session's shell.
     Exec {
@@ -405,6 +410,7 @@ mod tests {
             workspace: "alpha".into(),
             command: Vec::new(),
             env: BTreeMap::new(),
+            read_only: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&default_open).unwrap(),
@@ -426,6 +432,7 @@ mod tests {
                 "ANTHROPIC_BASE_URL".into(),
                 "http://127.0.0.1:4242/anthropic".into(),
             )]),
+            read_only: vec!["agents".into(), "ansi.toml".into()],
         };
         let encoded = serde_json::to_value(&direct_open).unwrap();
         assert_eq!(
@@ -435,6 +442,10 @@ mod tests {
         assert_eq!(
             encoded["env"]["ANTHROPIC_BASE_URL"],
             "http://127.0.0.1:4242/anthropic"
+        );
+        assert_eq!(
+            encoded["read_only"],
+            serde_json::json!(["agents", "ansi.toml"])
         );
         assert_eq!(
             serde_json::from_value::<Request>(encoded).unwrap(),

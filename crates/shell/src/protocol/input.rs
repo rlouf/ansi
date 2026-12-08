@@ -157,6 +157,7 @@ where
             workspace: _,
             command: _,
             env: _,
+            read_only: _,
         }
         | CommandRequest::Exec {
             id: _,

@@ -228,6 +228,12 @@ impl Environment {
         Ok(binding)
     }
 
+    /// Sets the workspace paths `id`'s shell mounts read-only.
+    pub(crate) fn configure_read_only(&self, id: &str, paths: &[String]) -> io::Result<()> {
+        self.shell
+            .configure_read_only(&self.namespace.binding(id)?, paths)
+    }
+
     /// Closes an open VM session for `id` when present.
     pub(crate) fn close_pty(&self, id: &str) -> io::Result<()> {
         let Ok(binding) = self.namespace.resolve(id) else {

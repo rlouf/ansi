@@ -1,5 +1,6 @@
 //! Loads workspace-level configuration sections from `ansi.toml`: optional
-//! `[http]` ingress/SSE bridge and `[ninep]` remote namespace settings.
+//! `[http]` ingress/SSE bridge, `[ninep]` remote namespace, `[vm]` image and
+//! `[sandbox]` settings.
 //!
 //! Model profiles (`[[models]]` and `[models.headers]`) remain owned by
 //! `model.rs`; each parser ignores sections belonging to the other so one
@@ -85,6 +86,33 @@ impl VmConfig {
     }
 }
 
+/// The workspace paths a session cannot write unless `ansi.toml` says
+/// otherwise: what the runtime loads as the organization. A trailing `/`
+/// marks a directory, which matters when the path is missing and the
+/// sandbox creates it empty.
+pub const DEFAULT_READ_ONLY_PATHS: [&str; 5] =
+    ["agents/", "skills/", "events/", "plugins/", "ansi.toml"];
+
+/// The definition directories, which a `read_only` entry names as
+/// directories even without the trailing `/`.
+const DEFINITION_DIRECTORIES: [&str; 4] = ["agents", "skills", "events", "plugins"];
+
+/// `[sandbox]` settings in `ansi.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxConfig {
+    /// Workspace-relative paths mounted read-only in every session's shell.
+    /// An empty list leaves the whole workspace writable.
+    pub read_only: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            read_only: DEFAULT_READ_ONLY_PATHS.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
 /// Workspace-level runtime configuration read from `<project_root>/ansi.toml`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectConfig {
@@ -94,6 +122,8 @@ pub struct ProjectConfig {
     pub ninep_bind: Option<SocketAddr>,
     /// Optional VM image preset and compute settings.
     pub vm: Option<VmConfig>,
+    /// What a session's shell may not write.
+    pub sandbox: SandboxConfig,
 }
 
 impl ProjectConfig {
@@ -125,6 +155,7 @@ enum Section {
     Http,
     Ninep,
     Vm,
+    Sandbox,
 }
 
 #[derive(Default)]
@@ -140,6 +171,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
     let mut ninep_bind = None;
     let mut ninep_present = false;
     let mut vm: Option<VmConfig> = None;
+    let mut read_only: Option<Vec<String>> = None;
     let mut section = Section::Other;
 
     for (index, source_line) in source.lines().enumerate() {
@@ -164,6 +196,27 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 
         match section {
             Section::Other => continue,
+            Section::Sandbox => {
+                let (key, raw_value) = split_key_value(line, line_number, "[sandbox]")?;
+                if key != "read_only" {
+                    return Err(format!(
+                        "line {line_number}: unknown key {key:?} in [sandbox]"
+                    ));
+                }
+                if read_only.is_some() {
+                    return Err(format!("line {line_number}: duplicate sandbox.read_only"));
+                }
+                let mut paths = parse_string_array(raw_value, line_number, "sandbox.read_only")?;
+                for path in &mut paths {
+                    validate_read_only_path(path)
+                        .map_err(|error| format!("line {line_number}: {error}"))?;
+                    if DEFINITION_DIRECTORIES.contains(&path.as_str()) {
+                        path.push('/');
+                    }
+                }
+                read_only = Some(paths);
+                continue;
+            }
             Section::Ninep => {
                 let (key, raw_value) = split_key_value(line, line_number, "[ninep]")?;
                 if key != "bind" {
@@ -334,11 +387,33 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
         return Err("[ninep] requires a 'bind' address".to_owned());
     }
 
+    let sandbox = match read_only {
+        Some(read_only) => SandboxConfig { read_only },
+        None => SandboxConfig::default(),
+    };
+
     Ok(ProjectConfig {
         http: compiled_http,
         ninep_bind,
         vm,
+        sandbox,
     })
+}
+
+/// Checks that a `sandbox.read_only` entry names a path inside the workspace.
+fn validate_read_only_path(path: &str) -> Result<(), String> {
+    let relative = path.strip_suffix('/').unwrap_or(path);
+    let valid = !relative.is_empty()
+        && relative
+            .split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..");
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "sandbox.read_only entry {path:?} must be a relative path inside the workspace, without empty, dot or parent components (one trailing / marks a directory)"
+        ))
+    }
 }
 
 fn parse_section_header(line: &str, line_number: usize) -> Result<Option<Section>, String> {
@@ -350,6 +425,7 @@ fn parse_section_header(line: &str, line_number: usize) -> Result<Option<Section
         TableHeader::Table("http") => Section::Http,
         TableHeader::Table("ninep") => Section::Ninep,
         TableHeader::Table("vm") => Section::Vm,
+        TableHeader::Table("sandbox") => Section::Sandbox,
         TableHeader::Table(_) => Section::Other,
     }))
 }

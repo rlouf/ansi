@@ -21,7 +21,7 @@ pub use client::{backend, interactive, observation, session_control};
 pub use interactive::{FollowedTurn, InteractiveAgent, InteractiveConfig};
 pub use launcher::*;
 pub use project::{config as project_config, model, revision as project_revision, skills};
-pub use project_config::{ProjectConfig, VmConfig};
+pub use project_config::{ProjectConfig, SandboxConfig, VmConfig};
 pub use project_revision::{
     ActiveAgent, ActiveProjectStatus, Project, ProjectError, ProjectRevision, ProjectRevisionStore,
 };

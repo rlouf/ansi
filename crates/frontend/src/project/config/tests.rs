@@ -96,3 +96,35 @@ fn parses_ninep_and_http_independently() {
     assert!(parse_project_config("[ninep]\nbind = \"invalid\"\n").is_err());
     assert!(parse_project_config("[ninep]\nunknown = true\n").is_err());
 }
+
+#[test]
+fn sandbox_protects_the_definition_unless_told_otherwise() {
+    let defaults = parse_project_config("[[models]]\nname = \"default\"\n").unwrap();
+    assert_eq!(
+        defaults.sandbox.read_only,
+        ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]
+    );
+
+    let narrowed =
+        parse_project_config("[sandbox]\nread_only = [\"agents\", \"ansi.toml\"]\n").unwrap();
+    assert_eq!(narrowed.sandbox.read_only, ["agents/", "ansi.toml"]);
+
+    let open = parse_project_config("[sandbox]\nread_only = []\n").unwrap();
+    assert!(open.sandbox.read_only.is_empty());
+
+    let marked =
+        parse_project_config("[sandbox]\nread_only = [\"data/\", \"notes.md\"]\n").unwrap();
+    assert_eq!(marked.sandbox.read_only, ["data/", "notes.md"]);
+    assert!(parse_project_config("[sandbox]\nread_only = [\"data//\"]\n").is_err());
+    assert!(parse_project_config("[sandbox]\nread_only = [\"/\"]\n").is_err());
+}
+
+#[test]
+fn sandbox_rejects_paths_outside_the_workspace_and_unknown_keys() {
+    for entry in ["\"../x\"", "\"/etc\"", "\"a//b\"", "\"./a\"", "\"\""] {
+        let source = format!("[sandbox]\nread_only = [{entry}]\n");
+        assert!(parse_project_config(&source).is_err(), "{entry}");
+    }
+    assert!(parse_project_config("[sandbox]\nwritable = []\n").is_err());
+    assert!(parse_project_config("[sandbox]\nread_only = []\nread_only = []\n").is_err());
+}

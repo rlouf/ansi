@@ -48,6 +48,11 @@ pub(super) struct AgentTask {
     pub event_schemas: BTreeMap<String, Option<Map<String, Value>>>,
     pub event_sink: Option<AgentEventSink>,
     pub plugins: Option<Arc<LazyPluginService>>,
+    /// The `ansi.toml` the task's revision loaded, which model profiles come
+    /// from; `None` for a revision that did not keep it.
+    pub project_config: Option<String>,
+    /// Workspace paths the session's shell mounts read-only.
+    pub read_only: Vec<String>,
 }
 
 pub use ansi_session::AgentProgress;
@@ -113,6 +118,11 @@ impl AgentExecutor {
             .configure_context(&task.session_id, capabilities.context_vm)
             .map_err(|error| {
                 execution_failed(format!("cannot configure /context namespace: {error}"))
+            })?;
+        self.environment
+            .configure_read_only(&task.session_id, &task.read_only)
+            .map_err(|error| {
+                execution_failed(format!("cannot configure the read-only workspace: {error}"))
             })?;
         let prepared_turn = runner.prepare_turn(task)?;
         self.mount_tools(task, prepared_turn.extra_tools)?;

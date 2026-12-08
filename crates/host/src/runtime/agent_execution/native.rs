@@ -192,9 +192,10 @@ impl ansi_agent::OutputSpill for ContextOutputSpill {
 }
 
 fn resolve_model(task: &AgentTask) -> Result<model::ModelSelection, AgentExecutionError> {
-    model::resolve(
+    model::resolve_loaded(
         task.agent.model.as_ref(),
         &task.project_root,
+        task.project_config.as_deref(),
         &task.session_id,
     )
     .map(|resolved| resolved.selection)

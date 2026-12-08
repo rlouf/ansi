@@ -58,6 +58,7 @@ struct OpenRequest {
     workspace: String,
     command: Vec<String>,
     env: BTreeMap<String, String>,
+    read_only: Vec<String>,
     llm_proxy: bool,
 }
 
@@ -80,6 +81,7 @@ where
         workspace,
         command,
         env,
+        read_only,
         llm_proxy,
     } = req;
     let session = match SessionId::parse(&session) {
@@ -167,7 +169,7 @@ where
         )
         .await;
     }
-    if let Err(error) = validate_launch_options(&command, &env) {
+    if let Err(error) = validate_launch_options(&command, &env, &read_only) {
         return send_request_error(
             responses,
             Some(id),
@@ -180,6 +182,7 @@ where
     let options = LaunchOptions {
         command,
         env,
+        read_only,
         llm_proxy,
     };
     let mode = if options.is_direct_pty() {
@@ -544,6 +547,7 @@ where
                 workspace,
                 command,
                 env,
+                read_only,
             } => {
                 handle_open(
                     OpenRequest {
@@ -553,6 +557,7 @@ where
                         workspace,
                         command,
                         env,
+                        read_only,
                         llm_proxy,
                     },
                     workspace_root,

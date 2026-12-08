@@ -511,9 +511,23 @@ pub fn resolve(
     project_root: &Path,
     session: &str,
 ) -> Result<ResolvedModel, String> {
+    resolve_loaded(agent, project_root, None, session)
+}
+
+/// Resolves a model as [`resolve`] does, but reads the project's profiles
+/// from `project_config`, the `ansi.toml` a revision loaded, when given.
+///
+/// A running agent uses the profiles of its revision, so an edit to
+/// `ansi.toml` on disk applies only when a new revision is loaded.
+pub fn resolve_loaded(
+    agent: Option<&ModelSpec>,
+    project_root: &Path,
+    project_config: Option<&str>,
+    session: &str,
+) -> Result<ResolvedModel, String> {
     let resolved = match agent.and_then(ModelSpec::profile) {
-        Some(profile) => named_profile(profile, project_root)?,
-        None => default_profile(project_root)?,
+        Some(profile) => named_profile(profile, project_root, project_config)?,
+        None => default_profile(project_root, project_config)?,
     };
     let mut selected =
         resolve_profile_selection(&resolved.profile, session, |name| env::var(name))?;
@@ -532,8 +546,8 @@ pub fn resolve(
 /// missing Codex login or unset API key env var must not hide it.
 pub fn selection(agent: Option<&ModelSpec>, project_root: &Path) -> Result<ModelSelection, String> {
     let resolved = match agent.and_then(ModelSpec::profile) {
-        Some(profile) => named_profile(profile, project_root)?,
-        None => default_profile(project_root)?,
+        Some(profile) => named_profile(profile, project_root, None)?,
+        None => default_profile(project_root, None)?,
     };
     let mut selected = selection_from_profile(&resolved.profile)?;
     if let Some(thinking) = agent.and_then(|spec| spec.thinking.as_deref()) {
@@ -544,10 +558,20 @@ pub fn selection(agent: Option<&ModelSpec>, project_root: &Path) -> Result<Model
 
 /// Validates one explicit native model profile without contacting its endpoint.
 pub fn validate_profile(profile: &ModelSpec, project_root: &Path) -> Result<(), String> {
+    validate_loaded_profile(profile, project_root, None)
+}
+
+/// Validates one explicit native model profile against `project_config`, the
+/// `ansi.toml` a revision loaded, when given.
+pub fn validate_loaded_profile(
+    profile: &ModelSpec,
+    project_root: &Path,
+    project_config: Option<&str>,
+) -> Result<(), String> {
     let Some(name) = profile.profile() else {
         return Ok(());
     };
-    let resolved = named_profile(name, project_root)?;
+    let resolved = named_profile(name, project_root, project_config)?;
     let _selection = selection_from_profile(&resolved.profile)?;
     Ok(())
 }
@@ -663,9 +687,26 @@ impl AbortSignal for VerificationAbort {
     }
 }
 
-fn named_profile(name: &str, project_root: &Path) -> Result<ResolvedProfile, String> {
+/// The project's profiles: from the loaded `ansi.toml` when given, else
+/// from disk.
+fn project_profiles(
+    project_path: &Path,
+    project_config: Option<&str>,
+) -> Result<Vec<ModelProfile>, String> {
+    match project_config {
+        Some(source) => parse_profiles(source)
+            .map_err(|error| format!("could not read {}: {error}", project_path.display())),
+        None => configured_profiles(project_path),
+    }
+}
+
+fn named_profile(
+    name: &str,
+    project_root: &Path,
+    project_config: Option<&str>,
+) -> Result<ResolvedProfile, String> {
     let project_path = project_config_path(project_root);
-    let project = configured_profiles(&project_path)?;
+    let project = project_profiles(&project_path, project_config)?;
     if let Some(profile) = find_profile(project, Some(name)) {
         return Ok(ResolvedProfile {
             profile,
@@ -687,9 +728,12 @@ fn named_profile(name: &str, project_root: &Path) -> Result<ResolvedProfile, Str
     ))
 }
 
-fn default_profile(project_root: &Path) -> Result<ResolvedProfile, String> {
+fn default_profile(
+    project_root: &Path,
+    project_config: Option<&str>,
+) -> Result<ResolvedProfile, String> {
     let project_path = project_config_path(project_root);
-    let project = configured_profiles(&project_path)?;
+    let project = project_profiles(&project_path, project_config)?;
     if let Some(profile) = find_profile(project, None) {
         return Ok(ResolvedProfile {
             profile,

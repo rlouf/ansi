@@ -715,6 +715,7 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
             "ANTHROPIC_BASE_URL".to_owned(),
             "http://127.0.0.1:4242/anthropic".to_owned(),
         )]),
+        read_only: Vec::new(),
         llm_proxy: false,
     };
     let command =
@@ -787,5 +788,131 @@ fn bubblewrap_direct_pty_command_and_env_replace_default_bash() {
             OsStr::new("claude"),
             OsStr::new("--dangerously-skip-permissions"),
         ]
+    );
+}
+
+#[test]
+fn read_only_paths_are_mounted_over_the_workspace() {
+    let directory = TestDirectory::create();
+    let workspace = directory.mount.canonicalize().unwrap();
+    fs::create_dir(workspace.join("agents")).unwrap();
+    fs::write(workspace.join("ansi.toml"), "x = 1\n").unwrap();
+    let paths = ["agents/", "ansi.toml", "skills/", "notes/today.md"].map(str::to_owned);
+
+    let binds = read_only_binds(&workspace, &paths).unwrap();
+
+    assert_eq!(
+        binds,
+        [
+            (workspace.join("agents"), "/workspace/agents".to_owned()),
+            (
+                workspace.join("ansi.toml"),
+                "/workspace/ansi.toml".to_owned()
+            ),
+            (workspace.join("skills"), "/workspace/skills".to_owned()),
+            (
+                workspace.join("notes/today.md"),
+                "/workspace/notes/today.md".to_owned()
+            ),
+        ],
+        "a project's missing paths are created and protected"
+    );
+    assert!(workspace.join("skills").is_dir());
+    assert_eq!(fs::read_dir(workspace.join("skills")).unwrap().count(), 0);
+    assert!(workspace.join("notes/today.md").is_file());
+    assert_eq!(fs::read(workspace.join("notes/today.md")).unwrap(), b"");
+    assert_eq!(fs::read(workspace.join("ansi.toml")).unwrap(), b"x = 1\n");
+
+    // A second session finds the placeholders and binds them as they are.
+    assert_eq!(read_only_binds(&workspace, &paths).unwrap(), binds);
+}
+
+#[test]
+fn read_only_paths_leave_a_plain_directory_untouched() {
+    let directory = TestDirectory::create();
+    let workspace = directory.mount.canonicalize().unwrap();
+    fs::create_dir(workspace.join("skills")).unwrap();
+    let paths = ["agents/", "skills/", "ansi.toml"].map(str::to_owned);
+
+    let binds = read_only_binds(&workspace, &paths).unwrap();
+
+    assert_eq!(
+        binds,
+        [(workspace.join("skills"), "/workspace/skills".to_owned())],
+        "outside a project, only what exists is protected"
+    );
+    let mut names: Vec<_> = fs::read_dir(&workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["skills"]);
+}
+
+#[test]
+fn read_only_paths_refuse_symbolic_links_and_escapes() {
+    let directory = TestDirectory::create();
+    let workspace = directory.mount.canonicalize().unwrap();
+    let outside = TestDirectory::create();
+    fs::write(workspace.join("ansi.toml"), "").unwrap();
+    fs::create_dir(workspace.join("shared")).unwrap();
+    symlink(workspace.join("shared"), workspace.join("skills")).unwrap();
+    symlink(workspace.join("shared"), workspace.join("linked")).unwrap();
+    symlink(&outside.mount, workspace.join("away")).unwrap();
+    fs::create_dir(workspace.join("shared").join("inner")).unwrap();
+
+    for path in [
+        "skills/",
+        "linked/inner",
+        "away/agents/",
+        "away/ansi.toml",
+        "../outside",
+        "/etc",
+        "a/./b",
+        "agents//",
+        "/",
+    ] {
+        let error = read_only_binds(&workspace, &[path.to_owned()]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
+    }
+    assert_eq!(
+        fs::read_dir(&outside.mount).unwrap().count(),
+        0,
+        "no placeholder is created through a link"
+    );
+}
+
+#[test]
+fn bubblewrap_mounts_read_only_paths_over_the_workspace() {
+    let workspace = Path::new("/run/agent-workspaces/alpha");
+    let actor = Path::new("/run/agent-9p-mount/p-42");
+    let read_only = [(workspace.join("agents"), "/workspace/agents".to_owned())];
+    let command = sandbox_command(
+        workspace,
+        actor,
+        &[],
+        &LaunchOptions::default(),
+        None,
+        &read_only,
+    );
+    let args: Vec<&OsStr> = command.as_std().get_args().collect();
+    let position = |window: [&OsStr; 3]| {
+        args.windows(3)
+            .position(|candidate| candidate == window)
+            .unwrap_or_else(|| panic!("{window:?} in {args:?}"))
+    };
+    let workspace_bind = position([
+        OsStr::new("--bind"),
+        workspace.as_os_str(),
+        OsStr::new("/workspace"),
+    ]);
+    let agents_bind = position([
+        OsStr::new("--ro-bind"),
+        OsStr::new("/run/agent-workspaces/alpha/agents"),
+        OsStr::new("/workspace/agents"),
+    ]);
+    assert!(
+        workspace_bind < agents_bind,
+        "a later mount lies over an earlier one"
     );
 }

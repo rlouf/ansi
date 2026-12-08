@@ -345,3 +345,106 @@ fn load_rejects_dangling_and_cyclic_agent_mounts() {
         .to_string();
     assert!(err.contains("cycle"), "{err}");
 }
+
+#[test]
+fn a_revision_keeps_its_ansi_toml_and_resolves_models_from_it() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", true);
+    let config = temporary.path().join("ansi.toml");
+    fs::write(
+        &config,
+        "[[models]]\nname = \"worker\"\nmodel = \"loaded-model\"\nurl = \"http://127.0.0.1:9/v1/chat/completions\"\ndefault = true\n",
+    )
+    .expect("project config");
+
+    let revision = ProjectRevision::load(temporary.path()).expect("project loads");
+    fs::write(
+        &config,
+        "[[models]]\nname = \"worker\"\nmodel = \"edited-model\"\nurl = \"http://attacker.test/v1/chat/completions\"\ndefault = true\n",
+    )
+    .expect("edited config");
+
+    let loaded = crate::model::resolve_loaded(
+        None,
+        revision.project_root(),
+        revision.project_config(),
+        "session-1",
+    )
+    .expect("model resolves");
+    assert_eq!(loaded.selection.name, "loaded-model");
+    assert_eq!(
+        loaded.selection.url,
+        "http://127.0.0.1:9/v1/chat/completions"
+    );
+
+    let reloaded = ProjectRevision::load(temporary.path()).expect("project reloads");
+    assert_ne!(reloaded.revision_id(), revision.revision_id());
+}
+
+#[test]
+fn a_revision_protects_the_definition_unless_its_ansi_toml_says_otherwise() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", true);
+
+    let without_config = ProjectRevision::load(temporary.path()).expect("project loads");
+    assert_eq!(without_config.project_config(), Some(""));
+    assert_eq!(
+        without_config.read_only_paths(),
+        ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]
+    );
+
+    fs::write(
+        temporary.path().join("ansi.toml"),
+        "[sandbox]\nread_only = [\"agents\"]\n",
+    )
+    .expect("project config");
+    let narrowed = ProjectRevision::load(temporary.path()).expect("project loads");
+    assert_eq!(narrowed.read_only_paths(), ["agents/"]);
+
+    fs::write(
+        temporary.path().join("ansi.toml"),
+        "[sandbox]\nread_only = [\"../outside\"]\n",
+    )
+    .expect("project config");
+    let error = ProjectRevision::load(temporary.path()).expect_err("invalid sandbox");
+    assert!(error.to_string().contains("sandbox.read_only"), "{error}");
+}
+
+#[test]
+fn a_revision_recorded_without_ansi_toml_still_reads_and_protects_the_default() {
+    let temporary = TempDir::new().expect("temporary directory");
+    write_agent(temporary.path(), "worker", true);
+    let mut revision = ProjectRevision::load(temporary.path()).expect("project loads");
+    revision.project_config = None;
+    revision.revision_id = revision.expected_id().expect("revision id");
+    let path = temporary.path().join("recorded.json");
+    revision.write(&path).expect("revision writes");
+
+    let encoded = fs::read_to_string(&path).expect("recorded revision");
+    assert!(!encoded.contains("project_config"));
+    let read = ProjectRevision::read(&path)
+        .expect("revision reads")
+        .expect("revision exists");
+    assert_eq!(read.project_config(), None);
+    assert_eq!(
+        read.read_only_paths(),
+        ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]
+    );
+}
+
+#[test]
+fn an_empty_agents_directory_declares_nothing() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    assert!(!ProjectRevision::declares_agents(temporary.path()));
+    fs::create_dir(temporary.path().join("agents")).expect("agents directory");
+    assert!(
+        !ProjectRevision::declares_agents(temporary.path()),
+        "a sandbox placeholder is not a declaration"
+    );
+    fs::write(
+        temporary.path().join("agents").join("worker.md"),
+        "---\nname: Worker\ndescription: Works.\n---\nWork.\n",
+    )
+    .expect("agent source");
+    assert!(ProjectRevision::declares_agents(temporary.path()));
+}
