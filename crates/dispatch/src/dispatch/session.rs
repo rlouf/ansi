@@ -31,6 +31,8 @@ pub struct SessionActiveWait {
     pub(crate) handle: String,
     pub(crate) event_type: String,
     pub(crate) fields: Map<String, Value>,
+    #[serde(default, rename = "where", skip_serializing_if = "Map::is_empty")]
+    pub(crate) filter: Map<String, Value>,
     pub(crate) deadline_ms: Option<i64>,
 }
 
@@ -48,6 +50,11 @@ impl SessionActiveWait {
     /// Returns the required top-level payload fields.
     pub fn fields(&self) -> &Map<String, Value> {
         &self.fields
+    }
+
+    /// Returns the `where` clause: dotted-path predicates the event must satisfy.
+    pub fn filter(&self) -> &Map<String, Value> {
+        &self.filter
     }
 
     /// Returns the optional deadline in Unix milliseconds.

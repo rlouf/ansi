@@ -46,7 +46,7 @@ parameter keeps the bare flag and the runtime option automatically falls back to
 | `tools/{group}/{name}` | `.actions/{group}/{name}` | Granted external tools (`web/search`, MCP plugins; async via `ActionBroker`; `help` is reserved) |
 | `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
 | `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
-| `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous) |
+| `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous). `wait` takes `type`, optional `fields` (exact equality on top-level payload keys), optional `where` (a subscription payload filter: dotted paths, lists of alternatives, and the `not`, `exists`, `glob`, `prefix`, and `contains` operators), and an optional `deadline` |
 | `sessions/{spawn,send,cancel}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
 
 The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.

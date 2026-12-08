@@ -218,6 +218,8 @@ pub enum AttemptControl {
         event_type: String,
         /// Narrows the match to exact payload fields.
         fields: Map<String, Value>,
+        /// Narrows the match with dotted-path `where` predicates.
+        filter: Map<String, Value>,
         /// Stops waiting at an optional RFC 3339 timestamp.
         deadline: Option<String>,
         /// Preserves global tool-call order.
@@ -264,10 +266,43 @@ impl AttemptControl {
         deadline: Option<String>,
         position: u64,
     ) -> Self {
+        AttemptControl::wait_where(handle, event_type, fields, Map::new(), deadline, position)
+    }
+
+    /// Creates a typed event-wait proposal narrowed by a `where` clause.
+    ///
+    /// `fields` keeps exact equality on top-level payload keys. `filter` uses
+    /// the subscription filter language: dotted paths, lists of alternatives,
+    /// and the `not`, `exists`, `glob`, `prefix`, and `contains` operators.
+    /// An event must satisfy both.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let filter = serde_json::json!({"data.issueId": "REM-78"});
+    /// let control = ansi_dispatch::AttemptControl::wait_where(
+    ///     "wait:1",
+    ///     "linear.Comment",
+    ///     serde_json::Map::new(),
+    ///     filter.as_object().unwrap().clone(),
+    ///     None,
+    ///     0,
+    /// );
+    /// assert_eq!(control.position(), 0);
+    /// ```
+    pub fn wait_where(
+        handle: impl Into<String>,
+        event_type: impl Into<String>,
+        fields: Map<String, Value>,
+        filter: Map<String, Value>,
+        deadline: Option<String>,
+        position: u64,
+    ) -> Self {
         AttemptControl::Wait {
             handle: handle.into(),
             event_type: event_type.into(),
             fields,
+            filter,
             deadline,
             position,
         }

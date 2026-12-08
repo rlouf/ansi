@@ -167,7 +167,14 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
      - pr.reviewed
    ```
 2. Inside the VM, the agent inspects the triggering event at `/events/trigger.json` and stages downstream events with `/events/publish` (committed atomically when the turn completes).
-3. Inspect and test your event graph from the CLI:
+3. An agent that needs something that has not happened yet ends its turn on a wait. `/events/wait` resumes the session when a matching event arrives or the deadline passes. `--where` takes the same payload filter as a subscription, so nested fields work:
+   ```sh
+   /events/wait --type linear.Comment \
+     --where '{"data.issueId": "REM-78", "actor.type": {"not": "Bot"}}' \
+     --deadline 2026-12-10T09:00:00Z
+   ```
+   `--fields` remains for exact equality on top-level payload keys.
+4. Inspect and test your event graph from the CLI:
 
 ```sh
 ansi agents graph                       # View agent ↔ event wiring (--dot for Graphviz)

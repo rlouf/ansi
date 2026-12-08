@@ -173,11 +173,14 @@ pub(super) fn completion_controls(
                 handle,
                 event_type,
                 fields: _fields,
+                filter,
                 deadline,
                 position: _position,
             } => {
                 validate_completion_control_string(handle, "wait_requests.handle")?;
                 validate_completion_control_string(event_type, "wait_requests.event_type")?;
+                crate::routing::validate_payload_filter(filter)
+                    .map_err(|_error| invalid_completion("wait_requests.where"))?;
                 if let Some(deadline) = deadline {
                     validate_completion_control_string(deadline, "wait_requests.deadline")?;
                     parse_completion_timestamp(deadline, "wait_requests.deadline")?;
@@ -253,10 +256,11 @@ pub(super) fn completion_result(
                 handle,
                 event_type,
                 fields,
+                filter,
                 deadline,
                 position,
             } => {
-                wait_requests.push(json_object([
+                let mut request = json_object([
                     ("handle", Value::String(handle.clone())),
                     ("event_type", Value::String(event_type.clone())),
                     ("fields", Value::Object(fields.clone())),
@@ -268,7 +272,12 @@ pub(super) fn completion_result(
                             .unwrap_or(Value::Null),
                     ),
                     ("position", Value::from(*position)),
-                ]));
+                ]);
+                // A wait without a clause keeps the request shape it always had.
+                if let (false, Value::Object(request)) = (filter.is_empty(), &mut request) {
+                    request.insert("where".to_owned(), Value::Object(filter.clone()));
+                }
+                wait_requests.push(request);
             }
             AttemptControl::Cancel {
                 handle,
@@ -487,6 +496,7 @@ pub(super) fn completion_control_event(
             handle,
             event_type,
             fields,
+            filter,
             deadline,
         } => {
             let mut wait = Map::new();
@@ -501,6 +511,11 @@ pub(super) fn completion_control_event(
             );
             wait.insert("event_type".to_owned(), Value::String(event_type.clone()));
             wait.insert("fields".to_owned(), Value::Object(fields.clone()));
+            // Absent for a wait without a clause, so such an event is
+            // byte-identical to one written before clauses existed.
+            if !filter.is_empty() {
+                wait.insert("where".to_owned(), Value::Object(filter.clone()));
+            }
             wait.insert(
                 "deadline".to_owned(),
                 deadline

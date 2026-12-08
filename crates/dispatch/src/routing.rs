@@ -104,6 +104,117 @@ fn payload_matches_filter(payload: &Map<String, Value>, filter: &BTreeMap<String
     true
 }
 
+/// Reports whether a payload satisfies every predicate of a `where` clause.
+///
+/// The clause is a JSON object of dotted paths and matchers, read exactly as
+/// an [`EventPattern`] filter reads them, so a wait and a subscription share
+/// one filter language.
+pub(crate) fn payload_matches_where(
+    payload: &Map<String, Value>,
+    filter: &Map<String, Value>,
+) -> bool {
+    filter
+        .iter()
+        .all(|(path, matcher)| matcher_matches(resolve_payload_path(payload, path), matcher))
+}
+
+/// Names the first `where` predicate a payload filter cannot evaluate.
+///
+/// # Examples
+///
+/// ```
+/// let filter = serde_json::json!({"data.state": {"matches": "open"}});
+/// let error = ansi_dispatch::validate_payload_filter(filter.as_object().unwrap()).unwrap_err();
+/// assert_eq!(error.path(), "data.state");
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayloadFilterError {
+    path: String,
+    reason: &'static str,
+}
+
+impl PayloadFilterError {
+    /// Returns the dotted path whose matcher is invalid.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns why the matcher cannot be evaluated.
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl fmt::Display for PayloadFilterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "where predicate {:?} {}", self.path, self.reason)
+    }
+}
+
+impl std::error::Error for PayloadFilterError {}
+
+/// Checks that a `where` clause uses only matchers the filter language defines.
+///
+/// A matcher is a scalar compared for equality, a non-empty list of
+/// alternatives, or an object with exactly one of the operators `not`,
+/// `exists`, `glob`, `prefix`, and `contains`. An unknown operator never
+/// matches, so a clause is checked before anything waits on it.
+///
+/// # Errors
+///
+/// Returns [`PayloadFilterError`] naming the first path whose matcher is
+/// malformed.
+///
+/// # Examples
+///
+/// ```
+/// let filter = serde_json::json!({
+///     "data.issueId": "REM-78",
+///     "data.state": ["open", "triage"],
+///     "data.botActor": {"exists": false},
+/// });
+/// assert!(ansi_dispatch::validate_payload_filter(filter.as_object().unwrap()).is_ok());
+/// ```
+pub fn validate_payload_filter(filter: &Map<String, Value>) -> Result<(), PayloadFilterError> {
+    for (path, matcher) in filter {
+        let invalid = |reason| PayloadFilterError {
+            path: path.clone(),
+            reason,
+        };
+        if path.split('.').any(str::is_empty) {
+            return Err(invalid("is not a dotted path of non-empty segments"));
+        }
+        validate_matcher(matcher).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn validate_matcher(matcher: &Value) -> Result<(), &'static str> {
+    match matcher {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err("lists no alternative");
+            }
+            items.iter().try_for_each(validate_matcher)
+        }
+        Value::Object(map) => {
+            let mut operators = map.iter();
+            let (Some((operator, operand)), None) = (operators.next(), operators.next()) else {
+                return Err("must name exactly one operator");
+            };
+            match operator.as_str() {
+                "not" => validate_matcher(operand),
+                "exists" if operand.is_boolean() => Ok(()),
+                "exists" => Err("needs true or false after exists"),
+                "glob" | "prefix" | "contains" if operand.is_string() => Ok(()),
+                "glob" | "prefix" | "contains" => Err("needs a string operand"),
+                _ => Err("uses an unknown operator"),
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
+    }
+}
+
 fn resolve_payload_path<'a>(payload: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
     let mut segments = path.split('.');
     let first = segments.next()?;

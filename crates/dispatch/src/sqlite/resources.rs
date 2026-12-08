@@ -143,9 +143,10 @@ impl Dispatch {
     /// generating runtime identities on demand via `next_identity`.
     ///
     /// Matching compares the exact event type, every authored top-level
-    /// payload field, and requires the wait to have been created before the
-    /// event (`created.cursor < event.cursor`). All matched facts and
-    /// continuation queue items commit in one transaction.
+    /// payload field, and every `where` predicate, and requires the wait to
+    /// have been created before the event (`created.cursor < event.cursor`).
+    /// All matched facts and continuation queue items commit in one
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -194,9 +195,10 @@ impl Dispatch {
 
     /// Resumes every active wait matched by one retained external event.
     ///
-    /// Matching compares the exact event type and every authored top-level
-    /// payload field. All matched facts and continuation queue items commit in
-    /// one transaction, so a retry observes no active work and returns empty.
+    /// Matching compares the exact event type, every authored top-level
+    /// payload field, and every `where` predicate. All matched facts and
+    /// continuation queue items commit in one transaction, so a retry observes
+    /// no active work and returns empty.
     ///
     /// # Errors
     ///
@@ -500,6 +502,7 @@ fn matching_waits(connection: &Connection, event: &Event) -> Result<Vec<Wait>, D
             .fields
             .iter()
             .all(|(key, value)| event.payload.get(key) == Some(value))
+            && crate::routing::payload_matches_where(&event.payload, &wait.filter)
         {
             waits.push(wait);
         }

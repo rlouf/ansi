@@ -3361,6 +3361,18 @@ fn invalid_typed_control_fields_are_rejected_before_any_success_fact() {
             "wait_requests.deadline",
         ),
         (
+            "typed-where",
+            AttemptControl::wait_where(
+                "wait-invalid",
+                "work.ready",
+                Map::new(),
+                serde_json::from_value(json!({"data.state": {"matches": "open"}})).unwrap(),
+                None,
+                0,
+            ),
+            "wait_requests.where",
+        ),
+        (
             "typed-reason",
             AttemptControl::cancel("wait-invalid", Some(String::new()), "worker", "session", 0),
             "cancel_requests.reason",
@@ -3489,6 +3501,306 @@ fn matching_event_resumes_wait_once() {
         statuses,
         [QueueItemStatus::Available, QueueItemStatus::Pending]
     );
+}
+
+/// Completes a running attempt with one wait and returns the events it wrote.
+fn complete_with_wait(
+    dispatch: &mut Dispatch,
+    claim: &QueueClaim,
+    prefix: &str,
+    wait: AttemptControl,
+) -> Vec<Event> {
+    dispatch
+        .complete_claimed_attempt(
+            claim,
+            203,
+            &[
+                RuntimeEventIdentity::new(format!("{prefix}-attempt"), 203).unwrap(),
+                RuntimeEventIdentity::new(format!("{prefix}-wait"), 204).unwrap(),
+                RuntimeEventIdentity::new(format!("{prefix}-queue"), 205).unwrap(),
+            ],
+            &AttemptCompletion::new(
+                "2026-08-12T10:00:01Z",
+                AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![wait],
+            ),
+        )
+        .unwrap()
+}
+
+fn ingest_external(dispatch: &mut Dispatch, id: &str, event_type: &str, payload: Value) {
+    dispatch
+        .ingest_event(Event {
+            id: id.to_owned(),
+            event_type: event_type.to_owned(),
+            source: "linear".to_owned(),
+            payload: payload.as_object().unwrap().clone(),
+            idempotency_key: Some(format!("delivery:{id}")),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 600,
+            cursor: None,
+        })
+        .unwrap();
+}
+
+fn resume_for(dispatch: &mut Dispatch, event_id: &str) -> Vec<Event> {
+    let mut next = 0;
+    dispatch
+        .resume_waits_for_event_with(event_id, || {
+            next += 1;
+            Ok(RuntimeEventIdentity::new(format!("resume-{event_id}-{next}"), 700 + next).unwrap())
+        })
+        .unwrap()
+}
+
+#[test]
+fn where_clause_vector_resumes_only_on_a_matching_payload() {
+    let case = scripted_case("waits", "where_clause_matches_nested_path");
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    dispatch
+        .append_trusted_event(runtime_event(&case["created_event"]))
+        .unwrap();
+
+    for draft in case["drafts"].as_array().unwrap() {
+        let id = draft["id"].as_str().unwrap();
+        dispatch
+            .ingest_event(Event {
+                id: id.to_owned(),
+                event_type: draft["event_type"].as_str().unwrap().to_owned(),
+                source: draft["source"].as_str().unwrap().to_owned(),
+                payload: draft["payload"].as_object().unwrap().clone(),
+                idempotency_key: draft["idempotency_key"].as_str().map(str::to_owned),
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: 600,
+                cursor: None,
+            })
+            .unwrap();
+        let resumed = !resume_for(&mut dispatch, id).is_empty();
+        assert_eq!(resumed, draft["resumes"].as_bool().unwrap(), "{id}");
+    }
+
+    let wait = &dispatch.list_waits().unwrap()[0];
+    assert_eq!(
+        Value::Object(wait.filter().clone()),
+        case["created_event"]["payload"]["where"]
+    );
+    assert_eq!(wait.status(), WaitStatus::Matched);
+    assert_eq!(
+        wait.matched_event_id(),
+        case["expected"]["wait"]["matched_event_id"].as_str()
+    );
+}
+
+#[test]
+fn where_clause_narrows_a_wait_by_nested_payload_paths() {
+    let (mut dispatch, claim, queue_item_id) = running_completion_attempt("where-nested");
+    let filter: Map<String, Value> = serde_json::from_value(json!({
+        "data.issueId": "REM-78",
+        "actor.type": {"not": "Bot"},
+    }))
+    .unwrap();
+    let events = complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "where-nested",
+        AttemptControl::wait_where(
+            "wait-where",
+            "linear.Comment",
+            Map::new(),
+            filter.clone(),
+            None,
+            0,
+        ),
+    );
+    let created = &events[1];
+    assert_eq!(created.event_type, "runtime.wait.created");
+    assert_eq!(created.payload["where"], Value::Object(filter.clone()));
+    assert_eq!(created.payload["fields"], json!({}));
+    assert_eq!(
+        events[0].payload["result"]["wait_requests"][0]["where"],
+        Value::Object(filter.clone())
+    );
+    let waits = dispatch.list_waits().unwrap();
+    assert_eq!(waits[0].filter(), &filter);
+    assert_eq!(waits[0].source_queue_item_id(), &queue_item_id);
+
+    // Another issue, then a bot on the right issue: neither resumes the wait.
+    ingest_external(
+        &mut dispatch,
+        "comment-other-issue",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-79"}, "actor": {"type": "User"}}),
+    );
+    assert!(resume_for(&mut dispatch, "comment-other-issue").is_empty());
+    ingest_external(
+        &mut dispatch,
+        "comment-from-bot",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}, "actor": {"type": "Bot"}}),
+    );
+    assert!(resume_for(&mut dispatch, "comment-from-bot").is_empty());
+    assert_eq!(
+        dispatch.list_waits().unwrap()[0].status(),
+        WaitStatus::Active
+    );
+
+    ingest_external(
+        &mut dispatch,
+        "comment-reply",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78", "body": "go ahead"}, "actor": {"type": "User"}}),
+    );
+    let resumed = resume_for(&mut dispatch, "comment-reply");
+    assert_eq!(
+        [
+            resumed[0].event_type.as_str(),
+            resumed[1].event_type.as_str()
+        ],
+        ["runtime.wait.matched", "runtime.queue_item.available"]
+    );
+    assert_eq!(resumed[0].payload["payload"]["data"]["body"], "go ahead");
+    let wait = &dispatch.list_waits().unwrap()[0];
+    assert_eq!(wait.status(), WaitStatus::Matched);
+    assert_eq!(wait.matched_event_id(), Some("comment-reply"));
+}
+
+#[test]
+fn fields_keep_exact_top_level_equality_beside_a_where_clause() {
+    // In `fields` a list is a value to equal; in `where` it lists alternatives.
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("where-fields");
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "where-fields",
+        AttemptControl::wait_where(
+            "wait-both",
+            "work.ready",
+            serde_json::from_value(json!({"labels": ["bug", "p1"]})).unwrap(),
+            serde_json::from_value(json!({"state": ["open", "triage"]})).unwrap(),
+            None,
+            0,
+        ),
+    );
+    let cases = [
+        (
+            "one-label",
+            json!({"labels": "bug", "state": "open"}),
+            false,
+        ),
+        (
+            "closed",
+            json!({"labels": ["bug", "p1"], "state": "closed"}),
+            false,
+        ),
+        (
+            "both",
+            json!({"labels": ["bug", "p1"], "state": "triage"}),
+            true,
+        ),
+    ];
+    for (id, payload, resumes) in cases {
+        ingest_external(&mut dispatch, id, "work.ready", payload);
+        assert_eq!(!resume_for(&mut dispatch, id).is_empty(), resumes, "{id}");
+    }
+}
+
+#[test]
+fn a_wait_without_a_clause_writes_the_event_it_always_wrote() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("where-absent");
+    let events = complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "where-absent",
+        AttemptControl::wait("wait-plain", "work.ready", Map::new(), None, 0),
+    );
+    assert_eq!(events[1].event_type, "runtime.wait.created");
+    assert!(!events[1].payload.contains_key("where"));
+    let request = events[0].payload["result"]["wait_requests"][0]
+        .as_object()
+        .unwrap();
+    assert!(!request.contains_key("where"));
+    assert!(dispatch.list_waits().unwrap()[0].filter().is_empty());
+    let wait = serde_json::to_value(&dispatch.list_waits().unwrap()[0]).unwrap();
+    assert!(wait.get("where").is_none());
+}
+
+#[test]
+fn rebuilding_projections_keeps_a_where_clause() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("where-rebuild");
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "where-rebuild",
+        AttemptControl::wait_where(
+            "wait-rebuilt",
+            "linear.Comment",
+            Map::new(),
+            serde_json::from_value(json!({"data.issueId": {"glob": "REM-*"}})).unwrap(),
+            Some("2026-08-13T10:00:00Z".to_owned()),
+            0,
+        ),
+    );
+    let before = dispatch.list_waits().unwrap();
+    assert_eq!(before[0].filter()["data.issueId"], json!({"glob": "REM-*"}));
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(dispatch.list_waits().unwrap(), before);
+    let session = dispatch
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|session| session.active_wait().is_some())
+        .unwrap();
+    assert_eq!(session.active_wait().unwrap().filter(), before[0].filter());
+
+    ingest_external(
+        &mut dispatch,
+        "comment-after-rebuild",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-90"}}),
+    );
+    assert_eq!(resume_for(&mut dispatch, "comment-after-rebuild").len(), 2);
+}
+
+#[test]
+fn a_malformed_where_clause_in_the_journal_is_refused_by_the_projection() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let error = dispatch
+        .append_trusted_event(Event {
+            id: "wait-where-not-an-object".to_owned(),
+            event_type: "runtime.wait.created".to_owned(),
+            source: "ansi".to_owned(),
+            payload: serde_json::from_value(json!({
+                "handle": "wait_bad_where",
+                "agent_id": "worker",
+                "session_id": "session-bad-where",
+                "event_type": "work.ready",
+                "fields": {},
+                "where": ["data.issueId"],
+                "deadline": null,
+                "source_queue_item_id": "qi-bad-where",
+            }))
+            .unwrap(),
+            idempotency_key: Some("agent.wait:qi-bad-where:0".to_owned()),
+            caused_by: None,
+            session_id: Some("session-bad-where".to_owned()),
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 150,
+            cursor: None,
+        })
+        .unwrap_err();
+    match error {
+        DispatchError::InvalidLifecycleEvent { field, .. } => assert_eq!(field, "where"),
+        error => panic!("unexpected error: {error}"),
+    }
+    assert!(dispatch.list_waits().unwrap().is_empty());
 }
 
 #[test]
@@ -5108,7 +5420,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 9", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 10", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

@@ -68,7 +68,11 @@ complete success batch. A requested or explicit cancellation records the
 proposals without applying them and closes the attempt and queue item as
 cancelled.
 Matching an external event consumes every compatible active wait and creates
-its session continuation atomically. Deadline expiry likewise records the wait
+its session continuation atomically. A wait is compatible when the event has
+its exact type, equals each authored top-level `fields` entry, and satisfies
+its `where` clause, which uses the same dotted-path matchers as an
+`EventPattern` filter. `validate_payload_filter` checks a clause before
+anything waits on it. Deadline expiry likewise records the wait
 timeout and continuation together. Authorized resource cancellation competes
 with wait matching, expiry, and deferred publication under the same immediate
 transaction; whichever terminal fact commits first is retained on retries.
