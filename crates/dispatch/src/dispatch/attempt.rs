@@ -237,9 +237,73 @@ pub enum AttemptControl {
         /// Preserves global tool-call order.
         position: u64,
     },
+    /// Proposes a standing watch: the session keeps what matches as mail,
+    /// whether or not it is waiting.
+    Watch {
+        /// Identifies the retry-stable watch.
+        handle: String,
+        /// Says what to listen for.
+        arm: WaitArm,
+        /// Preserves global tool-call order.
+        position: u64,
+    },
+    /// Proposes removing a standing watch of the session.
+    Unwatch {
+        /// Identifies the watch to remove.
+        handle: String,
+        /// Preserves global tool-call order.
+        position: u64,
+    },
+    /// Proposes consuming messages of the session's mailbox.
+    Ack {
+        /// Names the events to consume, one by one.
+        event_ids: Vec<String>,
+        /// Names an event to consume together with every earlier message.
+        through: Option<String>,
+        /// Preserves global tool-call order.
+        position: u64,
+    },
 }
 
 impl AttemptControl {
+    /// Creates a proposal for a standing watch.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi_dispatch::{AttemptControl, WaitArm};
+    /// use serde_json::Map;
+    ///
+    /// let arm = WaitArm::new("linear.Comment", Map::new(), Map::new());
+    /// let control = AttemptControl::watch("watch_1", arm, 0);
+    /// assert_eq!(control.position(), 0);
+    /// ```
+    pub fn watch(handle: impl Into<String>, arm: WaitArm, position: u64) -> Self {
+        AttemptControl::Watch {
+            handle: handle.into(),
+            arm,
+            position,
+        }
+    }
+
+    /// Creates a proposal to remove a standing watch.
+    pub fn unwatch(handle: impl Into<String>, position: u64) -> Self {
+        AttemptControl::Unwatch {
+            handle: handle.into(),
+            position,
+        }
+    }
+
+    /// Creates a proposal to consume mailbox messages: each of `event_ids`,
+    /// and `through` with every message before it.
+    pub fn ack(event_ids: Vec<String>, through: Option<String>, position: u64) -> Self {
+        AttemptControl::Ack {
+            event_ids,
+            through,
+            position,
+        }
+    }
+
     /// Creates a typed event-publication proposal.
     pub fn publish(
         handle: impl Into<String>,
@@ -369,6 +433,9 @@ impl AttemptControl {
             AttemptControl::Publish { position, .. } => *position,
             AttemptControl::Wait { position, .. } => *position,
             AttemptControl::Cancel { position, .. } => *position,
+            AttemptControl::Watch { position, .. } => *position,
+            AttemptControl::Unwatch { position, .. } => *position,
+            AttemptControl::Ack { position, .. } => *position,
         }
     }
 }

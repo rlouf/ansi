@@ -9,7 +9,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use super::attempts::index_attempt;
 use super::effects::index_effect;
 use super::journal::load_entries;
-use super::resources::{index_deferred_publication, index_wait};
+use super::resources::{
+    index_deferred_publication, index_mailbox_consumed, index_wait, index_watch,
+};
 use super::routing::{
     index_pending_queue_item, index_queue_item, index_queue_item_cancel_requested,
 };
@@ -52,6 +54,12 @@ pub(super) fn index_event(connection: &Connection, event: &Event) -> Result<(), 
     }
     if event.event_type.starts_with("runtime.wait.") {
         return index_wait(connection, event);
+    }
+    if event.event_type.starts_with("runtime.watch.") {
+        return index_watch(connection, event);
+    }
+    if event.event_type == "runtime.mailbox.consumed" {
+        return index_mailbox_consumed(connection, event);
     }
     if event
         .event_type

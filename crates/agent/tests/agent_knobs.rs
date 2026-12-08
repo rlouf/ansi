@@ -290,6 +290,8 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
         ..ansi_agent::AgentInvocation::default()
     };
 
+    // The host ends the line with a remark of its own, such as unread mail.
+    let mail_note = || Some("mail 2".to_owned());
     let run = block_on(
         ansi_agent::AgentRunner::new(
             &capabilities,
@@ -302,6 +304,7 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
             &clock,
         )
         .with_usage_meter(true)
+        .with_meter_note(&mail_note)
         .run(&invocation),
     )
     .expect("run succeeds");
@@ -325,6 +328,7 @@ fn usage_meter_appends_one_line_footer_without_altering_primary_stdout_block() {
         "unexpected meter line: {meter}"
     );
     assert!(!meter.contains("/context/compact"));
+    assert!(meter.ends_with(" elapsed | mail 2"), "{meter}");
 }
 
 #[test]

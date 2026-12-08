@@ -26,7 +26,9 @@ use serde_json::{Map, Value, json};
 use crate::namespace::actions::stub_entry;
 
 const HELP: &str = "ANSI event namespace (/events)\n\n\
-Read /events/trigger.json for the event that triggered this turn.\n\
+Read /events/trigger.json for the event that triggered this turn. A turn resumed by a wait\n\
+finds there what the wait received: the event, and under messages every event when there\n\
+were several.\n\
 List /events/schemas/ and read /events/schemas/<type>.json for the event types this agent may publish.\n\
 Read /events/pending to inspect proposals already staged for this turn.\n\n\
 Executable commands (committed atomically only when this turn and any workspace landing succeed; run with --help):\n\
@@ -38,7 +40,13 @@ Executable commands (committed atomically only when this turn and any workspace 
       An arm can also be a child session: {\"child\": \"<name or id>\"}, or\n\
       {\"children\": \"all\"} for every child still working. Spawn first, then wait:\n\
       the turn ends, holds nothing while they run, and the next turn gets their results.\n\
-  /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n";
+  /events/wait --mail [--deadline <RFC3339>]\n\
+      Wait until a standing watch holds mail (see /mailbox/help). As an arm: {\"mail\": true}.\n\
+  /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n\n\
+Waiting ends the turn: the session holds nothing until an arm has an event or the deadline\n\
+passes, then a new turn starts. A wait hears what arrived since this turn took its input,\n\
+so nothing is missed while you work. To keep hearing a kind of event across turns, whether\n\
+or not you are waiting, add a standing watch: /mailbox/help.\n";
 
 /// Per-run configuration installed into a session's [`EventsView`] before its
 /// agent loop starts.
@@ -63,6 +71,9 @@ pub(crate) struct EventRunConfig {
     /// Looks up the session's children when a wait names them; absent when
     /// the run has no journal to read them from.
     pub children: Option<ChildResolver>,
+    /// Reads the session's watches and mail; absent when the run has no
+    /// journal to read them from.
+    pub mail: Option<super::mailbox::MailReader>,
 }
 
 /// One child of the waiting session, as a wait on it needs to know it.
@@ -176,12 +187,12 @@ fn child_arm(child: &ChildState, input_cursor: u64) -> WaitArm {
 }
 
 #[derive(Default)]
-struct RunState {
-    config: Option<EventRunConfig>,
+pub(super) struct RunState {
+    pub(super) config: Option<EventRunConfig>,
     payload_validators: BTreeMap<String, Result<jsonschema::Validator, String>>,
     trigger_bytes: Option<Vec<u8>>,
-    staged: Vec<AttemptControl>,
-    next_position: u64,
+    pub(super) staged: Vec<AttemptControl>,
+    pub(super) next_position: u64,
 }
 
 /// Holds the active run's trigger, publishable schemas, and staged controls
@@ -192,6 +203,11 @@ pub(crate) struct EventsView {
 }
 
 impl EventsView {
+    /// Returns the `/mailbox/` directory that stages into this view's turn.
+    pub(crate) fn mailbox(&self) -> super::mailbox::MailboxView {
+        super::mailbox::MailboxView::new(Arc::clone(&self.state))
+    }
+
     /// Installs a fresh run configuration and clears any previously staged
     /// controls so each turn starts clean.
     pub(crate) fn begin_run(&self, config: EventRunConfig) -> io::Result<()> {
@@ -273,6 +289,7 @@ impl EventsView {
                         "all": { "type": "array", "items": { "type": "object" }, "description": "Arms as for --any; the session resumes once every arm has an event, or at the deadline with what arrived" },
                         "fields": { "type": "object", "description": "Optional field-equality filter JSON object" },
                         "where": { "type": "object", "description": "Optional payload filter JSON object, as in a subscription's where: dotted paths to a value, a list of alternatives, or one of {\"not\": ...}, {\"exists\": true}, {\"glob\": \"...\"}, {\"prefix\": \"...\"}, {\"contains\": \"...\"}" },
+                        "mail": { "type": "boolean", "description": "Wait until a standing watch holds mail; see /mailbox/help. Inside --any or --all, use the arm {\"mail\": true}" },
                         "deadline": { "type": "string", "description": "Optional RFC 3339 wait deadline" }
                     }
                 }),
@@ -545,6 +562,38 @@ impl View for PendingView {
                     "reason": reason,
                     "position": position,
                 }),
+                AttemptControl::Watch {
+                    handle,
+                    arm,
+                    position,
+                } => {
+                    let mut line = json!({
+                        "kind": "watch",
+                        "handle": handle,
+                        "type": arm.event_type(),
+                        "fields": arm.fields(),
+                        "position": position,
+                    });
+                    if !arm.filter().is_empty() {
+                        line["where"] = Value::Object(arm.filter().clone());
+                    }
+                    line
+                }
+                AttemptControl::Unwatch { handle, position } => json!({
+                    "kind": "unwatch",
+                    "handle": handle,
+                    "position": position,
+                }),
+                AttemptControl::Ack {
+                    event_ids,
+                    through,
+                    position,
+                } => json!({
+                    "kind": "ack",
+                    "ids": event_ids,
+                    "through": through,
+                    "position": position,
+                }),
             };
             bytes.extend_from_slice(&crate::documents::line(&line));
         }
@@ -645,7 +694,8 @@ fn stage_wait(
         resolver: config.children.as_ref(),
         input_cursor: config.trigger.cursor.unwrap_or(0),
     };
-    let (arms, mode) = match wait_arms(object, &children) {
+    let watching = || super::mailbox::watching(&state);
+    let (arms, mode) = match wait_arms(object, &children, &watching)? {
         Ok(arms) => arms,
         Err(error) => return Ok(Err(error)),
     };
@@ -755,9 +805,47 @@ impl Children<'_> {
 /// Reads what a wait listens for: one arm from `type`, `where` and `fields`,
 /// or the arms listed under `any` or `all`. A listed arm is an event, a
 /// child session, or every child still working.
+/// Reads the arms and mode of a wait. `watching` says whether the session
+/// holds a standing watch, without which a wait on the mailbox never ends.
 fn wait_arms(
     object: &Map<String, Value>,
     children: &Children<'_>,
+    watching: &dyn Fn() -> io::Result<bool>,
+) -> io::Result<Result<(Vec<WaitArm>, WaitMode), ActionError>> {
+    let mail = object.get("mail").and_then(Value::as_bool).unwrap_or(false);
+    let mailbox_arm = |field: &str| -> io::Result<Result<WaitArm, ActionError>> {
+        Ok(if watching()? {
+            Ok(WaitArm::mailbox())
+        } else {
+            Err(ActionError::validation(
+                "nothing is watched, so no mail can arrive; add a watch first with \
+                 /mailbox/watch",
+                Some(field.to_owned()),
+            ))
+        })
+    };
+    if mail {
+        if let Some(other) = ["type", "where", "fields", "any", "all"]
+            .into_iter()
+            .find(|key| object.contains_key(*key))
+        {
+            return Ok(Err(ActionError::validation(
+                format!(
+                    "--mail waits on the mailbox alone; to combine it with --{other}, put \
+                     {{\"mail\": true}} among the arms of --any or --all"
+                ),
+                Some("mail".to_owned()),
+            )));
+        }
+        return Ok(mailbox_arm("mail")?.map(|arm| (vec![arm], WaitMode::Any)));
+    }
+    Ok(listed_wait_arms(object, children, &mailbox_arm))
+}
+
+fn listed_wait_arms(
+    object: &Map<String, Value>,
+    children: &Children<'_>,
+    mailbox_arm: &dyn Fn(&str) -> io::Result<Result<WaitArm, ActionError>>,
 ) -> Result<(Vec<WaitArm>, WaitMode), ActionError> {
     let listed = match (object.get("any"), object.get("all")) {
         (Some(_any), Some(_all)) => {
@@ -814,6 +902,18 @@ fn wait_arms(
             (["children"], _, Some(Value::String(which))) if which == "all" => {
                 arms.extend(children.all().map_err(|error| located(index, error))?);
             }
+            (["mail"], _, _) if arm.get("mail") == Some(&Value::Bool(true)) => {
+                if arms.iter().any(WaitArm::is_mailbox) {
+                    return Err(located(
+                        index,
+                        ActionError::validation("the mailbox is one arm; list it once", None),
+                    ));
+                }
+                let arm = mailbox_arm(flag).map_err(|error| {
+                    ActionError::new(ActionErrorCode::Refused, error.to_string())
+                })?;
+                arms.push(arm.map_err(|error| located(index, error))?);
+            }
             _ => {
                 if let Some(unknown) = keys
                     .iter()
@@ -822,8 +922,8 @@ fn wait_arms(
                     return Err(ActionError::validation(
                         format!(
                             "arm {index} has an unknown key {unknown:?}; an arm is an event \
-                             (type, where, fields), {{\"child\": \"<name>\"}} or \
-                             {{\"children\": \"all\"}}"
+                             (type, where, fields), {{\"child\": \"<name>\"}}, \
+                             {{\"children\": \"all\"}} or {{\"mail\": true}}"
                         ),
                         Some(flag.to_owned()),
                     ));
@@ -843,8 +943,17 @@ fn wait_arms(
 
 /// Reads one arm: an event type under `type_key`, with an optional `where`
 /// clause and optional exact `fields`.
-fn wait_arm(object: &Map<String, Value>, type_key: &str) -> Result<WaitArm, ActionError> {
+pub(super) fn wait_arm(
+    object: &Map<String, Value>,
+    type_key: &str,
+) -> Result<WaitArm, ActionError> {
     let event_type = required_string(object, type_key)?;
+    if event_type == ansi_dispatch::MAILBOX_ARM {
+        return Err(ActionError::validation(
+            format!("{event_type} is not an event type; wait on the mailbox with --mail"),
+            Some(type_key.to_owned()),
+        ));
+    }
     let fields = match object.get("fields") {
         Some(Value::Object(fields)) => fields.clone(),
         Some(_) => {
@@ -894,6 +1003,12 @@ fn stage_cancel(
             )));
         }
     };
+    if handle.starts_with("watch_") {
+        return Ok(Err(ActionError::validation(
+            "a standing watch is removed with /mailbox/unwatch --id <handle>",
+            Some("handle".to_owned()),
+        )));
+    }
     let mut state = state.lock().map_err(super::poison)?;
     let Some(config) = state.config.as_ref() else {
         return Ok(Err(ActionError::new(
@@ -1010,7 +1125,7 @@ mod child_arm_tests {
             resolver: Some(&resolver),
             input_cursor: 10,
         };
-        wait_arms(input.as_object().unwrap(), &children)
+        wait_arms(input.as_object().unwrap(), &children, &|| Ok(true)).unwrap()
     }
 
     fn joined(name: &str) -> WaitArm {
@@ -1080,7 +1195,9 @@ mod child_arm_tests {
             input_cursor: 10,
         };
         let input = json!({"all": [{"children": "all"}]});
-        let error = wait_arms(input.as_object().unwrap(), &children).unwrap_err();
+        let error = wait_arms(input.as_object().unwrap(), &children, &|| Ok(true))
+            .unwrap()
+            .unwrap_err();
         assert!(
             error
                 .message
@@ -1091,7 +1208,9 @@ mod child_arm_tests {
             resolver: None,
             input_cursor: 10,
         };
-        let error = wait_arms(input.as_object().unwrap(), &children).unwrap_err();
+        let error = wait_arms(input.as_object().unwrap(), &children, &|| Ok(true))
+            .unwrap()
+            .unwrap_err();
         assert!(error.message.contains("cannot look up its children"));
     }
 }

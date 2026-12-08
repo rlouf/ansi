@@ -4,6 +4,7 @@ pub(crate) mod agent_mounts;
 pub(crate) mod bins;
 pub(crate) mod context;
 pub(crate) mod events;
+pub(crate) mod mailbox;
 pub mod mcp;
 pub(crate) mod namespace;
 pub(crate) mod skills;

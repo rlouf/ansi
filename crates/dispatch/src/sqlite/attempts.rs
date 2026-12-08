@@ -519,7 +519,11 @@ impl Dispatch {
                         events.push(event);
                     }
                 }
-                AttemptControl::Publish { .. } | AttemptControl::Wait { .. } => {
+                AttemptControl::Publish { .. }
+                | AttemptControl::Wait { .. }
+                | AttemptControl::Watch { .. }
+                | AttemptControl::Unwatch { .. }
+                | AttemptControl::Ack { .. } => {
                     let event = completion_control_event(
                         identity,
                         control,

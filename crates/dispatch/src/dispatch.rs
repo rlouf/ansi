@@ -21,8 +21,9 @@ pub use self::cancellation::{
 pub use self::effect::{Effect, EffectDeliverySemantics, EffectStatus};
 pub use self::queue::{LockLease, QueueClaim, QueueItem, RoutingOutcome};
 pub use self::resource::{
-    DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,
-    ResourceCancellationStatus, ResourceKind, Wait, WaitArm, WaitMode, WaitStatus,
+    DeferredPublication, DeferredPublicationStatus, MAILBOX_ARM, MailMessage,
+    ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind, Wait, WaitArm, WaitMode,
+    WaitStatus, Watch,
 };
 pub use self::session::{
     Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,

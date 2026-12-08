@@ -17,6 +17,7 @@ mod agents;
 mod cancellation;
 mod children;
 mod lanes;
+mod mailbox;
 mod parking;
 mod selectors;
 

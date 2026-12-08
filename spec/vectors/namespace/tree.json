@@ -280,6 +280,46 @@
       "control"
     ],
     [
+      ".actions/mailbox",
+      "directory"
+    ],
+    [
+      ".actions/mailbox/ack",
+      "directory"
+    ],
+    [
+      ".actions/mailbox/ack/action.json",
+      "file"
+    ],
+    [
+      ".actions/mailbox/ack/call",
+      "control"
+    ],
+    [
+      ".actions/mailbox/unwatch",
+      "directory"
+    ],
+    [
+      ".actions/mailbox/unwatch/action.json",
+      "file"
+    ],
+    [
+      ".actions/mailbox/unwatch/call",
+      "control"
+    ],
+    [
+      ".actions/mailbox/watch",
+      "directory"
+    ],
+    [
+      ".actions/mailbox/watch/action.json",
+      "file"
+    ],
+    [
+      ".actions/mailbox/watch/call",
+      "control"
+    ],
+    [
       ".actions/sessions",
       "directory"
     ],
@@ -409,6 +449,34 @@
     ],
     [
       "help",
+      "file"
+    ],
+    [
+      "mailbox",
+      "directory"
+    ],
+    [
+      "mailbox/ack",
+      "file"
+    ],
+    [
+      "mailbox/help",
+      "file"
+    ],
+    [
+      "mailbox/pending",
+      "file"
+    ],
+    [
+      "mailbox/unwatch",
+      "file"
+    ],
+    [
+      "mailbox/watch",
+      "file"
+    ],
+    [
+      "mailbox/watches",
       "file"
     ],
     [
