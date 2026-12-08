@@ -319,7 +319,8 @@ impl ActorFilesystem {
         }
         let opened_reader = if let Content::Stream(stream) = &content {
             let stream = Arc::clone(stream);
-            let reader = tokio::task::spawn_blocking(move || stream.open())
+            let trusted = self.resolver.is_some();
+            let reader = tokio::task::spawn_blocking(move || stream.open_with_trust(trusted))
                 .await
                 .map_err(|_error| Error::No(rs9p::errno::EIO))?
                 .map_err(service_error)?;
@@ -1082,6 +1083,10 @@ fn service_error(error: io::Error) -> Error {
         rs9p::errno::EISDIR
     } else if kind == io::ErrorKind::NotADirectory {
         rs9p::errno::ENOTDIR
+    } else if kind == io::ErrorKind::Deadlock {
+        // A read that could never be served: the reader holds what the
+        // thing it waits for needs.
+        rs9p::errno::EDEADLK
     } else {
         rs9p::errno::EIO
     };

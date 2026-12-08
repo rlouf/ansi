@@ -190,7 +190,7 @@ pub(in crate::runtime) fn fill_agent_lane(
     Ok(claimed)
 }
 
-fn saturated_delegated_sessions(
+pub(in crate::runtime) fn saturated_delegated_sessions(
     dispatch: &Dispatch,
     state: &ActorState,
 ) -> Result<BTreeSet<String>, RuntimeError> {

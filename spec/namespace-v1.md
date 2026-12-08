@@ -92,6 +92,14 @@ queued, or parked on a wait, and then yields the completed answer of its
 latest turn, or nothing when that turn ended without one. `turns/{turn}/answer`
 keeps its meaning and follows one turn.
 
+A read of `result` or of `turns/{turn}/answer` by a session's own shell fails
+with `EDEADLK` when the session read cannot start while the reading turn
+runs: the reader is a delegated turn, the target has a turn queued, and
+either no delegated slot or job-tree allowance is left for it or the reader
+holds a lock it needs. Such a read would otherwise last until its command
+timed out. The reader is expected to end its turn on a wait instead. A
+trusted client holds nothing and always waits.
+
 The session's `status` summary agrees with `result`. While the session is
 parked on a wait its `status` field reads `waiting`, and `waiting_on` says in
 a few words what the wait names: an event type, `child <id>`, `mail`, or

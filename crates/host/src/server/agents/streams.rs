@@ -196,11 +196,40 @@ pub(super) struct Answer {
 
 impl Stream for Answer {
     fn open(&self) -> io::Result<Box<dyn Reader>> {
+        self.open_with_trust(true)
+    }
+
+    fn open_with_trust(&self, trusted: bool) -> io::Result<Box<dyn Reader>> {
         Ok(Box::new(AnswerReader {
             agents: Arc::clone(&self.agents),
             session: self.session.clone(),
             turn: self.turn,
+            trusted,
         }))
+    }
+}
+
+/// What a read that has nothing yet returns: `None`, so the client waits,
+/// unless the wait could never end.
+///
+/// A session's own shell that reads a child's answer keeps its turn, and so
+/// its delegated slot and its locks, while it reads. When the child needs
+/// one of them to start, the read fails at once with a deadlock error
+/// instead of lasting until the command times out. A frontend holds nothing
+/// and always waits.
+fn wait_or_refuse(agents: &Agents, target: &str, trusted: bool) -> io::Result<Option<Vec<u8>>> {
+    if trusted || agents.root_session == target {
+        return Ok(None);
+    }
+    match (agents.streams.dead_end)(&agents.root_session, target) {
+        None => Ok(None),
+        Some(reason) => Err(io::Error::new(
+            io::ErrorKind::Deadlock,
+            format!(
+                "{target} cannot start while this turn waits for it: {reason}; end the turn \
+                 on /events/wait --all '[{{\"children\": \"all\"}}]' instead"
+            ),
+        )),
     }
 }
 
@@ -208,6 +237,8 @@ struct AnswerReader {
     agents: Arc<Agents>,
     session: String,
     turn: usize,
+    /// Whether a frontend reads, which holds nothing a child could need.
+    trusted: bool,
 }
 
 impl Reader for AnswerReader {
@@ -247,7 +278,7 @@ impl Reader for AnswerReader {
             })
         })?;
         let Some(answer) = answer else {
-            return Ok(None);
+            return wait_or_refuse(&self.agents, &self.session, self.trusted);
         };
         let mut bytes = answer.into_bytes();
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
@@ -275,10 +306,15 @@ pub(super) struct SessionResult {
 
 impl Stream for SessionResult {
     fn open(&self) -> io::Result<Box<dyn Reader>> {
+        self.open_with_trust(true)
+    }
+
+    fn open_with_trust(&self, trusted: bool) -> io::Result<Box<dyn Reader>> {
         Ok(Box::new(SessionResultReader {
             agents: Arc::clone(&self.agents),
             session: self.session.clone(),
             resolved: None,
+            trusted,
         }))
     }
 }
@@ -290,6 +326,8 @@ struct SessionResultReader {
     /// it found, so a result read in several pieces is one answer even when
     /// the session takes another turn between them.
     resolved: Option<Vec<u8>>,
+    /// Whether a frontend reads, which holds nothing a child could need.
+    trusted: bool,
 }
 
 impl Reader for SessionResultReader {
@@ -328,7 +366,7 @@ impl Reader for SessionResultReader {
             Ok(Some(answer.unwrap_or_default()))
         })?;
         let Some(answer) = answer else {
-            return Ok(None);
+            return wait_or_refuse(&self.agents, &self.session, self.trusted);
         };
         let mut bytes = answer.into_bytes();
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {

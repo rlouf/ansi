@@ -42,7 +42,14 @@ use session::Agent;
 pub(crate) struct Streams {
     pub(crate) wake: Wake,
     pub(crate) progress: broadcast::Sender<AgentProgress>,
+    /// Says why a turn of the second session could never start while the
+    /// first keeps running, when that is so.
+    pub(crate) dead_end: DeadEnd,
 }
+
+/// Asks the runtime whether a read by one session of another's answer could
+/// ever be served: `(reader, target)` to the reason it could not.
+pub(crate) type DeadEnd = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// Sends one session-control request to the runtime actor.
 pub(crate) type SessionControl =
@@ -74,7 +81,10 @@ the children work, and the next turn receives each child's result. Prefer this f
 anything longer, and whenever you wait on several things: the same wait can also name an \
 event or your mailbox ({\"mail\": true}, see /mailbox/help).\n\
 A child may park too; you are told it is done when it comes to rest, not when its first \
-turn ends.\n\n\
+turn ends.\n\
+A read of answer or result that fails with \"Resource deadlock avoided\" means the child \
+cannot start while this turn runs: no delegated slot is free for it, or this turn holds a \
+lock it needs. Do not retry the read; park, and the child runs.\n\n\
 Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
 and direct 9P clients.\n";
 

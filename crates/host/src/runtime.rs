@@ -659,9 +659,23 @@ impl Runtime {
 
     /// What a session's `events` and `progress` files are served from.
     fn streams(&self) -> crate::agents::Streams {
+        let actor = self.sender.clone();
         crate::agents::Streams {
             wake: self.wake.readers(),
             progress: self.progress.sender.clone(),
+            // The actor knows what runs and what each turn holds. When it
+            // cannot be asked, the read simply waits, as it always did.
+            dead_end: Arc::new(move |reader, target| {
+                let (reply, receiver) = mpsc::channel();
+                actor
+                    .send(RuntimeCommand::DeadEnd {
+                        reader: reader.to_owned(),
+                        target: target.to_owned(),
+                        reply,
+                    })
+                    .ok()?;
+                receiver.recv().ok()?.ok().flatten()
+            }),
         }
     }
 

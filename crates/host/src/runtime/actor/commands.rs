@@ -101,6 +101,13 @@ pub(super) fn handle_command(
         RuntimeCommand::Status { reply } => {
             let _sent = reply.send(status(dispatch, wake, state));
         }
+        RuntimeCommand::DeadEnd {
+            reader,
+            target,
+            reply,
+        } => {
+            let _sent = reply.send(dead_end(dispatch, state, &reader, &target));
+        }
         RuntimeCommand::TickSchedules { now_ms, reply } => {
             let result = tick_schedules(dispatch, state, now_ms);
             if result.is_ok() {

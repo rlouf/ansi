@@ -8,9 +8,11 @@ use std::io::Write;
 use std::time::Instant;
 
 mod commands;
+mod dead_end;
 mod ingress;
 mod refresh;
 use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
+pub(super) use dead_end::dead_end;
 pub(super) use ingress::*;
 pub(super) use refresh::*;
 
@@ -33,6 +35,13 @@ pub(super) enum RuntimeCommand {
     },
     Status {
         reply: mpsc::Sender<Result<RuntimeStatus, RuntimeError>>,
+    },
+    /// Asks why a turn of `target` could never start while `reader` keeps
+    /// running; the reply is `None` when it can.
+    DeadEnd {
+        reader: String,
+        target: String,
+        reply: mpsc::Sender<Result<Option<String>, RuntimeError>>,
     },
     TickSchedules {
         now_ms: i64,
