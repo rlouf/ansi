@@ -234,3 +234,240 @@ fn tree_max_executing_caps_one_tree_without_blocking_unrelated_trees() {
     assert!(third == first_a || third == second_a);
     runtime.shutdown().unwrap();
 }
+
+/// A manager turn on `parent` with three admitted children, and what its
+/// agents report. The manager's first turn ends on a wait for every child;
+/// `scripted` says how long each turn holds before it finishes.
+struct Managed {
+    _temporary: TempDir,
+    runtime: Runtime,
+    children: Vec<String>,
+    reports: mpsc::Receiver<(String, String, Map<String, Value>)>,
+    manager_may_wait: Arc<std::sync::atomic::AtomicBool>,
+    children_may_finish: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn managed(deadline_after_ms: Option<i64>) -> Managed {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (temporary, runtime, mut request) = child_runtime();
+    let children: Vec<String> = (0..3)
+        .map(|index| {
+            request["key"] = Value::String(format!("report-{index}"));
+            runtime
+                .session_control(request.as_object().unwrap().clone())
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let revision = project(&temporary.path().join("repository"));
+    let message = ansi_dispatch::SessionMessageRequest::new(
+        "manage",
+        "worker",
+        "parent".parse().unwrap(),
+        revision.revision_id(),
+        "manager-run".parse().unwrap(),
+    );
+    let now = current_time_ms().unwrap();
+    let identities = ansi_dispatch::SessionMessageIdentities::new(
+        runtime_identity(now),
+        runtime_identity(now),
+        runtime_identity(now),
+    );
+    runtime
+        .mutate(move |dispatch| dispatch.submit_session_message(&message, identities))
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().unwrap();
+
+    let readers = Arc::new(std::sync::OnceLock::<Arc<crate::journal_read::SharedReaders>>::new());
+    let journal = Arc::clone(&readers);
+    let (report, reports) = mpsc::channel();
+    let manager_may_wait = Arc::new(AtomicBool::new(false));
+    let children_may_finish = Arc::new(AtomicUsize::new(0));
+    let (may_wait, may_finish) = (
+        Arc::clone(&manager_may_wait),
+        Arc::clone(&children_may_finish),
+    );
+    let order = children.clone();
+    let hold = move |ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let runtime = Runtime::start_with_test_agent_runner(
+        temporary.path().join("ansi.sqlite"),
+        revision,
+        Arc::new(move |task, _cancellation| {
+            let kind = task.event.event_type.clone();
+            report
+                .send((
+                    task.session_id.clone(),
+                    kind.clone(),
+                    task.event.payload.clone(),
+                ))
+                .unwrap();
+            if let Some(index) = order.iter().position(|child| *child == task.session_id) {
+                // The first `children_may_finish` children are let go.
+                hold(&|| may_finish.load(Ordering::SeqCst) > index);
+                return completed_agent_execution();
+            }
+            if kind.starts_with("runtime.wait.") {
+                return completed_agent_execution();
+            }
+            hold(&|| may_wait.load(Ordering::SeqCst));
+            let journal = loop {
+                if let Some(journal) = journal.get() {
+                    break journal;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            let known = journal
+                .read(|dispatch| crate::services::events::child_states(dispatch, "parent"))
+                .unwrap();
+            let arms = crate::services::events::arms_for_children(
+                &known,
+                task.event.cursor.expect("the turn's input is journaled"),
+            );
+            let deadline = deadline_after_ms
+                .map(|after| format_timestamp(current_time_ms().unwrap() + after).unwrap());
+            let qid: QueueItemId = task.queue_item_id.parse().unwrap();
+            AgentExecution::Completed(AttemptCompletion::new(
+                "2026-08-13T00:00:00Z",
+                ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![ansi_dispatch::AttemptControl::wait_set(
+                    ansi_dispatch::wait_handle(&qid, 0).to_string(),
+                    arms,
+                    ansi_dispatch::WaitMode::All,
+                    deadline,
+                    0,
+                )],
+            ))
+        }),
+    )
+    .unwrap();
+    let _set = readers.set(runtime.readers());
+    Managed {
+        _temporary: temporary,
+        runtime,
+        children,
+        reports,
+        manager_may_wait,
+        children_may_finish,
+    }
+}
+
+impl Managed {
+    /// Waits for the manager's next turn and returns what it was given.
+    fn continuation(&self) -> (String, Map<String, Value>) {
+        loop {
+            let (session, kind, payload) =
+                self.reports.recv_timeout(Duration::from_secs(10)).unwrap();
+            if session == "parent" && kind.starts_with("runtime.wait.") {
+                return (kind, payload);
+            }
+        }
+    }
+
+    fn wait_until(&self, what: &str, ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The child sessions whose results a continuation carries.
+    fn reported(payload: &Map<String, Value>) -> Vec<String> {
+        let mut sessions: Vec<String> = payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                assert_eq!(message["event_type"], "ansi.job.joined");
+                assert_eq!(message["payload"]["result"]["status"], "completed");
+                message["payload"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        sessions.sort();
+        sessions
+    }
+}
+
+#[test]
+fn a_manager_parks_on_its_children_and_resumes_once_with_every_result() {
+    use std::sync::atomic::Ordering;
+    let managed = managed(None);
+    managed.manager_may_wait.store(true, Ordering::SeqCst);
+    managed.wait_until("the manager never parked", || {
+        managed.runtime.status().unwrap().active_waits == 1
+    });
+    // The manager's turn is over: only its three children hold a slot.
+    assert_eq!(managed.runtime.status().unwrap().active_agents, 3);
+
+    managed.children_may_finish.store(3, Ordering::SeqCst);
+    let (kind, payload) = managed.continuation();
+    assert_eq!(kind, "runtime.wait.matched");
+    let mut expected = managed.children.clone();
+    expected.sort();
+    assert_eq!(Managed::reported(&payload), expected);
+    // One continuation, not one per child.
+    assert!(
+        managed
+            .reports
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    managed.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_manager_whose_deadline_passes_gets_what_finished_and_who_did_not() {
+    use std::sync::atomic::Ordering;
+    let managed = managed(Some(400));
+    managed.manager_may_wait.store(true, Ordering::SeqCst);
+    managed.children_may_finish.store(2, Ordering::SeqCst);
+
+    let (kind, payload) = managed.continuation();
+    assert_eq!(kind, "runtime.wait.timed_out");
+    let mut finished = managed.children[..2].to_vec();
+    finished.sort();
+    assert_eq!(Managed::reported(&payload), finished);
+    let unsatisfied = payload["unsatisfied"].as_array().unwrap();
+    assert_eq!(unsatisfied.len(), 1);
+    assert_eq!(
+        unsatisfied[0]["fields"]["session_id"],
+        managed.children[2].as_str()
+    );
+    managed.children_may_finish.store(3, Ordering::SeqCst);
+    managed.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_wait_on_children_that_already_finished_resumes_when_the_turn_commits() {
+    use std::sync::atomic::Ordering;
+    let managed = managed(None);
+    managed.children_may_finish.store(3, Ordering::SeqCst);
+    let readers = managed.runtime.readers();
+    managed.wait_until("the children were never joined", || {
+        readers
+            .read(|dispatch| crate::services::events::child_states(dispatch, "parent"))
+            .unwrap()
+            .iter()
+            .all(|child| !child.pending && child.joined_cursor.is_some())
+    });
+
+    // Every child finished while the manager was still working.
+    managed.manager_may_wait.store(true, Ordering::SeqCst);
+    let (kind, payload) = managed.continuation();
+    assert_eq!(kind, "runtime.wait.matched");
+    assert_eq!(Managed::reported(&payload).len(), 3);
+    managed.runtime.shutdown().unwrap();
+}

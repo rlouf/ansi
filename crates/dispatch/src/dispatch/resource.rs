@@ -45,6 +45,8 @@ pub struct WaitArm {
     pub(crate) fields: Map<String, Value>,
     #[serde(default, rename = "where", skip_serializing_if = "Map::is_empty")]
     pub(crate) filter: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from_cursor: Option<u64>,
 }
 
 impl WaitArm {
@@ -58,7 +60,24 @@ impl WaitArm {
             event_type: event_type.into(),
             fields,
             filter,
+            from_cursor: None,
         }
+    }
+
+    /// Makes the arm listen from `cursor` instead of from where the wait
+    /// does. An arm on something that has already happened, such as a child
+    /// that finished before the turn began, names a position before it and
+    /// is satisfied as soon as the wait exists.
+    #[must_use]
+    pub fn listening_from(mut self, cursor: u64) -> Self {
+        self.from_cursor = Some(cursor);
+        self
+    }
+
+    /// Returns the position this arm listens from, when it differs from the
+    /// wait's.
+    pub fn from_cursor(&self) -> Option<u64> {
+        self.from_cursor
     }
 
     /// Returns the exact accepted event type.
@@ -124,9 +143,16 @@ pub struct Wait {
     pub(crate) arms: Vec<WaitArm>,
     #[serde(default)]
     pub(crate) mode: WaitMode,
+    #[serde(default)]
+    pub(crate) source_run_id: Option<String>,
 }
 
 impl Wait {
+    /// Returns the run of the turn that created the wait, when it had one.
+    pub fn source_run_id(&self) -> Option<&str> {
+        self.source_run_id.as_deref()
+    }
+
     /// Returns every arm of the wait, in the order it was authored. A wait
     /// on one event type has one arm; `event_type`, `fields` and `filter`
     /// describe the first.

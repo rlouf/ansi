@@ -81,8 +81,16 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
             Ok(Value::Object(filter)) => filter,
             _ => return Err(invalid_lifecycle(event, "where")),
         },
+        from_cursor: None,
     };
     let (arms, mode) = wait_arms(event, first)?;
+    // No arm listens from beyond the wait's own creation.
+    if arms.iter().any(|arm| {
+        arm.from_cursor
+            .is_some_and(|from| i64::try_from(from).map_or(true, |from| from > created_cursor))
+    }) {
+        return Err(invalid_lifecycle(event, "arms"));
+    }
     let arms_json =
         serde_json::to_string(&arms).map_err(|_error| invalid_lifecycle(event, "arms"))?;
     connection
@@ -92,9 +100,9 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 deadline_ms, source_queue_item_id, project_revision,
                 created_event_id, status, matched_event_id,
                 terminal_event_id, updated_at, where_json,
-                from_cursor, created_cursor, arms_json, mode
+                from_cursor, created_cursor, arms_json, mode, source_run_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                       'active', NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15)",
+                       'active', NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 handle,
                 agent_id,
@@ -111,6 +119,7 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 created_cursor,
                 arms_json,
                 mode.as_str(),
+                &event.run_id,
             ],
         )
         .map_err(|database| database_error("project wait creation", database))?;
@@ -136,7 +145,13 @@ fn wait_arms(event: &Event, first: WaitArm) -> Result<(Vec<WaitArm>, WaitMode), 
     };
     let arms: Vec<WaitArm> = serde_json::from_value(listed.clone())
         .map_err(|_error| invalid_lifecycle(event, "arms"))?;
-    if arms.is_empty() || arms.len() > MAX_WAIT_ARMS || arms[0] != first {
+    // The first arm is the one at the top of the payload; only its
+    // listening position, which the top has no place for, may differ.
+    let top = arms.first().map(|arm| WaitArm {
+        from_cursor: None,
+        ..arm.clone()
+    });
+    if arms.len() > MAX_WAIT_ARMS || top.as_ref() != Some(&first) {
         return Err(invalid_lifecycle(event, "arms"));
     }
     if arms

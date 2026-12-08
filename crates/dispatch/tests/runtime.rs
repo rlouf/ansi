@@ -3690,11 +3690,9 @@ fn a_delivery_pass_reads_only_what_the_journal_gained() {
     assert_eq!(resumed[0].payload["matched_event_id"], "comment-here");
 }
 
-#[test]
-fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
-    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-own");
-    let session = "agent/worker/evt-mail-own";
-    let own = |id: &str| Event {
+/// A note in `session`, written by `run` when the turn itself wrote it.
+fn note(id: &str, session: &str, run: Option<&str>) -> Event {
+    Event {
         id: id.to_owned(),
         event_type: "ansi.note".to_owned(),
         source: "ansi".to_owned(),
@@ -3702,26 +3700,146 @@ fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
         idempotency_key: Some(format!("note:{id}")),
         caused_by: None,
         session_id: Some(session.to_owned()),
-        run_id: None,
+        run_id: run.map(str::to_owned),
         turn_id: None,
         timestamp_ms: 300,
         cursor: None,
-    };
-    dispatch.append_trusted_event(own("note-before")).unwrap();
+    }
+}
+
+/// The run of the one attempt that has started in `dispatch`.
+fn running_run(dispatch: &Dispatch) -> String {
+    dispatch
+        .list_events(&EventFilter {
+            event_type: Some("runtime.attempt.started".to_owned()),
+            ..EventFilter::default()
+        })
+        .unwrap()[0]
+        .run_id
+        .clone()
+        .unwrap()
+}
+
+#[test]
+fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-own");
+    let session = "agent/worker/evt-mail-own";
+    let run = running_run(&dispatch);
+    dispatch
+        .append_trusted_event(note("note-before", session, Some(&run)))
+        .unwrap();
     complete_with_wait(
         &mut dispatch,
         &claim,
         "mail-own",
         AttemptControl::wait("wait-own", "ansi.note", Map::new(), None, 0),
     );
+    assert_eq!(
+        dispatch.list_waits().unwrap()[0].source_run_id(),
+        Some(run.as_str())
+    );
     let mut scan = MailScan::default();
     assert!(deliver(&mut dispatch, &mut scan).is_empty());
 
-    // Another session's note from the same stretch of the journal would have
-    // counted; the session's own counts once the wait exists.
-    dispatch.append_trusted_event(own("note-after")).unwrap();
+    // What the same run writes once the wait exists does count.
+    dispatch
+        .append_trusted_event(note("note-after", session, Some(&run)))
+        .unwrap();
     let resumed = deliver(&mut dispatch, &mut scan);
     assert_eq!(resumed[0].payload["matched_event_id"], "note-after");
+}
+
+#[test]
+fn what_the_runtime_records_for_a_session_during_its_turn_is_mail() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-session");
+    let session = "agent/worker/evt-mail-session";
+    // A fact about the session that its turn did not write, such as a
+    // child's join, arrives while the turn is running.
+    dispatch
+        .append_trusted_event(note("note-for-session", session, None))
+        .unwrap();
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-session",
+        AttemptControl::wait("wait-session", "ansi.note", Map::new(), None, 0),
+    );
+    let resumed = deliver(&mut dispatch, &mut MailScan::default());
+    assert_eq!(resumed[0].payload["matched_event_id"], "note-for-session");
+}
+
+#[test]
+fn an_arm_can_listen_from_before_its_turn_began() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    // Something happened before the turn that will wait for it began.
+    dispatch
+        .append_trusted_event(note("note-early", "another-session", None))
+        .unwrap();
+    let early = dispatch
+        .get_event("note-early")
+        .unwrap()
+        .unwrap()
+        .cursor
+        .unwrap();
+    let event_id = "evt-mail-arm".to_owned();
+    let queue_item_id = route_specific_work(
+        &mut dispatch,
+        Event {
+            id: event_id.clone(),
+            event_type: "work.requested".to_owned(),
+            source: "test".to_owned(),
+            payload: Map::new(),
+            idempotency_key: Some("ingress:mail-arm".to_owned()),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 100,
+            cursor: None,
+        },
+        "worker",
+        "agent/worker/evt-mail-arm",
+        None,
+    );
+    let claim = dispatch
+        .claim_next_queue_item(
+            "local",
+            ClaimToken::new("mail-arm-token").unwrap(),
+            1_000,
+            200,
+        )
+        .unwrap()
+        .unwrap();
+    dispatch
+        .start_claimed_attempt(
+            &claim,
+            201,
+            RuntimeEventIdentity::new("mail-arm-claimed", 201).unwrap(),
+            RuntimeEventIdentity::new("mail-arm-started", 202).unwrap(),
+            "2026-08-12T10:00:00Z",
+            None,
+        )
+        .unwrap();
+    assert!(
+        dispatch
+            .queue_item(&queue_item_id)
+            .unwrap()
+            .unwrap()
+            .input_cursor()
+            > early
+    );
+
+    // An arm that listened from the turn's input would never see the note.
+    let arm = WaitArm::new("ansi.note", Map::new(), Map::new()).listening_from(early - 1);
+    let events = complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-arm",
+        AttemptControl::wait_set("wait-arm", vec![arm.clone()], WaitMode::Any, None, 0),
+    );
+    assert_eq!(events[1].payload["arms"], json!([arm]));
+    let resumed = deliver(&mut dispatch, &mut MailScan::default());
+    assert_eq!(resumed[0].payload["matched_event_id"], "note-early");
 }
 
 #[test]
@@ -5970,7 +6088,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 12", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 13", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

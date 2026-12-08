@@ -284,7 +284,10 @@ in the requested message; full history is referenced rather than copied.
 Result and join identities are `job-result:<queue ID>` and `job-join:<queue ID>`.
 If result persistence precedes a crash, recovery reuses it to finish the join;
 repeated waits or attachments cannot create another join. Joins do not begin
-a model turn and are never synthetic tool results. Synchronous child stdout
+a model turn and are never synthetic tool results. A parent that ended its
+turn on a wait for the child is resumed by that wait: an arm on
+`ansi.job.joined` with the child's `session_id`, whose resolution carries the
+join as a message. Synchronous child stdout
 remains in the parent's actual Bash result. Descendant executed commands keep
 their own session/actor/execution IDs when projected into root shell history.
 
@@ -341,6 +344,14 @@ holds one active wait. For such a set `runtime.wait.matched` always carries
 under `arms`. When the deadline of a set passes, `runtime.wait.timed_out`
 carries the `messages` that had arrived and, under `unsatisfied`, each arm
 that had none, with its position as `arm`.
+
+An arm may carry its own `from_cursor` and then listens from there instead of
+from the wait's position; it must not lie beyond the wait's creation. The
+host uses it for an arm on a child whose every turn was joined before the
+waiting turn began, so that the arm is satisfied by that last join. An event
+that carries the run of the turn that created the wait counts only when it
+lies after the wait's creation; an event that carries no run or another one,
+such as a join, counts from the position the arm listens from.
 
 ### Model and tool calls, owned by the agent runner
 

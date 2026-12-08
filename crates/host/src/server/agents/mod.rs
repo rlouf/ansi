@@ -63,6 +63,11 @@ what the turn reports while it runs, item.json and attempts are the runtime's re
 To wait for a child's answer, read turns/N/answer. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
 record, and sessions/ its own children.\n\n\
+Reading turns/N/answer holds this turn until the child answers, which suits a child \
+that answers in seconds. For longer work, end the turn on a wait: after spawning, run \
+/events/wait --all '[{\"children\": \"all\"}]' (or name one with {\"child\": \"<name>\"}, \
+and add --deadline). The turn ends, nothing is held while the children work, and the next \
+turn receives each child's result.\n\n\
 Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
 and direct 9P clients.\n";
 

@@ -116,7 +116,7 @@ impl Dispatch {
                 .any(|arm| arrived.contains(&arm.event_type));
             let behind = known.is_none_or(|known| known.read < scan.head);
             if behind || news {
-                let after = known.map_or(0, |known| known.read).max(wait.from_cursor);
+                let after = known.map_or(0, |known| known.read).max(earliest_from(wait));
                 found.extend(mail_for_wait(&transaction, wait, after)?);
             }
             if !wait_is_satisfied(wait, &found) {
@@ -383,7 +383,7 @@ impl Dispatch {
         };
         validate_distinct_runtime_identities(&identities)?;
         // What a set had received when its deadline passed goes with it.
-        let mail = mail_for_wait(&transaction, &wait, wait.from_cursor)?;
+        let mail = mail_for_wait(&transaction, &wait, earliest_from(&wait))?;
         let timed_out = wait_timed_out_event(&identities[0], &wait, &mail)?;
         let timed_out = append_runtime_event(&transaction, timed_out)?.event;
         let continuation = wait_continuation_event(&identities[1], &wait, &timed_out);
@@ -589,20 +589,20 @@ fn next_future_queue_deadline(
 /// Whether `event` satisfies `arm` of `wait`.
 ///
 /// The event must have the arm's type, every authored field and every
-/// `where` predicate, and it must lie after the position the wait listens
-/// from. An event of the waiting session itself counts only once the wait
-/// exists: what a turn publishes before it waits is not its own answer. An
-/// event that is not journaled yet is about to be, after everything else.
+/// `where` predicate, and it must lie after the position the arm listens
+/// from, which is the wait's unless the arm names its own. An event the
+/// waiting turn wrote itself counts only once the wait exists: what a turn
+/// publishes before it waits is not its own answer. An event that is not
+/// journaled yet is about to be, after everything else.
 fn arm_accepts(wait: &Wait, arm: &WaitArm, event: &Event) -> bool {
     if event.event_type != arm.event_type {
         return false;
     }
     if let Some(cursor) = event.cursor {
-        let own = event.session_id.as_deref() == Some(wait.session_id.as_str());
-        let after = if own {
+        let after = if written_by_waiting_turn(wait, event) {
             wait.created_cursor
         } else {
-            wait.from_cursor
+            arm.from_cursor.unwrap_or(wait.from_cursor)
         };
         if cursor <= after {
             return false;
@@ -612,6 +612,26 @@ fn arm_accepts(wait: &Wait, arm: &WaitArm, event: &Event) -> bool {
         .iter()
         .all(|(key, value)| event.payload.get(key) == Some(value))
         && crate::routing::payload_matches_where(&event.payload, &arm.filter)
+}
+
+/// Whether the turn that created `wait` wrote `event`: the event carries
+/// that turn's run. What the runtime records for the session, such as a
+/// child's join, carries no run or another one, and is mail from the moment
+/// the turn took its input. A wait whose turn had no run is told apart by
+/// its session, as every wait was before runs were recorded.
+fn written_by_waiting_turn(wait: &Wait, event: &Event) -> bool {
+    match &wait.source_run_id {
+        Some(run) => event.run_id.as_deref() == Some(run.as_str()),
+        None => event.session_id.as_deref() == Some(wait.session_id.as_str()),
+    }
+}
+
+/// The earliest position an arm of `wait` listens from.
+fn earliest_from(wait: &Wait) -> u64 {
+    wait.arms
+        .iter()
+        .filter_map(|arm| arm.from_cursor)
+        .fold(wait.from_cursor, u64::min)
 }
 
 /// The arms of `wait` that `event` satisfies, by position.
@@ -648,7 +668,7 @@ fn matching_waits(
         if arms.is_empty() {
             continue;
         }
-        let mut mail = mail_for_wait(connection, &wait, wait.from_cursor)?;
+        let mut mail = mail_for_wait(connection, &wait, earliest_from(&wait))?;
         if event.cursor.is_none() {
             mail.push(Mail {
                 event: event.clone(),
