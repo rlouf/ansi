@@ -47,6 +47,8 @@ fn sample_task(root: &Path, frontmatter: &str, message: &str) -> AgentTask {
         event_schemas: BTreeMap::new(),
         event_sink: None,
         plugins: None,
+        project_config: None,
+        read_only: Vec::new(),
     }
 }
 

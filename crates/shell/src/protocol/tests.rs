@@ -832,6 +832,7 @@ async fn open_passes_env_to_bash_and_rejects_invalid_launch_options() {
 
     let requests = b"{\"type\":\"open\",\"id\":\"bad-env\",\"session\":\"bad1\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"env\":{\"1INVALID\":\"x\"}}\n\
 {\"type\":\"open\",\"id\":\"bad-cmd\",\"session\":\"bad2\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"command\":[\"\"]}\n\
+{\"type\":\"open\",\"id\":\"bad-read-only\",\"session\":\"bad3\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"read_only\":[\"../alpha\"]}\n\
 {\"type\":\"open\",\"id\":\"good\",\"session\":\"bash\",\"actor\":\"p-42\",\"workspace\":\"alpha\",\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:4242\"}}\n\
 {\"type\":\"exec\",\"id\":\"check\",\"session\":\"bash\",\"command\":\"printf '%s' \\\"$ANTHROPIC_BASE_URL\\\"\"}\n\
 {\"type\":\"close\",\"id\":\"close\",\"session\":\"bash\"}\n\
@@ -844,6 +845,10 @@ async fn open_passes_env_to_bash_and_rejects_invalid_launch_options() {
     );
     assert_eq!(
         response_code(response(&responses, "bad-cmd")),
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        response_code(response(&responses, "bad-read-only")),
         Some(ErrorCode::InvalidRequest)
     );
     assert!(matches!(

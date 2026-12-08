@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -39,6 +39,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) command: Vec<String>,
     /// Extra environment variables applied inside the session sandbox.
     pub(crate) env: BTreeMap<String, String>,
+    /// Workspace-relative paths mounted read-only over the writable workspace.
+    pub(crate) read_only: Vec<String>,
     /// Whether the host negotiated an active LLM reverse proxy for this VM.
     pub(crate) llm_proxy: bool,
 }
@@ -140,6 +142,26 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
     llm_proxy_socket: Option<&Path>,
 ) -> io::Result<Command> {
     validate_sandbox_paths(workspace, actor)?;
+    let read_only = read_only_binds(workspace, &options.read_only)?;
+    Ok(sandbox_command(
+        workspace,
+        actor,
+        oci_env,
+        options,
+        llm_proxy_socket,
+        &read_only,
+    ))
+}
+
+/// Builds the Bubblewrap command line for paths already checked.
+fn sandbox_command(
+    workspace: &Path,
+    actor: &Path,
+    oci_env: &[(String, String)],
+    options: &LaunchOptions,
+    llm_proxy_socket: Option<&Path>,
+    read_only: &[(PathBuf, String)],
+) -> Command {
     let mut command = Command::new(BWRAP_EXECUTABLE);
     command
         .env_clear()
@@ -200,9 +222,18 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
             "--bind",
         ])
         .arg(workspace)
-        .args(["/workspace", "--bind"])
-        .arg(actor)
-        .args(["/agent", "--proc", "/proc", "--dev", "/dev", "--clearenv"]);
+        .arg("/workspace");
+    for (source, destination) in read_only {
+        command.arg("--ro-bind").arg(source).arg(destination);
+    }
+    command.arg("--bind").arg(actor).args([
+        "/agent",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--clearenv",
+    ]);
 
     let mut path_value = "/usr/local/bin:/usr/bin:/bin:/run/bin".to_owned();
     for (key, value) in oci_env {
@@ -294,7 +325,49 @@ pub(crate) fn sandboxed_shell_command_for_oci_with_options(
         command.arg(&options.command[0]);
         command.args(&options.command[1..]);
     }
-    Ok(command)
+    command
+}
+
+/// Resolves the read-only mounts that lie over the writable workspace.
+///
+/// A path that does not exist is skipped: there is nothing to protect yet. A
+/// path reached through a symbolic link is refused, because a mount over a
+/// link would follow it, and the link itself would stay replaceable.
+pub(crate) fn read_only_binds(
+    workspace: &Path,
+    paths: &[String],
+) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut binds = Vec::new();
+    for path in paths {
+        let relative = Path::new(path);
+        if path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("read-only path {path:?} must stay inside the workspace"),
+            ));
+        }
+        let source = workspace.join(relative);
+        match std::fs::symlink_metadata(&source) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let resolved = source.canonicalize()?;
+        if resolved != source {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "read-only path {path:?} is a symbolic link or lies under one; \
+                     replace the link or remove the path from [sandbox] read_only"
+                ),
+            ));
+        }
+        binds.push((source, format!("/workspace/{path}")));
+    }
+    Ok(binds)
 }
 
 fn merge_oci_path(image_path: &str) -> String {

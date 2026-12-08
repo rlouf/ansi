@@ -417,6 +417,13 @@ impl Runtime {
                     return Err(std::io::Error::other("runtime stopped"));
                 };
                 environment.configure_context(session_id, false)?;
+                // A person runs this session; the workspace's `ansi.toml`
+                // says what it may write, and an unreadable one protects
+                // the default paths.
+                let read_only = crate::project_config::ProjectConfig::load(workspace)
+                    .map(|config| config.sandbox.read_only)
+                    .unwrap_or_else(|_| crate::project_config::SandboxConfig::default().read_only);
+                environment.configure_read_only(session_id, &read_only)?;
                 let interactive_agent = crate::builtin_agent::built_in_agent(
                     None,
                     ansi_interpreter::StepBudget::Unlimited,

@@ -51,6 +51,16 @@ pub struct ShellBackend {
     vms: Mutex<BTreeMap<PathBuf, SharedVm>>,
     socket: PathBuf,
     llm_proxy_socket: Option<PathBuf>,
+    /// Workspace paths each binding's shell mounts read-only, as last
+    /// configured; a binding never configured gets the default list.
+    read_only: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+/// The read-only paths of a shell whose revision never said otherwise.
+fn default_read_only() -> Vec<String> {
+    crate::project_config::DEFAULT_READ_ONLY_PATHS
+        .map(str::to_owned)
+        .to_vec()
 }
 
 struct SharedVm {
@@ -77,6 +87,7 @@ struct Session {
     incarnation: String,
     actor: String,
     workspace: String,
+    read_only: Vec<String>,
     launch: Option<PtyLaunch>,
     opened: bool,
     reset: bool,
@@ -84,11 +95,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(actor: String, workspace: String) -> Self {
+    fn new(actor: String, workspace: String, read_only: Vec<String>) -> Self {
         Self {
             incarnation: format!("shell-{}", uuid::Uuid::new_v4()),
             actor,
             workspace,
+            read_only,
             launch: None,
             opened: false,
             reset: false,
@@ -118,6 +130,7 @@ impl Session {
             workspace: self.workspace.to_string(),
             command,
             env,
+            read_only: self.read_only.clone(),
         };
         expect_opened(controller.request(open)?.wait(Duration::from_secs(15))?)?;
         self.opened = true;
@@ -170,6 +183,7 @@ impl ShellBackend {
             vms: Mutex::new(BTreeMap::new()),
             socket,
             llm_proxy_socket,
+            read_only: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -311,9 +325,16 @@ impl ShellBackend {
             unreachable!()
         };
         let actor = id.to_owned();
+        let read_only = self
+            .read_only
+            .lock()
+            .map_err(poison)?
+            .get(id)
+            .cloned()
+            .unwrap_or_else(default_read_only);
         let session = Arc::new(Binding {
             ownership: ownership::Ownership::new(),
-            process: Mutex::new(Session::new(actor, name)),
+            process: Mutex::new(Session::new(actor, name, read_only)),
         });
         vm.sessions.insert(id.to_owned(), Arc::clone(&session));
         Ok((Arc::clone(&vm.controller), session))
@@ -368,6 +389,39 @@ impl ShellBackend {
         }
         session.launch = Some(launch);
         session.reconcile(&controller)
+    }
+
+    /// Sets the workspace paths `id`'s shell mounts read-only.
+    ///
+    /// A shell already open with a different list is closed, so the next
+    /// command opens one with the new mounts and says that its state was
+    /// lost. A shell a terminal is attached to keeps its mounts until it
+    /// next opens.
+    pub fn configure_read_only(&self, id: &str, paths: &[String]) -> io::Result<()> {
+        self.read_only
+            .lock()
+            .map_err(poison)?
+            .insert(id.to_owned(), paths.to_vec());
+        let Ok((controller, binding)) = self.attached_session(id) else {
+            return Ok(());
+        };
+        let mut session = binding.process.lock().map_err(poison)?;
+        if session.read_only == paths {
+            return Ok(());
+        }
+        session.read_only = paths.to_vec();
+        if !session.opened || session.attached {
+            return Ok(());
+        }
+        let close = controller
+            .request(Request::Close {
+                id: String::new(),
+                session: session.incarnation.clone(),
+            })?
+            .wait(Duration::from_secs(15));
+        session.lost();
+        expect_closed(close?)?;
+        Ok(())
     }
 
     /// Gracefully closes an open VM session, freeing its slot in the controller.

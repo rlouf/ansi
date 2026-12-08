@@ -147,6 +147,27 @@ ansi runtime restart
 
 One lightweight VM serves all sessions in the runtime. By default, the VM shares the invoking workspace's parent directory with its trusted guest launcher so sibling projects can reuse the same VM without restarting — while each session's Bash shell is confined strictly to its own project at `/workspace`. Override the shared root with `ANSI_SHELL_WORKSPACE_ROOT` if needed.
 
+### What a session cannot write (`[sandbox]`)
+
+A session's shell can write anywhere in `/workspace` except the files ansi loads as the project's definition. By default these five paths are mounted read-only in every shell: `agents`, `skills`, `events`, `plugins` and `ansi.toml`. An agent can read its own instructions, the model profiles and the event schemas, but it cannot change them, and so cannot change what it is allowed to do.
+
+You edit those files from your own terminal, outside the VM, and the change applies when the runtime loads a new revision (`ansi runtime reload`). A running agent also takes its model profiles from the revision it was loaded with, not from `ansi.toml` on disk.
+
+To protect a different set of paths, or none, list them in `ansi.toml`:
+
+```toml
+[sandbox]
+# Paths relative to the workspace, on one line.
+read_only = ["agents", "ansi.toml", "policies"]
+# read_only = []   # leave the whole workspace writable
+```
+
+Three things to know:
+
+- A path that does not exist when a shell opens is not protected. Create the directory if you want it protected from the start.
+- A path that is a symbolic link, or lies under one, cannot be protected, and a shell refuses to open. Replace the link or remove the path from the list.
+- When the list changes, the next command in a running session opens a fresh shell, and says so.
+
 ### Platform notes
 
 - **macOS (Apple Silicon):** Uses `vfkit` (resolved from `ANSI_VFKIT`, `PATH`, or Homebrew).

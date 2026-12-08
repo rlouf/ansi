@@ -14,6 +14,8 @@ const MAX_LAUNCH_ARGS: usize = 256;
 const MAX_LAUNCH_ENV_VARS: usize = 64;
 const MAX_ENV_KEY_BYTES: usize = 128;
 const MAX_ENV_VALUE_BYTES: usize = 16 * 1024;
+const MAX_READ_ONLY_PATHS: usize = 64;
+const MAX_READ_ONLY_PATH_BYTES: usize = 1024;
 
 pub(super) fn parse_request(line: &str) -> Result<CommandRequest, String> {
     serde_json::from_str(line).map_err(|error| format!("invalid request: {error}"))
@@ -163,7 +165,9 @@ pub(super) fn select_actor(root: &Path, actor: &ActorId) -> Result<PathBuf, Stri
 pub(super) fn validate_launch_options(
     command: &[String],
     env: &BTreeMap<String, String>,
+    read_only: &[String],
 ) -> Result<(), String> {
+    validate_read_only(read_only)?;
     if command.len() > MAX_LAUNCH_ARGS {
         return Err(format!("command cannot exceed {MAX_LAUNCH_ARGS} arguments"));
     }
@@ -194,6 +198,35 @@ pub(super) fn validate_launch_options(
         }
         if value.len() > MAX_ENV_VALUE_BYTES || value.as_bytes().contains(&0) {
             return Err(format!("invalid env value for {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every read-only path names something inside the workspace:
+/// relative, with no empty, dot or parent components.
+fn validate_read_only(paths: &[String]) -> Result<(), String> {
+    if paths.len() > MAX_READ_ONLY_PATHS {
+        return Err(format!(
+            "read_only cannot exceed {MAX_READ_ONLY_PATHS} paths"
+        ));
+    }
+    for path in paths {
+        if path.is_empty() || path.len() > MAX_READ_ONLY_PATH_BYTES {
+            return Err(format!(
+                "read_only path must contain 1–{MAX_READ_ONLY_PATH_BYTES} bytes"
+            ));
+        }
+        let valid = path.split('/').all(|component| {
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && !component.contains('\0')
+        });
+        if !valid {
+            return Err(format!(
+                "read_only path {path:?} must be relative, without empty, dot or parent components"
+            ));
         }
     }
     Ok(())

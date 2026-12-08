@@ -187,6 +187,12 @@ pub struct ProjectRevision {
     event_schemas: EventRegistry,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agent_assets: BTreeMap<String, AgentAssets>,
+    /// The project's `ansi.toml` as it was loaded, empty when the file was
+    /// absent. Model profiles and the sandbox come from this copy, so an
+    /// edit on disk applies only when a new revision is loaded. `None` only
+    /// in revisions recorded before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_config: Option<String>,
 }
 
 fn event_registry_is_empty(registry: &EventRegistry) -> bool {
@@ -312,6 +318,22 @@ impl ProjectRevision {
         self.agent_assets.get(slug)
     }
 
+    /// Returns the `ansi.toml` this revision loaded, empty when there was
+    /// none, or `None` for a revision recorded before it was kept.
+    pub fn project_config(&self) -> Option<&str> {
+        self.project_config.as_deref()
+    }
+
+    /// Returns the workspace paths every session's shell mounts read-only.
+    pub fn read_only_paths(&self) -> Vec<String> {
+        self.project_config
+            .as_deref()
+            .and_then(|source| crate::project::config::parse_project_config(source).ok())
+            .unwrap_or_default()
+            .sandbox
+            .read_only
+    }
+
     /// Returns all pinned agent directory assets keyed by agent slug.
     pub fn all_agent_assets(&self) -> &BTreeMap<String, AgentAssets> {
         &self.agent_assets
@@ -383,6 +405,7 @@ impl ProjectRevision {
             return Err(ProjectError::new(unknown.join("; ")));
         }
         let event_schemas = load_event_schemas(&project_root)?;
+        let project_config = load_project_config(&project_root)?;
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
             version: ACTIVE_PROJECT_VERSION,
@@ -391,6 +414,7 @@ impl ProjectRevision {
             agents,
             event_schemas,
             agent_assets,
+            project_config: Some(project_config),
         };
         revision.validate_provider_references(&revision.project_root)?;
         revision.revision_id = revision.expected_id()?;
@@ -450,6 +474,14 @@ impl ProjectRevision {
                 )));
             }
         }
+        if let Some(source) = &self.project_config {
+            crate::project::config::parse_project_config(source).map_err(|error| {
+                ProjectError::new(format!(
+                    "active project '{}' has an invalid ansi.toml: {error}",
+                    path.display()
+                ))
+            })?;
+        }
         let expected = self.expected_id()?;
         if self.revision_id != expected {
             return Err(ProjectError::new(format!(
@@ -487,6 +519,11 @@ impl ProjectRevision {
                 })?,
             );
         }
+        if let Some(source) = &self.project_config
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("project_config".to_owned(), Value::String(source.clone()));
+        }
         let bytes = canonical_json(&value).map_err(|error| {
             ProjectError::new(format!("cannot calculate project revision id: {error}"))
         })?;
@@ -506,7 +543,12 @@ impl ProjectRevision {
             if agent.runner_kind().is_native()
                 && let Some(model) = &agent.model
             {
-                crate::model::validate_profile(model, &self.project_root).map_err(|error| {
+                crate::model::validate_loaded_profile(
+                    model,
+                    &self.project_root,
+                    self.project_config.as_deref(),
+                )
+                .map_err(|error| {
                     ProjectError::new(format!(
                         "active project '{}' has agent {:?} with unavailable model {:?}: {error}",
                         path.display(),
@@ -518,6 +560,26 @@ impl ProjectRevision {
         }
         Ok(())
     }
+}
+
+/// Reads `<project_root>/ansi.toml` for a revision to keep, or an empty
+/// string when the project has none. The file must parse, so a revision
+/// never runs with a sandbox it could not read.
+fn load_project_config(project_root: &Path) -> Result<String, ProjectError> {
+    let path = project_root.join("ansi.toml");
+    let source = match fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(ProjectError::new(format!(
+                "cannot read '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    crate::project::config::parse_project_config(&source)
+        .map_err(|error| ProjectError::new(format!("{}: {error}", path.display())))?;
+    Ok(source)
 }
 
 /// Loads opt-in JSON Schema files from `<project_root>/events/*.json`.
