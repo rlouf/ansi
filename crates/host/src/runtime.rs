@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ansi_dispatch::{
     AttemptCompletion, AttemptFailure, AttemptFailureCode, ClaimToken, Dispatch, QueueClaim,
-    QueueItemId, QueueLane, RetryPolicy, Route, RuntimeEventIdentity, route_event,
+    QueueItemId, QueueLane, RetryPolicy, Route, RuntimeEventIdentity,
 };
 use ansi_journal::{DraftEvent, Event, EventFilter};
 use ansi_manifest::AgentSpec;

@@ -138,3 +138,95 @@ fn a_standing_watch_delivers_what_arrived_between_two_waits() {
     assert_eq!(runtime.status().unwrap().active_waits, 0);
     runtime.shutdown().expect("shutdown");
 }
+
+/// One worker whose every event shares a session, subscribed to the event
+/// that opens its work and to the reply it will wait for.
+fn shared_session_project(root: &Path) -> ProjectRevision {
+    let agents = root.join("agents");
+    fs::create_dir_all(&agents).expect("agents directory");
+    fs::write(
+        agents.join("worker.md"),
+        "---\nname: Worker\ndescription: Routes events.\n\
+         subscribes: [example.created, approval.granted]\nsession: shared\n---\nWork.\n",
+    )
+    .expect("agent source");
+    ProjectRevision::load(root).expect("project revision")
+}
+
+#[test]
+fn a_reply_that_is_routed_to_a_parked_session_and_matches_its_wait_starts_one_turn() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        shared_session_project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            ran_tx.send(task.event.event_type.clone()).unwrap();
+            if task.event.event_type != "example.created" {
+                return completed_agent_execution();
+            }
+            let qid: QueueItemId = task.queue_item_id.parse().unwrap();
+            completed_with(vec![ansi_dispatch::AttemptControl::wait(
+                ansi_dispatch::wait_handle(&qid, 0).to_string(),
+                "approval.granted",
+                Map::new(),
+                None,
+                0,
+            )])
+        }),
+    )
+    .expect("runtime");
+
+    runtime.ingest(draft(1)).expect("ingest trigger");
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "example.created"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runtime.status().unwrap().active_waits == 0 {
+        assert!(std::time::Instant::now() < deadline, "the wait");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // The reply is both subscribed to by the session's agent and awaited by
+    // the session. It reaches the session once, as the match of its wait.
+    let reply = runtime
+        .ingest(DraftEvent {
+            event_type: "approval.granted".to_owned(),
+            source: "external".to_owned(),
+            payload: Map::new(),
+            idempotency_key: Some("approval:1".to_owned()),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+        })
+        .expect("ingest the reply");
+    assert_eq!(reply.route_count, 0);
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "runtime.wait.matched"
+    );
+    assert!(ran_rx.recv_timeout(Duration::from_millis(250)).is_err());
+
+    // With no wait to take it, the same kind of event is routed as a turn.
+    let again = runtime
+        .ingest(DraftEvent {
+            event_type: "approval.granted".to_owned(),
+            source: "external".to_owned(),
+            payload: Map::new(),
+            idempotency_key: Some("approval:2".to_owned()),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+        })
+        .expect("ingest another");
+    assert_eq!(again.route_count, 1);
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "approval.granted"
+    );
+    runtime.shutdown().expect("shutdown");
+}

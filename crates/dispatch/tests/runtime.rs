@@ -3546,6 +3546,21 @@ fn ingest_external(dispatch: &mut Dispatch, id: &str, event_type: &str, payload:
             cursor: None,
         })
         .unwrap();
+    // Nothing subscribes to it. Routing says so, which makes the event
+    // deliverable to waits and lifts the barrier it puts before later work.
+    route_to_nobody(dispatch, id);
+}
+
+/// Routes an ingress event nothing subscribes to, as the runtime does
+/// before it delivers mail.
+fn route_to_nobody(dispatch: &mut Dispatch, id: &str) {
+    dispatch
+        .route_ingress_event(
+            id,
+            &[],
+            &[RuntimeEventIdentity::new(format!("{id}-nobody"), 601).unwrap()],
+        )
+        .unwrap();
 }
 
 fn resume_for(dispatch: &mut Dispatch, event_id: &str) -> Vec<Event> {
@@ -4132,6 +4147,236 @@ fn a_watch_that_is_not_the_sessions_cannot_be_removed() {
     );
 }
 
+/// One agent whose every event shares a session, as a session keyed by an
+/// issue would: the event that opens the work and the replies to it.
+fn issue_routes() -> Vec<Route> {
+    vec![Route::new(
+        "worker",
+        vec![
+            EventPattern::new("issue.opened"),
+            EventPattern::new("linear.Comment"),
+        ],
+        SessionRule::Shared,
+        Vec::new(),
+        Some("revision-1".to_owned()),
+    )]
+}
+
+/// Ingests `event_type` and routes it as the runtime does: with the plan
+/// dispatch reports. Returns how many sessions were given a turn.
+fn ingest_and_route(
+    dispatch: &mut Dispatch,
+    id: &str,
+    event_type: &str,
+    payload: Value,
+    routes: &[Route],
+) -> usize {
+    dispatch
+        .ingest_event(Event {
+            id: id.to_owned(),
+            event_type: event_type.to_owned(),
+            source: "linear".to_owned(),
+            payload: payload.as_object().unwrap().clone(),
+            idempotency_key: Some(format!("delivery:{id}")),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 600,
+            cursor: None,
+        })
+        .unwrap();
+    let planned = dispatch.route_plan(id, routes).unwrap().len();
+    let identities: Vec<RuntimeEventIdentity> = (0..if planned > 1 { planned + 1 } else { 1 })
+        .map(|index| RuntimeEventIdentity::new(format!("{id}-route-{index}"), 601).unwrap())
+        .collect();
+    dispatch
+        .route_ingress_event(id, routes, &identities)
+        .unwrap()
+        .decisions()
+        .len()
+}
+
+/// A session opened by an issue that ended its first turn on `wait`.
+fn parked_on_issue(wait: AttemptControl) -> (Dispatch, SessionId) {
+    parked_on_issue_with(vec![wait])
+}
+
+/// A session opened by an issue whose first turn committed `controls`, the
+/// last of which is a wait.
+fn parked_on_issue_with(controls: Vec<AttemptControl>) -> (Dispatch, SessionId) {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let routes = issue_routes();
+    assert_eq!(
+        ingest_and_route(&mut dispatch, "opened", "issue.opened", json!({}), &routes),
+        1
+    );
+    let claim = start_next_turn(&mut dispatch, "opened");
+    complete_with(&mut dispatch, &claim, "opened", controls);
+    let session = dispatch.list_active_waits().unwrap()[0]
+        .session_id()
+        .clone();
+    (dispatch, session)
+}
+
+#[test]
+fn an_event_that_starts_a_turn_for_a_session_is_not_also_its_mail() {
+    // The session watches comments and is parked on something else.
+    let (mut dispatch, session) = parked_on_issue_with(vec![
+        comment_watch("watch-issue", 0),
+        AttemptControl::wait("wait-ready", "work.ready", Map::new(), None, 1),
+    ]);
+    // A comment is routed to it: the session gets a turn with the comment
+    // as its input, so the comment is not in its mailbox as well.
+    assert_eq!(
+        ingest_and_route(
+            &mut dispatch,
+            "routed-comment",
+            "linear.Comment",
+            json!({"data": {"issueId": "REM-78"}}),
+            &issue_routes()
+        ),
+        1
+    );
+    assert!(mail_ids(&dispatch, &session).is_empty());
+    // A comment nobody routes to the session is mail.
+    comment(&mut dispatch, "unrouted-comment");
+    assert_eq!(mail_ids(&dispatch, &session), ["unrouted-comment"]);
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(mail_ids(&dispatch, &session), ["unrouted-comment"]);
+}
+
+#[test]
+fn an_event_routed_to_a_session_whose_wait_takes_it_starts_one_turn() {
+    let (mut dispatch, session) = parked_on_issue(comment_wait("wait-reply"));
+    let routes = issue_routes();
+    let mut scan = MailScan::default();
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    // The reply is in the journal but not routed yet: it is not delivered,
+    // because routing decides first how the session gets it.
+    dispatch
+        .ingest_event(Event {
+            id: "reply".to_owned(),
+            event_type: "linear.Comment".to_owned(),
+            source: "linear".to_owned(),
+            payload: json!({"data": {"issueId": "REM-78"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            idempotency_key: Some("delivery:reply".to_owned()),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+            timestamp_ms: 600,
+            cursor: None,
+        })
+        .unwrap();
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    // The route matches, but the session's wait takes the event, so routing
+    // gives the session no turn for it.
+    assert!(dispatch.route_plan("reply", &routes).unwrap().is_empty());
+    dispatch
+        .route_ingress_event(
+            "reply",
+            &routes,
+            &[RuntimeEventIdentity::new("reply-route", 601).unwrap()],
+        )
+        .unwrap();
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[0].payload["matched_event_id"], "reply");
+
+    // One turn follows the first, and its input is the match.
+    let turns = dispatch.list_session_queue_items(&session).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].event_id(), resumed[0].id);
+    // A reply the session is not waiting for is routed to it as before.
+    assert_eq!(
+        ingest_and_route(
+            &mut dispatch,
+            "later",
+            "linear.Comment",
+            json!({"data": {"issueId": "REM-78"}}),
+            &routes
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_routed_turn_that_waits_again_replaces_the_older_wait() {
+    let (mut dispatch, session) = parked_on_issue(comment_wait("wait-old"));
+    let routes = issue_routes();
+    // A comment on another issue does not satisfy the wait. The route still
+    // matches, so the session gets a turn for it while its wait stays.
+    assert_eq!(
+        ingest_and_route(
+            &mut dispatch,
+            "elsewhere",
+            "linear.Comment",
+            json!({"data": {"issueId": "REM-1"}}),
+            &routes
+        ),
+        1
+    );
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+    assert_eq!(
+        dispatch.list_active_waits().unwrap()[0].handle(),
+        "wait-old"
+    );
+
+    // That turn ends on a wait of its own, and commits.
+    let claim = start_next_turn(&mut dispatch, "elsewhere");
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "elsewhere",
+        vec![AttemptControl::wait(
+            "wait-new",
+            "work.ready",
+            Map::new(),
+            None,
+            0,
+        )],
+    );
+    let statuses = |dispatch: &Dispatch| -> Vec<(String, WaitStatus)> {
+        dispatch
+            .list_waits()
+            .unwrap()
+            .iter()
+            .map(|wait| (wait.handle().to_owned(), wait.status()))
+            .collect()
+    };
+    let expected = vec![
+        ("wait-old".to_owned(), WaitStatus::Cancelled),
+        ("wait-new".to_owned(), WaitStatus::Active),
+    ];
+    let mut found = statuses(&dispatch);
+    found.sort_by_key(|(handle, _status)| handle != "wait-old");
+    assert_eq!(found, expected);
+    // The session waits for the new thing only.
+    assert_eq!(
+        dispatch.list_active_waits().unwrap()[0].session_id(),
+        &session
+    );
+    ingest_external(
+        &mut dispatch,
+        "reply-to-the-old-wait",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}}),
+    );
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+
+    // Replaying the journal replaces the older wait again.
+    dispatch.rebuild_projections().unwrap();
+    let mut rebuilt = statuses(&dispatch);
+    rebuilt.sort_by_key(|(handle, _status)| handle != "wait-old");
+    assert_eq!(rebuilt, expected);
+}
+
 #[test]
 fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
     let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-own");
@@ -4274,6 +4519,7 @@ fn mail_vector_resumes_a_wait_on_what_arrived_since_its_turns_input() {
                 cursor: None,
             })
             .unwrap();
+        route_to_nobody(dispatch, draft["id"].as_str().unwrap());
     };
     for draft in case["before"].as_array().unwrap() {
         ingest(&mut dispatch, draft);
@@ -4622,6 +4868,7 @@ fn wait_set_vector_resumes_when_every_arm_has_an_event() {
                 cursor: None,
             })
             .unwrap();
+        route_to_nobody(&mut dispatch, draft["id"].as_str().unwrap());
         resumed = deliver(&mut dispatch, &mut scan);
         assert_eq!(
             !resumed.is_empty(),
@@ -6607,7 +6854,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 14", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 15", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());
