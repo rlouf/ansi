@@ -58,13 +58,7 @@ pub(in crate::runtime) fn record_child_results(
             }
             let parked = match &parked {
                 Some(parked) => parked,
-                None => parked.insert(
-                    dispatch
-                        .list_active_waits()?
-                        .iter()
-                        .map(|wait| wait.session_id().as_str().to_owned())
-                        .collect(),
-                ),
+                None => parked.insert(dispatch.waiting_sessions()?),
             };
             if parked.contains(&child.session_id) {
                 continue;

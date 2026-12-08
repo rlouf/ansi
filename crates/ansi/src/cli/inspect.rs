@@ -101,14 +101,19 @@ pub(super) fn run_show(show: ShowArgs, shared: SharedArgs) -> Result<u8, CliErro
     show_session(&dispatch, &projection, &revisions, &workspace, &show)
 }
 
-/// The mail a session has not consumed, as `ansi show` lists it.
-fn pending_mail(dispatch: &Dispatch, session: &str) -> Result<Vec<Value>, CliError> {
+/// How many pending messages `ansi show` lists.
+const MAIL_SHOWN: usize = 50;
+
+/// The mail a session has not consumed, as `ansi show` lists it, and
+/// whether there is more than it lists.
+fn pending_mail(dispatch: &Dispatch, session: &str) -> Result<(Vec<Value>, bool), CliError> {
     let Ok(session) = session.parse::<ansi_dispatch::SessionId>() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
-    Ok(dispatch
-        .mailbox(&session, &[], &[])
-        .map_err(session_backend_error)?
+    let (mail, more) = dispatch
+        .mailbox(&session, &[], &[], MAIL_SHOWN)
+        .map_err(session_backend_error)?;
+    let mail = mail
         .iter()
         .map(|message| {
             let event = message.event();
@@ -120,11 +125,17 @@ fn pending_mail(dispatch: &Dispatch, session: &str) -> Result<Vec<Value>, CliErr
                 "watches": message.watches(),
             })
         })
-        .collect())
+        .collect();
+    Ok((mail, more))
 }
 
-fn render_mail(mail: &[Value]) -> String {
-    let mut text = format!("\nmail ({} pending)\n", mail.len());
+fn render_mail(mail: &[Value], more: bool) -> String {
+    let count = if more {
+        format!("{}+", mail.len())
+    } else {
+        mail.len().to_string()
+    };
+    let mut text = format!("\nmail ({count} pending)\n");
     for message in mail {
         text.push_str(&format!(
             "  {}  {}  from {}\n",
@@ -250,21 +261,22 @@ fn show_session(
     let session = resolve_show_session(projection, revisions, workspace, selector)?;
     let inspection = show_inspection(projection, &session, show)?;
     // The session as a whole shows its mailbox; one turn of it does not.
-    let mail = match inspection {
+    let (mail, more) = match inspection {
         InterpreterInspection::History(_) => pending_mail(dispatch, &session)?,
-        _ => Vec::new(),
+        _ => (Vec::new(), false),
     };
     if json_output {
         let mut view = json!({"session": session, "view": inspection});
         if !mail.is_empty() {
             view["mailbox"] = Value::Array(mail);
+            view["mailbox_more"] = Value::Bool(more);
         }
         println!("{}", serde_json::to_string(&view).map_err(io_error)?);
         return Ok(0);
     }
     println!("{}", render_inspection(&inspection));
     if !mail.is_empty() {
-        print!("{}", render_mail(&mail));
+        print!("{}", render_mail(&mail, more));
     }
     Ok(0)
 }
@@ -624,8 +636,9 @@ mod tests {
             json!({"id": "evt_2", "type": "note.posted", "source": "agent:reviewer"}),
         ];
         assert_eq!(
-            render_mail(&mail),
+            render_mail(&mail, false),
             "\nmail (2 pending)\n  evt_1  linear.Comment  from linear\n  evt_2  note.posted  from agent:reviewer\n"
         );
+        assert!(render_mail(&mail, true).starts_with("\nmail (2+ pending)\n"));
     }
 }

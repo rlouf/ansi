@@ -26,7 +26,7 @@ use self::load::{
 pub(super) use self::load::{load_waits, load_waits_for_session};
 pub use self::mailbox::MAX_WATCHES;
 use self::mailbox::{Listener, active_watches, mail_of_watches, watch_accepts};
-pub(super) use self::mailbox::{consume_input, index_mailbox_consumed, index_watch};
+pub(super) use self::mailbox::{consume_input, index_mailbox_consumed, index_watch, turn_ended};
 use super::journal::{
     append_runtime_event, entry_by_field, load_entries_matching,
     validate_distinct_runtime_identities,
@@ -124,8 +124,12 @@ impl Dispatch {
                         .any(|watch| arrived.contains(&watch.event_type)));
             let behind = known.is_none_or(|known| known.read < scan.head);
             if behind || news {
-                let after = known.map_or(0, |known| known.read).max(earliest_from(wait));
-                merge_mail(&mut found, mail_for_wait(&transaction, wait, after, head)?);
+                let read = known.map_or(0, |known| known.read);
+                let after = read.max(earliest_from(wait));
+                merge_mail(
+                    &mut found,
+                    mail_for_wait(&transaction, wait, after, read, head)?,
+                );
             }
             if !wait_is_satisfied(wait, &found) {
                 read.insert(wait.handle.clone(), WaitScan { read: head, found });
@@ -172,7 +176,9 @@ impl Dispatch {
     ///
     /// Reading consumes nothing. `staged` adds watches that are not
     /// journaled yet and `removed` hides watches by handle, so a running
-    /// turn sees the mailbox as its own staged changes will leave it.
+    /// turn sees the mailbox as its own staged changes will leave it. At
+    /// most `limit` messages are returned, with whether there are more, and
+    /// the journal is read only as far as that takes.
     ///
     /// # Errors
     ///
@@ -183,11 +189,33 @@ impl Dispatch {
         session_id: &SessionId,
         staged: &[Watch],
         removed: &[String],
-    ) -> Result<Vec<MailMessage>, DispatchError> {
+        limit: usize,
+    ) -> Result<(Vec<MailMessage>, bool), DispatchError> {
         let mut watches = active_watches(&self.connection, session_id)?;
         watches.retain(|watch| !removed.contains(&watch.handle));
         watches.extend(staged.iter().cloned());
-        mail_of_watches(&self.connection, session_id, &watches)
+        mail_of_watches(&self.connection, session_id, &watches, 0, limit)
+    }
+
+    /// Returns the sessions that hold an active wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the projection cannot be read.
+    pub fn waiting_sessions(&self) -> Result<BTreeSet<String>, DispatchError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT session_id FROM waits WHERE status = 'active'")
+            .map_err(|database| database_error("prepare waiting sessions", database))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|database| database_error("read waiting sessions", database))?;
+        let mut sessions = BTreeSet::new();
+        for row in rows {
+            sessions
+                .insert(row.map_err(|database| database_error("read waiting session", database))?);
+        }
+        Ok(sessions)
     }
 
     /// Returns durable waits in creation order.
@@ -432,7 +460,7 @@ impl Dispatch {
         };
         validate_distinct_runtime_identities(&identities)?;
         // What a set had received when its deadline passed goes with it.
-        let mail = mail_for_wait(&transaction, &wait, earliest_from(&wait), u64::MAX)?;
+        let mail = mail_for_wait(&transaction, &wait, earliest_from(&wait), 0, u64::MAX)?;
         let timed_out = wait_timed_out_event(&identities[0], &wait, &mail)?;
         let timed_out = append_runtime_event(&transaction, timed_out)?.event;
         let continuation = wait_continuation_event(&identities[1], &wait, &timed_out);
@@ -712,7 +740,7 @@ fn matching_waits(
         if arms.is_empty() {
             continue;
         }
-        let mut mail = mail_for_wait(connection, &wait, earliest_from(&wait), u64::MAX)?;
+        let mut mail = mail_for_wait(connection, &wait, earliest_from(&wait), 0, u64::MAX)?;
         if event.cursor.is_none() {
             mail.push(Mail {
                 event: event.clone(),
@@ -783,11 +811,13 @@ fn event_types_after(
 }
 
 /// The events after `after` and up to `until` that satisfy an arm of
-/// `wait`, oldest first.
+/// `wait`, oldest first. The mailbox arm reads each watch from where it
+/// listens, or from `mail_after` when the wait was already read that far.
 fn mail_for_wait(
     connection: &Connection,
     wait: &Wait,
     after: u64,
+    mail_after: u64,
     until: u64,
 ) -> Result<Vec<Mail>, DispatchError> {
     let types: BTreeSet<&str> = wait
@@ -823,7 +853,14 @@ fn mail_for_wait(
     // each watch listens: it does not start over with the wait.
     if let Some(mailbox) = wait.arms.iter().position(WaitArm::is_mailbox) {
         let watches = active_watches(connection, &wait.session_id)?;
-        let held = mail_of_watches(connection, &wait.session_id, &watches)?
+        let (held, _more) = mail_of_watches(
+            connection,
+            &wait.session_id,
+            &watches,
+            mail_after,
+            usize::MAX,
+        )?;
+        let held = held
             .into_iter()
             .filter(|message| message.event.cursor.is_none_or(|cursor| cursor <= until))
             // The watches say what is mail; the wait adds that its own turn

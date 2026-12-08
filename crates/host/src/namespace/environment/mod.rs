@@ -122,9 +122,9 @@ impl Environment {
         self.namespace.clear_events(id)
     }
 
-    /// Counts the mail the session's running turn has not consumed.
-    pub(crate) fn pending_mail(&self, id: &str) -> io::Result<Option<usize>> {
-        self.namespace.pending_mail(id)
+    /// What the usage meter says about the mail of the session's running turn.
+    pub(crate) fn mail_note(&self, id: &str) -> io::Result<Option<String>> {
+        self.namespace.mail_note(id)
     }
 
     pub(crate) fn from_environment(namespace: Arc<Namespace>) -> io::Result<Arc<Self>> {

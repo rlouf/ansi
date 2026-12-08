@@ -106,7 +106,7 @@ a turn `pending` and `watches` are empty and the commands are refused.
 | Path | Action | Purpose |
 | --- | --- | --- |
 | `mailbox/help` | — | How watches, mail and waiting on mail fit together |
-| `mailbox/pending` | — | Unconsumed mail, oldest first, one message a line: id, type, source, age. At most 50 lines, then a count of the rest. Reading consumes nothing |
+| `mailbox/pending` | — | Unconsumed mail, oldest first, one message a line: id, type, source, age. At most 50 messages, then a line that says there are more; acknowledging what is shown brings the rest into view. Reading consumes nothing |
 | `mailbox/{event id}` | — | One pending message as a JSON document: `id`, `type`, `source`, `payload`, `caused_by`, `timestamp_ms`, and the `watches` that caught it. Listed for ids that can name a file |
 | `mailbox/watches` | — | The session's standing watches, one a line: handle, type, `fields` and `where` when set, and `(staged)` for one this turn added |
 | `mailbox/watch` | `.actions/mailbox/watch` | Stage a standing watch: `type`, optional `fields` and `where` as for `events/wait`. Refused for runtime events, for a watch the session already holds, and past 16 watches |
@@ -125,7 +125,8 @@ It is refused when the session holds no watch. The messages a resumed wait
 hands to the next turn leave the mailbox.
 
 The usage meter line appended to a tool result ends with `| mail N` when the
-running turn has `N` pending messages.
+running turn has `N` pending messages, and with `| mail 50+` when it has more
+than `pending` lists. A mailbox is never read further than that.
 
 ## 8. Conformance
 

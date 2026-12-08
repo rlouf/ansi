@@ -236,11 +236,7 @@ pub(super) fn tree_outstanding(
     root: &str,
 ) -> Result<usize, RuntimeError> {
     // A child parked on a wait has no turn in the queue, and is not done.
-    let parked: BTreeSet<String> = dispatch
-        .list_active_waits()?
-        .iter()
-        .map(|wait| wait.session_id().as_str().to_owned())
-        .collect();
+    let parked = dispatch.waiting_sessions()?;
     let mut count = 0;
     for child in children {
         if child.root_session != root {

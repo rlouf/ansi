@@ -115,10 +115,21 @@ pub(in crate::sqlite) fn index_queue_item(
     let input_event_id = required_runtime_id(event, "event_id")?;
     let target_agent = required_payload_string(event, "target_agent", true)?;
     let status = lifecycle_queue_status(event)?;
-    if status == QueueItemStatus::Available
-        && let Some(session_id) = event.payload.get("session_id").and_then(Value::as_str)
-    {
-        crate::sqlite::resources::consume_input(connection, session_id, &input_event_id)?;
+    if let Some(session_id) = event.payload.get("session_id").and_then(Value::as_str) {
+        match status {
+            QueueItemStatus::Available => {
+                crate::sqlite::resources::consume_input(connection, session_id, &input_event_id)?;
+            }
+            // A turn that is over is a good moment to move the session's
+            // watches past what is not its mail any more.
+            QueueItemStatus::Completed
+            | QueueItemStatus::Failed
+            | QueueItemStatus::Cancelled
+            | QueueItemStatus::DeadLettered => {
+                crate::sqlite::resources::turn_ended(connection, session_id, event)?;
+            }
+            _ => {}
+        }
     }
     let pending_id = pending_queue_item_id(&input_event_id);
     if queue_item_id != pending_id {

@@ -741,8 +741,14 @@ fn a_running_turn_reads_watches_and_acknowledges_its_mailbox() {
     let input_cursor = comment("before-the-turn", "REM-78");
     let reader = {
         let dispatch = Arc::clone(&dispatch);
-        mailbox::MailReader::new(move |staged, removed| {
-            mailbox::read_mail(&dispatch.lock().unwrap(), "session-mail", staged, removed)
+        mailbox::MailReader::new(move |staged, removed, limit| {
+            mailbox::read_mail(
+                &dispatch.lock().unwrap(),
+                "session-mail",
+                staged,
+                removed,
+                limit,
+            )
         })
     };
     namespace
@@ -808,7 +814,10 @@ fn a_running_turn_reads_watches_and_acknowledges_its_mailbox() {
     assert!(lines[0].starts_with("after-the-turn-started  linear.Comment  from linear  "));
     assert!(lines[1].starts_with("a-second-reply  "));
     // The footer counts what the listing shows.
-    assert_eq!(namespace.pending_mail("session-mail").unwrap(), Some(2));
+    assert_eq!(
+        namespace.mail_note("session-mail").unwrap().as_deref(),
+        Some("mail 2")
+    );
     let listed = client.list(&format!("{actor}/mailbox")).unwrap();
     assert!(listed.contains(&"after-the-turn-started".to_owned()));
     let message: Value =
@@ -837,7 +846,10 @@ fn a_running_turn_reads_watches_and_acknowledges_its_mailbox() {
     )
     .unwrap();
     assert_eq!(acked["pending"], 1);
-    assert_eq!(namespace.pending_mail("session-mail").unwrap(), Some(1));
+    assert_eq!(
+        namespace.mail_note("session-mail").unwrap().as_deref(),
+        Some("mail 1")
+    );
     assert!(read(&mut client, "pending").starts_with("a-second-reply  "));
 
     // With a watch in place the turn can park on its mailbox.
@@ -861,7 +873,7 @@ fn a_running_turn_reads_watches_and_acknowledges_its_mailbox() {
     ));
     // Outside a turn there is no mailbox to read or change.
     assert_eq!(read(&mut client, "pending"), "");
-    assert_eq!(namespace.pending_mail("session-mail").unwrap(), None);
+    assert_eq!(namespace.mail_note("session-mail").unwrap(), None);
     assert!(
         mailbox_reply(
             &mut client,
@@ -885,8 +897,14 @@ fn a_watch_staged_and_removed_in_one_turn_leaves_nothing_to_commit() {
     let actor = binding.as_str();
     let mut client = ansi_ninep::Client::attach(namespace.server.socket(), "").unwrap();
     let dispatch = Arc::new(Mutex::new(Dispatch::open_in_memory().unwrap()));
-    let reader = mailbox::MailReader::new(move |staged, removed| {
-        mailbox::read_mail(&dispatch.lock().unwrap(), "session-undo", staged, removed)
+    let reader = mailbox::MailReader::new(move |staged, removed, limit| {
+        mailbox::read_mail(
+            &dispatch.lock().unwrap(),
+            "session-undo",
+            staged,
+            removed,
+            limit,
+        )
     });
     namespace
         .begin_events(
@@ -953,4 +971,111 @@ fn a_watch_staged_and_removed_in_one_turn_leaves_nothing_to_commit() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_long_mailbox_is_shown_up_to_a_bound_and_says_there_is_more() {
+    use ansi_dispatch::QueueItemId;
+    use serde_json::Map;
+    use std::sync::Mutex;
+
+    let namespace = namespace::Namespace::new().unwrap();
+    let binding = namespace.binding("session-long").unwrap();
+    let actor = binding.as_str();
+    let mut client = ansi_ninep::Client::attach(namespace.server.socket(), "").unwrap();
+    let dispatch = Arc::new(Mutex::new(Dispatch::open_in_memory().unwrap()));
+    let reader = {
+        let dispatch = Arc::clone(&dispatch);
+        mailbox::MailReader::new(move |staged, removed, limit| {
+            mailbox::read_mail(
+                &dispatch.lock().unwrap(),
+                "session-long",
+                staged,
+                removed,
+                limit,
+            )
+        })
+    };
+    namespace
+        .begin_events(
+            "session-long",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_evt_long_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-long".to_owned(),
+                trigger: Event {
+                    id: "evt_long".to_owned(),
+                    event_type: "session.message.requested".to_owned(),
+                    source: "ansi".to_owned(),
+                    payload: Map::new(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some("session-long".to_owned()),
+                    run_id: None,
+                    turn_id: None,
+                    timestamp_ms: 42,
+                    cursor: Some(0),
+                },
+                publishable: BTreeMap::new(),
+                allow_publish: true,
+                children: None,
+                mail: Some(reader),
+            },
+        )
+        .unwrap();
+    mailbox_reply(
+        &mut client,
+        actor,
+        "mailbox/watch",
+        json!({"type": "note.posted"}),
+    )
+    .unwrap();
+    for index in 0..53 {
+        dispatch
+            .lock()
+            .unwrap()
+            .ingest_event(Event {
+                id: format!("note-{index:02}"),
+                event_type: "note.posted".to_owned(),
+                source: "external".to_owned(),
+                payload: Map::new(),
+                idempotency_key: Some(format!("note:{index}")),
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: jiff::Timestamp::now().as_millisecond(),
+                cursor: None,
+            })
+            .unwrap();
+    }
+    let pending =
+        String::from_utf8(client.read(&format!("{actor}/mailbox/pending")).unwrap()).unwrap();
+    let lines: Vec<&str> = pending.lines().collect();
+    assert_eq!(lines.len(), 51);
+    assert!(lines[0].starts_with("note-00  "));
+    assert!(lines[49].starts_with("note-49  "));
+    assert_eq!(lines[50], "... and more; acknowledge some to see them");
+    assert_eq!(
+        namespace.mail_note("session-long").unwrap().as_deref(),
+        Some("mail 50+")
+    );
+    // Acknowledging through the last one shown brings the rest into view.
+    let acked = mailbox_reply(
+        &mut client,
+        actor,
+        "mailbox/ack",
+        json!({"through": "note-49"}),
+    )
+    .unwrap();
+    assert_eq!(acked["pending"], 3);
+    let pending =
+        String::from_utf8(client.read(&format!("{actor}/mailbox/pending")).unwrap()).unwrap();
+    assert_eq!(pending.lines().count(), 3);
+    assert!(pending.starts_with("note-50  "));
+    assert_eq!(
+        namespace.mail_note("session-long").unwrap().as_deref(),
+        Some("mail 3")
+    );
+    namespace.clear_events("session-long").unwrap();
 }
