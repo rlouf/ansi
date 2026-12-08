@@ -115,6 +115,11 @@ pub(in crate::sqlite) fn index_queue_item(
     let input_event_id = required_runtime_id(event, "event_id")?;
     let target_agent = required_payload_string(event, "target_agent", true)?;
     let status = lifecycle_queue_status(event)?;
+    if status == QueueItemStatus::Available
+        && let Some(session_id) = event.payload.get("session_id").and_then(Value::as_str)
+    {
+        crate::sqlite::resources::consume_input(connection, session_id, &input_event_id)?;
+    }
     let pending_id = pending_queue_item_id(&input_event_id);
     if queue_item_id != pending_id {
         connection

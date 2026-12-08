@@ -166,16 +166,7 @@ pub(in crate::sqlite) fn consume_delivered(
     let Some(session_id) = event.payload.get("session_id").and_then(Value::as_str) else {
         return Ok(());
     };
-    let watching: bool = connection
-        .query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM watches WHERE session_id = ?1 AND status = 'active'
-             )",
-            params![session_id],
-            |row| row.get(0),
-        )
-        .map_err(|database| database_error("read watches of resumed session", database))?;
-    if !watching {
+    if !watching(connection, session_id)? {
         return Ok(());
     }
     let mut ids: Vec<&str> = event
@@ -192,6 +183,31 @@ pub(in crate::sqlite) fn consume_delivered(
         );
     }
     consume(connection, session_id, ids)
+}
+
+/// Marks the input of a turn queued for `session_id` as consumed, when the
+/// session holds watches: an event that starts a turn is not also its mail.
+pub(in crate::sqlite) fn consume_input(
+    connection: &Connection,
+    session_id: &str,
+    event_id: &str,
+) -> Result<(), DispatchError> {
+    if watching(connection, session_id)? {
+        consume(connection, session_id, [event_id])?;
+    }
+    Ok(())
+}
+
+fn watching(connection: &Connection, session_id: &str) -> Result<bool, DispatchError> {
+    connection
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM watches WHERE session_id = ?1 AND status = 'active'
+             )",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read watches of session", database))
 }
 
 fn consume<'a>(

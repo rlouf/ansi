@@ -93,6 +93,17 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
     }
     let arms_json =
         serde_json::to_string(&arms).map_err(|_error| invalid_lifecycle(event, "arms"))?;
+    // A session holds one wait. A turn that ran while the session was parked,
+    // and ends on a wait of its own, replaces the older one: it ends as
+    // cancelled, with the new wait's creation as the fact that ended it.
+    connection
+        .execute(
+            "UPDATE waits
+             SET status = 'cancelled', terminal_event_id = ?1, updated_at = ?2
+             WHERE session_id = ?3 AND status = 'active'",
+            params![&event.id, event.timestamp_ms, session_id],
+        )
+        .map_err(|database| database_error("replace older wait", database))?;
     connection
         .execute(
             "INSERT INTO waits (

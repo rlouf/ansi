@@ -583,10 +583,9 @@ pub(in crate::runtime) fn route_unrouted(
     let event_ids = dispatch.unrouted_ingress_events()?;
     let mut route_count: usize = 0;
     for event_id in event_ids {
-        let event = dispatch
-            .get_event(&event_id)?
-            .ok_or_else(|| RuntimeError::new("an unrouted event is absent from the journal"))?;
-        let decisions = route_event(&event, routes)?;
+        // The plan dispatch will commit: it leaves out a session whose wait
+        // takes the event, which then reaches that session once.
+        let decisions = dispatch.route_plan(&event_id, routes)?;
         let identity_count = if decisions.len() > 1 {
             decisions.len() + 1
         } else {

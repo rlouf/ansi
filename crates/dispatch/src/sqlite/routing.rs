@@ -24,6 +24,7 @@ use super::journal::{
     same_logical_event, validate_event_identity,
 };
 use super::projection::index_event;
+use super::resources::wait_takes;
 use super::{Dispatch, DispatchError, database_error};
 use crate::dispatch::{QueueItem, RoutingOutcome, RuntimeEventIdentity};
 use crate::identity::{QueueItemId, SessionId, pending_queue_item_id, queue_item_idempotency_key};
@@ -105,7 +106,7 @@ impl Dispatch {
             });
         };
         let input = entry.event;
-        let mut decisions = route_event(&input, routes)?;
+        let mut decisions = planned_decisions(&transaction, &input, routes)?;
         let expected_identities = if decisions.len() > 1 {
             decisions.len() + 1
         } else {
@@ -158,6 +159,30 @@ impl Dispatch {
             .commit()
             .map_err(|error| database_error("commit route", error))?;
         Ok(RoutingOutcome { decisions, events })
+    }
+
+    /// Returns the route plan [`Dispatch::route_ingress_event`] will commit
+    /// for `event_id`, so a caller can supply the identities it needs.
+    ///
+    /// The plan leaves out a session whose active wait takes the event: that
+    /// session receives the event once, as the match of its wait, and not as
+    /// a routed turn as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the ingress event is missing, session
+    /// resolution fails, or a projection cannot be read.
+    pub fn route_plan(
+        &self,
+        event_id: &str,
+        routes: &[Route],
+    ) -> Result<Vec<crate::routing::RouteDecision>, DispatchError> {
+        let Some(entry) = entry_by_field(&self.connection, "event_id", event_id)? else {
+            return Err(DispatchError::IngressEventNotFound {
+                event_id: event_id.to_owned(),
+            });
+        };
+        planned_decisions(&self.connection, &entry.event, routes)
     }
 
     /// Returns ingress event ids whose unbound work items still await routing.
@@ -292,6 +317,22 @@ impl Dispatch {
             .map_err(|error| database_error("commit requeue", error))?;
         Ok(retained)
     }
+}
+
+/// The decisions routing `input` commits: every matching route, less the
+/// sessions whose active wait takes the event.
+fn planned_decisions(
+    connection: &Connection,
+    input: &Event,
+    routes: &[Route],
+) -> Result<Vec<crate::routing::RouteDecision>, DispatchError> {
+    let mut planned = Vec::new();
+    for decision in route_event(input, routes)? {
+        if !wait_takes(connection, decision.session_id(), input)? {
+            planned.push(decision);
+        }
+    }
+    Ok(planned)
 }
 
 fn lifecycle_for_route(

@@ -26,7 +26,7 @@ use self::load::{
 pub(super) use self::load::{load_waits, load_waits_for_session};
 pub use self::mailbox::MAX_WATCHES;
 use self::mailbox::{active_watches, mail_of_watches, watch_accepts};
-pub(super) use self::mailbox::{index_mailbox_consumed, index_watch};
+pub(super) use self::mailbox::{consume_input, index_mailbox_consumed, index_watch};
 use super::journal::{
     append_runtime_event, entry_by_field, load_entries_matching,
     validate_distinct_runtime_identities,
@@ -98,7 +98,7 @@ impl Dispatch {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|database| database_error("begin mail delivery", database))?;
-        let head = journal_head_cursor(&transaction)?;
+        let head = routed_head(&transaction, journal_head_cursor(&transaction)?)?;
         let waits = active_waits(&transaction)?;
         let arrived = if waits.is_empty() {
             BTreeSet::new()
@@ -125,7 +125,7 @@ impl Dispatch {
             let behind = known.is_none_or(|known| known.read < scan.head);
             if behind || news {
                 let after = known.map_or(0, |known| known.read).max(earliest_from(wait));
-                merge_mail(&mut found, mail_for_wait(&transaction, wait, after)?);
+                merge_mail(&mut found, mail_for_wait(&transaction, wait, after, head)?);
             }
             if !wait_is_satisfied(wait, &found) {
                 read.insert(wait.handle.clone(), WaitScan { read: head, found });
@@ -432,7 +432,7 @@ impl Dispatch {
         };
         validate_distinct_runtime_identities(&identities)?;
         // What a set had received when its deadline passed goes with it.
-        let mail = mail_for_wait(&transaction, &wait, earliest_from(&wait))?;
+        let mail = mail_for_wait(&transaction, &wait, earliest_from(&wait), u64::MAX)?;
         let timed_out = wait_timed_out_event(&identities[0], &wait, &mail)?;
         let timed_out = append_runtime_event(&transaction, timed_out)?.event;
         let continuation = wait_continuation_event(&identities[1], &wait, &timed_out);
@@ -727,7 +727,7 @@ fn matching_waits(
         if arms.is_empty() {
             continue;
         }
-        let mut mail = mail_for_wait(connection, &wait, earliest_from(&wait))?;
+        let mut mail = mail_for_wait(connection, &wait, earliest_from(&wait), u64::MAX)?;
         if event.cursor.is_none() {
             mail.push(Mail {
                 event: event.clone(),
@@ -797,11 +797,13 @@ fn event_types_after(
     Ok(types)
 }
 
-/// The events after `after` that satisfy an arm of `wait`, oldest first.
+/// The events after `after` and up to `until` that satisfy an arm of
+/// `wait`, oldest first.
 fn mail_for_wait(
     connection: &Connection,
     wait: &Wait,
     after: u64,
+    until: u64,
 ) -> Result<Vec<Mail>, DispatchError> {
     let types: BTreeSet<&str> = wait
         .arms
@@ -820,6 +822,9 @@ fn mail_for_wait(
             },
         )?;
         for entry in entries {
+            if entry.event.cursor.is_some_and(|cursor| cursor > until) {
+                continue;
+            }
             let arms = arms_accepting(wait, &entry.event);
             if !arms.is_empty() {
                 mail.push(Mail {
@@ -835,6 +840,7 @@ fn mail_for_wait(
         let watches = active_watches(connection, &wait.session_id)?;
         let held = mail_of_watches(connection, &wait.session_id, &watches)?
             .into_iter()
+            .filter(|message| message.event.cursor.is_none_or(|cursor| cursor <= until))
             .map(|message| Mail {
                 event: message.event,
                 arms: vec![mailbox],
@@ -844,6 +850,46 @@ fn mail_for_wait(
     }
     mail.sort_by_key(|message| message.event.cursor);
     Ok(mail)
+}
+
+/// Whether the active wait of `session_id` takes `event`: one of its arms
+/// accepts it. Routing leaves such a session out, so the event reaches it
+/// once, when the wait is satisfied.
+pub(super) fn wait_takes(
+    connection: &Connection,
+    session_id: &SessionId,
+    event: &Event,
+) -> Result<bool, DispatchError> {
+    let Some(wait) = active_wait_for_session(connection, session_id)? else {
+        return Ok(false);
+    };
+    if !arms_accepting(&wait, event).is_empty() {
+        return Ok(true);
+    }
+    Ok(wait.arms.iter().any(WaitArm::is_mailbox)
+        && active_watches(connection, session_id)?
+            .iter()
+            .any(|watch| watch_accepts(watch, event)))
+}
+
+/// The position below which every ingress event has been routed. Mail is
+/// delivered up to here only: routing decides first whether a session gets
+/// an event as a turn or as the match of its wait.
+fn routed_head(connection: &Connection, head: u64) -> Result<u64, DispatchError> {
+    let earliest: Option<i64> = connection
+        .query_row(
+            "SELECT MIN(input_cursor) FROM queue_items
+             WHERE status = 'pending' AND target_agent = ''",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read earliest unrouted event", database))?;
+    Ok(
+        match earliest.and_then(|cursor| u64::try_from(cursor).ok()) {
+            Some(unrouted) => head.min(unrouted.saturating_sub(1)),
+            None => head,
+        },
+    )
 }
 
 /// Adds `more` to `mail`. An event already there keeps one entry and gains

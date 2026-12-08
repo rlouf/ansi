@@ -343,6 +343,15 @@ more than one had arrived it also lists every one, oldest first, under
 `messages` (`event_id`, `event_type`, `payload`), and counts those beyond the
 bound of 32 in `messages_omitted`.
 
+An ingress event is delivered to waits only once it has been routed, so
+routing decides first how a session receives it. Routing leaves out a session
+whose active wait the event satisfies: that session receives the event once,
+as the match of its wait, and not as a routed turn as well. A session holds
+one wait: a `runtime.wait.created` for a session that already holds an active
+one replaces it, and the older wait ends as cancelled with that creation as
+its terminal fact. The input of a turn queued for a session that holds
+watches is consumed from its mail.
+
 A wait may listen on up to 16 arms. `runtime.wait.created` then lists them
 under `arms`, each with `event_type`, `fields` and an optional `where`, and
 names its `mode`: `any` when one arm with an event is enough, `all` when every
