@@ -16,7 +16,7 @@ use ansi_dispatch::{QueueItem, QueueItemStatus};
 use ansi_ninep::{Control, Entry, Listing, View};
 use serde_json::{Map, Value, json};
 
-use super::streams::{Answer, Events, Progress, turn_item};
+use super::streams::{Answer, Events, Progress, SessionResult, turn_item};
 use super::{Agents, AgentsListing};
 use crate::Projection;
 use crate::documents::{document, lines};
@@ -43,6 +43,7 @@ impl Listing for Agent {
             "status",
             "ctl",
             "turns",
+            "result",
             "events",
             "progress",
             "sessions",
@@ -86,6 +87,10 @@ impl Listing for Agent {
                 agents: Arc::clone(&self.agents),
                 session: self.session.clone(),
                 turn: None,
+            }))),
+            "result" => Some(Entry::Stream(Arc::new(SessionResult {
+                agents: Arc::clone(&self.agents),
+                session: self.session.clone(),
             }))),
             // The session's own children, this same listing one level down.
             "sessions" => Some(Entry::Directory(Arc::new(AgentsListing {

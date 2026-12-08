@@ -114,6 +114,10 @@
       "file"
     ],
     [
+      "sessions/{session}/result",
+      "file"
+    ],
+    [
       "sessions/{session}/session.json",
       "file"
     ],
@@ -449,6 +453,10 @@
     ],
     [
       "sessions/self/progress",
+      "file"
+    ],
+    [
+      "sessions/self/result",
       "file"
     ],
     [

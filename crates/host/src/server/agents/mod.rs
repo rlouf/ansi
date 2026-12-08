@@ -60,7 +60,9 @@ The turn is the unit. Each directory has turns/N/ for its turns, numbered from o
 input is the prompt, answer is the completed answer and a read of it waits until the \
 answer exists, status is queued, running, completed, cancelled, or failed, progress is \
 what the turn reports while it runs, item.json and attempts are the runtime's records. \
-To wait for a child's answer, read turns/N/answer. status at the top is the session's \
+To wait for a child's answer, read turns/N/answer. result is the answer the session came \
+to rest on: a read of it waits while the session is running, queued or parked on a wait, \
+so it follows a child through every turn it takes. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
 record, and sessions/ its own children.\n\n\
 Reading turns/N/answer holds this turn until the child answers, which suits a child \

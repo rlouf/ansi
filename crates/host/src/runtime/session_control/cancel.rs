@@ -18,6 +18,22 @@ pub(super) fn cancel_child_turns(
             break;
         }
     }
+    // A subtree that is cancelled stops waiting too: a session parked on a
+    // wait would otherwise resume later, into a tree that was told to stop.
+    if !children.is_empty() {
+        for wait in dispatch.list_active_waits()? {
+            if !sessions.contains(wait.session_id().as_str()) {
+                continue;
+            }
+            dispatch.cancel_resource(
+                wait.handle(),
+                Some("job subtree cancelled"),
+                None,
+                None,
+                runtime_identity(current_time_ms()?),
+            )?;
+        }
+    }
     for session in &sessions {
         append_child_fact(
             dispatch,

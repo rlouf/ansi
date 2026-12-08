@@ -5996,6 +5996,113 @@ fn delegated_requests_use_their_own_lane_including_legacy_jobs() {
 }
 
 #[test]
+fn a_resumed_wait_runs_in_the_lane_of_its_session() {
+    use ansi_dispatch::QueueLane;
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    // One session was admitted as a delegated job, the other by a person.
+    for (mode, context) in [
+        ("delegated", json!({"mode": "delegated"})),
+        ("direct", json!({})),
+    ] {
+        let request = SessionMessageRequest::new(
+            "work",
+            "worker",
+            format!("session-{mode}").parse().unwrap(),
+            "revision-1",
+            format!("run-{mode}").parse().unwrap(),
+        )
+        .with_context(context.as_object().unwrap().clone());
+        dispatch
+            .submit_session_message(
+                &request,
+                SessionMessageIdentities::new(
+                    RuntimeEventIdentity::new(format!("{mode}-cancelled"), 100).unwrap(),
+                    RuntimeEventIdentity::new(format!("{mode}-requested"), 101).unwrap(),
+                    RuntimeEventIdentity::new(format!("{mode}-available"), 102).unwrap(),
+                ),
+            )
+            .unwrap();
+    }
+    // Each takes its turn and ends it on a wait.
+    for (mode, lane) in [
+        ("delegated", QueueLane::Delegated),
+        ("direct", QueueLane::Interactive),
+    ] {
+        let claim = dispatch
+            .claim_next_queue_item_in_lane(
+                "worker",
+                ClaimToken::new(format!("first-{mode}")).unwrap(),
+                1_000,
+                200,
+                lane,
+            )
+            .unwrap()
+            .unwrap();
+        dispatch
+            .start_claimed_attempt(
+                &claim,
+                201,
+                RuntimeEventIdentity::new(format!("{mode}-claimed"), 201).unwrap(),
+                RuntimeEventIdentity::new(format!("{mode}-started"), 202).unwrap(),
+                "2026-08-12T10:00:00Z",
+                None,
+            )
+            .unwrap();
+        complete_with_wait(
+            &mut dispatch,
+            &claim,
+            mode,
+            AttemptControl::wait(format!("wait-{mode}"), "work.ready", Map::new(), None, 0),
+        );
+    }
+    ingest_external(&mut dispatch, "ready", "work.ready", json!({}));
+    // Nothing subscribes to the event; routing it lifts the barrier it puts
+    // in front of later work.
+    dispatch
+        .route_ingress_event(
+            "ready",
+            &[],
+            &[RuntimeEventIdentity::new("ready-unhandled", 700).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(deliver(&mut dispatch, &mut MailScan::default()).len(), 4);
+
+    let mut resumed = |lane: QueueLane, token: &str| {
+        dispatch
+            .claim_next_queue_item_in_lane(
+                "worker",
+                ClaimToken::new(token).unwrap(),
+                1_000,
+                900,
+                lane,
+            )
+            .unwrap()
+            .map(|claim| {
+                dispatch
+                    .queue_item(claim.queue_item_id())
+                    .unwrap()
+                    .unwrap()
+                    .session_id()
+                    .unwrap()
+                    .as_str()
+                    .to_owned()
+            })
+    };
+    assert_eq!(resumed(QueueLane::Interactive, "none"), None);
+    // The delegated session's continuation stays a delegated job; the
+    // other's is background work, as every continuation was.
+    assert_eq!(
+        resumed(QueueLane::Delegated, "resumed-delegated").as_deref(),
+        Some("session-delegated")
+    );
+    assert_eq!(resumed(QueueLane::Delegated, "no-more"), None);
+    assert_eq!(
+        resumed(QueueLane::Background, "resumed-direct").as_deref(),
+        Some("session-direct")
+    );
+}
+
+#[test]
 fn lanes_separate_direct_user_turns_from_routed_work() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     let session_id = SessionId::from_str("session-lanes").unwrap();

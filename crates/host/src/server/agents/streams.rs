@@ -265,6 +265,93 @@ impl Reader for AnswerReader {
     }
 }
 
+/// `result`: the answer the session came to rest on. A read waits while the
+/// session is running, queued or parked on a wait, so it follows a child
+/// through every turn it takes, where `turns/N/answer` follows one.
+pub(super) struct SessionResult {
+    pub(super) agents: Arc<Agents>,
+    pub(super) session: String,
+}
+
+impl Stream for SessionResult {
+    fn open(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(SessionResultReader {
+            agents: Arc::clone(&self.agents),
+            session: self.session.clone(),
+            resolved: None,
+        }))
+    }
+}
+
+struct SessionResultReader {
+    agents: Arc<Agents>,
+    session: String,
+    /// The answer, once the session was seen at rest. A reader keeps the one
+    /// it found, so a result read in several pieces is one answer even when
+    /// the session takes another turn between them.
+    resolved: Option<Vec<u8>>,
+}
+
+impl Reader for SessionResultReader {
+    fn read(&mut self, offset: u64, count: u32) -> io::Result<Option<Vec<u8>>> {
+        if let Some(bytes) = &self.resolved {
+            return Ok(Some(piece(bytes, offset, count)));
+        }
+        let session = self.session.clone();
+        let answer = self.agents.read(move |dispatch| {
+            let id = session
+                .parse::<ansi_dispatch::SessionId>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let status = dispatch.session_status(&id).map_err(io::Error::other)?;
+            if status.status() != ansi_dispatch::SessionActivityStatus::Idle {
+                return Ok(None);
+            }
+            let projection = Projection::new(dispatch);
+            let Some(last) = projection
+                .turns(&session)
+                .map_err(io::Error::other)?
+                .into_iter()
+                .next_back()
+            else {
+                return Ok(Some(String::new()));
+            };
+            let answer = match projection.turn_run(&last).map_err(io::Error::other)? {
+                Some(run) => {
+                    let events = projection.run_events(&run).map_err(io::Error::other)?;
+                    crate::projection::completed_answer(&events)
+                        .ok()
+                        .flatten()
+                        .map(str::to_owned)
+                }
+                None => None,
+            };
+            Ok(Some(answer.unwrap_or_default()))
+        })?;
+        let Some(answer) = answer else {
+            return Ok(None);
+        };
+        let mut bytes = answer.into_bytes();
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        let read = piece(&bytes, offset, count);
+        self.resolved = Some(bytes);
+        Ok(Some(read))
+    }
+
+    fn wake(&self) -> Wake {
+        self.agents.streams.wake.clone()
+    }
+}
+
+fn piece(bytes: &[u8], offset: u64, count: u32) -> Vec<u8> {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let end = start.saturating_add(count as usize).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
 /// One open of `progress`. The offset is ignored: what is transient has no
 /// position to return to. A reader that fell behind gets one gap line and
 /// continues with what is still held.

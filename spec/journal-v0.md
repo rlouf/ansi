@@ -281,6 +281,14 @@ in the requested message; full history is referenced rather than copied.
 | `result` | terminal child turn's queue/run, status, bounded summary, workspace, and trace reference |
 | `joined` | one compact result on the parent, keyed by child queue identity; source-labelled evidence at a coherent prompt boundary |
 
+A child is joined when its session comes to rest: its latest turn is terminal
+and the session has no active wait. A child that ends a turn on a wait is
+parked, and that turn is not joined; the turn that later resumes the wait is,
+once the session rests. A turn that a later turn follows is never joined.
+Cancelling a subtree cancels the active wait of every session in it. After
+runtime loss, a parked child whose parent was interrupted has its wait
+cancelled and is recorded as `interrupted`.
+
 Result and join identities are `job-result:<queue ID>` and `job-join:<queue ID>`.
 If result persistence precedes a crash, recovery reuses it to finish the join;
 repeated waits or attachments cannot create another join. Joins do not begin

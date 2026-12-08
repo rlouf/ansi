@@ -619,7 +619,8 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
             if arms.len() == 2 && arms[1].fields()["branch"] == "main"
     ));
 
-    // Delegated child guardrail refuses /events/publish and /events/wait.
+    // A delegated child returns its result to its parent: it cannot publish,
+    // but it can end its turn on a wait.
     namespace
         .begin_events(
             "session-events",
@@ -668,7 +669,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 },
             )
             .unwrap(),
-        ansi_ninep::ActionReply::Refused { .. }
+        ansi_ninep::ActionReply::Sync { .. }
     ));
     namespace.clear_events("session-events").unwrap();
     assert!(
