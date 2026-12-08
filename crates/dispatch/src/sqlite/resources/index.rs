@@ -45,6 +45,13 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
     let fields = required_payload_object(event, "fields")?;
     let fields_json =
         serde_json::to_string(&fields).map_err(|_error| invalid_lifecycle(event, "fields"))?;
+    let where_json = match event.payload.get("where") {
+        None => "{}".to_owned(),
+        Some(filter @ Value::Object(_)) => {
+            serde_json::to_string(filter).map_err(|_error| invalid_lifecycle(event, "where"))?
+        }
+        Some(_) => return Err(invalid_lifecycle(event, "where")),
+    };
     let deadline_ms = optional_payload_string(event, "deadline")?
         .map(|deadline| lifecycle_timestamp_ms(event, "deadline", &deadline))
         .transpose()?;
@@ -59,9 +66,9 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 handle, agent_id, session_id, event_type, fields_json,
                 deadline_ms, source_queue_item_id, project_revision,
                 created_event_id, status, matched_event_id,
-                terminal_event_id, updated_at
+                terminal_event_id, updated_at, where_json
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                       'active', NULL, NULL, ?10)",
+                       'active', NULL, NULL, ?10, ?11)",
             params![
                 handle,
                 agent_id,
@@ -73,6 +80,7 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 project_revision,
                 &event.id,
                 event.timestamp_ms,
+                where_json,
             ],
         )
         .map_err(|database| database_error("project wait creation", database))?;

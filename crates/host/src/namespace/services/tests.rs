@@ -408,6 +408,29 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
         ansi_ninep::ActionReply::Refused { .. }
     ));
 
+    // A where clause that could never match is refused before it is staged.
+    for (clause, reason) in [
+        (
+            json!({"review.state": {"matches": "approved"}}),
+            "uses an unknown operator",
+        ),
+        (json!(["review.state"]), "is not of type \"object\""),
+    ] {
+        let ansi_ninep::ActionReply::Refused { error, .. } = client
+            .invoke_action(
+                &format!("{actor}/.actions/events/wait"),
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({"type": "docs.ack", "where": clause}),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected a refusal");
+        };
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+
     // Valid publish, wait, and cancel stage in monotonic order.
     let ansi_ninep::ActionReply::Sync { result: reply, .. } = client
         .invoke_action(
@@ -430,7 +453,11 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
             &format!("{actor}/.actions/events/wait"),
             &ansi_ninep::ActionRequest {
                 key: None,
-                input: json!({"type": "docs.ack", "fields": {"file": "README.md"}}),
+                input: json!({
+                    "type": "docs.ack",
+                    "fields": {"file": "README.md"},
+                    "where": {"review.state": ["approved", "changes_requested"]},
+                }),
             },
         )
         .unwrap()
@@ -458,6 +485,11 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     let pending =
         String::from_utf8(client.read(&format!("{actor}/events/pending")).unwrap()).unwrap();
     assert_eq!(pending.lines().count(), 3);
+    let pending_wait: Value = serde_json::from_str(pending.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        pending_wait["where"],
+        json!({"review.state": ["approved", "changes_requested"]})
+    );
 
     let staged = namespace.take_staged_events("session-events").unwrap();
     assert_eq!(staged.len(), 3);
@@ -467,7 +499,9 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     ));
     assert!(matches!(
         &staged[1],
-        AttemptControl::Wait { event_type, position: 1, .. } if event_type == "docs.ack"
+        AttemptControl::Wait { event_type, filter, position: 1, .. }
+            if event_type == "docs.ack"
+                && filter["review.state"] == json!(["approved", "changes_requested"])
     ));
     assert!(matches!(
         &staged[2],

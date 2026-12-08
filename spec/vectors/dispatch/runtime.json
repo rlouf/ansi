@@ -1423,6 +1423,90 @@
             "pending"
           ]
         }
+      },
+      {
+        "name": "where_clause_matches_nested_path",
+        "created_event": {
+          "id": "wait-created-where",
+          "event_type": "runtime.wait.created",
+          "source": "ansi",
+          "payload": {
+            "handle": "wait-where",
+            "agent_id": "issue-agent",
+            "session_id": "session-where",
+            "event_type": "linear.Comment",
+            "fields": {},
+            "where": {
+              "data.issueId": "REM-78",
+              "actor.type": {
+                "not": "Bot"
+              }
+            },
+            "deadline": null,
+            "source_queue_item_id": "qi-source-where",
+            "project_revision": "revision-1"
+          },
+          "idempotency_key": "agent.wait:qi-source-where:0",
+          "caused_by": "attempt-completed-where",
+          "session_id": "session-where",
+          "run_id": "run-where",
+          "turn_id": null,
+          "timestamp_ms": 500
+        },
+        "drafts": [
+          {
+            "id": "comment-other-issue",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-79"
+              },
+              "actor": {
+                "type": "User"
+              }
+            },
+            "idempotency_key": "linear-delivery-1",
+            "resumes": false
+          },
+          {
+            "id": "comment-from-bot",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78"
+              },
+              "actor": {
+                "type": "Bot"
+              }
+            },
+            "idempotency_key": "linear-delivery-2",
+            "resumes": false
+          },
+          {
+            "id": "comment-reply",
+            "event_type": "linear.Comment",
+            "source": "linear",
+            "payload": {
+              "data": {
+                "issueId": "REM-78",
+                "body": "go ahead"
+              },
+              "actor": {
+                "type": "User"
+              }
+            },
+            "idempotency_key": "linear-delivery-3",
+            "resumes": true
+          }
+        ],
+        "expected": {
+          "wait": {
+            "status": "matched",
+            "matched_event_id": "comment-reply"
+          }
+        }
       }
     ],
     "deferred_publications": [

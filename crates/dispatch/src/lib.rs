@@ -25,8 +25,8 @@ pub use identity::{
     unhandled_queue_item_idempotency_key, wait_handle,
 };
 pub use routing::{
-    EventPattern, Route, RouteDecision, SessionError, SessionRule, render_event_template,
-    route_event,
+    EventPattern, PayloadFilterError, Route, RouteDecision, SessionError, SessionRule,
+    render_event_template, route_event, validate_payload_filter,
 };
 pub use sqlite::{Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, QueueLane};
 pub use state::{

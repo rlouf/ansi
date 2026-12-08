@@ -16,7 +16,7 @@ pub(super) const WAIT_COLUMNS: &str = "wait.handle, wait.agent_id, wait.session_
     wait.event_type, wait.fields_json, wait.deadline_ms,
     wait.source_queue_item_id, wait.project_revision,
     wait.created_event_id, wait.status, wait.matched_event_id,
-    wait.terminal_event_id, wait.updated_at";
+    wait.terminal_event_id, wait.updated_at, wait.where_json";
 
 pub(super) fn load_wait(
     connection: &Connection,
@@ -89,6 +89,7 @@ pub(super) struct StoredWait {
     matched_event_id: Option<String>,
     terminal_event_id: Option<String>,
     updated_at: i64,
+    where_json: String,
 }
 
 impl StoredWait {
@@ -107,6 +108,7 @@ impl StoredWait {
             matched_event_id: row.get(10)?,
             terminal_event_id: row.get(11)?,
             updated_at: row.get(12)?,
+            where_json: row.get(13)?,
         })
     }
 
@@ -118,6 +120,10 @@ impl StoredWait {
         let fields = match serde_json::from_str(&self.fields_json) {
             Ok(Value::Object(fields)) => fields,
             _ => return Err(corrupt_projection("waits", "fields_json")),
+        };
+        let filter = match serde_json::from_str(&self.where_json) {
+            Ok(Value::Object(filter)) => filter,
+            _ => return Err(corrupt_projection("waits", "where_json")),
         };
         let status = match self.status.as_str() {
             "active" => WaitStatus::Active,
@@ -132,6 +138,7 @@ impl StoredWait {
             session_id,
             event_type: self.event_type,
             fields,
+            filter,
             deadline_ms: self.deadline_ms,
             source_queue_item_id,
             project_revision: self.project_revision,

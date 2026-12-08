@@ -381,6 +381,7 @@ fn session_from_sources(
         handle: wait.handle.clone(),
         event_type: wait.event_type.clone(),
         fields: wait.fields.clone(),
+        filter: wait.filter.clone(),
         deadline_ms: wait.deadline_ms,
     });
     let latest_attempt = latest_attempt.map(|attempt| SessionLatestAttempt {

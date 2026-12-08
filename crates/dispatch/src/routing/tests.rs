@@ -285,3 +285,122 @@ fn payload_where_filters_match_dotted_paths_lists_and_operators() {
         Value::Object(merged_payload)
     )));
 }
+
+#[test]
+fn where_clauses_and_pattern_filters_agree_on_every_matcher() {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{payload_matches_filter, payload_matches_where};
+
+    let payload = json!({
+        "action": "create",
+        "data": {"issueId": "REM-78", "body": "ship it @ansi", "state": {"name": "open"}},
+        "actor": {"type": "User"},
+    });
+    let payload = payload.as_object().unwrap();
+    let clauses = [
+        (json!({"data.issueId": "REM-78"}), true),
+        (json!({"data.issueId": "REM-79"}), false),
+        (json!({"action": ["create", "update"]}), true),
+        (json!({"action": ["remove"]}), false),
+        (json!({"actor.type": {"not": "Bot"}}), true),
+        (json!({"data.body": {"contains": "@ansi"}}), true),
+        (json!({"data.body": {"prefix": "ship"}}), true),
+        (json!({"data.issueId": {"glob": "REM-*"}}), true),
+        (json!({"data.missing": {"exists": false}}), true),
+        (
+            json!({"data.state.name": "open", "data.issueId": "REM-1"}),
+            false,
+        ),
+        (json!({}), true),
+    ];
+    for (clause, expected) in clauses {
+        let clause = clause.as_object().unwrap();
+        let filter: BTreeMap<_, _> = clause.clone().into_iter().collect();
+        assert_eq!(
+            payload_matches_where(payload, clause),
+            expected,
+            "{clause:?}"
+        );
+        assert_eq!(
+            payload_matches_filter(payload, &filter),
+            expected,
+            "{clause:?}"
+        );
+    }
+}
+
+#[test]
+fn where_clause_validation_names_the_first_malformed_predicate() {
+    use serde_json::json;
+
+    use super::validate_payload_filter;
+
+    let valid = json!({
+        "data.issueId": "REM-78",
+        "data.count": 3,
+        "data.archived": null,
+        "action": ["create", {"prefix": "upd"}],
+        "actor.type": {"not": ["Bot", {"glob": "App*"}]},
+        "data.botActor": {"exists": false},
+    });
+    assert_eq!(validate_payload_filter(valid.as_object().unwrap()), Ok(()));
+
+    let invalid = [
+        (
+            json!({"data.state": {"matches": "open"}}),
+            "data.state",
+            "uses an unknown operator",
+        ),
+        (
+            json!({"data.state": {"glob": 3}}),
+            "data.state",
+            "needs a string operand",
+        ),
+        (
+            json!({"data.state": {"exists": "yes"}}),
+            "data.state",
+            "needs true or false after exists",
+        ),
+        (
+            json!({"data.state": {"prefix": "a", "contains": "b"}}),
+            "data.state",
+            "must name exactly one operator",
+        ),
+        (
+            json!({"data.state": {}}),
+            "data.state",
+            "must name exactly one operator",
+        ),
+        (
+            json!({"data.state": []}),
+            "data.state",
+            "lists no alternative",
+        ),
+        (
+            json!({"data.state": {"not": {"matches": "x"}}}),
+            "data.state",
+            "uses an unknown operator",
+        ),
+        (
+            json!({"data..state": "open"}),
+            "data..state",
+            "is not a dotted path of non-empty segments",
+        ),
+        (
+            json!({"": "open"}),
+            "",
+            "is not a dotted path of non-empty segments",
+        ),
+    ];
+    for (clause, path, reason) in invalid {
+        let error = validate_payload_filter(clause.as_object().unwrap()).unwrap_err();
+        assert_eq!((error.path(), error.reason()), (path, reason), "{clause:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("where predicate {path:?} {reason}")
+        );
+    }
+}

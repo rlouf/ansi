@@ -29,7 +29,7 @@ List /events/schemas/ and read /events/schemas/<type>.json for the event types t
 Read /events/pending to inspect proposals already staged for this turn.\n\n\
 Executable commands (committed atomically only when this turn and any workspace landing succeed; run with --help):\n\
   /events/publish --type <event_type> --payload '{...}' [--at <RFC3339>]\n\
-  /events/wait --type <event_type> [--fields '{...}'] [--deadline <RFC3339>]\n\
+  /events/wait --type <event_type> [--where '{...}'] [--fields '{...}'] [--deadline <RFC3339>]\n\
   /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n";
 
 /// Per-run configuration installed into a session's [`EventsView`] before its
@@ -149,6 +149,7 @@ impl EventsView {
                     "properties": {
                         "type": { "type": "string", "minLength": 1, "description": "Event type to wait for" },
                         "fields": { "type": "object", "description": "Optional field-equality filter JSON object" },
+                        "where": { "type": "object", "description": "Optional payload filter JSON object, as in a subscription's where: dotted paths to a value, a list of alternatives, or one of {\"not\": ...}, {\"exists\": true}, {\"glob\": \"...\"}, {\"prefix\": \"...\"}, {\"contains\": \"...\"}" },
                         "deadline": { "type": "string", "description": "Optional RFC 3339 wait deadline" }
                     }
                 }),
@@ -387,16 +388,23 @@ impl View for PendingView {
                     handle,
                     event_type,
                     fields,
+                    filter,
                     deadline,
                     position,
-                } => json!({
-                    "kind": "wait",
-                    "handle": handle,
-                    "type": event_type,
-                    "fields": fields,
-                    "deadline": deadline,
-                    "position": position,
-                }),
+                } => {
+                    let mut line = json!({
+                        "kind": "wait",
+                        "handle": handle,
+                        "type": event_type,
+                        "fields": fields,
+                        "deadline": deadline,
+                        "position": position,
+                    });
+                    if !filter.is_empty() {
+                        line["where"] = Value::Object(filter.clone());
+                    }
+                    line
+                }
                 AttemptControl::Cancel {
                     handle,
                     reason,
@@ -507,6 +515,24 @@ fn stage_wait(
         }
         None => Map::new(),
     };
+    let filter = match object.get("where") {
+        Some(Value::Object(filter)) => filter.clone(),
+        Some(_) => {
+            return Ok(Err(ActionError::validation(
+                "wait where must be a JSON object",
+                Some("where".to_owned()),
+            )));
+        }
+        None => Map::new(),
+    };
+    // Checked here so a clause that could never match fails the command
+    // instead of the turn's commit.
+    if let Err(error) = ansi_dispatch::validate_payload_filter(&filter) {
+        return Ok(Err(ActionError::validation(
+            error.to_string(),
+            Some("where".to_owned()),
+        )));
+    }
     let deadline = match optional_rfc3339(object, "deadline") {
         Ok(value) => value,
         Err(error) => return Ok(Err(error)),
@@ -531,10 +557,11 @@ fn stage_wait(
         .checked_add(1)
         .ok_or_else(|| io::Error::other("staged event position overflow"))?;
     let handle = wait_handle(&queue_item_id, position).as_str().to_owned();
-    state.staged.push(AttemptControl::wait(
+    state.staged.push(AttemptControl::wait_where(
         handle.clone(),
         event_type.clone(),
         fields,
+        filter,
         deadline,
         position,
     ));
