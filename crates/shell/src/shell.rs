@@ -328,46 +328,97 @@ fn sandbox_command(
     command
 }
 
-/// Resolves the read-only mounts that lie over the writable workspace.
+/// Resolves the workspace paths a session mounts read-only to bind sources
+/// and destinations. An entry ending in `/` names a directory; any other
+/// names a file.
 ///
-/// A path that does not exist is skipped: there is nothing to protect yet. A
-/// path reached through a symbolic link is refused, because a mount over a
-/// link would follow it, and the link itself would stay replaceable.
+/// In a project (a workspace with `agents/` or `ansi.toml`) a missing entry
+/// is created empty first, so the session cannot create it either. Outside
+/// a project a missing entry is skipped, so running a session in a plain
+/// directory leaves nothing behind. A path that is, or lies under, a
+/// symbolic link is refused: a bind would follow the link.
 pub(crate) fn read_only_binds(
     workspace: &Path,
     paths: &[String],
 ) -> io::Result<Vec<(PathBuf, String)>> {
+    let project = ["agents", "ansi.toml"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(workspace.join(name)).is_ok());
     let mut binds = Vec::new();
-    for path in paths {
-        let relative = Path::new(path);
-        if path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
+    for entry in paths {
+        let (path, directory) = match entry.strip_suffix('/') {
+            Some(path) => (path, true),
+            None => (entry.as_str(), false),
+        };
+        if path.is_empty()
+            || path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == "..")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("read-only path {path:?} must stay inside the workspace"),
+                format!("read-only path {entry:?} must stay inside the workspace"),
             ));
         }
-        let source = workspace.join(relative);
+        let source = workspace.join(path);
         match std::fs::symlink_metadata(&source) {
             Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && project => {
+                create_placeholder(workspace, path, directory)?;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         }
         let resolved = source.canonicalize()?;
         if resolved != source {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "read-only path {path:?} is a symbolic link or lies under one; \
-                     replace the link or remove the path from [sandbox] read_only"
-                ),
-            ));
+            return Err(linked(entry));
         }
         binds.push((source, format!("/workspace/{path}")));
     }
     Ok(binds)
+}
+
+/// Creates an empty file or directory at `path` under `workspace`, and any
+/// missing parent directories, one at a time and never through a link, so a
+/// placeholder cannot land outside the workspace.
+fn create_placeholder(workspace: &Path, path: &str, directory: bool) -> io::Result<()> {
+    let components: Vec<&str> = path.split('/').collect();
+    let mut current = workspace.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Err(linked(path)),
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let created = if index + 1 == components.len() && !directory {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&current)
+                .map(drop)
+        } else {
+            std::fs::create_dir(&current)
+        };
+        match created {
+            Ok(()) => {}
+            // Another session made it first; the caller checks what is there.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn linked(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "read-only path {path:?} is a symbolic link or lies under one; \
+             replace the link or remove the path from [sandbox] read_only"
+        ),
+    )
 }
 
 fn merge_oci_path(image_path: &str) -> String {

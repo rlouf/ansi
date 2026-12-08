@@ -390,7 +390,7 @@ fn a_revision_protects_the_definition_unless_its_ansi_toml_says_otherwise() {
     assert_eq!(without_config.project_config(), Some(""));
     assert_eq!(
         without_config.read_only_paths(),
-        ["agents", "skills", "events", "plugins", "ansi.toml"]
+        ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]
     );
 
     fs::write(
@@ -399,7 +399,7 @@ fn a_revision_protects_the_definition_unless_its_ansi_toml_says_otherwise() {
     )
     .expect("project config");
     let narrowed = ProjectRevision::load(temporary.path()).expect("project loads");
-    assert_eq!(narrowed.read_only_paths(), ["agents"]);
+    assert_eq!(narrowed.read_only_paths(), ["agents/"]);
 
     fs::write(
         temporary.path().join("ansi.toml"),
@@ -428,6 +428,23 @@ fn a_revision_recorded_without_ansi_toml_still_reads_and_protects_the_default() 
     assert_eq!(read.project_config(), None);
     assert_eq!(
         read.read_only_paths(),
-        ["agents", "skills", "events", "plugins", "ansi.toml"]
+        ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]
     );
+}
+
+#[test]
+fn an_empty_agents_directory_declares_nothing() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    assert!(!ProjectRevision::declares_agents(temporary.path()));
+    fs::create_dir(temporary.path().join("agents")).expect("agents directory");
+    assert!(
+        !ProjectRevision::declares_agents(temporary.path()),
+        "a sandbox placeholder is not a declaration"
+    );
+    fs::write(
+        temporary.path().join("agents").join("worker.md"),
+        "---\nname: Worker\ndescription: Works.\n---\nWork.\n",
+    )
+    .expect("agent source");
+    assert!(ProjectRevision::declares_agents(temporary.path()));
 }

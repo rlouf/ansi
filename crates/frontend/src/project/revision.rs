@@ -206,6 +206,14 @@ impl ProjectRevision {
         Self::from_agents_with_assets(project_root, bundle.agents, bundle.assets)
     }
 
+    /// Reports whether the workspace declares agents: an `agents/` directory
+    /// with something in it. An empty one, such as the placeholder a sandbox
+    /// creates to protect it, declares nothing.
+    #[must_use]
+    pub fn declares_agents(project_root: &Path) -> bool {
+        fs::read_dir(project_root.join("agents")).is_ok_and(|mut entries| entries.next().is_some())
+    }
+
     /// Loads workspace agents and their directory assets, resolving `extends:`.
     pub fn load_agent_bundle(
         project_root: &Path,

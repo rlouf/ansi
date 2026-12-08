@@ -296,7 +296,7 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
 }
 
 fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
-    if workspace.join("agents").exists() {
+    if ProjectRevision::declares_agents(workspace) {
         match ProjectRevision::load(workspace) {
             Ok(revision) => {
                 let agent_count = revision.active_agents().len();
@@ -317,7 +317,7 @@ fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         push(
             "agents",
             "warn",
-            "no agents/ directory in workspace (interactive built-in agent only)".to_owned(),
+            "no agents declared in agents/ (interactive built-in agent only)".to_owned(),
         );
     }
 

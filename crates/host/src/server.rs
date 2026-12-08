@@ -752,7 +752,7 @@ impl Server {
 /// Loads the workspace's declared agents and adds the built-in interactive
 /// agent when the workspace does not declare one of its own.
 fn served_revision(workspace: &Path) -> Result<ProjectRevision, RuntimeError> {
-    let mut bundle = if workspace.join("agents").exists() {
+    let mut bundle = if ProjectRevision::declares_agents(workspace) {
         ProjectRevision::load_agent_bundle(workspace)?
     } else {
         Default::default()

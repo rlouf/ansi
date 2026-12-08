@@ -238,7 +238,7 @@ fn shells_open_with_the_configured_read_only_paths_and_reopen_when_they_change()
     run("never-configured");
     assert_eq!(
         logged(&log),
-        [serde_json::json!({"open": ["agents", "skills", "events", "plugins", "ansi.toml"]})],
+        [serde_json::json!({"open": ["agents/", "skills/", "events/", "plugins/", "ansi.toml"]})],
         "a shell no revision configured protects the default paths"
     );
 

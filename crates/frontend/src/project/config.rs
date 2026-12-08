@@ -87,9 +87,15 @@ impl VmConfig {
 }
 
 /// The workspace paths a session cannot write unless `ansi.toml` says
-/// otherwise: what the runtime loads as the organization.
+/// otherwise: what the runtime loads as the organization. A trailing `/`
+/// marks a directory, which matters when the path is missing and the
+/// sandbox creates it empty.
 pub const DEFAULT_READ_ONLY_PATHS: [&str; 5] =
-    ["agents", "skills", "events", "plugins", "ansi.toml"];
+    ["agents/", "skills/", "events/", "plugins/", "ansi.toml"];
+
+/// The definition directories, which a `read_only` entry names as
+/// directories even without the trailing `/`.
+const DEFINITION_DIRECTORIES: [&str; 4] = ["agents", "skills", "events", "plugins"];
 
 /// `[sandbox]` settings in `ansi.toml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,10 +206,13 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
                 if read_only.is_some() {
                     return Err(format!("line {line_number}: duplicate sandbox.read_only"));
                 }
-                let paths = parse_string_array(raw_value, line_number, "sandbox.read_only")?;
-                for path in &paths {
+                let mut paths = parse_string_array(raw_value, line_number, "sandbox.read_only")?;
+                for path in &mut paths {
                     validate_read_only_path(path)
                         .map_err(|error| format!("line {line_number}: {error}"))?;
+                    if DEFINITION_DIRECTORIES.contains(&path.as_str()) {
+                        path.push('/');
+                    }
                 }
                 read_only = Some(paths);
                 continue;
@@ -393,15 +402,16 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 
 /// Checks that a `sandbox.read_only` entry names a path inside the workspace.
 fn validate_read_only_path(path: &str) -> Result<(), String> {
-    let valid = !path.is_empty()
-        && path
+    let relative = path.strip_suffix('/').unwrap_or(path);
+    let valid = !relative.is_empty()
+        && relative
             .split('/')
             .all(|component| !component.is_empty() && component != "." && component != "..");
     if valid {
         Ok(())
     } else {
         Err(format!(
-            "sandbox.read_only entry {path:?} must be a relative path inside the workspace, without empty, dot or parent components"
+            "sandbox.read_only entry {path:?} must be a relative path inside the workspace, without empty, dot or parent components (one trailing / marks a directory)"
         ))
     }
 }

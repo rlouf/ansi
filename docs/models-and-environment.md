@@ -149,7 +149,7 @@ One lightweight VM serves all sessions in the runtime. By default, the VM shares
 
 ### What a session cannot write (`[sandbox]`)
 
-A session's shell can write anywhere in `/workspace` except the files ansi loads as the project's definition. By default these five paths are mounted read-only in every shell: `agents`, `skills`, `events`, `plugins` and `ansi.toml`. An agent can read its own instructions, the model profiles and the event schemas, but it cannot change them, and so cannot change what it is allowed to do.
+A session's shell can write anywhere in `/workspace` except the files ansi loads as the project's definition. By default these five paths are mounted read-only in every shell: `agents/`, `skills/`, `events/`, `plugins/` and `ansi.toml`. An agent can read its own instructions, the model profiles and the event schemas, but it cannot change them, and so cannot change what it is allowed to do.
 
 You edit those files from your own terminal, outside the VM, and the change applies when the runtime loads a new revision (`ansi runtime reload`). A running agent also takes its model profiles from the revision it was loaded with, not from `ansi.toml` on disk.
 
@@ -157,16 +157,17 @@ To protect a different set of paths, or none, list them in `ansi.toml`:
 
 ```toml
 [sandbox]
-# Paths relative to the workspace, on one line.
-read_only = ["agents", "ansi.toml", "policies"]
+# Paths relative to the workspace, on one line. A trailing / marks a directory.
+read_only = ["agents/", "ansi.toml", "policies/"]
 # read_only = []   # leave the whole workspace writable
 ```
 
-Three things to know:
+Four things to know:
 
-- A path that does not exist when a shell opens is not protected. Create the directory if you want it protected from the start.
-- A path that is a symbolic link, or lies under one, cannot be protected, and a shell refuses to open. Replace the link or remove the path from the list.
-- When the list changes, the next command in a running session opens a fresh shell, and says so.
+- In a project, meaning a workspace with `agents/` or `ansi.toml`, a protected path that does not exist yet is created empty when a shell opens, so an agent cannot create it either. You will see empty `skills/`, `events/` or `plugins/` directories appear; git ignores empty directories. An empty `agents/` declares no agents, and an empty `ansi.toml` reads as no `ansi.toml`.
+- Outside a project, a missing path is left alone, so running `ansi` in a plain directory leaves nothing behind.
+- A trailing `/` tells ansi to create a directory rather than a file. `agents`, `skills`, `events` and `plugins` are always directories, with or without it.
+- A path that is a symbolic link, or lies under one, cannot be protected, and a shell refuses to open. Replace the link or remove the path from the list. When the list changes, the next command in a running session opens a fresh shell, and says so.
 
 ### Platform notes
 

@@ -217,7 +217,8 @@ fn validate_read_only(paths: &[String]) -> Result<(), String> {
                 "read_only path must contain 1–{MAX_READ_ONLY_PATH_BYTES} bytes"
             ));
         }
-        let valid = path.split('/').all(|component| {
+        let relative = path.strip_suffix('/').unwrap_or(path);
+        let valid = relative.split('/').all(|component| {
             !component.is_empty()
                 && component != "."
                 && component != ".."
@@ -225,7 +226,7 @@ fn validate_read_only(paths: &[String]) -> Result<(), String> {
         });
         if !valid {
             return Err(format!(
-                "read_only path {path:?} must be relative, without empty, dot or parent components"
+                "read_only path {path:?} must be relative, without empty, dot or parent components (one trailing / marks a directory)"
             ));
         }
     }
