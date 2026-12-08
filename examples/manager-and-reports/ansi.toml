@@ -1,0 +1,9 @@
+# A manager that hands a release candidate to three reports and parks until
+# they are done. No ingress is needed: emit the trigger with `ansi events emit`.
+
+[[models]]
+name = "claude"
+model = "claude-sonnet-4-6"
+api = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+default = true

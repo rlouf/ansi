@@ -106,6 +106,32 @@ fn pr_triage_automation_example_loads_http_webhook_agents_and_graph() {
 }
 
 #[test]
+fn manager_and_reports_example_loads_agents_jobs_and_graph() {
+    let dir = example_dir("manager-and-reports");
+    ProjectConfig::load(&dir).expect("manager-and-reports ansi.toml must parse");
+
+    let project = ProjectRevision::load(&dir).expect("manager-and-reports agents must parse");
+    project
+        .routes()
+        .expect("manager-and-reports event routes must compile");
+    let manager = project.agent("manager").expect("manager agent must exist");
+    assert!(
+        manager.jobs.is_some(),
+        "the manager must bound the children it may spawn"
+    );
+    project.agent("report").expect("report agent must exist");
+    // The prompt names the commands the example is about.
+    for command in [
+        "/mailbox/watch",
+        "/sessions/spawn",
+        "/events/wait --all '[{\"children\": \"all\"}]'",
+        "/mailbox/pending",
+    ] {
+        assert!(manager.instructions.contains(command), "{command}");
+    }
+}
+
+#[test]
 fn coach_and_mounts_example_loads_mounts_schedule_bins_and_private_skill() {
     let dir = example_dir("coach-and-mounts");
 

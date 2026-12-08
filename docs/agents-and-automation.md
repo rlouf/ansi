@@ -192,6 +192,16 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
    `{"children": "all"}` stands for every child that is still working or finished during this turn; `{"child": "<name>"}` names one. The next turn receives each child's result as a message. Reading `/sessions/<name>/turns/N/answer` still works and suits a child that answers within seconds.
 
    A child can park in the same way, on an event or on children of its own. Its parent is resumed when the child's session comes to rest, not when the child's first turn ends, and `/sessions/<name>/result` reads the answer the child finally gave. A child still cannot publish events; it returns its result to its parent.
+
+   A wait hears one kind of thing until it is satisfied. To keep hearing something across turns, whether or not the session is waiting, add a standing watch. What it catches is the session's mail:
+   ```sh
+   /mailbox/watch --type linear.Comment --where '{"data.issueId": "REM-78"}'
+   cat /mailbox/pending          # id, type, source, age; reading consumes nothing
+   cat /mailbox/<id>             # one message
+   /mailbox/ack --id <id>        # or --through <id> for it and every earlier one
+   /events/wait --mail           # park until there is mail
+   ```
+   A reply that arrives while the session is parked on something else, or working, is kept and shows up in `/mailbox/pending`; the `[meter]` footer ends with `mail N` so the agent need not poll. `{"mail": true}` is also an arm of `--any` and `--all`, and the messages a wait hands over leave the mailbox. A watch lasts until `/mailbox/unwatch --id <handle>`. `ansi ls` shows a parked session with what it waits on, and `ansi show <session>` lists its pending mail. The [manager-and-reports example](../examples/manager-and-reports/) puts this together.
 4. Inspect and test your event graph from the CLI:
 
 ```sh

@@ -245,9 +245,15 @@ struct Managed {
     reports: mpsc::Receiver<(String, String, Map<String, Value>)>,
     manager_may_wait: Arc<std::sync::atomic::AtomicBool>,
     children_may_finish: Arc<std::sync::atomic::AtomicUsize>,
+    /// The most children that were running at one time.
+    most_running: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn managed(deadline_after_ms: Option<i64>) -> Managed {
+    managed_in(deadline_after_ms, Lanes::server())
+}
+
+fn managed_in(deadline_after_ms: Option<i64>, lanes: Lanes) -> Managed {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let (temporary, runtime, mut request) = child_runtime();
@@ -298,7 +304,10 @@ fn managed(deadline_after_ms: Option<i64>) -> Managed {
             thread::sleep(Duration::from_millis(2));
         }
     };
-    let runtime = Runtime::start_with_test_agent_runner(
+    let running = Arc::new(AtomicUsize::new(0));
+    let most_running = Arc::new(AtomicUsize::new(0));
+    let (now_running, peak) = (Arc::clone(&running), Arc::clone(&most_running));
+    let runtime = Runtime::start_with_test_lanes(
         temporary.path().join("ansi.sqlite"),
         revision,
         Arc::new(move |task, _cancellation| {
@@ -311,8 +320,13 @@ fn managed(deadline_after_ms: Option<i64>) -> Managed {
                 ))
                 .unwrap();
             if let Some(index) = order.iter().position(|child| *child == task.session_id) {
+                peak.fetch_max(
+                    now_running.fetch_add(1, Ordering::SeqCst) + 1,
+                    Ordering::SeqCst,
+                );
                 // The first `children_may_finish` children are let go.
                 hold(&|| may_finish.load(Ordering::SeqCst) > index);
+                now_running.fetch_sub(1, Ordering::SeqCst);
                 return completed_agent_execution();
             }
             if kind.starts_with("runtime.wait.") {
@@ -348,6 +362,7 @@ fn managed(deadline_after_ms: Option<i64>) -> Managed {
                 )],
             ))
         }),
+        lanes,
     )
     .unwrap();
     let _set = readers.set(runtime.readers());
@@ -358,6 +373,7 @@ fn managed(deadline_after_ms: Option<i64>) -> Managed {
         reports,
         manager_may_wait,
         children_may_finish,
+        most_running,
     }
 }
 
@@ -425,6 +441,22 @@ fn a_manager_parks_on_its_children_and_resumes_once_with_every_result() {
             .recv_timeout(Duration::from_millis(200))
             .is_err()
     );
+    managed.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_parked_manager_gets_three_children_through_a_single_delegated_slot() {
+    use std::sync::atomic::Ordering;
+    // As with ANSI_SUBAGENT_SLOTS=1: one delegated turn at a time.
+    let managed = managed_in(None, Lanes::server().with_delegated_slots(1));
+    managed.manager_may_wait.store(true, Ordering::SeqCst);
+    managed.children_may_finish.store(3, Ordering::SeqCst);
+    let (kind, payload) = managed.continuation();
+    assert_eq!(kind, "runtime.wait.matched");
+    let mut expected = managed.children.clone();
+    expected.sort();
+    assert_eq!(Managed::reported(&payload), expected);
+    assert_eq!(managed.most_running.load(Ordering::SeqCst), 1);
     managed.runtime.shutdown().unwrap();
 }
 

@@ -27,8 +27,8 @@ Global flags accepted before subcommands:
 | `ansi run <claude\|codex\|bash> [-- ARGS]` | Launch Claude Code, Codex, or Bash interactively inside the VM |
 | `ansi attach [SESSION]` | Attach to a session's conversation and live progress (omit to pick interactively) |
 | `ansi attach --shell [SESSION]` | Take interactive control of a session's VM Bash shell (`Ctrl-]` returns control) |
-| `ansi ls [--all] [--children SESSION]` | List sessions (most recent first) |
-| `ansi show [SESSION] [--turn N \| --last]` | Replay a session or a specific turn |
+| `ansi ls [--all] [--children SESSION]` | List sessions (most recent first). A session parked on a wait shows `waiting on` and what it waits for |
+| `ansi show [SESSION] [--turn N \| --last]` | Replay a session or a specific turn. A session with pending mail lists it after the replay |
 | `ansi show output [SESSION] [--turn N \| --last]` | Show captured shell output for a turn |
 | `ansi show request [SESSION] [--turn N \| --last]` | Show the exact prompt and tools sent to the model |
 | `ansi rename SESSION NAME` | Assign or update a session's name |
