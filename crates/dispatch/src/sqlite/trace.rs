@@ -156,6 +156,56 @@ impl Dispatch {
         }
         Ok(Some(derivation))
     }
+
+    /// Returns all immutable derivations whose `output_id` matches `output_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when SQLite cannot read or validate any value.
+    pub fn trace_derivations_for_output(
+        &self,
+        output_id: &str,
+    ) -> Result<Vec<Derivation>, DispatchError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT derivation_id, derivation_json FROM substrate_derivations
+                 WHERE output_id = ?1
+                 ORDER BY derivation_id",
+            )
+            .map_err(|error| database_error("prepare trace derivations query", error))?;
+        let rows = statement
+            .query_map(params![output_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|error| database_error("query trace derivations", error))?;
+        let mut derivations = Vec::new();
+        for row in rows {
+            let (identifier, bytes) =
+                row.map_err(|error| database_error("read trace derivation row", error))?;
+            let derivation = serde_json::from_slice::<Derivation>(&bytes).map_err(|_error| {
+                DispatchError::CorruptTrace {
+                    identifier: identifier.clone(),
+                    field: "derivation_json",
+                }
+            })?;
+            let address =
+                derivation
+                    .content_address()
+                    .map_err(|_error| DispatchError::CorruptTrace {
+                        identifier: identifier.clone(),
+                        field: "derivation_json",
+                    })?;
+            if address.to_string() != identifier {
+                return Err(DispatchError::CorruptTrace {
+                    identifier,
+                    field: "derivation_id",
+                });
+            }
+            derivations.push(derivation);
+        }
+        Ok(derivations)
+    }
 }
 
 #[cfg(test)]

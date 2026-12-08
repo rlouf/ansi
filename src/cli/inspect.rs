@@ -52,11 +52,17 @@ pub struct ShowArgs {
 pub enum ShowCommand {
     #[command(about = "Show the last model request a turn sent")]
     Request(ShowTurnArgs),
+    #[command(about = "Show the prompt Merkle DAG across steps of a turn")]
+    Prompts(ShowTurnArgs),
+    #[command(
+        about = "Compare prompt component hashes across steps or after an offline instructions edit"
+    )]
+    Diff(ShowDiffArgs),
     #[command(about = "Show captured shell-command output for a turn")]
     Output(ShowTurnArgs),
 }
 
-/// Turn-scoped `ansi show request` / `ansi show output` selection.
+/// Turn-scoped `ansi show request` / `ansi show prompts` / `ansi show output` selection.
 #[derive(Debug, Args)]
 pub struct ShowTurnArgs {
     #[arg(
@@ -73,6 +79,47 @@ pub struct ShowTurnArgs {
     pub turn: Option<u64>,
     #[arg(long, help = "Select the most recent submitted turn (default)")]
     pub last: bool,
+    #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
+    pub json: bool,
+}
+
+/// Turn-scoped `ansi show diff` selection.
+#[derive(Debug, Args)]
+pub struct ShowDiffArgs {
+    #[arg(
+        value_name = "SESSION",
+        help = "Session id, name, or unique id prefix; defaults to the most recent session"
+    )]
+    pub session: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "last",
+        help = "Inspect one numbered submitted turn"
+    )]
+    pub turn: Option<u64>,
+    #[arg(long, help = "Select the most recent submitted turn (default)")]
+    pub last: bool,
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["A", "B"],
+        conflicts_with_all = ["step", "instructions"],
+        help = "Compare two 1-based model-call steps (defaults to the last two steps)"
+    )]
+    pub steps: Option<Vec<usize>>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Select one 1-based model-call step to recompile offline (defaults to the last step)"
+    )]
+    pub step: Option<usize>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Recompile offline with instructions from PATH instead of the recorded base prompt"
+    )]
+    pub instructions: Option<PathBuf>,
     #[arg(long, help_heading = "Output", help = "Print JSON instead of text")]
     pub json: bool,
 }

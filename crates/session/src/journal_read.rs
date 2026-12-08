@@ -1,6 +1,6 @@
 use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
-use ansi_substrate::Object;
+use ansi_substrate::{Derivation, Object};
 /// The journal reads a frontend needs, independent of where the store lives.
 pub trait JournalRead {
     /// Lists events matching `filter` in cursor order.
@@ -32,6 +32,13 @@ pub trait JournalRead {
     fn session_status(&self, session_id: &SessionId) -> Result<Session, DispatchError>;
     /// Returns one retained trace object by address.
     fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError>;
+    /// Returns all retained derivations whose `output_id` matches `output_id`.
+    fn trace_derivations_for_output(
+        &self,
+        _output_id: &str,
+    ) -> Result<Vec<Derivation>, DispatchError> {
+        Ok(Vec::new())
+    }
 }
 
 impl JournalRead for Dispatch {
@@ -76,5 +83,12 @@ impl JournalRead for Dispatch {
 
     fn trace_object(&self, identifier: &str) -> Result<Option<Object>, DispatchError> {
         Dispatch::trace_object(self, identifier)
+    }
+
+    fn trace_derivations_for_output(
+        &self,
+        output_id: &str,
+    ) -> Result<Vec<Derivation>, DispatchError> {
+        Dispatch::trace_derivations_for_output(self, output_id)
     }
 }

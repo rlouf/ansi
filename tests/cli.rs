@@ -3537,3 +3537,195 @@ fn plugins_cli_manages_bearer_tokens_no_auth_and_stdio_plugins() {
     .unwrap();
     assert_eq!(show_after["token_configured"], false);
 }
+
+#[test]
+fn show_prompts_and_show_diff_inspect_merkle_dag_and_offline_recompile() {
+    let server = FakeServer::new(vec![
+        tool_call_stream("call_1", "bash", json!({"command": "echo step-one"})),
+        tool_call_stream("call_2", "bash", json!({"command": "echo step-two"})),
+        assistant_stream("Done in three steps."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let agent_md = workspace.root.path().join("AGENT.md");
+    fs::write(
+        &agent_md,
+        "You are a concise coding agent.\nApply a minimal fix.\n",
+    )
+    .unwrap();
+
+    let run = workspace
+        .command()
+        .args([
+            "--instructions",
+            agent_md.to_str().unwrap(),
+            "--name",
+            "parser",
+            "Inspect and fix",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    server.finish(3);
+
+    // 1. `ansi show prompts` (JSON + text) reports all 3 steps with identical prefix hashes.
+    let prompts_json_out = workspace
+        .command()
+        .args(["show", "prompts", "parser", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        prompts_json_out.status.success(),
+        "{}",
+        stderr_of(&prompts_json_out)
+    );
+    let prompts_json: Value = serde_json::from_str(&stdout_of(&prompts_json_out)).unwrap();
+    assert_eq!(prompts_json["step_count"], 3);
+    let steps = prompts_json["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    let sys_0 = steps[0]["component_object_ids"][0].as_str().unwrap();
+    let tools_0 = steps[0]["component_object_ids"][1].as_str().unwrap();
+    let user_0 = steps[0]["component_object_ids"][2].as_str().unwrap();
+    for step in steps {
+        assert_eq!(step["component_object_ids"][0].as_str().unwrap(), sys_0);
+        assert_eq!(step["component_object_ids"][1].as_str().unwrap(), tools_0);
+        assert_eq!(step["component_object_ids"][2].as_str().unwrap(), user_0);
+    }
+
+    let prompts_text = workspace
+        .command()
+        .args(["show", "prompts", "parser"])
+        .output()
+        .unwrap();
+    assert!(
+        prompts_text.status.success(),
+        "{}",
+        stderr_of(&prompts_text)
+    );
+    let prompts_stdout = stdout_of(&prompts_text);
+    assert!(
+        prompts_stdout.contains("Prompt Merkle DAG (3 steps"),
+        "{prompts_stdout}"
+    );
+    assert!(prompts_stdout.contains("system_prompt"), "{prompts_stdout}");
+    assert!(
+        prompts_stdout.contains("same b3: address on all 3 steps"),
+        "{prompts_stdout}"
+    );
+
+    // 2. `ansi show diff` defaults to the last two steps and proves prefix equality.
+    let diff_steps = workspace
+        .command()
+        .args(["show", "diff", "parser", "--steps", "2", "3"])
+        .output()
+        .unwrap();
+    assert!(diff_steps.status.success(), "{}", stderr_of(&diff_steps));
+    let diff_stdout = stdout_of(&diff_steps);
+    assert!(diff_stdout.contains("[CACHE HIT PREFIX]"), "{diff_stdout}");
+    assert!(diff_stdout.contains("[NEW LEAF]"), "{diff_stdout}");
+    assert!(
+        diff_stdout.contains("KV cache hit guaranteed before HTTP"),
+        "{diff_stdout}"
+    );
+
+    // 3. Offline recompile with unchanged AGENT.md matches recorded hashes bit-for-bit.
+    let same_json_out = workspace
+        .command()
+        .args([
+            "show",
+            "diff",
+            "parser",
+            "--step",
+            "3",
+            "--instructions",
+            agent_md.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        same_json_out.status.success(),
+        "{}",
+        stderr_of(&same_json_out)
+    );
+    let same_json: Value = serde_json::from_str(&stdout_of(&same_json_out)).unwrap();
+    assert_eq!(same_json["mode"], "offline_recompile");
+    assert_eq!(
+        same_json["diff"]["recorded_prompt_id"],
+        same_json["diff"]["recompiled_prompt_id"]
+    );
+    assert_eq!(
+        same_json["diff"]["recorded_payload_address"],
+        same_json["diff"]["recompiled_payload_address"]
+    );
+    assert!(same_json["diff"]["invalidated_at"].is_null());
+
+    // 4. Editing one word in AGENT.md invalidates index 0 offline with 0 HTTP calls.
+    fs::write(
+        &agent_md,
+        "You are a concise coding agent.\nApply a small fix.\n",
+    )
+    .unwrap();
+    let broken_out = workspace
+        .command()
+        .args([
+            "show",
+            "diff",
+            "parser",
+            "--step",
+            "3",
+            "--instructions",
+            agent_md.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(broken_out.status.success(), "{}", stderr_of(&broken_out));
+    let broken_stdout = stdout_of(&broken_out);
+    assert!(
+        broken_stdout.contains("0 HTTP calls · $0.00"),
+        "{broken_stdout}"
+    );
+    assert!(
+        broken_stdout.contains("[PREFIX INVALIDATED]"),
+        "{broken_stdout}"
+    );
+    assert!(
+        broken_stdout.contains("Prefix invalidated at index 0 (system_prompt)"),
+        "{broken_stdout}"
+    );
+}
+
+#[test]
+fn journal_export_and_show_request_handle_broken_pipe_quietly() {
+    let server = FakeServer::new(vec![assistant_stream("Pipe test answer.")]);
+    let workspace = Workspace::new(&server);
+    let run = workspace
+        .command()
+        .args(["--name", "pipe-test", "hello"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    server.finish(1);
+
+    for args in [
+        &["runtime", "journal", "export"][..],
+        &["show", "request", "pipe-test"][..],
+    ] {
+        let mut child = workspace
+            .command()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0u8; 1];
+        let _ = stdout.read(&mut byte);
+        drop(stdout);
+        let output = child.wait_with_output().unwrap();
+        let stderr = stderr_of(&output);
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+}

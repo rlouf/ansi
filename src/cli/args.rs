@@ -176,8 +176,8 @@ pub enum Command {
     )]
     Ls(ListArgs),
     #[command(
-        about = "Replay a session, turn, model request, or command output",
-        after_long_help = "Examples:\n  ansi show\n  ansi show SESSION\n  ansi show --last\n  ansi show request --last\n  ansi show request SESSION --turn 2\n  ansi show output --last"
+        about = "Replay a session, turn, model request, prompt graph, prompt diff, or command output",
+        after_long_help = "Examples:\n  ansi show\n  ansi show SESSION\n  ansi show --last\n  ansi show request --last\n  ansi show prompts SESSION --turn 1\n  ansi show diff SESSION --steps 3 4\n  ansi show diff SESSION --instructions AGENT.md\n  ansi show output --last"
     )]
     Show(ShowArgs),
     #[command(
