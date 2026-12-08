@@ -48,12 +48,26 @@ fn family(count: usize) -> (TempDir, ProjectRevision, Vec<String>) {
 }
 
 fn completed_on(wait: ansi_dispatch::AttemptControl) -> AgentExecution {
+    completed_with(vec![wait])
+}
+
+fn completed_with(controls: Vec<ansi_dispatch::AttemptControl>) -> AgentExecution {
     AgentExecution::Completed(AttemptCompletion::new(
         "2026-08-13T00:00:00Z",
         ansi_dispatch::AttemptCompletionDisposition::Succeeded,
         Map::new(),
-        vec![wait],
+        controls,
     ))
+}
+
+/// How many standing watches `session` holds.
+fn watches(runtime: &Runtime, session: &str) -> usize {
+    let session: ansi_dispatch::SessionId = session.parse().unwrap();
+    runtime
+        .mutate(move |dispatch| dispatch.list_watches(&session))
+        .unwrap()
+        .unwrap()
+        .len()
 }
 
 /// What the family's agents do. The parent ends its first turn on a wait
@@ -86,13 +100,21 @@ fn agents(
             if !children_park {
                 return completed_agent_execution();
             }
-            return completed_on(ansi_dispatch::AttemptControl::wait(
-                handle,
-                "approval.granted",
-                Map::new(),
-                None,
-                0,
-            ));
+            // A child that parks also keeps notes as mail while it waits.
+            return completed_with(vec![
+                ansi_dispatch::AttemptControl::wait(
+                    handle,
+                    "approval.granted",
+                    Map::new(),
+                    None,
+                    0,
+                ),
+                ansi_dispatch::AttemptControl::watch(
+                    format!("watch_{}", task.queue_item_id),
+                    ansi_dispatch::WaitArm::new("note.posted", Map::new(), Map::new()),
+                    1,
+                ),
+            ]);
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !parent_may_wait.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
@@ -309,7 +331,7 @@ fn a_parked_child_still_counts_against_its_tree() {
 
 #[test]
 fn cancelling_the_root_with_its_tree_leaves_nobody_waiting() {
-    let (temporary, revision, _children) = family(2);
+    let (temporary, revision, children) = family(2);
     let journal = Arc::new(OnceLock::new());
     let (report, reports) = mpsc::channel();
     let parent_may_wait = Arc::new(AtomicBool::new(true));
@@ -323,6 +345,10 @@ fn cancelling_the_root_with_its_tree_leaves_nobody_waiting() {
     wait_until("the tree never parked", || {
         runtime.status().unwrap().active_waits == 3
     });
+    // Each parked child also watches for notes.
+    for child in &children {
+        assert_eq!(watches(&runtime, child), 1);
+    }
 
     runtime
         .session_control(
@@ -333,6 +359,10 @@ fn cancelling_the_root_with_its_tree_leaves_nobody_waiting() {
         )
         .unwrap();
     assert_eq!(runtime.status().unwrap().active_waits, 0);
+    // Nobody in the tree keeps listening either.
+    for child in &children {
+        assert_eq!(watches(&runtime, child), 0);
+    }
 
     // What the children waited for resumes nobody now.
     while reports.try_recv().is_ok() {}
@@ -451,26 +481,40 @@ fn a_parked_child_whose_parent_was_lost_stops_waiting_and_is_interrupted() {
                 runtime_identity(now),
                 runtime_identity(now),
                 runtime_identity(now),
+                runtime_identity(now),
             ],
             &AttemptCompletion::new(
                 format_timestamp(now).unwrap(),
                 ansi_dispatch::AttemptCompletionDisposition::Succeeded,
                 Map::new(),
-                vec![ansi_dispatch::AttemptControl::wait(
-                    ansi_dispatch::wait_handle(parked.queue_item_id(), 0).to_string(),
-                    "approval.granted",
-                    Map::new(),
-                    None,
-                    0,
-                )],
+                vec![
+                    ansi_dispatch::AttemptControl::wait(
+                        ansi_dispatch::wait_handle(parked.queue_item_id(), 0).to_string(),
+                        "approval.granted",
+                        Map::new(),
+                        None,
+                        0,
+                    ),
+                    ansi_dispatch::AttemptControl::watch(
+                        "watch_of_the_lost_child",
+                        ansi_dispatch::WaitArm::new("note.posted", Map::new(), Map::new()),
+                        1,
+                    ),
+                ],
             ),
         )
         .unwrap();
     assert_eq!(dispatch.list_active_waits().unwrap().len(), 1);
+    let child_id: ansi_dispatch::SessionId = child.parse().unwrap();
+    assert_eq!(dispatch.list_watches(&child_id).unwrap().len(), 1);
 
     recover_interrupted_children(&mut dispatch).unwrap();
     recover_interrupted_children(&mut dispatch).unwrap();
     assert!(dispatch.list_active_waits().unwrap().is_empty());
+    // The interrupted child keeps no watch, and a replay agrees.
+    assert!(dispatch.list_watches(&child_id).unwrap().is_empty());
+    dispatch.rebuild_projections().unwrap();
+    assert!(dispatch.list_watches(&child_id).unwrap().is_empty());
     let interrupted: Vec<String> = dispatch
         .list_events(&EventFilter {
             event_type: Some("ansi.job.interrupted".to_owned()),

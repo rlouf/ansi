@@ -382,7 +382,9 @@ A *standing watch* is what a session keeps listening for whether or not it
 waits. `runtime.watch.added` carries its `handle`, the `session_id`, an
 `event_type`, `fields`, an optional `where`, and `from_cursor`, the cursor of
 the input of the turn that added it; `runtime.watch.removed` names the
-`handle`. A session holds at most 16 watches.
+`handle`. A session holds at most 16 watches. The runtime removes the watches
+of every session in a subtree that is cancelled, and of a child that recovery
+interrupts; such a removal carries a `reason`.
 
 The session's *mail* is not journaled. It is every event that a watch hears
 and that satisfies it, less what the session consumed. `runtime.mailbox.consumed` records what a turn
