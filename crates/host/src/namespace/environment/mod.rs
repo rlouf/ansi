@@ -122,6 +122,11 @@ impl Environment {
         self.namespace.clear_events(id)
     }
 
+    /// Counts the mail the session's running turn has not consumed.
+    pub(crate) fn pending_mail(&self, id: &str) -> io::Result<Option<usize>> {
+        self.namespace.pending_mail(id)
+    }
+
     pub(crate) fn from_environment(namespace: Arc<Namespace>) -> io::Result<Arc<Self>> {
         if crate::shell_backend::controller_executable().is_none()
             && crate::vm::vm_launch_config().is_none()

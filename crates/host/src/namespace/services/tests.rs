@@ -352,6 +352,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 publishable: publishable.clone(),
                 allow_publish: true,
                 children: None,
+                mail: None,
             },
         )
         .unwrap();
@@ -585,6 +586,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 publishable: publishable.clone(),
                 allow_publish: true,
                 children: None,
+                mail: None,
             },
         )
         .unwrap();
@@ -644,6 +646,7 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
                 publishable,
                 allow_publish: false,
                 children: None,
+                mail: None,
             },
         )
         .unwrap();
@@ -675,6 +678,278 @@ fn events_namespace_validates_stages_and_enforces_delegated_child_guardrails() {
     assert!(
         namespace
             .take_staged_events("session-events")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn mailbox_reply(
+    client: &mut ansi_ninep::Client,
+    actor: &str,
+    action: &str,
+    input: Value,
+) -> Result<Value, String> {
+    match client
+        .invoke_action(
+            &format!("{actor}/.actions/{action}"),
+            &ansi_ninep::ActionRequest { key: None, input },
+        )
+        .unwrap()
+    {
+        ansi_ninep::ActionReply::Sync { result, .. } => Ok(result),
+        ansi_ninep::ActionReply::Refused { error, .. } => Err(error.message),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[test]
+fn a_running_turn_reads_watches_and_acknowledges_its_mailbox() {
+    use ansi_dispatch::{AttemptControl, QueueItemId};
+    use serde_json::Map;
+    use std::sync::Mutex;
+
+    let namespace = namespace::Namespace::new().unwrap();
+    let binding = namespace.binding("session-mail").unwrap();
+    let actor = binding.as_str();
+    let mut client = ansi_ninep::Client::attach(namespace.server.socket(), "").unwrap();
+    let dispatch = Arc::new(Mutex::new(Dispatch::open_in_memory().unwrap()));
+    let comment = |id: &str, issue: &str| {
+        let mut dispatch = dispatch.lock().unwrap();
+        dispatch
+            .ingest_event(Event {
+                id: id.to_owned(),
+                event_type: "linear.Comment".to_owned(),
+                source: "linear".to_owned(),
+                payload: json!({"data": {"issueId": issue, "body": id}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                idempotency_key: Some(format!("delivery:{id}")),
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: jiff::Timestamp::now().as_millisecond(),
+                cursor: None,
+            })
+            .unwrap()
+            .event
+            .cursor
+            .unwrap()
+    };
+    // One reply is already in the journal when the turn takes its input.
+    let input_cursor = comment("before-the-turn", "REM-78");
+    let reader = {
+        let dispatch = Arc::clone(&dispatch);
+        mailbox::MailReader::new(move |staged, removed| {
+            mailbox::read_mail(&dispatch.lock().unwrap(), "session-mail", staged, removed)
+        })
+    };
+    namespace
+        .begin_events(
+            "session-mail",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_evt_mail_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-mail".to_owned(),
+                trigger: Event {
+                    id: "evt_mail".to_owned(),
+                    event_type: "session.message.requested".to_owned(),
+                    source: "ansi".to_owned(),
+                    payload: Map::new(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some("session-mail".to_owned()),
+                    run_id: None,
+                    turn_id: None,
+                    timestamp_ms: 42,
+                    cursor: Some(input_cursor),
+                },
+                publishable: BTreeMap::new(),
+                allow_publish: true,
+                children: None,
+                mail: Some(reader),
+            },
+        )
+        .unwrap();
+    let read = |client: &mut ansi_ninep::Client, path: &str| {
+        String::from_utf8(client.read(&format!("{actor}/mailbox/{path}")).unwrap()).unwrap()
+    };
+    for name in ["watch", "unwatch", "ack"] {
+        let mode = client.mode(&format!("{actor}/mailbox/{name}")).unwrap();
+        assert_eq!(mode & 0o777, 0o555);
+    }
+    assert!(read(&mut client, "help").contains("/mailbox/watch"));
+    assert_eq!(read(&mut client, "pending"), "");
+
+    // Nothing is watched yet, so a wait on the mailbox could never end.
+    let refused = mailbox_reply(&mut client, actor, "events/wait", json!({"mail": true}));
+    assert!(refused.unwrap_err().contains("/mailbox/watch"));
+
+    let watch = json!({"type": "linear.Comment", "where": {"data.issueId": "REM-78"}});
+    let staged = mailbox_reply(&mut client, actor, "mailbox/watch", watch.clone()).unwrap();
+    let handle = staged["handle"].as_str().unwrap().to_owned();
+    assert!(handle.starts_with("watch_"));
+    assert!(
+        mailbox_reply(&mut client, actor, "mailbox/watch", watch)
+            .unwrap_err()
+            .contains(&handle)
+    );
+    assert!(read(&mut client, "watches").contains("(staged)"));
+
+    // The turn lists a reply that arrived after it started, and only that.
+    assert_eq!(read(&mut client, "pending"), "");
+    comment("after-the-turn-started", "REM-78");
+    comment("another-issue", "REM-1");
+    comment("a-second-reply", "REM-78");
+    let pending = read(&mut client, "pending");
+    let lines: Vec<&str> = pending.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("after-the-turn-started  linear.Comment  from linear  "));
+    assert!(lines[1].starts_with("a-second-reply  "));
+    // The footer counts what the listing shows.
+    assert_eq!(namespace.pending_mail("session-mail").unwrap(), Some(2));
+    let listed = client.list(&format!("{actor}/mailbox")).unwrap();
+    assert!(listed.contains(&"after-the-turn-started".to_owned()));
+    let message: Value =
+        serde_json::from_str(&read(&mut client, "after-the-turn-started")).unwrap();
+    assert_eq!(message["payload"]["data"]["body"], "after-the-turn-started");
+    assert_eq!(message["watches"], json!([handle]));
+
+    // Reading consumed nothing; an acknowledgement does, for this turn's
+    // view at once and for the journal when the turn commits.
+    assert_eq!(read(&mut client, "pending").lines().count(), 2);
+    assert!(
+        mailbox_reply(
+            &mut client,
+            actor,
+            "mailbox/ack",
+            json!({"id": "another-issue"})
+        )
+        .unwrap_err()
+        .contains("no pending message")
+    );
+    let acked = mailbox_reply(
+        &mut client,
+        actor,
+        "mailbox/ack",
+        json!({"id": "after-the-turn-started"}),
+    )
+    .unwrap();
+    assert_eq!(acked["pending"], 1);
+    assert_eq!(namespace.pending_mail("session-mail").unwrap(), Some(1));
+    assert!(read(&mut client, "pending").starts_with("a-second-reply  "));
+
+    // With a watch in place the turn can park on its mailbox.
+    let wait = mailbox_reply(&mut client, actor, "events/wait", json!({"mail": true})).unwrap();
+    assert_eq!(wait["type"], "ansi.mailbox");
+
+    let staged = namespace.take_staged_events("session-mail").unwrap();
+    assert!(matches!(
+        &staged[0],
+        AttemptControl::Watch { handle: staged, arm, position: 0 }
+            if staged == &handle && arm.event_type() == "linear.Comment"
+    ));
+    assert!(matches!(
+        &staged[1],
+        AttemptControl::Ack { event_ids, through: None, position: 1 }
+            if event_ids == &["after-the-turn-started".to_owned()]
+    ));
+    assert!(matches!(
+        &staged[2],
+        AttemptControl::Wait { arms, position: 2, .. } if arms.len() == 1 && arms[0].is_mailbox()
+    ));
+    // Outside a turn there is no mailbox to read or change.
+    assert_eq!(read(&mut client, "pending"), "");
+    assert_eq!(namespace.pending_mail("session-mail").unwrap(), None);
+    assert!(
+        mailbox_reply(
+            &mut client,
+            actor,
+            "mailbox/ack",
+            json!({"id": "a-second-reply"})
+        )
+        .unwrap_err()
+        .contains("no active agent run")
+    );
+}
+
+#[test]
+fn a_watch_staged_and_removed_in_one_turn_leaves_nothing_to_commit() {
+    use ansi_dispatch::QueueItemId;
+    use serde_json::Map;
+    use std::sync::Mutex;
+
+    let namespace = namespace::Namespace::new().unwrap();
+    let binding = namespace.binding("session-undo").unwrap();
+    let actor = binding.as_str();
+    let mut client = ansi_ninep::Client::attach(namespace.server.socket(), "").unwrap();
+    let dispatch = Arc::new(Mutex::new(Dispatch::open_in_memory().unwrap()));
+    let reader = mailbox::MailReader::new(move |staged, removed| {
+        mailbox::read_mail(&dispatch.lock().unwrap(), "session-undo", staged, removed)
+    });
+    namespace
+        .begin_events(
+            "session-undo",
+            super::events::EventRunConfig {
+                queue_item_id: "qi_evt_undo_docs".parse::<QueueItemId>().unwrap(),
+                agent_slug: "docs".to_owned(),
+                session_id: "session-undo".to_owned(),
+                trigger: Event {
+                    id: "evt_undo".to_owned(),
+                    event_type: "session.message.requested".to_owned(),
+                    source: "ansi".to_owned(),
+                    payload: Map::new(),
+                    idempotency_key: None,
+                    caused_by: None,
+                    session_id: Some("session-undo".to_owned()),
+                    run_id: None,
+                    turn_id: None,
+                    timestamp_ms: 42,
+                    cursor: Some(0),
+                },
+                publishable: BTreeMap::new(),
+                allow_publish: true,
+                children: None,
+                mail: Some(reader),
+            },
+        )
+        .unwrap();
+    for refused in [
+        json!({"type": "runtime.wait.matched"}),
+        json!({"type": "ansi.mailbox"}),
+        json!({"type": "note.posted", "where": {"body": {"glob": 3}}}),
+    ] {
+        assert!(mailbox_reply(&mut client, actor, "mailbox/watch", refused).is_err());
+    }
+    let staged = mailbox_reply(
+        &mut client,
+        actor,
+        "mailbox/watch",
+        json!({"type": "note.posted"}),
+    )
+    .unwrap();
+    let handle = staged["handle"].clone();
+    // A watch is not a wait: /events/cancel points at the right command.
+    assert!(
+        mailbox_reply(
+            &mut client,
+            actor,
+            "events/cancel",
+            json!({"handle": handle})
+        )
+        .unwrap_err()
+        .contains("/mailbox/unwatch")
+    );
+    mailbox_reply(&mut client, actor, "mailbox/unwatch", json!({"id": handle})).unwrap();
+    assert!(
+        mailbox_reply(&mut client, actor, "mailbox/unwatch", json!({"id": handle}))
+            .unwrap_err()
+            .contains("no watch")
+    );
+    assert!(
+        namespace
+            .take_staged_events("session-undo")
             .unwrap()
             .is_empty()
     );

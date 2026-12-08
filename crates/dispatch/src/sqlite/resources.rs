@@ -6,6 +6,7 @@
 mod events;
 mod index;
 mod load;
+mod mailbox;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,15 +24,18 @@ use self::load::{
     load_deferred_publication, load_deferred_publications, load_wait,
 };
 pub(super) use self::load::{load_waits, load_waits_for_session};
+pub use self::mailbox::MAX_WATCHES;
+use self::mailbox::{active_watches, mail_of_watches, watch_accepts};
+pub(super) use self::mailbox::{index_mailbox_consumed, index_watch};
 use super::journal::{
     append_runtime_event, entry_by_field, load_entries_matching,
     validate_distinct_runtime_identities,
 };
 use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
-    DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,
+    DeferredPublication, DeferredPublicationStatus, MailMessage, ResourceCancellationOutcome,
     ResourceCancellationStatus, ResourceKind, RuntimeEventIdentity, Wait, WaitArm, WaitMode,
-    WaitStatus,
+    WaitStatus, Watch,
 };
 use crate::identity::SessionId;
 
@@ -113,11 +117,15 @@ impl Dispatch {
             let news = wait
                 .arms
                 .iter()
-                .any(|arm| arrived.contains(&arm.event_type));
+                .any(|arm| arrived.contains(&arm.event_type))
+                || (wait.arms.iter().any(WaitArm::is_mailbox)
+                    && active_watches(&transaction, &wait.session_id)?
+                        .iter()
+                        .any(|watch| arrived.contains(&watch.event_type)));
             let behind = known.is_none_or(|known| known.read < scan.head);
             if behind || news {
                 let after = known.map_or(0, |known| known.read).max(earliest_from(wait));
-                found.extend(mail_for_wait(&transaction, wait, after)?);
+                merge_mail(&mut found, mail_for_wait(&transaction, wait, after)?);
             }
             if !wait_is_satisfied(wait, &found) {
                 read.insert(wait.handle.clone(), WaitScan { read: head, found });
@@ -148,6 +156,38 @@ impl Dispatch {
     /// Returns [`DispatchError`] when a projected wait cannot be read.
     pub fn list_active_waits(&self) -> Result<Vec<Wait>, DispatchError> {
         active_waits(&self.connection)
+    }
+
+    /// Returns the standing watches of `session_id`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projected watch cannot be read.
+    pub fn list_watches(&self, session_id: &SessionId) -> Result<Vec<Watch>, DispatchError> {
+        active_watches(&self.connection, session_id)
+    }
+
+    /// Returns the mail of `session_id`, oldest first: every journaled event
+    /// one of its standing watches caught and the session has not consumed.
+    ///
+    /// Reading consumes nothing. `staged` adds watches that are not
+    /// journaled yet and `removed` hides watches by handle, so a running
+    /// turn sees the mailbox as its own staged changes will leave it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projection or a journal entry cannot
+    /// be read.
+    pub fn mailbox(
+        &self,
+        session_id: &SessionId,
+        staged: &[Watch],
+        removed: &[String],
+    ) -> Result<Vec<MailMessage>, DispatchError> {
+        let mut watches = active_watches(&self.connection, session_id)?;
+        watches.retain(|watch| !removed.contains(&watch.handle));
+        watches.extend(staged.iter().cloned());
+        mail_of_watches(&self.connection, session_id, &watches)
     }
 
     /// Returns durable waits in creation order.
@@ -604,7 +644,9 @@ fn next_future_queue_deadline(
 /// publishes before it waits is not its own answer. An event that is not
 /// journaled yet is about to be, after everything else.
 fn arm_accepts(wait: &Wait, arm: &WaitArm, event: &Event) -> bool {
-    if event.event_type != arm.event_type {
+    // The mailbox arm names no event type of its own; the session's watches
+    // say what it holds.
+    if arm.is_mailbox() || event.event_type != arm.event_type {
         return false;
     }
     if let Some(cursor) = event.cursor {
@@ -673,7 +715,15 @@ fn matching_waits(
 ) -> Result<Vec<(Wait, Vec<Mail>)>, DispatchError> {
     let mut matching = Vec::new();
     for wait in active_waits(connection)? {
-        let arms = arms_accepting(&wait, event);
+        let mut arms = arms_accepting(&wait, event);
+        if let Some(mailbox) = wait.arms.iter().position(WaitArm::is_mailbox)
+            && active_watches(connection, &wait.session_id)?
+                .iter()
+                .any(|watch| watch_accepts(watch, event))
+        {
+            arms.push(mailbox);
+            arms.sort_unstable();
+        }
         if arms.is_empty() {
             continue;
         }
@@ -756,6 +806,7 @@ fn mail_for_wait(
     let types: BTreeSet<&str> = wait
         .arms
         .iter()
+        .filter(|arm| !arm.is_mailbox())
         .map(|arm| arm.event_type.as_str())
         .collect();
     let mut mail = Vec::new();
@@ -778,8 +829,42 @@ fn mail_for_wait(
             }
         }
     }
+    // The mailbox arm holds whatever the session's watches hold, from where
+    // each watch listens: it does not start over with the wait.
+    if let Some(mailbox) = wait.arms.iter().position(WaitArm::is_mailbox) {
+        let watches = active_watches(connection, &wait.session_id)?;
+        let held = mail_of_watches(connection, &wait.session_id, &watches)?
+            .into_iter()
+            .map(|message| Mail {
+                event: message.event,
+                arms: vec![mailbox],
+            })
+            .collect();
+        merge_mail(&mut mail, held);
+    }
     mail.sort_by_key(|message| message.event.cursor);
     Ok(mail)
+}
+
+/// Adds `more` to `mail`. An event already there keeps one entry and gains
+/// the arms it also satisfies.
+fn merge_mail(mail: &mut Vec<Mail>, more: Vec<Mail>) {
+    for message in more {
+        match mail
+            .iter_mut()
+            .find(|known| known.event.id == message.event.id)
+        {
+            Some(known) => {
+                for arm in message.arms {
+                    if !known.arms.contains(&arm) {
+                        known.arms.push(arm);
+                    }
+                }
+                known.arms.sort_unstable();
+            }
+            None => mail.push(message),
+        }
+    }
 }
 
 pub(super) fn active_wait_for_session(

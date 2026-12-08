@@ -326,7 +326,8 @@ shell's captured result, not here.
 
 Dispatch appends `runtime.queue_item.{available,claimed,completed,cancelled,
 cancel_requested,dead_lettered}`, `runtime.attempt.{started,completed,failed,
-cancelled}`, `runtime.wait.{created,matched,timed_out,cancelled}`, and
+cancelled}`, `runtime.wait.{created,matched,timed_out,cancelled}`,
+`runtime.watch.{added,removed}`, `runtime.mailbox.consumed`, and
 `runtime.deferred_publication.{created,published,cancelled}` through the
 trusted adapter. Their payloads and transitions are the Dispatch vectors'
 concern. A *turn* in ansi's transcript is one queue item on a session, numbered
@@ -360,6 +361,24 @@ waiting turn began, so that the arm is satisfied by that last join. An event
 that carries the run of the turn that created the wait counts only when it
 lies after the wait's creation; an event that carries no run or another one,
 such as a join, counts from the position the arm listens from.
+
+A *standing watch* is what a session keeps listening for whether or not it
+waits. `runtime.watch.added` carries its `handle`, the `session_id`, an
+`event_type`, `fields`, an optional `where`, and `from_cursor`, the cursor of
+the input of the turn that added it; `runtime.watch.removed` names the
+`handle`. A session holds at most 16 watches.
+
+The session's *mail* is not journaled. It is every event that lies after a
+watch's `from_cursor`, satisfies the watch, was not published by the session
+itself, and was not consumed. `runtime.mailbox.consumed` records what a turn
+acknowledged: each event under `event_ids`, and, when it names `through`,
+that event and every earlier one, which moves the session's watches up to it.
+The events a `runtime.wait.matched` or `runtime.wait.timed_out` hands to a
+session that holds watches are consumed as well.
+
+An arm whose `event_type` is `ansi.mailbox` stands for the mailbox: it has an
+event when the session has mail, from wherever each watch listens, not from
+the wait's position. No event has that type.
 
 ### Model and tool calls, owned by the agent runner
 

@@ -52,6 +52,7 @@ pub struct AgentRunner<'a> {
     context_state: Option<&'a mut dyn ContextStateProvider>,
     steer_inbox: Option<&'a mut dyn SteerInbox>,
     usage_meter: bool,
+    meter_note: Option<&'a dyn Fn() -> Option<String>>,
 }
 
 impl<'a> AgentRunner<'a> {
@@ -80,6 +81,7 @@ impl<'a> AgentRunner<'a> {
             context_state: None,
             steer_inbox: None,
             usage_meter: false,
+            meter_note: None,
         }
     }
 
@@ -110,6 +112,15 @@ impl<'a> AgentRunner<'a> {
         provider: &'a mut dyn ContextStateProvider,
     ) -> Self {
         self.context_state = Some(provider);
+        self
+    }
+
+    /// Asks `note` for a short remark to end each usage meter line with, such
+    /// as `mail 2` when the session has unread mail. It is called once per
+    /// model step, and a step it returns `None` for gets the plain line.
+    /// Without [`AgentRunner::with_usage_meter`] it is never called.
+    pub fn with_meter_note(mut self, note: &'a dyn Fn() -> Option<String>) -> Self {
+        self.meter_note = Some(note);
         self
     }
 
@@ -212,7 +223,12 @@ impl<'a> AgentRunner<'a> {
                     .now_millis()
                     .saturating_sub(state.started_ms)
                     .max(0);
-                Some(state.meter.format_line(state.model_calls, elapsed_ms))
+                let mut line = state.meter.format_line(state.model_calls, elapsed_ms);
+                if let Some(note) = self.meter_note.and_then(|note| note()) {
+                    line.push_str(" | ");
+                    line.push_str(&note);
+                }
+                Some(line)
             } else {
                 None
             };

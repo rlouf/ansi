@@ -141,6 +141,16 @@ impl SessionRunner for NativeRunner {
         let mut steer_inbox =
             RuntimeSteerInbox::new(task.session_id.clone(), task.event_sink.clone());
 
+        // The footer tells the agent about mail it has not read, so it need
+        // not poll its mailbox to learn that something arrived.
+        let mail_note = || {
+            turn.environment
+                .pending_mail(&task.session_id)
+                .ok()
+                .flatten()
+                .filter(|pending| *pending > 0)
+                .map(|pending| format!("mail {pending}"))
+        };
         let runner = ansi_agent::AgentRunner::new(
             &capabilities,
             &mut gateway,
@@ -153,7 +163,8 @@ impl SessionRunner for NativeRunner {
         )
         .with_context_state_provider(&mut context_provider)
         .with_steer_inbox(&mut steer_inbox)
-        .with_usage_meter(true);
+        .with_usage_meter(true)
+        .with_meter_note(&mail_note);
         let runner = if has_pre_finish {
             runner.with_pre_finish_check(&mut pre_finish, pre_finish_retries)
         } else {

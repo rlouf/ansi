@@ -65,11 +65,16 @@ to rest on: a read of it waits while the session is running, queued or parked on
 so it follows a child through every turn it takes. status at the top is the session's \
 one summary; config.json says how it was admitted, session.json is the runtime's \
 record, and sessions/ its own children.\n\n\
-Reading turns/N/answer holds this turn until the child answers, which suits a child \
-that answers in seconds. For longer work, end the turn on a wait: after spawning, run \
-/events/wait --all '[{\"children\": \"all\"}]' (or name one with {\"child\": \"<name>\"}, \
-and add --deadline). The turn ends, nothing is held while the children work, and the next \
-turn receives each child's result.\n\n\
+Two ways to wait for children:\n\
+  Stay in the turn. Read turns/N/answer, or result for a child that takes several turns. \
+This turn is held until the child answers, which suits a child that answers in seconds.\n\
+  Park. After spawning, run /events/wait --all '[{\"children\": \"all\"}]' (or name one \
+with {\"child\": \"<name>\"}, and add --deadline). The turn ends, nothing is held while \
+the children work, and the next turn receives each child's result. Prefer this for \
+anything longer, and whenever you wait on several things: the same wait can also name an \
+event or your mailbox ({\"mail\": true}, see /mailbox/help).\n\
+A child may park too; you are told it is done when it comes to rest, not when its first \
+turn ends.\n\n\
 Raw 9P controls (/sessions/new and /sessions/<id>/ctl) remain available for frontends \
 and direct 9P clients.\n";
 

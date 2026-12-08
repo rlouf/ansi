@@ -15,7 +15,7 @@ use super::{Dispatch, DispatchError, database_error};
 pub(super) const BASE_EPOCH: i64 = 2;
 /// The layout of the projection tables. They hold nothing the journal does
 /// not, so an older projection epoch is dropped and rebuilt from the journal.
-pub(super) const PROJECTION_EPOCH: i64 = 13;
+pub(super) const PROJECTION_EPOCH: i64 = 14;
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const CREATE_SCHEMA: &str = "
@@ -161,6 +161,30 @@ pub(super) const CREATE_PROJECTIONS: &str = "
         ON waits(status, created_cursor, handle);
     CREATE INDEX waits_deadline_order
         ON waits(status, deadline_ms, created_event_id, handle);
+    CREATE TABLE watches (
+        handle TEXT PRIMARY KEY CHECK (length(handle) > 0),
+        agent_id TEXT NOT NULL CHECK (length(agent_id) > 0),
+        session_id TEXT NOT NULL CHECK (length(session_id) > 0),
+        event_type TEXT NOT NULL CHECK (length(event_type) > 0),
+        fields_json TEXT NOT NULL,
+        where_json TEXT NOT NULL,
+        from_cursor INTEGER NOT NULL CHECK (from_cursor >= 0),
+        created_cursor INTEGER NOT NULL CHECK (created_cursor >= 0),
+        created_event_id TEXT NOT NULL UNIQUE CHECK (length(created_event_id) > 0),
+        status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+        removed_event_id TEXT,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (created_event_id) REFERENCES journal_entries(event_id),
+        FOREIGN KEY (removed_event_id) REFERENCES journal_entries(event_id)
+    ) STRICT;
+    CREATE INDEX watches_of_session
+        ON watches(session_id, status, created_cursor, handle);
+    CREATE TABLE mail_consumed (
+        session_id TEXT NOT NULL CHECK (length(session_id) > 0),
+        event_id TEXT NOT NULL CHECK (length(event_id) > 0),
+        cursor INTEGER NOT NULL CHECK (cursor >= 0),
+        PRIMARY KEY (session_id, event_id)
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE deferred_publications (
         handle TEXT PRIMARY KEY CHECK (length(handle) > 0),
         event_type TEXT NOT NULL CHECK (length(event_type) > 0),
@@ -236,6 +260,8 @@ pub(super) const DROP_PROJECTIONS: &str = "
     DROP TABLE IF EXISTS effects;
     DROP TABLE IF EXISTS scheduled_events;
     DROP TABLE IF EXISTS deferred_publications;
+    DROP TABLE IF EXISTS mail_consumed;
+    DROP TABLE IF EXISTS watches;
     DROP TABLE IF EXISTS waits;
     DROP TABLE IF EXISTS locks;
     DROP TABLE IF EXISTS queue_claims;
@@ -361,6 +387,8 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
         "queue_claims",
         "locks",
         "waits",
+        "watches",
+        "mail_consumed",
         "deferred_publications",
         "effects",
     ] {

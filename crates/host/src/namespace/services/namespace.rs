@@ -19,6 +19,7 @@ pub(crate) const HELP: &str = "ANSI Plan 9 namespace (/)\n\n\
   /skills/     Granted skills (/skills/help, /skills/<name>/SKILL.md)\n\
   /tools/      Granted external tools (/tools/help, /tools/<plugin>/help, /tools/<plugin>/<tool> --help)\n\
   /events/     Triggering event and staged downstream events (/events/help, /events/{publish,wait,cancel})\n\
+  /mailbox/    Mail kept by standing watches (/mailbox/help, /mailbox/pending, /mailbox/{watch,unwatch,ack})\n\
   /sessions/   Child sessions and delegation (/sessions/help, /sessions/{spawn,send,cancel,answer})\n\
   /agents/     Mounted authored agents when declared via `mounts:` (/agents/<slug>/)\n\n\
 Credentials stay on the host. Bash preserves its working directory and variables across turns.\n";
@@ -32,6 +33,7 @@ pub(crate) const HELP_WITHOUT_CONTEXT: &str = "ANSI Plan 9 namespace (/)\n\n\
   /skills/     Granted skills (/skills/help, /skills/<name>/SKILL.md)\n\
   /tools/      Granted external tools (/tools/help, /tools/<plugin>/help, /tools/<plugin>/<tool> --help)\n\
   /events/     Triggering event and staged downstream events (/events/help, /events/{publish,wait,cancel})\n\
+  /mailbox/    Mail kept by standing watches (/mailbox/help, /mailbox/pending, /mailbox/{watch,unwatch,ack})\n\
   /sessions/   Child sessions and delegation (/sessions/help, /sessions/{spawn,send,cancel,answer})\n\
   /agents/     Mounted authored agents when declared via `mounts:` (/agents/<slug>/)\n\n\
 Credentials stay on the host.\n";
@@ -177,6 +179,19 @@ impl Namespace {
         match events {
             Some(events) => events.take_staged(),
             None => Ok(Vec::new()),
+        }
+    }
+
+    /// Counts the mail the session's running turn has not consumed; `None`
+    /// when no turn is running or it cannot read its mail.
+    pub(crate) fn pending_mail(&self, id: &str) -> io::Result<Option<usize>> {
+        let events = {
+            let actors = self.actors.lock().map_err(poison)?;
+            actors.get(id).map(|actor| Arc::clone(&actor.events))
+        };
+        match events {
+            Some(events) => events.mailbox().pending(),
+            None => Ok(None),
         }
     }
 
@@ -463,6 +478,12 @@ impl Namespace {
                 "events",
                 ansi_ninep::Entry::Directory(events.clone()),
             )?;
+            let mailbox = Arc::new(events.mailbox());
+            self.server.mount(
+                &binding,
+                "mailbox",
+                ansi_ninep::Entry::Directory(mailbox.clone()),
+            )?;
             let agent_mounts = Arc::new(super::agent_mounts::AgentMountsDirectory::default());
             self.server.mount(
                 &binding,
@@ -474,6 +495,9 @@ impl Namespace {
                 catalog.register_action(action_id, action);
             }
             for (action_id, action) in events.actions() {
+                catalog.register_action(action_id, action);
+            }
+            for (action_id, action) in mailbox.actions() {
                 catalog.register_action(action_id, action);
             }
             self.server

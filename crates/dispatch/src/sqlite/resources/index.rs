@@ -198,7 +198,10 @@ fn index_wait_terminal(
     if changed != 1 {
         return Err(invalid_lifecycle(event, "handle"));
     }
-    Ok(())
+    if status == WaitStatus::Cancelled {
+        return Ok(());
+    }
+    super::mailbox::consume_delivered(connection, event)
 }
 
 pub(in crate::sqlite) fn index_deferred_publication(

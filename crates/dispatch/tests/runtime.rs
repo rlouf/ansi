@@ -3720,6 +3720,418 @@ fn running_run(dispatch: &Dispatch) -> String {
         .unwrap()
 }
 
+/// Completes the running turn with `controls` and a wait on `work.ready`,
+/// then lets that event arrive and starts the turn it resumes.
+///
+/// `step` names the turn; every identity it needs is derived from it.
+fn park_then_resume(
+    dispatch: &mut Dispatch,
+    claim: &QueueClaim,
+    step: &str,
+    mut controls: Vec<AttemptControl>,
+) -> QueueClaim {
+    let position = controls.len() as u64;
+    controls.push(AttemptControl::wait(
+        format!("wait-{step}"),
+        "work.ready",
+        Map::new(),
+        None,
+        position,
+    ));
+    // What the turn published is routed like any other event, so it does
+    // not stand in front of the turn that follows.
+    for event in complete_with(dispatch, claim, step, controls) {
+        if event.source.starts_with("agent:") {
+            dispatch
+                .route_ingress_event(
+                    &event.id,
+                    &[],
+                    &[RuntimeEventIdentity::new(format!("{}-unhandled", event.id), 700).unwrap()],
+                )
+                .unwrap();
+        }
+    }
+    let ready = format!("ready-{step}");
+    ingest_external(dispatch, &ready, "work.ready", json!({}));
+    dispatch
+        .route_ingress_event(
+            &ready,
+            &[],
+            &[RuntimeEventIdentity::new(format!("{ready}-unhandled"), 700).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(deliver(dispatch, &mut MailScan::default()).len(), 2);
+    start_next_turn(dispatch, step)
+}
+
+fn complete_with(
+    dispatch: &mut Dispatch,
+    claim: &QueueClaim,
+    step: &str,
+    controls: Vec<AttemptControl>,
+) -> Vec<Event> {
+    let mut identities = vec![RuntimeEventIdentity::new(format!("{step}-attempt"), 203).unwrap()];
+    for index in 0..controls.len() {
+        identities.push(RuntimeEventIdentity::new(format!("{step}-control-{index}"), 204).unwrap());
+    }
+    identities.push(RuntimeEventIdentity::new(format!("{step}-queue"), 205).unwrap());
+    dispatch
+        .complete_claimed_attempt(
+            claim,
+            203,
+            &identities,
+            &AttemptCompletion::new(
+                "2026-08-12T10:00:01Z",
+                AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                controls,
+            ),
+        )
+        .unwrap()
+}
+
+fn start_next_turn(dispatch: &mut Dispatch, step: &str) -> QueueClaim {
+    let claim = dispatch
+        .claim_next_queue_item(
+            "local",
+            ClaimToken::new(format!("{step}-next-token")).unwrap(),
+            1_000,
+            900,
+        )
+        .unwrap()
+        .unwrap();
+    dispatch
+        .start_claimed_attempt(
+            &claim,
+            901,
+            RuntimeEventIdentity::new(format!("{step}-next-claimed"), 901).unwrap(),
+            RuntimeEventIdentity::new(format!("{step}-next-started"), 902).unwrap(),
+            "2026-08-12T10:05:00Z",
+            None,
+        )
+        .unwrap();
+    claim
+}
+
+fn comment(dispatch: &mut Dispatch, id: &str) {
+    ingest_external(
+        dispatch,
+        id,
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78", "body": id}}),
+    );
+    dispatch
+        .route_ingress_event(
+            id,
+            &[],
+            &[RuntimeEventIdentity::new(format!("{id}-unhandled"), 700).unwrap()],
+        )
+        .unwrap();
+}
+
+fn comment_watch(handle: &str, position: u64) -> AttemptControl {
+    AttemptControl::watch(
+        handle,
+        WaitArm::new(
+            "linear.Comment",
+            Map::new(),
+            serde_json::from_value(json!({"data.issueId": "REM-78"})).unwrap(),
+        ),
+        position,
+    )
+}
+
+fn mail_ids(dispatch: &Dispatch, session: &SessionId) -> Vec<String> {
+    dispatch
+        .mailbox(session, &[], &[])
+        .unwrap()
+        .iter()
+        .map(|message| message.event().id.clone())
+        .collect()
+}
+
+fn mailbox_session(prefix: &str) -> SessionId {
+    format!("agent/worker/evt-{prefix}").parse().unwrap()
+}
+
+#[test]
+fn a_watch_holds_what_arrives_until_the_session_consumes_it() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("box");
+    let session = mailbox_session("box");
+    // One reply arrives while the turn that adds the watch is still running.
+    comment(&mut dispatch, "during-the-turn");
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "box",
+        vec![comment_watch("watch-box", 0)],
+    );
+    assert_eq!(events[1].event_type, "runtime.watch.added");
+    assert_eq!(events[1].payload["handle"], "watch-box");
+    assert_eq!(
+        events[1].payload["where"],
+        json!({"data.issueId": "REM-78"})
+    );
+
+    let watches = dispatch.list_watches(&session).unwrap();
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0].handle(), "watch-box");
+    assert_eq!(watches[0].event_type(), "linear.Comment");
+
+    comment(&mut dispatch, "after-the-turn");
+    ingest_external(
+        &mut dispatch,
+        "another-issue",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-1"}}),
+    );
+    assert_eq!(
+        mail_ids(&dispatch, &session),
+        ["during-the-turn", "after-the-turn"]
+    );
+    let mail = dispatch.mailbox(&session, &[], &[]).unwrap();
+    assert_eq!(mail[0].watches(), ["watch-box"]);
+    // Reading consumes nothing, and no session is resumed by mail alone.
+    assert_eq!(mail_ids(&dispatch, &session).len(), 2);
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+    // Another session has no mail.
+    assert!(mail_ids(&dispatch, &mailbox_session("elsewhere")).is_empty());
+}
+
+#[test]
+fn a_wait_on_the_mailbox_resumes_on_what_a_watch_caught_between_waits() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("between");
+    let session = mailbox_session("between");
+    // The first turn adds the watch and parks on something else.
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "between-1",
+        vec![
+            comment_watch("watch-between", 0),
+            AttemptControl::wait("wait-ready", "work.ready", Map::new(), None, 1),
+        ],
+    );
+    // A reply arrives while the session waits for the other thing. The wait
+    // does not name it, so the session stays parked and the watch keeps it.
+    let mut scan = MailScan::default();
+    comment(&mut dispatch, "while-parked");
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    assert_eq!(mail_ids(&dispatch, &session), ["while-parked"]);
+
+    ingest_external(&mut dispatch, "ready", "work.ready", json!({}));
+    dispatch
+        .route_ingress_event(
+            "ready",
+            &[],
+            &[RuntimeEventIdentity::new("ready-unhandled", 700).unwrap()],
+        )
+        .unwrap();
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "ready");
+    // What the wait delivered was not mail, so the mail is still there.
+    assert_eq!(mail_ids(&dispatch, &session), ["while-parked"]);
+
+    // The second turn runs; another reply arrives before it waits again.
+    let claim = start_next_turn(&mut dispatch, "between-1");
+    comment(&mut dispatch, "during-the-second-turn");
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "between-2",
+        vec![AttemptControl::wait_set(
+            "wait-mail",
+            vec![WaitArm::mailbox()],
+            WaitMode::Any,
+            None,
+            0,
+        )],
+    );
+    assert_eq!(events[1].payload["event_type"], "ansi.mailbox");
+
+    // Both replies were caught between the two waits; the wait on the
+    // mailbox resumes on them at once and hands both over.
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].event_type, "runtime.wait.matched");
+    assert_eq!(resumed[0].payload["matched_event_id"], "while-parked");
+    let listed: Vec<&str> = resumed[0].payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["event_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["while-parked", "during-the-second-turn"]);
+    // What a wait hands over leaves the mailbox.
+    assert!(mail_ids(&dispatch, &session).is_empty());
+
+    // A third turn waits on the mailbox again. Nothing old resumes it; the
+    // next reply does, alone.
+    let claim = start_next_turn(&mut dispatch, "between-2");
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "between-3",
+        vec![AttemptControl::wait_set(
+            "wait-mail-again",
+            vec![WaitArm::mailbox()],
+            WaitMode::Any,
+            None,
+            0,
+        )],
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    comment(&mut dispatch, "the-next-reply");
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "the-next-reply");
+    assert!(!resumed[0].payload.contains_key("messages"));
+}
+
+#[test]
+fn acknowledging_through_a_message_consumes_every_earlier_one() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("ack");
+    let session = mailbox_session("ack");
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "ack-1",
+        vec![comment_watch("watch-ack", 0)],
+    );
+    for id in ["first", "second", "third", "fourth"] {
+        comment(&mut dispatch, id);
+    }
+    assert_eq!(mail_ids(&dispatch, &session).len(), 4);
+
+    // One message is consumed on its own; the others stay.
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "ack-2",
+        vec![AttemptControl::ack(vec!["third".to_owned()], None, 0)],
+    );
+    assert_eq!(mail_ids(&dispatch, &session), ["first", "second", "fourth"]);
+
+    // Through the second: the first goes with it, the fourth stays.
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "ack-3",
+        vec![AttemptControl::ack(
+            Vec::new(),
+            Some("second".to_owned()),
+            0,
+        )],
+    );
+    assert_eq!(events[1].event_type, "runtime.mailbox.consumed");
+    assert_eq!(events[1].payload["through"], "second");
+    assert_eq!(mail_ids(&dispatch, &session), ["fourth"]);
+    // The watch now listens from the acknowledged message on.
+    let second = dispatch
+        .list_events(&EventFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == "second")
+        .unwrap();
+    assert_eq!(
+        Some(dispatch.list_watches(&session).unwrap()[0].from_cursor()),
+        second.cursor
+    );
+
+    // Replaying the journal leaves the same watches and the same mail.
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(mail_ids(&dispatch, &session), ["fourth"]);
+    assert_eq!(dispatch.list_watches(&session).unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_is_not_sent_what_it_published_and_a_removed_watch_holds_nothing() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("own");
+    let session = mailbox_session("own");
+    let watch = AttemptControl::watch(
+        "watch-own",
+        WaitArm::new("note.posted", Map::new(), Map::new()),
+        0,
+    );
+    // The turn that adds the watch also publishes an event of that type.
+    let claim = park_then_resume(
+        &mut dispatch,
+        &claim,
+        "own-1",
+        vec![
+            watch,
+            AttemptControl::publish("pub-own", "note.posted", Map::new(), None, 1),
+        ],
+    );
+    assert!(mail_ids(&dispatch, &session).is_empty());
+    ingest_external(&mut dispatch, "from-outside", "note.posted", json!({}));
+    dispatch
+        .route_ingress_event(
+            "from-outside",
+            &[],
+            &[RuntimeEventIdentity::new("from-outside-unhandled", 700).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(mail_ids(&dispatch, &session), ["from-outside"]);
+
+    // A turn sees the mailbox as its staged changes will leave it.
+    assert!(
+        dispatch
+            .mailbox(&session, &[], &["watch-own".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+    let events = complete_with(
+        &mut dispatch,
+        &claim,
+        "own-2",
+        vec![AttemptControl::unwatch("watch-own", 0)],
+    );
+    assert_eq!(events[1].event_type, "runtime.watch.removed");
+    assert!(dispatch.list_watches(&session).unwrap().is_empty());
+    assert!(mail_ids(&dispatch, &session).is_empty());
+}
+
+#[test]
+fn a_watch_that_is_not_the_sessions_cannot_be_removed() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("stranger");
+    let error = dispatch
+        .complete_claimed_attempt(
+            &claim,
+            203,
+            &[
+                RuntimeEventIdentity::new("stranger-attempt", 203).unwrap(),
+                RuntimeEventIdentity::new("stranger-control", 204).unwrap(),
+                RuntimeEventIdentity::new("stranger-queue", 205).unwrap(),
+            ],
+            &AttemptCompletion::new(
+                "2026-08-12T10:00:01Z",
+                AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![AttemptControl::unwatch("watch-of-nobody", 0)],
+            ),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DispatchError::InvalidLifecycleEvent {
+                field: "handle",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // The turn is still running: nothing of the refused completion was kept.
+    assert!(
+        dispatch
+            .list_events(&EventFilter {
+                event_type: Some("runtime.attempt.completed".to_owned()),
+                ..EventFilter::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
     let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-own");
@@ -6195,7 +6607,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 13", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 14", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());

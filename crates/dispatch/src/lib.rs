@@ -11,11 +11,11 @@ pub use dispatch::{
     Attempt, AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     CancellationFinalizationIdentities, CancellationIdentities, CancellationOutcome,
     CancellationStatus, DeferredPublication, DeferredPublicationStatus, Effect,
-    EffectDeliverySemantics, EffectStatus, LockLease, QueueClaim, QueueItem,
-    ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind, RoutingOutcome,
-    RuntimeEventIdentity, Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,
-    SessionMessageIdentities, SessionMessageRequest, StartedAttempt, SubmittedSessionMessage, Wait,
-    WaitArm, WaitMode, WaitStatus,
+    EffectDeliverySemantics, EffectStatus, LockLease, MAILBOX_ARM, MailMessage, QueueClaim,
+    QueueItem, ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind,
+    RoutingOutcome, RuntimeEventIdentity, Session, SessionActiveWait, SessionActivityStatus,
+    SessionLatestAttempt, SessionMessageIdentities, SessionMessageRequest, StartedAttempt,
+    SubmittedSessionMessage, Wait, WaitArm, WaitMode, WaitStatus, Watch,
 };
 pub use identity::{
     AttemptId, ClaimToken, PublishHandle, QueueItemId, RunId, RuntimeIdParseError, SessionId,
@@ -29,7 +29,8 @@ pub use routing::{
     render_event_template, route_event, validate_payload_filter,
 };
 pub use sqlite::{
-    Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, MailScan, QueueLane,
+    Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, MAX_WATCHES, MailScan,
+    QueueLane,
 };
 pub use state::{
     AttemptFailureCode, AttemptStatus, FailureClass, QueueItemStatus, RetryPolicy,

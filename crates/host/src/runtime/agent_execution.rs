@@ -136,6 +136,15 @@ impl AgentExecutor {
                         .read(|dispatch| crate::services::events::child_states(dispatch, &session))
                 })
             }),
+            mail: Some({
+                let readers = Arc::clone(&self.readers);
+                let session = task.session_id.clone();
+                crate::services::mailbox::MailReader::new(move |staged, removed| {
+                    readers.read(|dispatch| {
+                        crate::services::mailbox::read_mail(dispatch, &session, staged, removed)
+                    })
+                })
+            }),
         };
         self.environment
             .begin_events(&task.session_id, event_config)
@@ -352,6 +361,23 @@ fn attach_staged_controls(
                 reason,
                 source_agent_id,
                 source_session_id,
+                position.saturating_add(offset),
+            ),
+            ansi_dispatch::AttemptControl::Watch {
+                handle,
+                arm,
+                position,
+            } => ansi_dispatch::AttemptControl::watch(handle, arm, position.saturating_add(offset)),
+            ansi_dispatch::AttemptControl::Unwatch { handle, position } => {
+                ansi_dispatch::AttemptControl::unwatch(handle, position.saturating_add(offset))
+            }
+            ansi_dispatch::AttemptControl::Ack {
+                event_ids,
+                through,
+                position,
+            } => ansi_dispatch::AttemptControl::ack(
+                event_ids,
+                through,
                 position.saturating_add(offset),
             ),
         };

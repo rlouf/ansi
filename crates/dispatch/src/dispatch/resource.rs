@@ -94,6 +94,129 @@ impl WaitArm {
     pub fn filter(&self) -> &Map<String, Value> {
         &self.filter
     }
+
+    /// Creates the arm that stands for the session's mailbox: it has an
+    /// event when a standing watch of the session holds a message the
+    /// session has not consumed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let arm = ansi_dispatch::WaitArm::mailbox();
+    /// assert!(arm.is_mailbox());
+    /// assert_eq!(arm.event_type(), ansi_dispatch::MAILBOX_ARM);
+    /// ```
+    pub fn mailbox() -> Self {
+        Self::new(MAILBOX_ARM, Map::new(), Map::new())
+    }
+
+    /// Returns whether this arm stands for the session's mailbox.
+    pub fn is_mailbox(&self) -> bool {
+        self.event_type == MAILBOX_ARM
+    }
+}
+
+/// The event type of the wait arm that stands for the session's mailbox.
+///
+/// No event has this type. An arm that names it is satisfied by what the
+/// session's standing watches hold, whatever the types of those events.
+pub const MAILBOX_ARM: &str = "ansi.mailbox";
+
+/// Describes a standing watch: what a session keeps listening for, whether
+/// or not it is waiting.
+///
+/// A wait listens until it is satisfied; a watch listens until it is
+/// removed. What a watch catches is the session's mail.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Watch {
+    pub(crate) handle: String,
+    pub(crate) agent_id: String,
+    pub(crate) session_id: SessionId,
+    pub(crate) event_type: String,
+    pub(crate) fields: Map<String, Value>,
+    #[serde(default, rename = "where", skip_serializing_if = "Map::is_empty")]
+    pub(crate) filter: Map<String, Value>,
+    pub(crate) from_cursor: u64,
+    pub(crate) created_event_id: String,
+}
+
+impl Watch {
+    /// Describes a watch that is not journaled yet, listening from
+    /// `from_cursor`. A turn uses it to see the mail of a watch it has
+    /// staged and not committed.
+    pub fn staged(
+        handle: impl Into<String>,
+        agent_id: impl Into<String>,
+        session_id: SessionId,
+        arm: &WaitArm,
+        from_cursor: u64,
+    ) -> Self {
+        Self {
+            handle: handle.into(),
+            agent_id: agent_id.into(),
+            session_id,
+            event_type: arm.event_type.clone(),
+            fields: arm.fields.clone(),
+            filter: arm.filter.clone(),
+            from_cursor,
+            created_event_id: String::new(),
+        }
+    }
+
+    /// Returns the handle that names the watch.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Returns the agent whose turn added the watch.
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// Returns the session the watch belongs to.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Returns the exact accepted event type.
+    pub fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    /// Returns required top-level payload fields.
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// Returns the `where` clause: dotted-path predicates the event must satisfy.
+    pub fn filter(&self) -> &Map<String, Value> {
+        &self.filter
+    }
+
+    /// Returns the journal position the watch listens after.
+    pub fn from_cursor(&self) -> u64 {
+        self.from_cursor
+    }
+}
+
+/// One message in a session's mailbox: an event a standing watch caught and
+/// the session has not consumed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailMessage {
+    pub(crate) event: Event,
+    pub(crate) watches: Vec<String>,
+}
+
+impl MailMessage {
+    /// Returns the event.
+    pub fn event(&self) -> &Event {
+        &self.event
+    }
+
+    /// Returns the handles of the watches that caught the event.
+    pub fn watches(&self) -> &[String] {
+        &self.watches
+    }
 }
 
 /// Says when a wait with several arms is satisfied.

@@ -216,6 +216,37 @@ pub(super) fn completion_controls(
                     "cancel_requests.source_session_id",
                 )?;
             }
+            AttemptControl::Watch {
+                handle,
+                arm,
+                position: _position,
+            } => {
+                validate_completion_control_string(handle, "mailbox_requests.handle")?;
+                validate_completion_control_string(&arm.event_type, "mailbox_requests.event_type")?;
+                if arm.event_type.starts_with("runtime.") || arm.is_mailbox() {
+                    return Err(invalid_completion("mailbox_requests.event_type"));
+                }
+                crate::routing::validate_payload_filter(&arm.filter)
+                    .map_err(|_error| invalid_completion("mailbox_requests.where"))?;
+            }
+            AttemptControl::Unwatch {
+                handle,
+                position: _position,
+            } => {
+                validate_completion_control_string(handle, "mailbox_requests.handle")?;
+            }
+            AttemptControl::Ack {
+                event_ids,
+                through,
+                position: _position,
+            } => {
+                if event_ids.is_empty() && through.is_none() {
+                    return Err(invalid_completion("mailbox_requests.event_ids"));
+                }
+                for event_id in event_ids.iter().chain(through) {
+                    validate_completion_control_string(event_id, "mailbox_requests.event_ids")?;
+                }
+            }
         }
     }
     controls.sort_by_key(AttemptControl::position);
@@ -230,6 +261,7 @@ pub(super) fn completion_result(
         "publish_event_requests",
         "wait_requests",
         "cancel_requests",
+        "mailbox_requests",
         "content_promotions",
     ] {
         if completion.metadata.contains_key(field) {
@@ -240,6 +272,7 @@ pub(super) fn completion_result(
     let mut publish_requests = Vec::new();
     let mut wait_requests = Vec::new();
     let mut cancel_requests = Vec::new();
+    let mut mailbox_requests = Vec::new();
     for control in controls {
         match control {
             AttemptControl::Publish {
@@ -306,6 +339,36 @@ pub(super) fn completion_result(
                     ("position", Value::from(*position)),
                 ]));
             }
+            AttemptControl::Watch {
+                handle,
+                arm,
+                position,
+            } => {
+                let mut request = Map::new();
+                request.insert("op".to_owned(), Value::String("watch".to_owned()));
+                request.insert("handle".to_owned(), Value::String(handle.clone()));
+                insert_watch_arm(&mut request, arm);
+                request.insert("position".to_owned(), Value::from(*position));
+                mailbox_requests.push(Value::Object(request));
+            }
+            AttemptControl::Unwatch { handle, position } => {
+                mailbox_requests.push(json_object([
+                    ("op", Value::String("unwatch".to_owned())),
+                    ("handle", Value::String(handle.clone())),
+                    ("position", Value::from(*position)),
+                ]));
+            }
+            AttemptControl::Ack {
+                event_ids,
+                through,
+                position,
+            } => {
+                let mut request = Map::new();
+                request.insert("op".to_owned(), Value::String("ack".to_owned()));
+                insert_acked(&mut request, event_ids, through.as_deref());
+                request.insert("position".to_owned(), Value::from(*position));
+                mailbox_requests.push(Value::Object(request));
+            }
         }
     }
 
@@ -322,7 +385,36 @@ pub(super) fn completion_result(
     if !cancel_requests.is_empty() {
         result.insert("cancel_requests".to_owned(), Value::Array(cancel_requests));
     }
+    if !mailbox_requests.is_empty() {
+        result.insert(
+            "mailbox_requests".to_owned(),
+            Value::Array(mailbox_requests),
+        );
+    }
     Ok(result)
+}
+
+/// Writes what a watch listens for into a request or a creation payload.
+fn insert_watch_arm(target: &mut Map<String, Value>, arm: &WaitArm) {
+    target.insert(
+        "event_type".to_owned(),
+        Value::String(arm.event_type.clone()),
+    );
+    target.insert("fields".to_owned(), Value::Object(arm.fields.clone()));
+    if !arm.filter.is_empty() {
+        target.insert("where".to_owned(), Value::Object(arm.filter.clone()));
+    }
+}
+
+/// Writes which messages an acknowledgement consumes.
+fn insert_acked(target: &mut Map<String, Value>, event_ids: &[String], through: Option<&str>) {
+    target.insert(
+        "event_ids".to_owned(),
+        Value::Array(event_ids.iter().cloned().map(Value::String).collect()),
+    );
+    if let Some(through) = through {
+        target.insert("through".to_owned(), Value::String(through.to_owned()));
+    }
 }
 
 /// Writes what a wait listens for into a request or a creation payload.
@@ -571,6 +663,100 @@ pub(super) fn completion_control_event(
                 source: "ansi".to_owned(),
                 payload: wait,
                 idempotency_key: Some(format!("agent.wait:{}:{position}", queue_item.id)),
+                caused_by: Some(completed_attempt.id.clone()),
+                session_id,
+                run_id,
+                turn_id: input.turn_id.clone(),
+                timestamp_ms: identity.timestamp_ms(),
+                cursor: None,
+            })
+        }
+        AttemptControl::Watch {
+            handle,
+            arm,
+            position,
+        } => {
+            let mut watch = Map::new();
+            watch.insert("handle".to_owned(), Value::String(handle.clone()));
+            watch.insert(
+                "agent_id".to_owned(),
+                Value::String(attempt.target_agent.clone()),
+            );
+            watch.insert(
+                "session_id".to_owned(),
+                session_id.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            insert_watch_arm(&mut watch, arm);
+            watch.insert(
+                "source_queue_item_id".to_owned(),
+                Value::String(queue_item.id.to_string()),
+            );
+            // Like a wait, a watch listens from where its turn took its
+            // input: what arrived while the turn ran is mail.
+            watch.insert(
+                "from_cursor".to_owned(),
+                Value::from(queue_item.input_cursor),
+            );
+            Ok(Event {
+                id: identity.id().to_owned(),
+                event_type: "runtime.watch.added".to_owned(),
+                source: "ansi".to_owned(),
+                payload: watch,
+                idempotency_key: Some(format!("agent.watch:{}:{position}", queue_item.id)),
+                caused_by: Some(completed_attempt.id.clone()),
+                session_id,
+                run_id,
+                turn_id: input.turn_id.clone(),
+                timestamp_ms: identity.timestamp_ms(),
+                cursor: None,
+            })
+        }
+        AttemptControl::Unwatch { handle, position } => {
+            let mut removed = Map::new();
+            removed.insert("handle".to_owned(), Value::String(handle.clone()));
+            removed.insert(
+                "session_id".to_owned(),
+                session_id.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            removed.insert(
+                "source_queue_item_id".to_owned(),
+                Value::String(queue_item.id.to_string()),
+            );
+            Ok(Event {
+                id: identity.id().to_owned(),
+                event_type: "runtime.watch.removed".to_owned(),
+                source: "ansi".to_owned(),
+                payload: removed,
+                idempotency_key: Some(format!("agent.unwatch:{}:{position}", queue_item.id)),
+                caused_by: Some(completed_attempt.id.clone()),
+                session_id,
+                run_id,
+                turn_id: input.turn_id.clone(),
+                timestamp_ms: identity.timestamp_ms(),
+                cursor: None,
+            })
+        }
+        AttemptControl::Ack {
+            event_ids,
+            through,
+            position,
+        } => {
+            let mut consumed = Map::new();
+            consumed.insert(
+                "session_id".to_owned(),
+                session_id.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            insert_acked(&mut consumed, event_ids, through.as_deref());
+            consumed.insert(
+                "source_queue_item_id".to_owned(),
+                Value::String(queue_item.id.to_string()),
+            );
+            Ok(Event {
+                id: identity.id().to_owned(),
+                event_type: "runtime.mailbox.consumed".to_owned(),
+                source: "ansi".to_owned(),
+                payload: consumed,
+                idempotency_key: Some(format!("agent.ack:{}:{position}", queue_item.id)),
                 caused_by: Some(completed_attempt.id.clone()),
                 session_id,
                 run_id,

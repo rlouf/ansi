@@ -46,7 +46,7 @@ parameter keeps the bare flag and the runtime option automatically falls back to
 | `tools/{group}/{name}` | `.actions/{group}/{name}` | Granted external tools (`web/search`, MCP plugins; async via `ActionBroker`; `help` is reserved) |
 | `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
 | `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
-| `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous). `wait` takes `type`, optional `fields` (exact equality on top-level payload keys), optional `where` (a subscription payload filter: dotted paths, lists of alternatives, and the `not`, `exists`, `glob`, `prefix`, and `contains` operators), and an optional `deadline`. In place of `type` it takes `any` or `all`: a list of up to 16 arms, each with its own `type`, `where` and `fields`, or `{"child": "<name or id>"}` for a child session, or `{"children": "all"}` for every child still working. A turn stages at most one wait |
+| `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous). `wait` takes `type`, optional `fields` (exact equality on top-level payload keys), optional `where` (a subscription payload filter: dotted paths, lists of alternatives, and the `not`, `exists`, `glob`, `prefix`, and `contains` operators), and an optional `deadline`. In place of `type` it takes `any` or `all`: a list of up to 16 arms, each with its own `type`, `where` and `fields`, or `{"child": "<name or id>"}` for a child session, or `{"children": "all"}` for every child still working. A turn stages at most one wait. `wait` also takes `mail`, see section 7 |
 | `sessions/{spawn,send,cancel}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
 
 The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.
@@ -92,7 +92,37 @@ queued, or parked on a wait, and then yields the completed answer of its
 latest turn, or nothing when that turn ended without one. `turns/{turn}/answer`
 keeps its meaning and follows one turn.
 
-## 7. Conformance
+## 7. Mailbox
+
+Every session's namespace gains `mailbox/`, the mail its standing watches
+hold. It is readable and changeable while a turn of the session runs; outside
+a turn `pending` and `watches` are empty and the commands are refused.
+
+| Path | Action | Purpose |
+| --- | --- | --- |
+| `mailbox/help` | — | How watches, mail and waiting on mail fit together |
+| `mailbox/pending` | — | Unconsumed mail, oldest first, one message a line: id, type, source, age. At most 50 lines, then a count of the rest. Reading consumes nothing |
+| `mailbox/{event id}` | — | One pending message as a JSON document: `id`, `type`, `source`, `payload`, `caused_by`, `timestamp_ms`, and the `watches` that caught it. Listed for ids that can name a file |
+| `mailbox/watches` | — | The session's standing watches, one a line: handle, type, `fields` and `where` when set, and `(staged)` for one this turn added |
+| `mailbox/watch` | `.actions/mailbox/watch` | Stage a standing watch: `type`, optional `fields` and `where` as for `events/wait`. Refused for runtime events, for a watch the session already holds, and past 16 watches |
+| `mailbox/unwatch` | `.actions/mailbox/unwatch` | Stage the removal of the watch named by `id` |
+| `mailbox/ack` | `.actions/mailbox/ack` | Stage the consumption of the pending message named by `id`, or of the one named by `through` and every earlier one |
+
+The three commands are synchronous and staged like `events/{publish,wait,cancel}`:
+they take effect when the turn commits. The running turn reads the mailbox as
+its staged changes will leave it, so a watch it staged already lists what
+arrived since the turn took its input, and a message it acknowledged is gone
+from `pending`.
+
+`events/wait` takes `mail` (a boolean) in place of `type`, and `{"mail": true}`
+as an arm of `any` or `all`: the wait is satisfied when the session has mail.
+It is refused when the session holds no watch. The messages a resumed wait
+hands to the next turn leave the mailbox.
+
+The usage meter line appended to a tool result ends with `| mail N` when the
+running turn has `N` pending messages.
+
+## 8. Conformance
 
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by
