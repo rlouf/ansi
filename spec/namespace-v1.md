@@ -92,6 +92,11 @@ queued, or parked on a wait, and then yields the completed answer of its
 latest turn, or nothing when that turn ended without one. `turns/{turn}/answer`
 keeps its meaning and follows one turn.
 
+The session's `status` summary agrees with `result`. While the session is
+parked on a wait its `status` field reads `waiting`, and `waiting_on` says in
+a few words what the wait names: an event type, `child <id>`, `mail`, or
+several of them after `any of` or `all of`.
+
 ## 7. Mailbox
 
 Every session's namespace gains `mailbox/`, the mail its standing watches

@@ -143,6 +143,53 @@ pub fn delegated_session_status(
     session_status(dispatch, &child.session_id, Some(child))
 }
 
+/// Says in a few words what a parked session waits on: `mail` for its
+/// mailbox, `child <id>` for a child session, and the event type otherwise,
+/// joined by `any of` or `all of` when the wait has several arms.
+///
+/// # Examples
+///
+/// ```
+/// let wait: ansi_dispatch::SessionActiveWait = serde_json::from_value(serde_json::json!({
+///     "handle": "wait_1",
+///     "event_type": "review.posted",
+///     "fields": {},
+///     "deadline_ms": null,
+///     "arms": [
+///         {"event_type": "review.posted", "fields": {}},
+///         {"event_type": "ansi.mailbox", "fields": {}},
+///     ],
+/// }))
+/// .unwrap();
+/// assert_eq!(ansi_session::waiting_on(&wait), "any of review.posted, mail");
+/// ```
+pub fn waiting_on(wait: &ansi_dispatch::SessionActiveWait) -> String {
+    let describe = |event_type: &str, fields: &serde_json::Map<String, Value>| {
+        if event_type == ansi_dispatch::MAILBOX_ARM {
+            return "mail".to_owned();
+        }
+        match fields.get("session_id").and_then(Value::as_str) {
+            Some(child) if event_type == crate::event_types::JOB_JOINED => {
+                format!("child {}", child.chars().take(16).collect::<String>())
+            }
+            _ => event_type.to_owned(),
+        }
+    };
+    let arms: Vec<String> = if wait.arms().is_empty() {
+        vec![describe(wait.event_type(), wait.fields())]
+    } else {
+        wait.arms()
+            .iter()
+            .map(|arm| describe(arm.event_type(), arm.fields()))
+            .collect()
+    };
+    match (arms.as_slice(), wait.mode()) {
+        ([one], _) => one.clone(),
+        (_, ansi_dispatch::WaitMode::Any) => format!("any of {}", arms.join(", ")),
+        (_, ansi_dispatch::WaitMode::All) => format!("all of {}", arms.join(", ")),
+    }
+}
+
 /// Computes the JSON status summary for one session (delegated or interactive).
 pub fn session_status(
     dispatch: &Dispatch,
@@ -212,6 +259,17 @@ pub fn session_status(
         if let Ok(Some(answer)) = crate::projection::completed_answer(&events) {
             result["answer"] = Value::String(answer.to_owned());
         }
+    }
+    // A session whose latest turn is over and that still holds a wait is
+    // parked, not finished: the summary says so, and what it waits on.
+    let at_work = matches!(result["status"].as_str(), Some("queued" | "running"));
+    if !at_work
+        && let Ok(id) = session.parse::<ansi_dispatch::SessionId>()
+        && let Ok(catalog) = dispatch.session_status(&id)
+        && let Some(wait) = catalog.active_wait()
+    {
+        result["status"] = Value::String("waiting".to_owned());
+        result["waiting_on"] = Value::String(waiting_on(wait));
     }
     result["trace"] = Value::String(format!("ansi show {session} --json"));
     for event in projection.session_events(session)? {
