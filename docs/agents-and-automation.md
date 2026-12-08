@@ -191,7 +191,7 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
    ```
    `{"children": "all"}` stands for every child that is still working or finished during this turn; `{"child": "<name>"}` names one. The next turn receives each child's result as a message. Reading `/sessions/<name>/turns/N/answer` still works and suits a child that answers within seconds.
 
-   A child can park in the same way, on an event or on children of its own. Its parent is resumed when the child's session comes to rest, not when the child's first turn ends, and `/sessions/<name>/result` reads the answer the child finally gave. A child still cannot publish events; it returns its result to its parent.
+   A child can park in the same way, on an event or on children of its own. Its parent is resumed when the child's session comes to rest, not when the child's first turn ends, and `/sessions/<name>/result` reads the answer the child finally gave. A child still cannot publish events; it returns its result to its parent. A child that blocks on a child of its own instead of parking can leave that child nothing to run with: the read then fails at once with `Resource deadlock avoided`, and parking is the way out.
 
    A wait hears one kind of thing until it is satisfied. To keep hearing something across turns, whether or not the session is waiting, add a standing watch. What it catches is the session's mail:
    ```sh

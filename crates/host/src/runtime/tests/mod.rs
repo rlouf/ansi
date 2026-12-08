@@ -16,6 +16,7 @@ mod actor;
 mod agents;
 mod cancellation;
 mod children;
+mod dead_end;
 mod lanes;
 mod mailbox;
 mod parking;
@@ -48,10 +49,16 @@ fn project_with_front_matter(root: &Path, extra: &str) -> ProjectRevision {
 }
 
 fn child_runtime() -> (TempDir, Runtime, Value) {
+    child_runtime_with_front_matter("")
+}
+
+/// A runtime without agents whose `parent` shell can admit `worker`
+/// children, the worker's front matter extended with `extra`.
+fn child_runtime_with_front_matter(extra: &str) -> (TempDir, Runtime, Value) {
     let temporary = TempDir::new().expect("temporary directory");
     let repository = temporary.path().join("repository");
     fs::create_dir(&repository).expect("repository");
-    let revision = project(&repository);
+    let revision = project_with_front_matter(&repository, extra);
     for arguments in [
         vec!["init", "--quiet"],
         vec!["add", "."],

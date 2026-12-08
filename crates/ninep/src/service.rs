@@ -49,6 +49,18 @@ pub trait Stream: Send + Sync {
     ///
     /// Returns an error when the host cannot open the stream now.
     fn open(&self) -> io::Result<Box<dyn Reader>>;
+
+    /// Starts one reader for a client whose trust is known: `trusted` is
+    /// `true` on the named runtime socket and `false` for a guest or a leased
+    /// shell on the private socket. A stream that serves both alike need not
+    /// implement this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot open the stream now.
+    fn open_with_trust(&self, _trusted: bool) -> io::Result<Box<dyn Reader>> {
+        self.open()
+    }
 }
 
 /// One open of a [`Stream`].
