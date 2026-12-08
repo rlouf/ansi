@@ -289,10 +289,26 @@ pub(in crate::runtime) fn build_agent_task(
             None
         },
     )
-    .map_err(RuntimeError::new)?
-    .unwrap_or_else(|| InvocationContext::Standalone {
-        cwd: agent_base_directory(&agent, revision.project_root()),
-    });
+    .map_err(RuntimeError::new)?;
+    // A turn that resumes a wait has no message to carry its context. A
+    // delegated child keeps the one it was admitted with: its workspace, and
+    // its place in the job tree.
+    let invocation = match invocation {
+        Some(invocation) => invocation,
+        None => match state
+            .children(dispatch)?
+            .into_iter()
+            .find(|child| child.session_id == session_id)
+        {
+            Some(child) => InvocationContext::Delegated {
+                cwd: child.workspace.cwd.clone(),
+                child: Box::new(child),
+            },
+            None => InvocationContext::Standalone {
+                cwd: agent_base_directory(&agent, revision.project_root()),
+            },
+        },
+    };
     let mut event_schemas = BTreeMap::new();
     for event_type in &agent.publishes {
         let schema = revision

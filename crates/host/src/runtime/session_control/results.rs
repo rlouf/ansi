@@ -30,12 +30,17 @@ pub(in crate::runtime) fn record_child_results(
             .or_default()
             .push(item);
     }
+    // A child is joined when its session comes to rest: its latest turn is
+    // over and it waits for nothing. A child that ended a turn on a wait is
+    // parked, not finished, and a turn that a later one follows is not the
+    // child's answer.
+    let mut parked: Option<BTreeSet<String>> = None;
     let mut changed = false;
     for child in children {
         let turns = turns_by_session
             .remove(&child.session_id)
             .unwrap_or_default();
-        for turn in turns {
+        if let Some(turn) = turns.last() {
             let status = match turn.status() {
                 ansi_dispatch::QueueItemStatus::Completed => "completed",
                 ansi_dispatch::QueueItemStatus::Cancelled => "cancelled",
@@ -51,11 +56,24 @@ pub(in crate::runtime) fn record_child_results(
             if joined.contains(queue) {
                 continue;
             }
+            let parked = match &parked {
+                Some(parked) => parked,
+                None => parked.insert(
+                    dispatch
+                        .list_active_waits()?
+                        .iter()
+                        .map(|wait| wait.session_id().as_str().to_owned())
+                        .collect(),
+                ),
+            };
+            if parked.contains(&child.session_id) {
+                continue;
+            }
             let result = match results.get(queue) {
                 Some(result) => result.clone(),
                 None => {
                     let projection = crate::Projection::new(dispatch);
-                    let run = projection.turn_run(&turn)?;
+                    let run = projection.turn_run(turn)?;
                     let events = match &run {
                         Some(run) => projection.run_events(run)?,
                         None => Vec::new(),

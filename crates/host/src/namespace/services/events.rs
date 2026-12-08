@@ -54,10 +54,11 @@ pub(crate) struct EventRunConfig {
     pub trigger: Event,
     /// Allowed publishable event types mapped to their optional JSON Schema.
     pub publishable: BTreeMap<String, Option<Map<String, Value>>>,
-    /// Whether this session may stage `publish` and `wait` proposals.
+    /// Whether this session may stage `publish` proposals.
     ///
-    /// Delegated child sessions set this to `false` so children cannot fire
-    /// outbound events or waits directly and must return results to their parent.
+    /// Delegated child sessions set this to `false`: a child returns its
+    /// result to its parent and does not fire events of its own. It may
+    /// still end its turn on a wait.
     pub allow_publish: bool,
     /// Looks up the session's children when a wait names them; absent when
     /// the run has no journal to read them from.
@@ -71,8 +72,8 @@ pub(crate) struct ChildState {
     pub session_id: String,
     /// The name its parent gave it, when it has one.
     pub name: Option<String>,
-    /// Whether one of its turns has not been joined into its parent yet: it
-    /// is queued, running, or finished a moment ago.
+    /// Whether its latest turn has not been joined into its parent yet: it
+    /// is queued, running, parked on a wait, or finished a moment ago.
     pub pending: bool,
     /// The journal position of its latest join.
     pub joined_cursor: Option<u64>,
@@ -132,11 +133,14 @@ pub(crate) fn child_states(
             .session_id
             .parse::<ansi_dispatch::SessionId>()
             .map_err(io::Error::other)?;
-        let pending = dispatch
+        // A child is joined when its session comes to rest, with its latest
+        // turn. Until then it is working, queued, or parked on a wait.
+        let turns = dispatch
             .list_session_queue_items(&session)
-            .map_err(io::Error::other)?
-            .iter()
-            .any(|turn| !joined.contains(&turn.id().as_str()));
+            .map_err(io::Error::other)?;
+        let pending = turns
+            .last()
+            .is_some_and(|turn| !joined.contains(&turn.id().as_str()));
         children.push(ChildState {
             name: names.get(&child.session_id).cloned(),
             pending,
@@ -645,12 +649,6 @@ fn stage_wait(
         Ok(arms) => arms,
         Err(error) => return Ok(Err(error)),
     };
-    if !config.allow_publish {
-        return Ok(Err(ActionError::new(
-            ActionErrorCode::Refused,
-            "delegated child sessions cannot schedule event waits directly",
-        )));
-    }
     // A session holds one wait. A second one would fail the whole turn when
     // it commits, so it is refused here, where the agent can still fix it.
     if state

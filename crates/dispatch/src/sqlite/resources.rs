@@ -141,6 +141,15 @@ impl Dispatch {
         Ok(events)
     }
 
+    /// Returns the waits that are still active, in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when a projected wait cannot be read.
+    pub fn list_active_waits(&self) -> Result<Vec<Wait>, DispatchError> {
+        active_waits(&self.connection)
+    }
+
     /// Returns durable waits in creation order.
     ///
     /// # Errors

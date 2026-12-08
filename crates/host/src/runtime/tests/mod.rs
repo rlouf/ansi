@@ -17,6 +17,7 @@ mod agents;
 mod cancellation;
 mod children;
 mod lanes;
+mod parking;
 mod selectors;
 
 fn project(root: &Path) -> ProjectRevision {

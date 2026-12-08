@@ -377,31 +377,47 @@ fn claim_candidates(
     now_ms: i64,
     lane: QueueLane,
 ) -> Result<Vec<ClaimCandidate>, DispatchError> {
+    // A turn that resumes a wait has the wait's terminal fact as its input,
+    // which says nothing of where the session came from. It runs in the lane
+    // of the session: delegated when the session was admitted as a job, and
+    // in the background otherwise.
+    let delegated_message =
+        "json_extract(CAST(input.payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')";
+    let resumes_delegated_session = "input.event_type IN ('runtime.wait.matched', 'runtime.wait.timed_out')
+                   AND EXISTS (
+                     SELECT 1 FROM queue_items AS admitted
+                     JOIN journal_entries AS admission
+                       ON admission.event_id = admitted.event_id
+                     WHERE admitted.session_id = queue.session_id
+                       AND admission.event_type = 'session.message.requested'
+                       AND json_extract(CAST(admission.payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')
+                   )";
     let lane_predicate = match lane {
-        QueueLane::Any => "",
-        QueueLane::Interactive => {
+        QueueLane::Any => String::new(),
+        QueueLane::Interactive => format!(
             "AND EXISTS (
                  SELECT 1 FROM journal_entries AS input
                  WHERE input.event_id = queue.event_id
                    AND input.event_type = 'session.message.requested'
-                   AND COALESCE(json_extract(CAST(input.payload_bytes AS TEXT), '$.context.mode'), '') NOT IN ('job', 'delegated')
+                   AND NOT COALESCE({delegated_message}, 0)
                )"
-        }
-        QueueLane::Delegated => {
+        ),
+        QueueLane::Delegated => format!(
             "AND EXISTS (
                  SELECT 1 FROM journal_entries AS input
                  WHERE input.event_id = queue.event_id
-                   AND input.event_type = 'session.message.requested'
-                   AND json_extract(CAST(input.payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')
+                   AND ((input.event_type = 'session.message.requested' AND {delegated_message})
+                        OR ({resumes_delegated_session}))
                )"
-        }
-        QueueLane::Background => {
+        ),
+        QueueLane::Background => format!(
             "AND NOT EXISTS (
                  SELECT 1 FROM journal_entries AS input
                  WHERE input.event_id = queue.event_id
-                   AND input.event_type = 'session.message.requested'
+                   AND (input.event_type = 'session.message.requested'
+                        OR ({resumes_delegated_session}))
                )"
-        }
+        ),
     };
     let query = format!(
         "SELECT queue.queue_item_id, queue.session_id, queue.lock_keys_json

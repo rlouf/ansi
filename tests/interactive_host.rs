@@ -1771,6 +1771,7 @@ fn a_session_creates_and_steers_children_through_agents_files() {
                 "status",
                 "ctl",
                 "turns",
+                "result",
                 "events",
                 "progress",
                 "sessions"
@@ -1903,6 +1904,7 @@ fn a_frontend_attaches_by_session_id_and_finds_the_session_at_sessions_self() {
             "status",
             "ctl",
             "turns",
+            "result",
             "events",
             "progress",
             "sessions"

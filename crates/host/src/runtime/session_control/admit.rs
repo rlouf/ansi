@@ -235,10 +235,19 @@ pub(super) fn tree_outstanding(
     children: &[crate::runtime_services::Delegation],
     root: &str,
 ) -> Result<usize, RuntimeError> {
+    // A child parked on a wait has no turn in the queue, and is not done.
+    let parked: BTreeSet<String> = dispatch
+        .list_active_waits()?
+        .iter()
+        .map(|wait| wait.session_id().as_str().to_owned())
+        .collect();
     let mut count = 0;
     for child in children {
         if child.root_session != root {
             continue;
+        }
+        if parked.contains(&child.session_id) {
+            count += 1;
         }
         for turn in crate::Projection::new(dispatch).turns(&child.session_id)? {
             match turn.status() {

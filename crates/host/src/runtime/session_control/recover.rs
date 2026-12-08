@@ -82,18 +82,47 @@ pub(in crate::runtime) fn recover_interrupted_children(
             break;
         }
     }
+    // A child parked on a wait has no item in the queue, but would resume
+    // later for a parent that is gone. Its wait is cancelled with its turns,
+    // and it is then joined as interrupted.
+    let parked: BTreeSet<String> = dispatch
+        .list_active_waits()?
+        .iter()
+        .map(|wait| wait.session_id().as_str().to_owned())
+        .collect();
     orphaned.retain(|session| {
-        items.iter().any(|item| {
-            item.session_id().map(|id| id.as_str()) == Some(session.as_str())
-                && matches!(
-                    item.status(),
-                    ansi_dispatch::QueueItemStatus::Pending
-                        | ansi_dispatch::QueueItemStatus::Available
-                        | ansi_dispatch::QueueItemStatus::Claimed
-                        | ansi_dispatch::QueueItemStatus::RetryScheduled
-                )
-        })
+        parked.contains(session)
+            || items.iter().any(|item| {
+                item.session_id().map(|id| id.as_str()) == Some(session.as_str())
+                    && matches!(
+                        item.status(),
+                        ansi_dispatch::QueueItemStatus::Pending
+                            | ansi_dispatch::QueueItemStatus::Available
+                            | ansi_dispatch::QueueItemStatus::Claimed
+                            | ansi_dispatch::QueueItemStatus::RetryScheduled
+                    )
+            })
     });
+    for session in orphaned.iter().filter(|session| parked.contains(*session)) {
+        let last = items
+            .iter()
+            .rfind(|item| item.session_id().map(|id| id.as_str()) == Some(session.as_str()));
+        let Some(run) = last
+            .map(|item| crate::Projection::new(dispatch).turn_run(item))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        append_child_fact(
+            dispatch,
+            "interrupted",
+            session,
+            session,
+            serde_json::json!({"run": run, "reason": "parent interrupted by runtime loss while this session was parked"}),
+            Some(format!("job-interrupted:{run}")),
+        )?;
+    }
     if !orphaned.is_empty() {
         cancel_child_turns(
             dispatch,

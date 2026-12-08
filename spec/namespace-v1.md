@@ -83,7 +83,16 @@ with different input are refused. The existing `turns/N/input` text file
 retains its meaning. Input contracts are discoverable from the root
 `status` document in `project.agents[].input`.
 
-## 6. Conformance
+## 6. Session result
+
+Every session directory (`sessions/self/`, each child under `sessions/`, and
+each `sessions/{session}/` at the root) gains `result`, a stream: the answer
+the session came to rest on. A read waits while the session is running,
+queued, or parked on a wait, and then yields the completed answer of its
+latest turn, or nothing when that turn ended without one. `turns/{turn}/answer`
+keeps its meaning and follows one turn.
+
+## 7. Conformance
 
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by

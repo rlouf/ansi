@@ -190,6 +190,8 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
    /events/wait --all '[{"children": "all"}]' --deadline 2026-12-09T18:00:00Z
    ```
    `{"children": "all"}` stands for every child that is still working or finished during this turn; `{"child": "<name>"}` names one. The next turn receives each child's result as a message. Reading `/sessions/<name>/turns/N/answer` still works and suits a child that answers within seconds.
+
+   A child can park in the same way, on an event or on children of its own. Its parent is resumed when the child's session comes to rest, not when the child's first turn ends, and `/sessions/<name>/result` reads the answer the child finally gave. A child still cannot publish events; it returns its result to its parent.
 4. Inspect and test your event graph from the CLI:
 
 ```sh
