@@ -9,6 +9,7 @@ this directory is validated in CI against ansi's own parsers.
 | **[rust-project](rust-project/)** | Project VM toolchain (`ansi.toml`), directory-backed agent (`agents/coder/AGENT.md`), `pre-command` and `pre-finish` hooks, a reusable skill (`skills/safe-refactor/SKILL.md`), and hosting external runners (`claude`, `codex`) |
 | **[pr-triage-automation](pr-triage-automation/)** | Event-driven multi-agent choreography (`subscribes:` + `where:` filters), schema-validated structured `output:` auto-publishing, named `locks:`, optional `[http]` ingress, and a declarative HMAC-SHA256 webhook plugin |
 | **[coach-and-mounts](coach-and-mounts/)** | Plan 9 declarative agent mounts (`/agents/<slug>/`), weekly cron `schedules:`, directory-backed `bin/` helpers, and private agent skills |
+| **[manager-and-reports](manager-and-reports/)** | A manager that fans out to three child sessions and parks on `/events/wait --all '[{"children": "all"}]'`, a standing watch (`/mailbox/watch`) that keeps what arrives in the meantime, and `jobs:` limits |
 
 ## Trying an example
 

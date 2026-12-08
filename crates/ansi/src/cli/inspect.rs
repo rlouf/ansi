@@ -8,7 +8,7 @@
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
-use ansi_dispatch::{Dispatch, QueueItem};
+use ansi_dispatch::{Dispatch, QueueItem, Wait, WaitMode};
 
 use serde_json::{Value, json};
 
@@ -98,7 +98,66 @@ pub(super) fn run_show(show: ShowArgs, shared: SharedArgs) -> Result<u8, CliErro
     let dispatch = open_dispatch(&database)?;
     let revisions = revision_store(&database);
     let projection = Projection::new(&dispatch);
-    show_session(&projection, &revisions, &workspace, &show)
+    show_session(&dispatch, &projection, &revisions, &workspace, &show)
+}
+
+/// Says in a few words what a parked session is waiting on.
+fn waiting_on(wait: &Wait) -> String {
+    let arms: Vec<String> = wait
+        .arms()
+        .iter()
+        .map(|arm| {
+            if arm.is_mailbox() {
+                return "mail".to_owned();
+            }
+            match arm.fields().get("session_id").and_then(Value::as_str) {
+                Some(child) if arm.event_type() == "ansi.job.joined" => {
+                    format!("child {}", short_session_id(child))
+                }
+                _ => arm.event_type().to_owned(),
+            }
+        })
+        .collect();
+    match (arms.as_slice(), wait.mode()) {
+        ([one], _) => one.clone(),
+        (_, WaitMode::Any) => format!("any of {}", arms.join(", ")),
+        (_, WaitMode::All) => format!("all of {}", arms.join(", ")),
+    }
+}
+
+/// The mail a session has not consumed, as `ansi show` lists it.
+fn pending_mail(dispatch: &Dispatch, session: &str) -> Result<Vec<Value>, CliError> {
+    let Ok(session) = session.parse::<ansi_dispatch::SessionId>() else {
+        return Ok(Vec::new());
+    };
+    Ok(dispatch
+        .mailbox(&session, &[], &[])
+        .map_err(session_backend_error)?
+        .iter()
+        .map(|message| {
+            let event = message.event();
+            json!({
+                "id": event.id,
+                "type": event.event_type,
+                "source": event.source,
+                "timestamp_ms": event.timestamp_ms,
+                "watches": message.watches(),
+            })
+        })
+        .collect())
+}
+
+fn render_mail(mail: &[Value]) -> String {
+    let mut text = format!("\nmail ({} pending)\n", mail.len());
+    for message in mail {
+        text.push_str(&format!(
+            "  {}  {}  from {}\n",
+            message["id"].as_str().unwrap_or_default(),
+            message["type"].as_str().unwrap_or_default(),
+            message["source"].as_str().unwrap_or_default(),
+        ));
+    }
+    text
 }
 
 fn list_sessions(
@@ -118,6 +177,14 @@ fn list_sessions(
         }
     }
     sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
+    // A session that ended its turn on a wait is parked, not finished: the
+    // listing says so, and what it is waiting on.
+    let parked: std::collections::BTreeMap<String, String> = dispatch
+        .list_active_waits()
+        .map_err(session_backend_error)?
+        .iter()
+        .map(|wait| (wait.session_id().as_str().to_owned(), waiting_on(wait)))
+        .collect();
     match format {
         OutputFormat::Json => {
             let mut values = Vec::new();
@@ -134,6 +201,7 @@ fn list_sessions(
                     "objective": session.preview,
                     "parent_session": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.parent_session),
                     "status": ansi_frontend::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
+                    "waiting_on": parked.get(&session.id),
                 }));
             }
             println!("{}", serde_json::to_string(&values).map_err(io_error)?);
@@ -154,9 +222,13 @@ fn list_sessions(
                     .iter()
                     .find(|delegation| delegation.session_id == session.id)
                     .map(|delegation| delegation.parent_session.clone());
+                let status = match parked.get(&session.id) {
+                    Some(waiting_on) => format!("waiting on {waiting_on}"),
+                    None => status["status"].as_str().unwrap_or_default().to_owned(),
+                };
                 table_rows.push(SessionTableRow {
                     session,
-                    status: status["status"].as_str().unwrap_or_default().to_owned(),
+                    status,
                     parent,
                 });
             }
@@ -191,6 +263,7 @@ fn rename_session(
 }
 
 fn show_session(
+    dispatch: &Dispatch,
     projection: &Projection<'_>,
     revisions: &ProjectRevisionStore,
     workspace: &Path,
@@ -204,12 +277,23 @@ fn show_session(
     };
     let session = resolve_show_session(projection, revisions, workspace, selector)?;
     let inspection = show_inspection(projection, &session, show)?;
+    // The session as a whole shows its mailbox; one turn of it does not.
+    let mail = match inspection {
+        InterpreterInspection::History(_) => pending_mail(dispatch, &session)?,
+        _ => Vec::new(),
+    };
     if json_output {
-        let view = json!({"session": session, "view": inspection});
+        let mut view = json!({"session": session, "view": inspection});
+        if !mail.is_empty() {
+            view["mailbox"] = Value::Array(mail);
+        }
         println!("{}", serde_json::to_string(&view).map_err(io_error)?);
         return Ok(0);
     }
     println!("{}", render_inspection(&inspection));
+    if !mail.is_empty() {
+        print!("{}", render_mail(&mail));
+    }
     Ok(0)
 }
 
@@ -555,4 +639,75 @@ pub(super) fn revision_store(database: &Path) -> ProjectRevisionStore {
             .unwrap_or_else(|| Path::new("."))
             .join("revisions"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(mode: &str, arms: Value) -> Wait {
+        serde_json::from_value(json!({
+            "handle": "wait_1",
+            "agent_id": "manager",
+            "session_id": "session-1",
+            "event_type": arms[0]["event_type"],
+            "fields": arms[0]["fields"],
+            "deadline_ms": null,
+            "source_queue_item_id": "qi_evt_1_manager",
+            "project_revision": null,
+            "created_event_id": "evt_wait",
+            "status": "active",
+            "matched_event_id": null,
+            "terminal_event_id": null,
+            "updated_at": 1,
+            "arms": arms,
+            "mode": mode,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_parked_session_is_listed_with_what_it_waits_on() {
+        let one = wait(
+            "any",
+            json!([{"event_type": "linear.Comment", "fields": {}}]),
+        );
+        assert_eq!(waiting_on(&one), "linear.Comment");
+        let mail = wait("any", json!([{"event_type": "ansi.mailbox", "fields": {}}]));
+        assert_eq!(waiting_on(&mail), "mail");
+        let family = wait(
+            "all",
+            json!([
+                {"event_type": "ansi.job.joined", "fields": {"session_id": "0123456789abcdef"}},
+                {"event_type": "ansi.mailbox", "fields": {}},
+            ]),
+        );
+        assert_eq!(
+            waiting_on(&family),
+            format!(
+                "all of child {}, mail",
+                short_session_id("0123456789abcdef")
+            )
+        );
+        let either = wait(
+            "any",
+            json!([
+                {"event_type": "review.posted", "fields": {}},
+                {"event_type": "build.finished", "fields": {}},
+            ]),
+        );
+        assert_eq!(waiting_on(&either), "any of review.posted, build.finished");
+    }
+
+    #[test]
+    fn pending_mail_is_listed_one_message_a_line() {
+        let mail = [
+            json!({"id": "evt_1", "type": "linear.Comment", "source": "linear"}),
+            json!({"id": "evt_2", "type": "note.posted", "source": "agent:reviewer"}),
+        ];
+        assert_eq!(
+            render_mail(&mail),
+            "\nmail (2 pending)\n  evt_1  linear.Comment  from linear\n  evt_2  note.posted  from agent:reviewer\n"
+        );
+    }
 }

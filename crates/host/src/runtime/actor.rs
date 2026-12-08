@@ -206,6 +206,14 @@ impl Lanes {
         self
     }
 
+    /// A test's runtime runs this many delegated turns at a time, as
+    /// `ANSI_SUBAGENT_SLOTS` would set it.
+    #[cfg(test)]
+    pub(super) fn with_delegated_slots(mut self, delegated: usize) -> Self {
+        self.delegated = delegated;
+        self
+    }
+
     pub(super) fn configured(mut self) -> Result<Self, RuntimeError> {
         for (name, capacity) in [
             ("ANSI_INTERACTIVE_SLOTS", &mut self.interactive),
