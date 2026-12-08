@@ -744,6 +744,79 @@ fn matching_ingress_resumes_active_wait_without_self_matching_earlier_publish() 
 }
 
 #[test]
+fn a_reply_that_arrives_while_the_turn_runs_resumes_it_when_the_turn_commits() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let (commit_tx, commit_rx) = mpsc::channel::<()>();
+    let commit_rx = Mutex::new(commit_rx);
+    let ticket = || {
+        let mut payload = Map::new();
+        payload.insert("ticket".to_owned(), Value::String("T-1".to_owned()));
+        payload
+    };
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        project(temporary.path()),
+        Arc::new(move |task, _cancellation| {
+            let event_type = task.event.event_type.clone();
+            ran_tx
+                .send((event_type.clone(), task.event.payload.clone()))
+                .unwrap();
+            if event_type != "example.created" {
+                return completed_agent_execution();
+            }
+            // The turn asks its question and is still running when the
+            // answer comes in.
+            commit_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let qid: QueueItemId = task.queue_item_id.parse().unwrap();
+            AgentExecution::Completed(AttemptCompletion::new(
+                "2026-08-13T00:00:00Z",
+                ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                vec![ansi_dispatch::AttemptControl::wait(
+                    ansi_dispatch::wait_handle(&qid, 0).to_string(),
+                    "approval.granted",
+                    ticket(),
+                    None,
+                    0,
+                )],
+            ))
+        }),
+    )
+    .expect("runtime");
+
+    runtime.ingest(draft(1)).expect("ingest trigger");
+    let (first_type, _payload) = ran_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first_type, "example.created");
+    let reply = runtime
+        .ingest(DraftEvent {
+            event_type: "approval.granted".to_owned(),
+            source: "external".to_owned(),
+            payload: ticket(),
+            idempotency_key: Some("approval:T-1".to_owned()),
+            caused_by: None,
+            session_id: None,
+            run_id: None,
+            turn_id: None,
+        })
+        .expect("ingest the reply");
+    assert!(ran_rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+    // The wait is created after the reply, and is satisfied by it at once.
+    commit_tx.send(()).unwrap();
+    let (resumed_type, resumed) = ran_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(resumed_type, "runtime.wait.matched");
+    assert_eq!(resumed["matched_event_id"], reply.event_id.as_str());
+    assert_eq!(runtime.status().unwrap().active_waits, 0);
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
 fn blocking_unsafe_effect_dead_letters_instead_of_retrying() {
     let temporary = TempDir::new().expect("temporary directory");
     let database = temporary.path().join("ansi.sqlite");

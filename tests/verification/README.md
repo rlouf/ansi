@@ -72,7 +72,9 @@ still running), completion, failure with retry or dead-lettering,
 cancellation intent and finalization, recovery of attempts an expired claim
 left running (cancelled with their item on request, otherwise failed under
 the retry policy), lock suspension and resumption around waits, durable
-waits and continuations, lease renewal failure and the host's reaction,
+waits and continuations, mail that arrives before or after a wait is created
+and the delivery pass that ends the wait, lease renewal failure and the
+host's reaction,
 projection rebuild, and worker crash and lease expiry. Each action is one
 SQLite `IMMEDIATE` transaction or one host actor step, and cites the Rust
 lines it abstracts; the host's per-refresh recovery and finalization loops
@@ -88,14 +90,16 @@ are weakly fair steps.
 | At most `max_attempts` attempts | holds |
 | Every item eventually terminal (weak fairness), library use | holds |
 | Every item eventually terminal, as the host drives it, with a lease stall alone or plus one cancellation or crash (`MC_live_host`, `MC_live_host_cancel`, `MC_live_host_crash`) | holds |
+| A wait that is active and has mail always ends, whether the mail arrived before the wait was created or after (`MC_waits_live`) | holds |
 
 Bounds: two workers (one for library liveness), two sessions, two lock
 keys, three or four tokens, three or four queue rows per topology, and a
 shared budget of one or two faults. Fifteen witness predicates, including
 each branch of abandoned-attempt recovery (cancel, retry, dead-letter),
-confirm the invariants are not vacuous. The largest default run explores
-460,873 distinct states, about three minutes in total; `--deep` explores
-3.9M in about six. Wall-clock time is abstracted to expiry and due-ness
+confirm the invariants are not vacuous. The largest default run is
+`MC_waits_live`, with 674,474 distinct states and about three minutes on two
+workers; the other default runs take about three minutes in total, and
+`--deep` explores 3.9M states in about six. Wall-clock time is abstracted to expiry and due-ness
 flags; payloads, publications, external effects, lanes, and multi-process
 SQLite access are not modeled. `MC_strict_transitions` still reports the
 two queue edges that bypass `can_transition` by design.

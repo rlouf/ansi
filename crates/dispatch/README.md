@@ -72,7 +72,17 @@ its session continuation atomically. A wait is compatible when the event has
 its exact type, equals each authored top-level `fields` entry, and satisfies
 its `where` clause, which uses the same dotted-path matchers as an
 `EventPattern` filter. `validate_payload_filter` checks a clause before
-anything waits on it. Deadline expiry likewise records the wait
+anything waits on it. The event must also lie after the position the wait
+listens from, which `runtime.wait.created` records as `from_cursor`: the
+cursor of the input of the turn that created the wait. An event that arrived
+while that turn was still running therefore satisfies the wait as soon as the
+turn has committed. An event of the waiting session itself counts only once
+the wait exists, and a wait recorded without `from_cursor` listens from its
+own creation. `deliver_mail` is the pass that applies this: it resumes every
+session whose wait is satisfied by what the journal holds, and can be run
+again after a crash without resuming a session twice. When several events had
+arrived for one wait, `runtime.wait.matched` lists them all under `messages`.
+Deadline expiry likewise records the wait
 timeout and continuation together. Authorized resource cancellation competes
 with wait matching, expiry, and deferred publication under the same immediate
 transaction; whichever terminal fact commits first is retained on retries.

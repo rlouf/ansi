@@ -37,6 +37,7 @@ configs=(
     "MC_routing|pass|quick"
     "MC_waits|pass|quick"
     "MC_waits_cancel|pass|quick"
+    "MC_waits_live|pass|default"
     "MC_live_api|pass|default"
     "MC_safety_deep|pass|deep"
     "MC_attempt_bound|pass|quick"

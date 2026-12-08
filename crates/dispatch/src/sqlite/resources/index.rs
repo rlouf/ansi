@@ -60,15 +60,29 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
         .map_err(|_error| invalid_lifecycle(event, "source_queue_item_id"))?;
     let project_revision = optional_payload_string(event, "project_revision")?;
     validate_optional_runtime_id(event, "project_revision", project_revision.as_deref())?;
+    let created_cursor = event
+        .cursor
+        .and_then(|cursor| i64::try_from(cursor).ok())
+        .ok_or_else(|| invalid_lifecycle(event, "cursor"))?;
+    // A wait recorded before `from_cursor` existed listens from its own
+    // creation, as it did then.
+    let from_cursor = match event.payload.get("from_cursor") {
+        None => created_cursor,
+        Some(value) => value
+            .as_i64()
+            .filter(|from| (0..=created_cursor).contains(from))
+            .ok_or_else(|| invalid_lifecycle(event, "from_cursor"))?,
+    };
     connection
         .execute(
             "INSERT INTO waits (
                 handle, agent_id, session_id, event_type, fields_json,
                 deadline_ms, source_queue_item_id, project_revision,
                 created_event_id, status, matched_event_id,
-                terminal_event_id, updated_at, where_json
+                terminal_event_id, updated_at, where_json,
+                from_cursor, created_cursor
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                       'active', NULL, NULL, ?10, ?11)",
+                       'active', NULL, NULL, ?10, ?11, ?12, ?13)",
             params![
                 handle,
                 agent_id,
@@ -81,6 +95,8 @@ fn index_wait_created(connection: &Connection, event: &Event) -> Result<(), Disp
                 &event.id,
                 event.timestamp_ms,
                 where_json,
+                from_cursor,
+                created_cursor,
             ],
         )
         .map_err(|database| database_error("project wait creation", database))?;

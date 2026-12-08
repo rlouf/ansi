@@ -11,6 +11,7 @@ mod error;
 pub use error::DispatchError;
 mod export;
 pub use export::{JOURNAL_EXPORT_FORMAT, JournalExportRecord};
+pub use resources::MailScan;
 mod journal;
 mod projection;
 mod resources;

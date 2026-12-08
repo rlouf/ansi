@@ -173,7 +173,7 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
      --where '{"data.issueId": "REM-78", "actor.type": {"not": "Bot"}}' \
      --deadline 2026-12-10T09:00:00Z
    ```
-   `--fields` remains for exact equality on top-level payload keys.
+   `--fields` remains for exact equality on top-level payload keys. A wait listens from the moment its turn started, so a reply that arrives while the agent is still working resumes the session as soon as the turn ends; if several replies arrived, the next turn receives all of them.
 4. Inspect and test your event graph from the CLI:
 
 ```sh

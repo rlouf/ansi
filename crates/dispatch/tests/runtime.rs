@@ -8,13 +8,14 @@ use ansi_dispatch::{
     AttemptCompletion, AttemptCompletionDisposition, AttemptControl, AttemptFailure,
     AttemptFailureCode, AttemptStatus, CancellationFinalizationIdentities, CancellationIdentities,
     CancellationStatus, ClaimToken, DeferredPublicationStatus, Dispatch, DispatchError,
-    EffectDeliverySemantics, EffectStatus, EventPattern, FailureClass, QueueClaim, QueueItemId,
-    QueueItemStatus, ResourceCancellationStatus, ResourceKind, RetryPolicy, Route, RunId,
-    RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest, SessionRule,
-    WaitStatus, attempt_id, attempt_idempotency_key, classify_attempt_failure_code, derived_run_id,
-    effect_key, pending_queue_item_id, publish_event_handle, queue_item_attempt_idempotency_key,
-    queue_item_id, queue_item_idempotency_key, route_event, run_id_for_attempt, safe_agent_id,
-    unhandled_queue_item_id, unhandled_queue_item_idempotency_key, wait_handle,
+    EffectDeliverySemantics, EffectStatus, EventPattern, FailureClass, MailScan, QueueClaim,
+    QueueItemId, QueueItemStatus, ResourceCancellationStatus, ResourceKind, RetryPolicy, Route,
+    RunId, RuntimeEventIdentity, SessionId, SessionMessageIdentities, SessionMessageRequest,
+    SessionRule, WaitStatus, attempt_id, attempt_idempotency_key, classify_attempt_failure_code,
+    derived_run_id, effect_key, pending_queue_item_id, publish_event_handle,
+    queue_item_attempt_idempotency_key, queue_item_id, queue_item_idempotency_key, route_event,
+    run_id_for_attempt, safe_agent_id, unhandled_queue_item_id,
+    unhandled_queue_item_idempotency_key, wait_handle,
 };
 use ansi_journal::{Event, EventFilter, HeadExpectation};
 use serde::Deserialize;
@@ -3557,6 +3558,257 @@ fn resume_for(dispatch: &mut Dispatch, event_id: &str) -> Vec<Event> {
         .unwrap()
 }
 
+/// Runs one delivery pass with identities no other pass has used.
+fn deliver(dispatch: &mut Dispatch, scan: &mut MailScan) -> Vec<Event> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    dispatch
+        .deliver_mail(scan, || {
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(RuntimeEventIdentity::new(format!("mail-{next}"), 800).unwrap())
+        })
+        .unwrap()
+}
+
+fn comment_wait(handle: &str) -> AttemptControl {
+    AttemptControl::wait_where(
+        handle,
+        "linear.Comment",
+        Map::new(),
+        serde_json::from_value(json!({"data.issueId": "REM-78"})).unwrap(),
+        None,
+        0,
+    )
+}
+
+#[test]
+fn a_wait_resumes_on_an_event_that_arrived_while_its_turn_ran() {
+    let (mut dispatch, claim, queue_item_id) = running_completion_attempt("mail-early");
+    let input_cursor = dispatch
+        .queue_item(&queue_item_id)
+        .unwrap()
+        .unwrap()
+        .input_cursor();
+    // The reply is journaled before the turn has committed its wait.
+    ingest_external(
+        &mut dispatch,
+        "reply-during-turn",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78", "body": "go ahead"}}),
+    );
+    let events = complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-early",
+        comment_wait("wait-early"),
+    );
+    assert_eq!(events[1].payload["from_cursor"], json!(input_cursor));
+    let wait = &dispatch.list_waits().unwrap()[0];
+    assert_eq!(wait.from_cursor(), input_cursor);
+    assert!(wait.created_cursor() > input_cursor);
+    assert_eq!(wait.status(), WaitStatus::Active);
+
+    let mut scan = MailScan::default();
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[0].event_type, "runtime.wait.matched");
+    assert_eq!(resumed[0].payload["matched_event_id"], "reply-during-turn");
+    assert_eq!(resumed[0].payload["payload"]["data"]["body"], "go ahead");
+    // One event resolves the wait with the payload it always had.
+    assert!(!resumed[0].payload.contains_key("messages"));
+    assert_eq!(resumed[1].event_type, "runtime.queue_item.available");
+    assert_eq!(
+        dispatch.list_waits().unwrap()[0].status(),
+        WaitStatus::Matched
+    );
+    // A second pass, with the same cache or a fresh one, resumes nothing.
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+}
+
+#[test]
+fn everything_that_arrived_for_a_wait_goes_with_it() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-many");
+    for (id, issue) in [
+        ("comment-1", "REM-78"),
+        ("comment-elsewhere", "REM-79"),
+        ("comment-2", "REM-78"),
+    ] {
+        ingest_external(
+            &mut dispatch,
+            id,
+            "linear.Comment",
+            json!({"data": {"issueId": issue}}),
+        );
+    }
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-many",
+        comment_wait("wait-many"),
+    );
+
+    let resumed = deliver(&mut dispatch, &mut MailScan::default());
+    assert_eq!(resumed.len(), 2);
+    let matched = &resumed[0].payload;
+    assert_eq!(matched["matched_event_id"], "comment-1");
+    let listed: Vec<&str> = matched["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["event_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["comment-1", "comment-2"]);
+    assert!(!matched.contains_key("messages_omitted"));
+}
+
+#[test]
+fn a_delivery_pass_reads_only_what_the_journal_gained() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-scan");
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-scan",
+        comment_wait("wait-scan"),
+    );
+    let mut scan = MailScan::default();
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    ingest_external(
+        &mut dispatch,
+        "comment-elsewhere",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-79"}}),
+    );
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+    ingest_external(
+        &mut dispatch,
+        "comment-here",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}}),
+    );
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "comment-here");
+}
+
+#[test]
+fn a_turn_does_not_answer_its_own_wait_with_what_it_published_before() {
+    let (mut dispatch, claim, _queue_item_id) = running_completion_attempt("mail-own");
+    let session = "agent/worker/evt-mail-own";
+    let own = |id: &str| Event {
+        id: id.to_owned(),
+        event_type: "ansi.note".to_owned(),
+        source: "ansi".to_owned(),
+        payload: Map::new(),
+        idempotency_key: Some(format!("note:{id}")),
+        caused_by: None,
+        session_id: Some(session.to_owned()),
+        run_id: None,
+        turn_id: None,
+        timestamp_ms: 300,
+        cursor: None,
+    };
+    dispatch.append_trusted_event(own("note-before")).unwrap();
+    complete_with_wait(
+        &mut dispatch,
+        &claim,
+        "mail-own",
+        AttemptControl::wait("wait-own", "ansi.note", Map::new(), None, 0),
+    );
+    let mut scan = MailScan::default();
+    assert!(deliver(&mut dispatch, &mut scan).is_empty());
+
+    // Another session's note from the same stretch of the journal would have
+    // counted; the session's own counts once the wait exists.
+    dispatch.append_trusted_event(own("note-after")).unwrap();
+    let resumed = deliver(&mut dispatch, &mut scan);
+    assert_eq!(resumed[0].payload["matched_event_id"], "note-after");
+}
+
+#[test]
+fn mail_vector_resumes_a_wait_on_what_arrived_since_its_turns_input() {
+    let case = scripted_case("waits", "mail_since_the_turns_input_resumes_the_wait");
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let ingest = |dispatch: &mut Dispatch, draft: &Value| {
+        dispatch
+            .ingest_event(Event {
+                id: draft["id"].as_str().unwrap().to_owned(),
+                event_type: draft["event_type"].as_str().unwrap().to_owned(),
+                source: draft["source"].as_str().unwrap().to_owned(),
+                payload: draft["payload"].as_object().unwrap().clone(),
+                idempotency_key: draft["idempotency_key"].as_str().map(str::to_owned),
+                caused_by: None,
+                session_id: None,
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: 400,
+                cursor: None,
+            })
+            .unwrap();
+    };
+    for draft in case["before"].as_array().unwrap() {
+        ingest(&mut dispatch, draft);
+    }
+    dispatch
+        .append_trusted_event(runtime_event(&case["created_event"]))
+        .unwrap();
+    for draft in case["after"].as_array().unwrap() {
+        ingest(&mut dispatch, draft);
+    }
+
+    let resumed = deliver(&mut dispatch, &mut MailScan::default());
+    assert_eq!(resumed.len(), 2);
+    let expected = &case["expected"];
+    assert_eq!(
+        resumed[0].payload["matched_event_id"],
+        expected["wait"]["matched_event_id"]
+    );
+    let listed: Vec<&Value> = resumed[0].payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| &message["event_id"])
+        .collect();
+    assert_eq!(json!(listed), expected["messages"]);
+
+    // Replaying the journal gives the rows the live writes left.
+    let before = dispatch.list_waits().unwrap();
+    assert_eq!(before[0].from_cursor(), 1);
+    dispatch.rebuild_projections().unwrap();
+    assert_eq!(dispatch.list_waits().unwrap(), before);
+}
+
+#[test]
+fn a_wait_recorded_without_a_position_listens_from_its_creation() {
+    let case = scripted_case("waits", "where_clause_matches_nested_path");
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    // The reply precedes the wait, as it may have in a journal written
+    // before waits recorded where they listen from.
+    ingest_external(
+        &mut dispatch,
+        "comment-before",
+        "linear.Comment",
+        json!({"data": {"issueId": "REM-78"}, "actor": {"type": "User"}}),
+    );
+    dispatch
+        .append_trusted_event(runtime_event(&case["created_event"]))
+        .unwrap();
+    let wait = &dispatch.list_waits().unwrap()[0];
+    assert_eq!(wait.from_cursor(), wait.created_cursor());
+    assert!(deliver(&mut dispatch, &mut MailScan::default()).is_empty());
+}
+
+#[test]
+fn a_wait_cannot_listen_from_beyond_its_own_creation() {
+    let case = scripted_case("waits", "where_clause_matches_nested_path");
+    let mut created = runtime_event(&case["created_event"]);
+    created.payload.insert("from_cursor".to_owned(), json!(7));
+    let error = Dispatch::open_in_memory()
+        .unwrap()
+        .append_trusted_event(created)
+        .unwrap_err();
+    assert!(error.to_string().contains("from_cursor"), "{error}");
+}
+
 #[test]
 fn where_clause_vector_resumes_only_on_a_matching_payload() {
     let case = scripted_case("waits", "where_clause_matches_nested_path");
@@ -5420,7 +5672,7 @@ fn read_only_inspection_never_creates_or_repairs_a_store() {
         .unwrap();
     assert_eq!(epoch, 0);
     connection
-        .execute("UPDATE dispatch_schema SET projection_epoch = 10", [])
+        .execute("UPDATE dispatch_schema SET projection_epoch = 11", [])
         .unwrap();
     let mut dispatch = ansi_dispatch::Dispatch::open_read_only(&path).unwrap();
     assert!(dispatch.head().unwrap().is_none());
