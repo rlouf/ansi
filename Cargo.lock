@@ -286,11 +286,14 @@ version = "0.8.0"
 dependencies = [
  "ansi-plugin",
  "async-trait",
+ "futures-util",
+ "http",
  "oauth2",
  "reqwest",
  "rmcp",
  "serde",
  "serde_json",
+ "sse-stream",
  "tempfile",
  "tokio",
 ]

@@ -143,6 +143,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
         plugins: None,
         project_config: None,
         read_only: Vec::new(),
+        revision_id: None,
     }
 }
 

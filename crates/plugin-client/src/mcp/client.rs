@@ -12,6 +12,10 @@
 //! The client is asynchronous and runs on whatever runtime calls it. The
 //! bearer token is attached to every request and never appears in an error
 //! or a debug rendering.
+//!
+//! A call made on behalf of a session names its [`Caller`]: the host's
+//! account of who is calling, sent in `_meta.ansi` and, over HTTP, as
+//! `Ansi-*` headers. Tool arguments never carry it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -23,21 +27,105 @@ use std::time::Duration;
 use rmcp::ServiceExt;
 pub use rmcp::model;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ErrorData, Implementation,
-    ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientRequest,
+    ErrorData, Implementation, JsonRpcMessage, ProtocolVersion, RequestMetaObject,
 };
 pub use rmcp::model::{CallToolResult, Tool};
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError};
 use rmcp::transport::DynamicTransportError;
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-    StreamableHttpError,
+    SseError, StreamableHttpClient, StreamableHttpClientTransport,
+    StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
+    StreamableHttpResponseLimits,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STDERR_BYTES: usize = 4096;
+
+/// The `_meta` key under which a tool call names its [`Caller`].
+pub const CALLER_META_KEY: &str = "ansi";
+
+/// Who makes a tool call, as the host knows it.
+///
+/// The host fills this in from the session the call runs in; the model
+/// cannot set or change it. [`McpClient::call_tool_as`] sends it as
+/// `_meta.ansi` on `tools/call`, and an HTTP connection also sends it as the
+/// [`Caller::headers`].
+///
+/// # Examples
+///
+/// ```
+/// use ansi_plugin_client::mcp::client::Caller;
+///
+/// let caller = Caller {
+///     session_id: "s-2".to_owned(),
+///     agent: Some("liaison".to_owned()),
+///     revision_id: Some("r-9".to_owned()),
+///     root_session_id: "s-1".to_owned(),
+/// };
+/// assert_eq!(
+///     serde_json::to_value(&caller).unwrap(),
+///     serde_json::json!({
+///         "session_id": "s-2", "agent": "liaison",
+///         "revision_id": "r-9", "root_session_id": "s-1",
+///     }),
+/// );
+/// assert_eq!(caller.headers()[0], ("Ansi-Session-Id", "s-2".to_owned()));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caller {
+    /// The session the call runs in.
+    pub session_id: String,
+    /// The declared agent's slug; absent for a person's shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The project revision the session runs under, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+    /// The session at the root of the delegation tree; the session itself
+    /// when it was not delegated.
+    pub root_session_id: String,
+}
+
+impl Caller {
+    /// The HTTP headers that carry this caller, in a fixed order; absent
+    /// fields have no header.
+    #[must_use]
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = vec![("Ansi-Session-Id", self.session_id.clone())];
+        if let Some(agent) = &self.agent {
+            headers.push(("Ansi-Agent", agent.clone()));
+        }
+        if let Some(revision_id) = &self.revision_id {
+            headers.push(("Ansi-Revision-Id", revision_id.clone()));
+        }
+        headers.push(("Ansi-Root-Session-Id", self.root_session_id.clone()));
+        headers
+    }
+
+    /// Reads the caller a `tools/call` message names, if any.
+    fn of_message(message: &ClientJsonRpcMessage) -> Option<Self> {
+        let JsonRpcMessage::Request(request) = message else {
+            return None;
+        };
+        let ClientRequest::CallToolRequest(call) = &request.request else {
+            return None;
+        };
+        let value = call.params.meta.as_ref()?.get(CALLER_META_KEY)?;
+        serde_json::from_value(value.clone()).ok()
+    }
+}
+
+/// Every header a [`Caller`] can set, so a call without one sends none.
+const CALLER_HEADERS: [&str; 4] = [
+    "Ansi-Session-Id",
+    "Ansi-Agent",
+    "Ansi-Revision-Id",
+    "Ansi-Root-Session-Id",
+];
 
 /// Classifies connection and protocol failures independently of callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,7 +424,7 @@ impl McpClient {
             config = config.auth_header(bearer_token.to_owned());
         }
         config.allow_stateless = true;
-        let transport = StreamableHttpClientTransport::with_client(http, config);
+        let transport = StreamableHttpClientTransport::with_client(CallerHeaders(http), config);
         let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("ansi", env!("CARGO_PKG_VERSION")),
@@ -387,14 +475,42 @@ impl McpClient {
         name: &str,
         arguments: &Value,
     ) -> Result<CallToolResult, McpError> {
+        self.call_tool_as(name, arguments, None).await
+    }
+
+    /// Calls a tool on behalf of `caller`, as [`McpClient::call_tool`] does.
+    ///
+    /// The caller goes in the request's `_meta` under [`CALLER_META_KEY`]
+    /// and, over HTTP, in the [`Caller::headers`]. A `_meta` member of the
+    /// arguments is dropped: request metadata comes from the host, never
+    /// from whoever wrote the arguments.
+    ///
+    /// # Errors
+    ///
+    /// As [`McpClient::call_tool`].
+    pub async fn call_tool_as(
+        &self,
+        name: &str,
+        arguments: &Value,
+        caller: Option<&Caller>,
+    ) -> Result<CallToolResult, McpError> {
         let Some(arguments) = arguments.as_object() else {
             return Err(McpError::new(
                 ErrorKind::InvalidArguments,
                 "tool arguments must be a JSON object",
             ));
         };
+        let mut arguments = arguments.clone();
+        arguments.remove("_meta");
         let mut params = CallToolRequestParams::new(name.to_owned());
-        params.arguments = Some(arguments.clone());
+        params.arguments = Some(arguments);
+        if let Some(caller) = caller {
+            let value = serde_json::to_value(caller)
+                .map_err(|error| McpError::new(ErrorKind::Unavailable, error.to_string()))?;
+            let mut meta = RequestMetaObject::new();
+            meta.insert(CALLER_META_KEY.to_owned(), value);
+            params.meta = Some(meta);
+        }
         self.service
             .peer()
             .call_tool(params)
@@ -410,6 +526,153 @@ impl McpClient {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
         }
+    }
+}
+
+/// An HTTP client that copies a `tools/call`'s [`Caller`] into headers.
+///
+/// Connections are shared between sessions, so the caller cannot be a
+/// connection-wide header: it is read from each outgoing message. Any
+/// `Ansi-*` caller header configured on the connection is replaced on a call
+/// and removed from every other request.
+#[derive(Clone)]
+struct CallerHeaders<C>(C);
+
+impl<C> CallerHeaders<C> {
+    fn headers_for(
+        message: &ClientJsonRpcMessage,
+        mut headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    ) -> HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue> {
+        for name in CALLER_HEADERS {
+            if let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(&name);
+            }
+        }
+        if let Some(caller) = Caller::of_message(message) {
+            for (name, value) in caller.headers() {
+                if let (Ok(name), Ok(value)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+        }
+        headers
+    }
+}
+
+impl<C: StreamableHttpClient + Sync> StreamableHttpClient for CallerHeaders<C> {
+    type Error = C::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let headers = Self::headers_for(&message, custom_headers);
+        self.0
+            .post_message(uri, message, session_id, auth_header, headers)
+            .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let headers = Self::headers_for(&message, custom_headers);
+        self.0
+            .post_message_with_max_sse_event_size(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                headers,
+                max_sse_event_size,
+            )
+            .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let headers = Self::headers_for(&message, custom_headers);
+        self.0
+            .post_message_with_response_limits(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                headers,
+                limits,
+            )
+            .await
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.0
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+    ) -> Result<
+        futures_util::stream::BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.0
+            .get_stream(uri, session_id, last_event_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<
+        futures_util::stream::BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.0
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                custom_headers,
+                max_sse_event_size,
+            )
+            .await
     }
 }
 

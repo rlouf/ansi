@@ -53,6 +53,8 @@ pub(super) struct AgentTask {
     pub project_config: Option<String>,
     /// Workspace paths the session's shell mounts read-only.
     pub read_only: Vec<String>,
+    /// The project revision the task runs under, named to plugin servers.
+    pub revision_id: Option<String>,
 }
 
 pub use ansi_session::AgentProgress;
@@ -284,12 +286,21 @@ impl AgentExecutor {
         task: &AgentTask,
         extra_tools: Vec<ExtraTool>,
     ) -> Result<(), AgentExecutionError> {
+        let root_session = match &task.invocation {
+            InvocationContext::Delegated { child, .. } => Some(child.root_session.clone()),
+            InvocationContext::Standalone { .. } | InvocationContext::Shell { .. } => None,
+        };
         let context = crate::services::Context::with_runtime(
             task.session_id.clone(),
             task.run_id.clone(),
             self.database.clone(),
             task.event_sink.clone(),
             Arc::clone(&self.readers),
+        )
+        .with_caller(
+            Some(task.agent.slug.clone()),
+            task.revision_id.clone(),
+            root_session,
         );
         self.environment
             .configure_mcp(context.clone(), Vec::new())

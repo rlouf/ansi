@@ -645,6 +645,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
         }))),
         project_config: None,
         read_only: Vec::new(),
+        revision_id: None,
     };
     let Err(error) = discover_agent_plugins(&task) else {
         panic!("the store is broken");
@@ -798,6 +799,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         plugins: None,
         project_config: None,
         read_only: Vec::new(),
+        revision_id: None,
     };
     let database = temporary.path().join("ansi.sqlite");
     let execution = AgentExecutor {

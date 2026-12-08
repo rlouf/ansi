@@ -30,6 +30,7 @@ pub struct Context {
     pub(crate) database: PathBuf,
     pub(crate) sink: Option<AgentEventSink>,
     pub(crate) readers: Option<Arc<crate::journal_read::SharedReaders>>,
+    pub(crate) caller: Option<crate::mcp::client::Caller>,
 }
 
 impl Context {
@@ -42,6 +43,7 @@ impl Context {
             database,
             sink: None,
             readers: None,
+            caller: None,
         }
     }
 
@@ -58,7 +60,41 @@ impl Context {
             database,
             sink,
             readers: Some(readers),
+            caller: None,
         }
+    }
+
+    /// Names who calls the session's tools: the declared agent (none for a
+    /// person), the project revision, and the root of the delegation tree
+    /// (the session itself when absent). MCP tools send it to their server
+    /// as `_meta.ansi`; without it they name the session alone.
+    #[must_use]
+    pub fn with_caller(
+        mut self,
+        agent: Option<String>,
+        revision_id: Option<String>,
+        root_session: Option<String>,
+    ) -> Self {
+        self.caller = Some(crate::mcp::client::Caller {
+            session_id: self.session.clone(),
+            agent,
+            revision_id,
+            root_session_id: root_session.unwrap_or_else(|| self.session.clone()),
+        });
+        self
+    }
+
+    /// The caller the session's tools are called for: the one named with
+    /// [`Context::with_caller`], or just the session.
+    pub(crate) fn caller(&self) -> crate::mcp::client::Caller {
+        self.caller
+            .clone()
+            .unwrap_or_else(|| crate::mcp::client::Caller {
+                session_id: self.session.clone(),
+                agent: None,
+                revision_id: None,
+                root_session_id: self.session.clone(),
+            })
     }
 }
 
@@ -79,6 +115,20 @@ pub trait Operation: Send + Sync {
     /// # Errors
     /// Returns an error when execution cannot produce an outcome.
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome>;
+    /// Executes for the session `ctx` is bound to. Operations that tell a
+    /// remote service who is calling override this; the rest ignore `ctx`.
+    ///
+    /// # Errors
+    /// As [`Operation::execute`].
+    fn execute_for(
+        &self,
+        ctx: &Context,
+        input: Value,
+        cancellation: Arc<AtomicBool>,
+    ) -> io::Result<Outcome> {
+        let _ = ctx;
+        self.execute(input, cancellation)
+    }
 }
 
 /// Carries retained output and the invocation terminal state.

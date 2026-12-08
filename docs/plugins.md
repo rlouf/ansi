@@ -111,6 +111,39 @@ Check new issues and draft a daily summary.
 
 Permission classes are `read` and `write`. Changing grants takes effect cleanly without leaking credentials into the VM.
 
+## What a server learns about the caller
+
+Every `tools/call` that ansi sends names the session it comes from, in the request's `_meta` under the `ansi` key:
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "create_comment",
+    "arguments": {"issue": "REM-12", "body": "..."},
+    "_meta": {
+      "ansi": {
+        "session_id": "agent/liaison/evt-41",
+        "agent": "liaison",
+        "revision_id": "b3f0...",
+        "root_session_id": "agent/liaison/evt-41"
+      }
+    }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `session_id` | The session making the call. Always present. |
+| `agent` | The declared agent's slug. Absent when a person calls from their own shell. |
+| `revision_id` | The project revision the session runs under. Absent when there is none. |
+| `root_session_id` | The session at the root of the delegation tree; equal to `session_id` when the session was not delegated. |
+
+HTTP servers also receive the same values as headers, so a proxy can read them without parsing the body: `Ansi-Session-Id`, `Ansi-Agent`, `Ansi-Revision-Id` and `Ansi-Root-Session-Id`. Stdio servers get `_meta` only.
+
+The host sets these values. The model cannot set or change them: a `_meta` member in a tool's arguments is dropped before the call is sent, and an `Ansi-*` header configured on a plugin's connection is replaced on calls and removed from every other request. A server or a guard in front of one can therefore scope a policy, an approval or a budget to a session, an agent or a delegation tree.
+
 ## Web search
 
 When using a `codex-responses` model profile, ansi automatically mounts `/tools/web/search` inside the VM (routed through your host credentials), so agents can search the web without giving the VM general internet access.
