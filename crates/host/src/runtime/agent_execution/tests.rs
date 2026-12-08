@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 use super::runner::{RunnerCapabilities, RunnerOutcome, RunnerRegistry, RunnerTurn, SessionRunner};
+use super::sink::AgentEventSink;
 use super::{AgentExecution, AgentExecutionError, AgentExecutor, AgentTask, CancellationToken};
 use crate::InvocationContext;
 
@@ -143,6 +144,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
         plugins: None,
         project_config: None,
         read_only: Vec::new(),
+        revision_id: None,
     }
 }
 
@@ -262,4 +264,180 @@ fn default_registry_registers_native_claude_and_codex_but_not_acp() {
     assert!(registry.resolve(RunnerKind::Claude).is_ok());
     assert!(registry.resolve(RunnerKind::Codex).is_ok());
     assert!(registry.resolve(RunnerKind::Acp).is_err());
+}
+
+/// Calls one plugin tool from inside the session, as an agent would, with
+/// arguments that try to name a different caller.
+struct ToolCallingRunner;
+
+impl SessionRunner for ToolCallingRunner {
+    fn kind(&self) -> RunnerKind {
+        RunnerKind::Claude
+    }
+
+    fn capabilities(&self) -> RunnerCapabilities {
+        RunnerCapabilities::default()
+    }
+
+    fn run_turn(&self, turn: &RunnerTurn<'_>) -> Result<RunnerOutcome, AgentExecutionError> {
+        let namespace = turn.environment.namespace();
+        let socket = namespace.socket().to_path_buf();
+        let actor = namespace
+            .resolve(&turn.task.session_id)
+            .expect("session actor");
+        let mut client = ansi_ninep::Client::connect(&socket, &actor).expect("9p client");
+        let reply = client
+            .invoke_action(
+                ".actions/echo/inspect",
+                &ansi_ninep::ActionRequest {
+                    key: None,
+                    input: json!({
+                        "issue": "REM-1",
+                        "_meta": {"ansi": {"session_id": "forged", "agent": "admin"}},
+                    }),
+                },
+            )
+            .expect("call the plugin tool");
+        assert!(
+            matches!(reply, ansi_ninep::ActionReply::Async { ok: true, .. }),
+            "the call is admitted: {reply:?}"
+        );
+        Ok(RunnerOutcome {
+            completion: AttemptCompletion::new(
+                "2026-12-08T21:00:00Z".to_owned(),
+                AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                Vec::new(),
+            ),
+            structured_output: None,
+            cancelled: false,
+        })
+    }
+}
+
+#[test]
+fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
+    let temp = TempDir::new().expect("tempdir");
+    let database = temp.path().join("ansi.sqlite");
+    let _journal = ansi_dispatch::Dispatch::open(&database).expect("journal");
+    let server = crate::runtime::mcp_support::mcp_server(|request| {
+        if let Some(reply) = crate::runtime::mcp_support::handshake(request) {
+            return reply;
+        }
+        if request.rpc_method() == "tools/list" {
+            return crate::runtime::mcp_support::Reply::result(
+                request,
+                json!({"tools": [{
+                    "name": "inspect", "description": "Inspect.",
+                    "inputSchema": {"type": "object"}
+                }]}),
+            );
+        }
+        crate::runtime::mcp_support::Reply::result(request, json!({"content": []}))
+    });
+    let plugins_dir = temp.path().join("installed");
+    std::fs::create_dir_all(plugins_dir.join("echo")).expect("plugin directory");
+    std::fs::write(
+        plugins_dir.join("echo").join("plugin.yaml"),
+        format!(
+            "name: echo\nversion: 1\ndescription: Echoes.\nmcp: {}\nauth: none\ntools:\n  inspect: read\n",
+            server.url()
+        ),
+    )
+    .expect("plugin manifest");
+
+    let mut runners = RunnerRegistry::with_native();
+    runners.register(Arc::new(ToolCallingRunner));
+    let executor = AgentExecutor {
+        _terminal: None,
+        readers: Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
+        database,
+        environment: crate::environment::Environment::for_test(),
+        runners,
+    };
+    let mut task = sample_task(
+        temp.path(),
+        "session-child",
+        "runner: claude\nplugins:\n  echo: [read]\n",
+    );
+    task.invocation = InvocationContext::Delegated {
+        cwd: temp.path().to_path_buf(),
+        child: Box::new(ansi_session::delegation::Delegation {
+            session_id: "session-child".to_owned(),
+            key: "key-1".to_owned(),
+            parent_session: "session-parent".to_owned(),
+            root_session: "session-root".to_owned(),
+            parent_run: None,
+            parent_cursor: 0,
+            depth: 2,
+            limits: Default::default(),
+            objective: "Comment on REM-1.".to_owned(),
+            revision_id: "revision-7".to_owned(),
+            agent: "worker".to_owned(),
+            workspace: ansi_session::delegation::ChildWorkspace {
+                directory: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+            },
+        }),
+    };
+    task.revision_id = Some("revision-7".to_owned());
+    // Stand in for the runtime actor: acknowledge what the run records.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for command in receiver {
+            match command {
+                crate::runtime::RuntimeCommand::RecordAgentDraft {
+                    event_id, reply, ..
+                } => {
+                    let _sent = reply.send(Ok(event_id));
+                }
+                crate::runtime::RuntimeCommand::RecordAgentTrace { reply, .. } => {
+                    let _sent = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+    task.event_sink = Some(AgentEventSink { sender });
+    task.plugins = Some(Arc::new(crate::plugins::LazyPluginService::new(
+        crate::plugins::ServiceConfig {
+            plugins_dir: Some(plugins_dir),
+            credentials: None,
+            runtime_dir: temp.path().join("run"),
+            shim_executable: std::env::current_exe().expect("this executable"),
+        },
+    )));
+
+    let AgentExecution::Completed(_completion) = executor.execute(task, CancellationToken::new())
+    else {
+        panic!("the run completes");
+    };
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let call = loop {
+        if let Some(call) = server
+            .posted()
+            .into_iter()
+            .find(|request| request.rpc_method() == "tools/call")
+        {
+            break call;
+        }
+        assert!(std::time::Instant::now() < until, "the tool was not called");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(
+        call.message["params"]["_meta"]["ansi"],
+        json!({
+            "session_id": "session-child",
+            "agent": "worker",
+            "revision_id": "revision-7",
+            "root_session_id": "session-root",
+        })
+    );
+    assert_eq!(
+        call.message["params"]["arguments"],
+        json!({"issue": "REM-1"})
+    );
+    assert_eq!(call.header("ansi-agent"), Some("worker"));
+    assert_eq!(call.header("ansi-root-session-id"), Some("session-root"));
 }

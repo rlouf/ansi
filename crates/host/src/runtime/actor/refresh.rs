@@ -339,6 +339,7 @@ pub(in crate::runtime) fn build_agent_task(
         plugins: None,
         project_config: revision.project_config().map(str::to_owned),
         read_only: revision.read_only_paths(),
+        revision_id: Some(revision.revision_id().to_owned()),
     })
 }
 

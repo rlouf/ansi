@@ -574,3 +574,128 @@ async fn stdio_mcp_client_discovers_calls_and_isolates_environment() {
     assert_eq!(error.code, ErrorCode::ConnectorUnavailable);
     assert!(error.message.contains("boom from stdio"), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_names_its_caller_in_meta_and_headers_and_the_arguments_cannot() {
+    let server = mcp_server(|request| {
+        if let Some(reply) = handshake(request) {
+            return reply;
+        }
+        Reply::result(request, json!({"content": []}))
+    });
+    // A header configured on the connection must not pass for the host's.
+    let client = ansi_plugin_client::mcp::client::McpClient::connect(
+        &server.url(),
+        "secret-token",
+        &[("Ansi-Session-Id".to_owned(), "forged".to_owned())],
+    )
+    .await
+    .unwrap();
+    let caller = ansi_plugin_client::mcp::client::Caller {
+        session_id: "session-2".to_owned(),
+        agent: Some("liaison".to_owned()),
+        revision_id: Some("revision-9".to_owned()),
+        root_session_id: "session-1".to_owned(),
+    };
+    let arguments = json!({
+        "issue": "REM-1",
+        "_meta": {"ansi": {"session_id": "forged", "agent": "admin"}},
+    });
+    client
+        .call_tool_as("comment", &arguments, Some(&caller))
+        .await
+        .unwrap();
+    client
+        .call_tool("comment", &json!({"issue": "REM-1"}))
+        .await
+        .unwrap();
+
+    let posted = server.posted();
+    let calls: Vec<&Received> = posted
+        .iter()
+        .filter(|request| request.rpc_method() == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let params = &calls[0].message["params"];
+    assert_eq!(
+        params["_meta"]["ansi"],
+        json!({
+            "session_id": "session-2",
+            "agent": "liaison",
+            "revision_id": "revision-9",
+            "root_session_id": "session-1",
+        })
+    );
+    assert_eq!(params["arguments"], json!({"issue": "REM-1"}));
+    assert_eq!(calls[0].header("ansi-session-id"), Some("session-2"));
+    assert_eq!(calls[0].header("ansi-agent"), Some("liaison"));
+    assert_eq!(calls[0].header("ansi-revision-id"), Some("revision-9"));
+    assert_eq!(calls[0].header("ansi-root-session-id"), Some("session-1"));
+
+    // A call made for nobody names nobody, in the body or the headers.
+    assert!(calls[1].message["params"]["_meta"]["ansi"].is_null());
+    for request in &posted {
+        if request.message["params"]["_meta"]["ansi"].is_null() {
+            assert_eq!(
+                request.header("ansi-session-id"),
+                None,
+                "{}",
+                request.message
+            );
+        }
+    }
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stdio_server_reads_the_caller_from_meta() {
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, msg_id = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "echo", "version": "1"}}
+    elif method == "tools/call":
+        params = msg["params"]
+        result = {"content": [], "structuredContent": {
+            "meta": params.get("_meta", {}), "arguments": params.get("arguments")}}
+    elif msg_id is None:
+        continue
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+    let command = vec![
+        "python3".to_owned(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+    ];
+    let client = ansi_plugin_client::mcp::client::McpClient::connect_stdio(&command, &[], None)
+        .await
+        .expect("spawn stdio MCP");
+    let caller = ansi_plugin_client::mcp::client::Caller {
+        session_id: "session-1".to_owned(),
+        agent: Some("worker".to_owned()),
+        revision_id: None,
+        root_session_id: "session-1".to_owned(),
+    };
+    let result = client
+        .call_tool_as(
+            "echo",
+            &json!({"_meta": {"ansi": {}}, "x": 1}),
+            Some(&caller),
+        )
+        .await
+        .unwrap();
+    let echoed = result.structured_content.unwrap();
+    assert_eq!(
+        echoed["meta"]["ansi"],
+        json!({"session_id": "session-1", "agent": "worker", "root_session_id": "session-1"})
+    );
+    assert_eq!(echoed["arguments"], json!({"x": 1}));
+    client.close().await;
+}

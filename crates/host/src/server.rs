@@ -300,6 +300,11 @@ impl ApplicationState {
                 ]),
             );
         }
+        let revision_id = self
+            .revision
+            .lock()
+            .ok()
+            .map(|revision| revision.revision_id().to_owned());
         let request = crate::plugins::LeaseRequest {
             session_id: session.to_owned(),
             tool_context: crate::services::Context::with_runtime(
@@ -308,7 +313,8 @@ impl ApplicationState {
                 self.database.clone(),
                 Some(self.runtime.event_sink()),
                 self.runtime.readers(),
-            ),
+            )
+            .with_caller(None, revision_id, None),
             source: ansi_plugin::Source::Human,
             source_label: "user".to_owned(),
             grants,

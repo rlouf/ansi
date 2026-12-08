@@ -459,7 +459,7 @@ fn spawn_worker(
         .spawn(move || {
             let cancel = worker_inv.cancellation();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                operation.execute(input, cancel.clone())
+                operation.execute_for(&ctx, input, cancel.clone())
             }));
             let (result_value, state) = match outcome {
                 Ok(Ok(Outcome::Succeeded(value))) => (value, InvocationState::Succeeded),

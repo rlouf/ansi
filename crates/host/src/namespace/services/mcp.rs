@@ -31,8 +31,8 @@
 //! retries of that invocation recover its retained outcome instead of replaying.
 //! Dropping a filesystem read alone does not cancel execution.
 
-use super::{Operation, Outcome, failure, poison};
-use crate::mcp::client::{McpClient, Tool};
+use super::{Context, Operation, Outcome, failure, poison};
+use crate::mcp::client::{Caller, McpClient, Tool};
 use serde_json::Value;
 use std::io;
 use std::sync::Arc;
@@ -122,6 +122,28 @@ impl Operation for McpTool {
     }
 
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
+        self.call(input, cancellation, None)
+    }
+
+    /// Calls the tool for the session `ctx` is bound to, naming its caller
+    /// to the server.
+    fn execute_for(
+        &self,
+        ctx: &Context,
+        input: Value,
+        cancellation: Arc<AtomicBool>,
+    ) -> io::Result<Outcome> {
+        self.call(input, cancellation, Some(&ctx.caller()))
+    }
+}
+
+impl McpTool {
+    fn call(
+        &self,
+        input: Value,
+        cancellation: Arc<AtomicBool>,
+        caller: Option<&Caller>,
+    ) -> io::Result<Outcome> {
         self.runtime.block_on(async {
             let cancelled = async {
                 while !cancellation.load(Ordering::SeqCst) {
@@ -131,7 +153,7 @@ impl Operation for McpTool {
             tokio::select! {
                 biased;
                 () = cancelled => Ok(Outcome::Cancelled(failure("cancelled", "Local execution stopped; remote completion is not confirmed. This invocation will not be replayed."))),
-                result = self.client.call_tool(&self.tool.name, &input) => {
+                result = self.client.call_tool_as(&self.tool.name, &input, caller) => {
                     let result = match result {
                         Ok(result) => result,
                         Err(error) => return Ok(Outcome::Failed(failure(error.code.name(), &error.message))),
