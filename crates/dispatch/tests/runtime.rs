@@ -4327,6 +4327,48 @@ fn a_mailbox_read_stops_at_its_limit_and_says_there_is_more() {
 }
 
 #[test]
+fn the_runtime_removes_a_watch_outside_a_turn() {
+    let (mut dispatch, claim, _item) = running_completion_attempt("stop");
+    let session = mailbox_session("stop");
+    complete_with(
+        &mut dispatch,
+        &claim,
+        "stop",
+        vec![comment_watch("watch-stop", 0)],
+    );
+    comment(&mut dispatch, "kept-until-then");
+    assert_eq!(mail_ids(&dispatch, &session), ["kept-until-then"]);
+
+    let removed = dispatch
+        .remove_watch(
+            "watch-stop",
+            "job subtree cancelled",
+            &RuntimeEventIdentity::new("stop-removed", 900).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.event_type, "runtime.watch.removed");
+    assert_eq!(removed.payload["reason"], "job subtree cancelled");
+    assert_eq!(removed.session_id.as_deref(), Some(session.as_str()));
+    assert!(dispatch.list_watches(&session).unwrap().is_empty());
+    assert!(mail_ids(&dispatch, &session).is_empty());
+
+    // A watch that is gone is not removed twice, and a replay agrees.
+    assert!(
+        dispatch
+            .remove_watch(
+                "watch-stop",
+                "job subtree cancelled",
+                &RuntimeEventIdentity::new("stop-removed-again", 901).unwrap(),
+            )
+            .unwrap()
+            .is_none()
+    );
+    dispatch.rebuild_projections().unwrap();
+    assert!(dispatch.list_watches(&session).unwrap().is_empty());
+}
+
+#[test]
 fn a_watch_that_is_not_the_sessions_cannot_be_removed() {
     let (mut dispatch, claim, _item) = running_completion_attempt("stranger");
     let error = dispatch

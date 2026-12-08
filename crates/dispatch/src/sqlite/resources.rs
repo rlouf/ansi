@@ -197,6 +197,63 @@ impl Dispatch {
         mail_of_watches(&self.connection, session_id, &watches, 0, limit)
     }
 
+    /// Removes a standing watch outside a turn, as the runtime does for a
+    /// session that was cancelled or interrupted with its tree.
+    ///
+    /// Returns the `runtime.watch.removed` fact, or `None` when no active
+    /// watch has that handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the removal cannot be persisted.
+    pub fn remove_watch(
+        &mut self,
+        handle: &str,
+        reason: &str,
+        identity: &RuntimeEventIdentity,
+    ) -> Result<Option<Event>, DispatchError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|database| database_error("begin watch removal", database))?;
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM watches WHERE handle = ?1 AND status = 'active'",
+                params![handle],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|database| database_error("read watch owner", database))?;
+        let Some(session_id) = owner else {
+            return Ok(None);
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("handle".to_owned(), handle.into());
+        payload.insert("session_id".to_owned(), session_id.clone().into());
+        payload.insert("reason".to_owned(), reason.into());
+        let removed = append_runtime_event(
+            &transaction,
+            Event {
+                id: identity.id().to_owned(),
+                event_type: "runtime.watch.removed".to_owned(),
+                source: "ansi".to_owned(),
+                payload,
+                idempotency_key: Some(format!("watch.removed:{handle}")),
+                caused_by: None,
+                session_id: Some(session_id),
+                run_id: None,
+                turn_id: None,
+                timestamp_ms: identity.timestamp_ms(),
+                cursor: None,
+            },
+        )?
+        .event;
+        transaction
+            .commit()
+            .map_err(|database| database_error("commit watch removal", database))?;
+        Ok(Some(removed))
+    }
+
     /// Returns the sessions that hold an active wait.
     ///
     /// # Errors

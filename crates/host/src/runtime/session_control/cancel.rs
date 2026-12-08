@@ -33,6 +33,20 @@ pub(super) fn cancel_child_turns(
                 runtime_identity(current_time_ms()?),
             )?;
         }
+        // It stops listening as well: a session that is continued later
+        // does not inherit watches from a tree that was told to stop.
+        for session in &sessions {
+            let Ok(id) = session.parse::<ansi_dispatch::SessionId>() else {
+                continue;
+            };
+            for watch in dispatch.list_watches(&id)? {
+                dispatch.remove_watch(
+                    watch.handle(),
+                    "job subtree cancelled",
+                    &runtime_identity(current_time_ms()?),
+                )?;
+            }
+        }
     }
     for session in &sessions {
         append_child_fact(
