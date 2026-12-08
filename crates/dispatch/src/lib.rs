@@ -15,7 +15,7 @@ pub use dispatch::{
     ResourceCancellationOutcome, ResourceCancellationStatus, ResourceKind, RoutingOutcome,
     RuntimeEventIdentity, Session, SessionActiveWait, SessionActivityStatus, SessionLatestAttempt,
     SessionMessageIdentities, SessionMessageRequest, StartedAttempt, SubmittedSessionMessage, Wait,
-    WaitStatus,
+    WaitArm, WaitMode, WaitStatus,
 };
 pub use identity::{
     AttemptId, ClaimToken, PublishHandle, QueueItemId, RunId, RuntimeIdParseError, SessionId,

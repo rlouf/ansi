@@ -13,7 +13,7 @@ use ansi_journal::{Event, EventFilter};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use self::events::{
-    deferred_publication_cancelled_event, deferred_publication_event,
+    Mail, deferred_publication_cancelled_event, deferred_publication_event,
     deferred_publication_published_event, wait_cancelled_event, wait_continuation_event,
     wait_matched_event, wait_timed_out_event,
 };
@@ -30,7 +30,8 @@ use super::journal::{
 use super::{Dispatch, DispatchError, corrupt_projection, database_error};
 use crate::dispatch::{
     DeferredPublication, DeferredPublicationStatus, ResourceCancellationOutcome,
-    ResourceCancellationStatus, ResourceKind, RuntimeEventIdentity, Wait, WaitStatus,
+    ResourceCancellationStatus, ResourceKind, RuntimeEventIdentity, Wait, WaitArm, WaitMode,
+    WaitStatus,
 };
 use crate::identity::SessionId;
 
@@ -47,8 +48,18 @@ const MAIL_PER_WAIT: usize = 32;
 pub struct MailScan {
     /// The journal position the last pass ended at.
     head: u64,
-    /// The journal position each active wait was read up to, by handle.
-    scanned: BTreeMap<String, u64>,
+    /// What has been read for each active wait, by handle.
+    waits: BTreeMap<String, WaitScan>,
+}
+
+/// One wait as the passes have read it so far.
+#[derive(Debug, Default)]
+struct WaitScan {
+    /// The journal position the wait was read up to.
+    read: u64,
+    /// The mail found so far. A wait that needs every arm keeps what its
+    /// satisfied arms received while it waits for the others.
+    found: Vec<Mail>,
 }
 
 impl Dispatch {
@@ -85,43 +96,48 @@ impl Dispatch {
             .map_err(|database| database_error("begin mail delivery", database))?;
         let head = journal_head_cursor(&transaction)?;
         let waits = active_waits(&transaction)?;
-        scan.scanned
-            .retain(|handle, _cursor| waits.iter().any(|wait| &wait.handle == handle));
         let arrived = if waits.is_empty() {
             BTreeSet::new()
         } else {
             event_types_after(&transaction, scan.head)?
         };
+        // The cache changes only once the pass has committed, so a pass that
+        // fails leaves it describing what the journal really holds.
         let mut events = Vec::new();
+        let mut read = BTreeMap::new();
         for wait in &waits {
-            let read = scan.scanned.get(&wait.handle).copied();
-            // A wait read up to the last pass has mail only if an event of
-            // its type was journaled since.
-            if read.is_some_and(|read| read >= scan.head) && !arrived.contains(&wait.event_type) {
-                scan.scanned.insert(wait.handle.clone(), head);
+            let known = scan.waits.get(&wait.handle);
+            let mut found = known.map(|known| known.found.clone()).unwrap_or_default();
+            // A wait read up to the last pass has new mail only if an event
+            // of one of its types was journaled since.
+            let news = wait
+                .arms
+                .iter()
+                .any(|arm| arrived.contains(&arm.event_type));
+            let behind = known.is_none_or(|known| known.read < scan.head);
+            if behind || news {
+                let after = known.map_or(0, |known| known.read).max(wait.from_cursor);
+                found.extend(mail_for_wait(&transaction, wait, after)?);
+            }
+            if !wait_is_satisfied(wait, &found) {
+                read.insert(wait.handle.clone(), WaitScan { read: head, found });
                 continue;
             }
-            let after = read.unwrap_or(0).max(wait.from_cursor);
-            let mut mail = mail_for_wait(&transaction, wait, after)?;
-            if mail.is_empty() {
-                scan.scanned.insert(wait.handle.clone(), head);
-                continue;
-            }
-            let omitted = mail.len().saturating_sub(MAIL_PER_WAIT);
-            mail.truncate(MAIL_PER_WAIT);
+            let omitted = found.len().saturating_sub(MAIL_PER_WAIT);
+            found.truncate(MAIL_PER_WAIT);
             let identities = [next_identity()?, next_identity()?];
             validate_distinct_runtime_identities(&identities)?;
-            let matched = wait_matched_event(&identities[0], wait, &mail, omitted);
+            let matched = wait_matched_event(&identities[0], wait, &found, omitted);
             let matched = append_runtime_event(&transaction, matched)?.event;
             let continuation = wait_continuation_event(&identities[1], wait, &matched);
             let continuation = append_runtime_event(&transaction, continuation)?.event;
             events.extend([matched, continuation]);
-            scan.scanned.remove(&wait.handle);
         }
         transaction
             .commit()
             .map_err(|database| database_error("commit mail delivery", database))?;
         scan.head = head;
+        scan.waits = read;
         Ok(events)
     }
 
@@ -275,8 +291,8 @@ impl Dispatch {
         }
         validate_distinct_runtime_identities(&identities)?;
         let mut events = Vec::with_capacity(identities.len());
-        for (wait, pair) in waits.iter().zip(identities.as_chunks::<2>().0) {
-            let matched = wait_matched_event(&pair[0], wait, std::slice::from_ref(&input), 0);
+        for ((wait, mail), pair) in waits.iter().zip(identities.as_chunks::<2>().0) {
+            let matched = wait_matched_event(&pair[0], wait, mail, 0);
             let matched = append_runtime_event(&transaction, matched)?.event;
             let continuation = wait_continuation_event(&pair[1], wait, &matched);
             let continuation = append_runtime_event(&transaction, continuation)?.event;
@@ -328,8 +344,8 @@ impl Dispatch {
         }
         validate_distinct_runtime_identities(identities)?;
         let mut events = Vec::with_capacity(expected_identities);
-        for (wait, identities) in waits.iter().zip(identities.as_chunks::<2>().0) {
-            let matched = wait_matched_event(&identities[0], wait, std::slice::from_ref(&input), 0);
+        for ((wait, mail), identities) in waits.iter().zip(identities.as_chunks::<2>().0) {
+            let matched = wait_matched_event(&identities[0], wait, mail, 0);
             let matched = append_runtime_event(&transaction, matched)?.event;
             let continuation = wait_continuation_event(&identities[1], wait, &matched);
             let continuation = append_runtime_event(&transaction, continuation)?.event;
@@ -366,7 +382,9 @@ impl Dispatch {
             return Ok(None);
         };
         validate_distinct_runtime_identities(&identities)?;
-        let timed_out = wait_timed_out_event(&identities[0], &wait)?;
+        // What a set had received when its deadline passed goes with it.
+        let mail = mail_for_wait(&transaction, &wait, wait.from_cursor)?;
+        let timed_out = wait_timed_out_event(&identities[0], &wait, &mail)?;
         let timed_out = append_runtime_event(&transaction, timed_out)?.event;
         let continuation = wait_continuation_event(&identities[1], &wait, &timed_out);
         let continuation = append_runtime_event(&transaction, continuation)?.event;
@@ -467,12 +485,11 @@ impl Dispatch {
         validate_distinct_runtime_identities(identities)?;
         let published = append_runtime_event(&transaction, published)?.event;
         let mut events = vec![published.clone()];
-        for (wait, identities) in waits
+        for ((wait, mail), identities) in waits
             .iter()
             .zip(identities[1..identities.len() - 1].as_chunks::<2>().0)
         {
-            let matched =
-                wait_matched_event(&identities[0], wait, std::slice::from_ref(&published), 0);
+            let matched = wait_matched_event(&identities[0], wait, mail, 0);
             let matched = append_runtime_event(&transaction, matched)?.event;
             let continuation = wait_continuation_event(&identities[1], wait, &matched);
             let continuation = append_runtime_event(&transaction, continuation)?.event;
@@ -569,15 +586,15 @@ fn next_future_queue_deadline(
         .map_err(|database| database_error("read next queue deadline", database))
 }
 
-/// Whether `event` can satisfy `wait`.
+/// Whether `event` satisfies `arm` of `wait`.
 ///
-/// The event must have the wait's type, every authored field and every
+/// The event must have the arm's type, every authored field and every
 /// `where` predicate, and it must lie after the position the wait listens
 /// from. An event of the waiting session itself counts only once the wait
 /// exists: what a turn publishes before it waits is not its own answer. An
 /// event that is not journaled yet is about to be, after everything else.
-fn wait_accepts(wait: &Wait, event: &Event) -> bool {
-    if event.event_type != wait.event_type {
+fn arm_accepts(wait: &Wait, arm: &WaitArm, event: &Event) -> bool {
+    if event.event_type != arm.event_type {
         return false;
     }
     if let Some(cursor) = event.cursor {
@@ -591,35 +608,59 @@ fn wait_accepts(wait: &Wait, event: &Event) -> bool {
             return false;
         }
     }
-    wait.fields
+    arm.fields
         .iter()
         .all(|(key, value)| event.payload.get(key) == Some(value))
-        && crate::routing::payload_matches_where(&event.payload, &wait.filter)
+        && crate::routing::payload_matches_where(&event.payload, &arm.filter)
 }
 
-fn matching_waits(connection: &Connection, event: &Event) -> Result<Vec<Wait>, DispatchError> {
-    let sql = format!(
-        "SELECT {WAIT_COLUMNS}
-         FROM waits AS wait
-         WHERE wait.status = 'active'
-           AND wait.event_type = ?1
-         ORDER BY wait.created_cursor ASC, wait.handle ASC"
-    );
-    let mut statement = connection
-        .prepare(&sql)
-        .map_err(|database| database_error("prepare matching wait read", database))?;
-    let rows = statement
-        .query_map(params![&event.event_type], StoredWait::from_row)
-        .map_err(|database| database_error("read matching waits", database))?;
-    let mut waits = Vec::new();
-    for row in rows {
-        let stored = row.map_err(|database| database_error("read matching wait", database))?;
-        let wait = stored.into_model()?;
-        if wait_accepts(&wait, event) {
-            waits.push(wait);
+/// The arms of `wait` that `event` satisfies, by position.
+fn arms_accepting(wait: &Wait, event: &Event) -> Vec<usize> {
+    wait.arms
+        .iter()
+        .enumerate()
+        .filter(|(_index, arm)| arm_accepts(wait, arm, event))
+        .map(|(index, _arm)| index)
+        .collect()
+}
+
+/// Whether `mail` is enough to resume the session: one event for a wait on
+/// any arm, an event for each arm for a wait on all of them.
+fn wait_is_satisfied(wait: &Wait, mail: &[Mail]) -> bool {
+    match wait.mode {
+        WaitMode::Any => !mail.is_empty(),
+        WaitMode::All => (0..wait.arms.len())
+            .all(|index| mail.iter().any(|message| message.arms.contains(&index))),
+    }
+}
+
+/// The active waits `event` resumes, each with the mail it resumes on.
+///
+/// An event resumes a wait when it satisfies one of its arms and, with what
+/// the journal already holds for the others, the wait is satisfied.
+fn matching_waits(
+    connection: &Connection,
+    event: &Event,
+) -> Result<Vec<(Wait, Vec<Mail>)>, DispatchError> {
+    let mut matching = Vec::new();
+    for wait in active_waits(connection)? {
+        let arms = arms_accepting(&wait, event);
+        if arms.is_empty() {
+            continue;
+        }
+        let mut mail = mail_for_wait(connection, &wait, wait.from_cursor)?;
+        if event.cursor.is_none() {
+            mail.push(Mail {
+                event: event.clone(),
+                arms,
+            });
+        }
+        if wait_is_satisfied(&wait, &mail) {
+            mail.truncate(MAIL_PER_WAIT);
+            matching.push((wait, mail));
         }
     }
-    Ok(waits)
+    Ok(matching)
 }
 
 fn active_waits(connection: &Connection) -> Result<Vec<Wait>, DispatchError> {
@@ -677,25 +718,39 @@ fn event_types_after(
     Ok(types)
 }
 
-/// The events after `after` that satisfy `wait`, oldest first.
+/// The events after `after` that satisfy an arm of `wait`, oldest first.
 fn mail_for_wait(
     connection: &Connection,
     wait: &Wait,
     after: u64,
-) -> Result<Vec<Event>, DispatchError> {
-    let entries = load_entries_matching(
-        connection,
-        &EventFilter {
-            event_type: Some(wait.event_type.clone()),
-            after_cursor: Some(after),
-            ..EventFilter::default()
-        },
-    )?;
-    Ok(entries
-        .into_iter()
-        .map(|entry| entry.event)
-        .filter(|event| wait_accepts(wait, event))
-        .collect())
+) -> Result<Vec<Mail>, DispatchError> {
+    let types: BTreeSet<&str> = wait
+        .arms
+        .iter()
+        .map(|arm| arm.event_type.as_str())
+        .collect();
+    let mut mail = Vec::new();
+    for event_type in types {
+        let entries = load_entries_matching(
+            connection,
+            &EventFilter {
+                event_type: Some(event_type.to_owned()),
+                after_cursor: Some(after),
+                ..EventFilter::default()
+            },
+        )?;
+        for entry in entries {
+            let arms = arms_accepting(wait, &entry.event);
+            if !arms.is_empty() {
+                mail.push(Mail {
+                    event: entry.event,
+                    arms,
+                });
+            }
+        }
+    }
+    mail.sort_by_key(|message| message.event.cursor);
+    Ok(mail)
 }
 
 pub(super) fn active_wait_for_session(

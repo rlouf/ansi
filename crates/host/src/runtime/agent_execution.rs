@@ -322,16 +322,14 @@ fn attach_staged_controls(
             ),
             ansi_dispatch::AttemptControl::Wait {
                 handle,
-                event_type,
-                fields,
-                filter,
+                arms,
+                mode,
                 deadline,
                 position,
-            } => ansi_dispatch::AttemptControl::wait_where(
+            } => ansi_dispatch::AttemptControl::wait_set(
                 handle,
-                event_type,
-                fields,
-                filter,
+                arms,
+                mode,
                 deadline,
                 position.saturating_add(offset),
             ),

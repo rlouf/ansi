@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use ansi_dispatch::{AttemptControl, QueueItemId, publish_event_handle, wait_handle};
+use ansi_dispatch::{
+    AttemptControl, QueueItemId, WaitArm, WaitMode, publish_event_handle, wait_handle,
+};
 use ansi_journal::Event;
 use ansi_ninep::{
     ACTION_SPEC_VERSION, Action, ActionError, ActionErrorCode, ActionId, ActionOutcome, ActionSpec,
@@ -30,6 +32,9 @@ Read /events/pending to inspect proposals already staged for this turn.\n\n\
 Executable commands (committed atomically only when this turn and any workspace landing succeed; run with --help):\n\
   /events/publish --type <event_type> --payload '{...}' [--at <RFC3339>]\n\
   /events/wait --type <event_type> [--where '{...}'] [--fields '{...}'] [--deadline <RFC3339>]\n\
+  /events/wait --any '[{\"type\": \"...\", \"where\": {...}}, ...]' [--deadline <RFC3339>]\n\
+      Wait on several events at once: --any resumes on the first arm that gets one,\n\
+      --all once every arm has one. A turn stages one wait, so list every arm in it.\n\
   /events/cancel --handle <wait_or_pub_handle> [--reason \"...\"]\n";
 
 /// Per-run configuration installed into a session's [`EventsView`] before its
@@ -145,9 +150,10 @@ impl EventsView {
                 json!({
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["type"],
                     "properties": {
-                        "type": { "type": "string", "minLength": 1, "description": "Event type to wait for" },
+                        "type": { "type": "string", "minLength": 1, "description": "Event type to wait for; use this or --any/--all" },
+                        "any": { "type": "array", "items": { "type": "object" }, "description": "Arms to wait on at once, as a JSON array of {\"type\": ..., \"where\": {...}, \"fields\": {...}}; the session resumes when one arm has an event" },
+                        "all": { "type": "array", "items": { "type": "object" }, "description": "Arms as for --any; the session resumes once every arm has an event, or at the deadline with what arrived" },
                         "fields": { "type": "object", "description": "Optional field-equality filter JSON object" },
                         "where": { "type": "object", "description": "Optional payload filter JSON object, as in a subscription's where: dotted paths to a value, a list of alternatives, or one of {\"not\": ...}, {\"exists\": true}, {\"glob\": \"...\"}, {\"prefix\": \"...\"}, {\"contains\": \"...\"}" },
                         "deadline": { "type": "string", "description": "Optional RFC 3339 wait deadline" }
@@ -386,22 +392,28 @@ impl View for PendingView {
                 }),
                 AttemptControl::Wait {
                     handle,
-                    event_type,
-                    fields,
-                    filter,
+                    arms,
+                    mode,
                     deadline,
                     position,
                 } => {
+                    let first = arms.first();
                     let mut line = json!({
                         "kind": "wait",
                         "handle": handle,
-                        "type": event_type,
-                        "fields": fields,
+                        "type": first.map(WaitArm::event_type),
+                        "fields": first.map(WaitArm::fields),
                         "deadline": deadline,
                         "position": position,
                     });
-                    if !filter.is_empty() {
+                    if let Some(filter) = first.map(WaitArm::filter)
+                        && !filter.is_empty()
+                    {
                         line["where"] = Value::Object(filter.clone());
+                    }
+                    if arms.len() > 1 || *mode == WaitMode::All {
+                        line["mode"] = json!(mode.as_str());
+                        line["arms"] = json!(arms);
                     }
                     line
                 }
@@ -501,38 +513,10 @@ fn stage_wait(
     state: &Arc<Mutex<RunState>>,
     object: &Map<String, Value>,
 ) -> io::Result<Result<Value, ActionError>> {
-    let event_type = match required_string(object, "type") {
-        Ok(value) => value,
+    let (arms, mode) = match wait_arms(object) {
+        Ok(arms) => arms,
         Err(error) => return Ok(Err(error)),
     };
-    let fields = match object.get("fields") {
-        Some(Value::Object(fields)) => fields.clone(),
-        Some(_) => {
-            return Ok(Err(ActionError::validation(
-                "wait fields must be a JSON object",
-                Some("fields".to_owned()),
-            )));
-        }
-        None => Map::new(),
-    };
-    let filter = match object.get("where") {
-        Some(Value::Object(filter)) => filter.clone(),
-        Some(_) => {
-            return Ok(Err(ActionError::validation(
-                "wait where must be a JSON object",
-                Some("where".to_owned()),
-            )));
-        }
-        None => Map::new(),
-    };
-    // Checked here so a clause that could never match fails the command
-    // instead of the turn's commit.
-    if let Err(error) = ansi_dispatch::validate_payload_filter(&filter) {
-        return Ok(Err(ActionError::validation(
-            error.to_string(),
-            Some("where".to_owned()),
-        )));
-    }
     let deadline = match optional_rfc3339(object, "deadline") {
         Ok(value) => value,
         Err(error) => return Ok(Err(error)),
@@ -550,6 +534,19 @@ fn stage_wait(
             "delegated child sessions cannot schedule event waits directly",
         )));
     }
+    // A session holds one wait. A second one would fail the whole turn when
+    // it commits, so it is refused here, where the agent can still fix it.
+    if state
+        .staged
+        .iter()
+        .any(|control| matches!(control, AttemptControl::Wait { .. }))
+    {
+        return Ok(Err(ActionError::new(
+            ActionErrorCode::Refused,
+            "this turn already staged a wait; a session holds one, so cancel it with \
+             /events/cancel or list every arm in one /events/wait --any or --all",
+        )));
+    }
     let queue_item_id = config.queue_item_id.clone();
     let position = state.next_position;
     state.next_position = state
@@ -557,21 +554,127 @@ fn stage_wait(
         .checked_add(1)
         .ok_or_else(|| io::Error::other("staged event position overflow"))?;
     let handle = wait_handle(&queue_item_id, position).as_str().to_owned();
-    state.staged.push(AttemptControl::wait_where(
-        handle.clone(),
-        event_type.clone(),
-        fields,
-        filter,
-        deadline,
-        position,
-    ));
-    Ok(Ok(json!({
+    let mut staged = json!({
         "staged": true,
         "kind": "wait",
         "handle": handle,
-        "type": event_type,
+        "type": arms[0].event_type(),
         "position": position,
-    })))
+    });
+    if arms.len() > 1 || mode == WaitMode::All {
+        staged["mode"] = json!(mode.as_str());
+        staged["arms"] = json!(arms.len());
+    }
+    state.staged.push(AttemptControl::wait_set(
+        handle, arms, mode, deadline, position,
+    ));
+    Ok(Ok(staged))
+}
+
+/// How many arms one wait may list.
+const MAX_WAIT_ARMS: usize = 16;
+
+/// Reads what a wait listens for: one arm from `type`, `where` and `fields`,
+/// or the arms listed under `any` or `all`.
+fn wait_arms(object: &Map<String, Value>) -> Result<(Vec<WaitArm>, WaitMode), ActionError> {
+    let listed = match (object.get("any"), object.get("all")) {
+        (Some(_any), Some(_all)) => {
+            return Err(ActionError::validation(
+                "a wait takes --any or --all, not both",
+                Some("all".to_owned()),
+            ));
+        }
+        (Some(arms), None) => Some(("any", WaitMode::Any, arms)),
+        (None, Some(arms)) => Some(("all", WaitMode::All, arms)),
+        (None, None) => None,
+    };
+    let Some((flag, mode, listed)) = listed else {
+        return Ok((vec![wait_arm(object, "type")?], WaitMode::Any));
+    };
+    for single in ["type", "where", "fields"] {
+        if object.contains_key(single) {
+            return Err(ActionError::validation(
+                format!(
+                    "--{single} describes a wait on one event; put it inside the --{flag} arms"
+                ),
+                Some(single.to_owned()),
+            ));
+        }
+    }
+    let Some(listed) = listed.as_array() else {
+        return Err(ActionError::validation(
+            format!("--{flag} takes a JSON array of arms"),
+            Some(flag.to_owned()),
+        ));
+    };
+    if listed.is_empty() || listed.len() > MAX_WAIT_ARMS {
+        return Err(ActionError::validation(
+            format!("a wait takes between 1 and {MAX_WAIT_ARMS} arms"),
+            Some(flag.to_owned()),
+        ));
+    }
+    let mut arms = Vec::with_capacity(listed.len());
+    for (index, arm) in listed.iter().enumerate() {
+        let Some(arm) = arm.as_object() else {
+            return Err(ActionError::validation(
+                format!("arm {index} must be a JSON object with a type"),
+                Some(flag.to_owned()),
+            ));
+        };
+        if let Some(unknown) = arm
+            .keys()
+            .find(|key| !["type", "where", "fields"].contains(&key.as_str()))
+        {
+            return Err(ActionError::validation(
+                format!(
+                    "arm {index} has an unknown key {unknown:?}; an arm takes type, where and fields"
+                ),
+                Some(flag.to_owned()),
+            ));
+        }
+        arms.push(wait_arm(arm, "type").map_err(|error| {
+            ActionError::validation(
+                format!("arm {index}: {}", error.message),
+                Some(flag.to_owned()),
+            )
+        })?);
+    }
+    Ok((arms, mode))
+}
+
+/// Reads one arm: an event type under `type_key`, with an optional `where`
+/// clause and optional exact `fields`.
+fn wait_arm(object: &Map<String, Value>, type_key: &str) -> Result<WaitArm, ActionError> {
+    let event_type = required_string(object, type_key)?;
+    let fields = match object.get("fields") {
+        Some(Value::Object(fields)) => fields.clone(),
+        Some(_) => {
+            return Err(ActionError::validation(
+                "wait fields must be a JSON object",
+                Some("fields".to_owned()),
+            ));
+        }
+        None => Map::new(),
+    };
+    let filter = match object.get("where") {
+        Some(Value::Object(filter)) => filter.clone(),
+        Some(_) => {
+            return Err(ActionError::validation(
+                "wait where must be a JSON object",
+                Some("where".to_owned()),
+            ));
+        }
+        None => Map::new(),
+    };
+    // Checked here so a clause that could never match fails the command
+    // instead of the turn's commit.
+    if let Err(error) = ansi_dispatch::validate_payload_filter(&filter) {
+        return Err(ActionError::validation(
+            error.to_string(),
+            Some("where".to_owned()),
+        ));
+    }
+    Ok(WaitArm::new(event_type, fields, filter))
 }
 
 fn stage_cancel(

@@ -8,6 +8,7 @@ use ansi_journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::{WaitArm, WaitMode};
 use crate::identity::{AttemptId, QueueItemId, RunId, SessionId};
 use crate::state::{AttemptFailureCode, AttemptStatus, RetryPolicy};
 
@@ -210,16 +211,14 @@ pub enum AttemptControl {
         /// Preserves global tool-call order.
         position: u64,
     },
-    /// Proposes waiting for a matching durable event.
+    /// Proposes waiting for durable events.
     Wait {
         /// Identifies the retry-stable wait.
         handle: String,
-        /// Names the event vocabulary entry to match.
-        event_type: String,
-        /// Narrows the match to exact payload fields.
-        fields: Map<String, Value>,
-        /// Narrows the match with dotted-path `where` predicates.
-        filter: Map<String, Value>,
+        /// Lists what to wait for; at least one arm.
+        arms: Vec<WaitArm>,
+        /// Says whether one arm or every arm must have an event.
+        mode: WaitMode,
         /// Stops waiting at an optional RFC 3339 timestamp.
         deadline: Option<String>,
         /// Preserves global tool-call order.
@@ -298,11 +297,50 @@ impl AttemptControl {
         deadline: Option<String>,
         position: u64,
     ) -> Self {
+        AttemptControl::wait_set(
+            handle,
+            vec![WaitArm::new(event_type, fields, filter)],
+            WaitMode::Any,
+            deadline,
+            position,
+        )
+    }
+
+    /// Creates a typed proposal to wait on several arms at once.
+    ///
+    /// With [`WaitMode::Any`] the session resumes when one arm has an event;
+    /// with [`WaitMode::All`], when every arm has one. One deadline covers
+    /// the whole set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi_dispatch::{AttemptControl, WaitArm, WaitMode};
+    /// use serde_json::Map;
+    ///
+    /// let control = AttemptControl::wait_set(
+    ///     "wait:1",
+    ///     vec![
+    ///         WaitArm::new("linear.Comment", Map::new(), Map::new()),
+    ///         WaitArm::new("training.finished", Map::new(), Map::new()),
+    ///     ],
+    ///     WaitMode::Any,
+    ///     Some("2026-12-10T09:00:00Z".to_owned()),
+    ///     0,
+    /// );
+    /// assert_eq!(control.position(), 0);
+    /// ```
+    pub fn wait_set(
+        handle: impl Into<String>,
+        arms: Vec<WaitArm>,
+        mode: WaitMode,
+        deadline: Option<String>,
+        position: u64,
+    ) -> Self {
         AttemptControl::Wait {
             handle: handle.into(),
-            event_type: event_type.into(),
-            fields,
-            filter,
+            arms,
+            mode,
             deadline,
             position,
         }

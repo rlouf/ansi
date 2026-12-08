@@ -22,6 +22,82 @@ pub enum WaitStatus {
     Cancelled,
 }
 
+/// One condition of a wait: an event type and what its payload must hold.
+///
+/// `fields` is exact equality on top-level payload keys. The `where` clause
+/// uses the subscription filter language. An event satisfies the arm when it
+/// has the type and satisfies both.
+///
+/// # Examples
+///
+/// ```
+/// let arm = ansi_dispatch::WaitArm::new(
+///     "training.finished",
+///     serde_json::Map::new(),
+///     serde_json::json!({"job": "run-7"}).as_object().unwrap().clone(),
+/// );
+/// assert_eq!(arm.event_type(), "training.finished");
+/// ```
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WaitArm {
+    pub(crate) event_type: String,
+    #[serde(default)]
+    pub(crate) fields: Map<String, Value>,
+    #[serde(default, rename = "where", skip_serializing_if = "Map::is_empty")]
+    pub(crate) filter: Map<String, Value>,
+}
+
+impl WaitArm {
+    /// Creates an arm on `event_type` narrowed by `fields` and `filter`.
+    pub fn new(
+        event_type: impl Into<String>,
+        fields: Map<String, Value>,
+        filter: Map<String, Value>,
+    ) -> Self {
+        Self {
+            event_type: event_type.into(),
+            fields,
+            filter,
+        }
+    }
+
+    /// Returns the exact accepted event type.
+    pub fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    /// Returns required top-level payload fields.
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// Returns the `where` clause: dotted-path predicates the event must satisfy.
+    pub fn filter(&self) -> &Map<String, Value> {
+        &self.filter
+    }
+}
+
+/// Says when a wait with several arms is satisfied.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    /// One arm with an event is enough.
+    #[default]
+    Any,
+    /// Every arm needs an event.
+    All,
+}
+
+impl WaitMode {
+    /// Returns the spelling the journal stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaitMode::Any => "any",
+            WaitMode::All => "all",
+        }
+    }
+}
+
 /// Describes one durable wait read model.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Wait {
@@ -44,9 +120,25 @@ pub struct Wait {
     pub(crate) from_cursor: u64,
     #[serde(default)]
     pub(crate) created_cursor: u64,
+    #[serde(default)]
+    pub(crate) arms: Vec<WaitArm>,
+    #[serde(default)]
+    pub(crate) mode: WaitMode,
 }
 
 impl Wait {
+    /// Returns every arm of the wait, in the order it was authored. A wait
+    /// on one event type has one arm; `event_type`, `fields` and `filter`
+    /// describe the first.
+    pub fn arms(&self) -> &[WaitArm] {
+        &self.arms
+    }
+
+    /// Returns whether one arm or every arm must have an event.
+    pub fn mode(&self) -> WaitMode {
+        self.mode
+    }
+
     /// Returns the journal position the wait listens from: an event after it
     /// can satisfy the wait. It is where the turn that created the wait took
     /// its input, so nothing that arrived while that turn ran is missed. A

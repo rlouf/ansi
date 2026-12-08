@@ -10,6 +10,7 @@ mod load;
 use ansi_journal::Event;
 use rusqlite::{TransactionBehavior, params};
 
+pub(super) use self::events::MAX_WAIT_ARMS;
 pub(super) use self::events::attempt_payload;
 pub(super) use self::events::{
     AttemptFailureFields, failed_attempt_event, failed_queue_disposition_event,

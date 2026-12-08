@@ -8,26 +8,71 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value};
 
-use crate::dispatch::{DeferredPublication, RuntimeEventIdentity, Wait};
+use crate::dispatch::{DeferredPublication, RuntimeEventIdentity, Wait, WaitMode};
 use crate::identity::{queue_item_id, queue_item_idempotency_key};
 use crate::sqlite::{DispatchError, corrupt_projection};
 use crate::state::QueueItemStatus;
 
-/// Builds the fact that `wait` was satisfied by `messages`, oldest first.
+/// One event that satisfies a wait, and which of its arms.
+#[derive(Clone, Debug)]
+pub(in crate::sqlite) struct Mail {
+    pub(in crate::sqlite) event: Event,
+    pub(in crate::sqlite) arms: Vec<usize>,
+}
+
+/// Whether the wait was authored as a set: several arms, or every arm
+/// required. A set's facts name arms; a wait on one event type keeps the
+/// payloads it always had.
+fn is_set(wait: &Wait) -> bool {
+    wait.arms.len() > 1 || wait.mode == WaitMode::All
+}
+
+/// Lists `mail` for a payload: each event with its id, type and payload,
+/// and for a set the arms it satisfies.
+fn listed_messages(wait: &Wait, mail: &[Mail]) -> Value {
+    Value::Array(
+        mail.iter()
+            .map(|message| {
+                let mut listed = Map::from_iter([
+                    (
+                        "event_id".to_owned(),
+                        Value::String(message.event.id.clone()),
+                    ),
+                    (
+                        "event_type".to_owned(),
+                        Value::String(message.event.event_type.clone()),
+                    ),
+                    (
+                        "payload".to_owned(),
+                        Value::Object(message.event.payload.clone()),
+                    ),
+                ]);
+                if is_set(wait) {
+                    listed.insert("arms".to_owned(), Value::from(message.arms.clone()));
+                }
+                Value::Object(listed)
+            })
+            .collect(),
+    )
+}
+
+/// Builds the fact that `wait` was satisfied by `mail`, oldest first.
 ///
 /// The first message is the one the wait matched on: its id, type and
 /// payload sit at the top of the payload, where a wait resolved by a single
-/// event has always had them. When more than one event had arrived, every one
-/// is listed under `messages`, and `messages_omitted` counts those left out.
+/// event has always had them. When more than one event had arrived, and
+/// always for a set, every one is listed under `messages`; `messages_omitted`
+/// counts those left out.
 pub(super) fn wait_matched_event(
     identity: &RuntimeEventIdentity,
     wait: &Wait,
-    messages: &[Event],
+    mail: &[Mail],
     omitted: usize,
 ) -> Event {
-    let input = messages
+    let input = &mail
         .first()
-        .expect("a wait is matched by at least one event");
+        .expect("a wait is matched by at least one event")
+        .event;
     let mut payload = Map::new();
     payload.insert("handle".to_owned(), Value::String(wait.handle.clone()));
     payload.insert("agent_id".to_owned(), Value::String(wait.agent_id.clone()));
@@ -44,21 +89,8 @@ pub(super) fn wait_matched_event(
         Value::String(input.event_type.clone()),
     );
     payload.insert("payload".to_owned(), Value::Object(input.payload.clone()));
-    if messages.len() > 1 {
-        let listed = messages
-            .iter()
-            .map(|message| {
-                Value::Object(Map::from_iter([
-                    ("event_id".to_owned(), Value::String(message.id.clone())),
-                    (
-                        "event_type".to_owned(),
-                        Value::String(message.event_type.clone()),
-                    ),
-                    ("payload".to_owned(), Value::Object(message.payload.clone())),
-                ]))
-            })
-            .collect();
-        payload.insert("messages".to_owned(), Value::Array(listed));
+    if mail.len() > 1 || is_set(wait) {
+        payload.insert("messages".to_owned(), listed_messages(wait, mail));
     }
     if omitted > 0 {
         payload.insert("messages_omitted".to_owned(), Value::from(omitted));
@@ -84,9 +116,14 @@ pub(super) fn wait_matched_event(
     }
 }
 
+/// Builds the fact that the deadline of `wait` passed.
+///
+/// A set that timed out says what it got: `messages` lists the events that
+/// had arrived for its arms, and `unsatisfied` the arms that had none.
 pub(super) fn wait_timed_out_event(
     identity: &RuntimeEventIdentity,
     wait: &Wait,
+    mail: &[Mail],
 ) -> Result<Event, DispatchError> {
     let deadline_ms = wait
         .deadline_ms
@@ -102,6 +139,26 @@ pub(super) fn wait_timed_out_event(
         "deadline".to_owned(),
         Value::String(format_wait_deadline(deadline_ms)?),
     );
+    if is_set(wait) {
+        if !mail.is_empty() {
+            payload.insert("messages".to_owned(), listed_messages(wait, mail));
+        }
+        let unsatisfied = wait
+            .arms
+            .iter()
+            .enumerate()
+            .filter(|(index, _arm)| !mail.iter().any(|message| message.arms.contains(index)))
+            .map(|(index, arm)| {
+                let mut listed = match serde_json::to_value(arm) {
+                    Ok(Value::Object(arm)) => arm,
+                    _ => Map::new(),
+                };
+                listed.insert("arm".to_owned(), Value::from(index));
+                Value::Object(listed)
+            })
+            .collect();
+        payload.insert("unsatisfied".to_owned(), Value::Array(unsatisfied));
+    }
     payload.insert(
         "project_revision".to_owned(),
         wait.project_revision
