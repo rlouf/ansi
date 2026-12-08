@@ -190,6 +190,28 @@ fn a_child_parks_its_parent_parks_on_it_and_both_resume_in_order() {
     let mut first_answer = open(&runtime, &children[0], &["turns", "1", "answer"]);
     assert!(result.read(0, 4_096).unwrap().is_none());
     assert!(first_answer.read(0, 4_096).unwrap().is_some());
+    // Its summary agrees with `result`: the child is waiting, not done.
+    let summary = |session: &str| {
+        let session = session.to_owned();
+        runtime
+            .mutate(move |dispatch| {
+                crate::runtime_services::session_status(dispatch, &session, None)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let parked = summary(&children[0]);
+    assert_eq!(parked["status"], "waiting");
+    assert_eq!(parked["waiting_on"], "approval.granted");
+    let manager = summary("parent");
+    assert_eq!(manager["status"], "waiting");
+    assert!(
+        manager["waiting_on"]
+            .as_str()
+            .unwrap()
+            .starts_with("child "),
+        "{manager}"
+    );
 
     runtime.ingest(approval()).unwrap();
     // The child resumes first, still as a delegated job in its workspace.
@@ -213,6 +235,9 @@ fn a_child_parks_its_parent_parks_on_it_and_both_resume_in_order() {
     assert_eq!(joins(&runtime), 1);
     assert_eq!(runtime.status().unwrap().active_waits, 0);
     assert!(result.read(0, 4_096).unwrap().is_some());
+    let rested = summary(&children[0]);
+    assert_eq!(rested["status"], "completed");
+    assert!(rested.get("waiting_on").is_none());
     runtime.shutdown().unwrap();
 }
 

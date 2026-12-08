@@ -63,7 +63,7 @@ what the turn reports while it runs, item.json and attempts are the runtime's re
 To wait for a child's answer, read turns/N/answer. result is the answer the session came \
 to rest on: a read of it waits while the session is running, queued or parked on a wait, \
 so it follows a child through every turn it takes. status at the top is the session's \
-one summary; config.json says how it was admitted, session.json is the runtime's \
+one summary, and reads waiting, with waiting_on, while the session is parked on a wait; config.json says how it was admitted, session.json is the runtime's \
 record, and sessions/ its own children.\n\n\
 Two ways to wait for children:\n\
   Stay in the turn. Read turns/N/answer, or result for a child that takes several turns. \

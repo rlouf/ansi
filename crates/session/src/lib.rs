@@ -10,6 +10,7 @@ pub mod session_index;
 pub mod session_request;
 pub mod timeline;
 pub use ansi_protocol::AgentProgress;
+pub use delegation::waiting_on;
 pub use journal_read::JournalRead;
 pub use projection::Projection;
 pub use session_facts::{ShellCommandRecord, validate_session_name};

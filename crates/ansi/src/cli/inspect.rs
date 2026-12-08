@@ -8,7 +8,7 @@
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
-use ansi_dispatch::{Dispatch, QueueItem, Wait, WaitMode};
+use ansi_dispatch::{Dispatch, QueueItem};
 
 use serde_json::{Value, json};
 
@@ -101,30 +101,6 @@ pub(super) fn run_show(show: ShowArgs, shared: SharedArgs) -> Result<u8, CliErro
     show_session(&dispatch, &projection, &revisions, &workspace, &show)
 }
 
-/// Says in a few words what a parked session is waiting on.
-fn waiting_on(wait: &Wait) -> String {
-    let arms: Vec<String> = wait
-        .arms()
-        .iter()
-        .map(|arm| {
-            if arm.is_mailbox() {
-                return "mail".to_owned();
-            }
-            match arm.fields().get("session_id").and_then(Value::as_str) {
-                Some(child) if arm.event_type() == "ansi.job.joined" => {
-                    format!("child {}", short_session_id(child))
-                }
-                _ => arm.event_type().to_owned(),
-            }
-        })
-        .collect();
-    match (arms.as_slice(), wait.mode()) {
-        ([one], _) => one.clone(),
-        (_, WaitMode::Any) => format!("any of {}", arms.join(", ")),
-        (_, WaitMode::All) => format!("all of {}", arms.join(", ")),
-    }
-}
-
 /// The mail a session has not consumed, as `ansi show` lists it.
 fn pending_mail(dispatch: &Dispatch, session: &str) -> Result<Vec<Value>, CliError> {
     let Ok(session) = session.parse::<ansi_dispatch::SessionId>() else {
@@ -177,18 +153,13 @@ fn list_sessions(
         }
     }
     sessions.sort_by_key(|row| std::cmp::Reverse(row.latest_cursor));
-    // A session that ended its turn on a wait is parked, not finished: the
-    // listing says so, and what it is waiting on.
-    let parked: std::collections::BTreeMap<String, String> = dispatch
-        .list_active_waits()
-        .map_err(session_backend_error)?
-        .iter()
-        .map(|wait| (wait.session_id().as_str().to_owned(), waiting_on(wait)))
-        .collect();
     match format {
         OutputFormat::Json => {
             let mut values = Vec::new();
             for session in &sessions {
+                let status =
+                    ansi_frontend::runtime_services::session_status(dispatch, &session.id, None)
+                        .map_err(session_backend_error)?;
                 values.push(json!({
                     "id": session.id,
                     "name": session.name,
@@ -200,8 +171,8 @@ fn list_sessions(
                     "workspace": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.workspace),
                     "objective": session.preview,
                     "parent_session": delegations.iter().find(|delegation| delegation.session_id == session.id).map(|delegation| &delegation.parent_session),
-                    "status": ansi_frontend::runtime_services::session_status(dispatch, &session.id, None).map_err(session_backend_error)?["status"],
-                    "waiting_on": parked.get(&session.id),
+                    "status": status["status"],
+                    "waiting_on": status.get("waiting_on"),
                 }));
             }
             println!("{}", serde_json::to_string(&values).map_err(io_error)?);
@@ -222,7 +193,8 @@ fn list_sessions(
                     .iter()
                     .find(|delegation| delegation.session_id == session.id)
                     .map(|delegation| delegation.parent_session.clone());
-                let status = match parked.get(&session.id) {
+                // The summary says what a parked session waits on.
+                let status = match status["waiting_on"].as_str() {
                     Some(waiting_on) => format!("waiting on {waiting_on}"),
                     None => status["status"].as_str().unwrap_or_default().to_owned(),
                 };
@@ -644,60 +616,6 @@ pub(super) fn revision_store(database: &Path) -> ProjectRevisionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn wait(mode: &str, arms: Value) -> Wait {
-        serde_json::from_value(json!({
-            "handle": "wait_1",
-            "agent_id": "manager",
-            "session_id": "session-1",
-            "event_type": arms[0]["event_type"],
-            "fields": arms[0]["fields"],
-            "deadline_ms": null,
-            "source_queue_item_id": "qi_evt_1_manager",
-            "project_revision": null,
-            "created_event_id": "evt_wait",
-            "status": "active",
-            "matched_event_id": null,
-            "terminal_event_id": null,
-            "updated_at": 1,
-            "arms": arms,
-            "mode": mode,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_parked_session_is_listed_with_what_it_waits_on() {
-        let one = wait(
-            "any",
-            json!([{"event_type": "linear.Comment", "fields": {}}]),
-        );
-        assert_eq!(waiting_on(&one), "linear.Comment");
-        let mail = wait("any", json!([{"event_type": "ansi.mailbox", "fields": {}}]));
-        assert_eq!(waiting_on(&mail), "mail");
-        let family = wait(
-            "all",
-            json!([
-                {"event_type": "ansi.job.joined", "fields": {"session_id": "0123456789abcdef"}},
-                {"event_type": "ansi.mailbox", "fields": {}},
-            ]),
-        );
-        assert_eq!(
-            waiting_on(&family),
-            format!(
-                "all of child {}, mail",
-                short_session_id("0123456789abcdef")
-            )
-        );
-        let either = wait(
-            "any",
-            json!([
-                {"event_type": "review.posted", "fields": {}},
-                {"event_type": "build.finished", "fields": {}},
-            ]),
-        );
-        assert_eq!(waiting_on(&either), "any of review.posted, build.finished");
-    }
 
     #[test]
     fn pending_mail_is_listed_one_message_a_line() {
