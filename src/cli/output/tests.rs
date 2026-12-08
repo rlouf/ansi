@@ -71,3 +71,48 @@ fn reported_turn_outcome_overrides_successful_host_submission() {
         assert_eq!(result.completion, completion);
     }
 }
+
+#[test]
+fn one_shot_uses_inline_spacing_only_when_both_streams_are_terminals() {
+    use super::{CliOutput, EventEncoding};
+    use crate::ui::OutputStyle;
+    use crate::ui::terminal::AnswerPlacement;
+
+    match CliOutput::one_shot_for_streams(1, EventEncoding::Rendered, true, true, OutputStyle::Ansi)
+    {
+        CliOutput::OneShot(output) => {
+            assert_eq!(output.answer_placement(), AnswerPlacement::Inline);
+        }
+        _ => panic!("expected OneShot output when both streams are terminals"),
+    }
+
+    for (stdout_terminal, stderr_terminal) in [(false, true), (true, false)] {
+        match CliOutput::one_shot_for_streams(
+            1,
+            EventEncoding::Rendered,
+            stdout_terminal,
+            stderr_terminal,
+            OutputStyle::Plain,
+        ) {
+            CliOutput::OneShot(output) => {
+                assert_eq!(output.answer_placement(), AnswerPlacement::Stream);
+            }
+            _ => panic!("expected OneShot stream output when only one stream is a terminal"),
+        }
+    }
+
+    assert!(matches!(
+        CliOutput::one_shot_for_streams(
+            1,
+            EventEncoding::Rendered,
+            false,
+            false,
+            OutputStyle::Plain
+        ),
+        CliOutput::Pipe(_)
+    ));
+    assert!(matches!(
+        CliOutput::one_shot_for_streams(1, EventEncoding::JsonLines, true, true, OutputStyle::Ansi),
+        CliOutput::Json
+    ));
+}

@@ -104,6 +104,12 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
         self
     }
 
+    /// Reports where this presenter places the final answer.
+    #[must_use]
+    pub const fn answer_placement(&self) -> AnswerPlacement {
+        self.answer
+    }
+
     /// Starts one turn's narration.
     pub fn begin_submission(&mut self, turn: u64) -> io::Result<()> {
         self.assistant.clear();
@@ -186,6 +192,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
         let had_activity = self.trace.retain_completed_activity()?;
         self.trace.flush()?;
         let has_answer = completion == TurnOutcome::Succeeded && !self.assistant.is_empty();
+        let answer_ends_with_blank = self.assistant.ends_with("\n\n");
         if self.answer == AnswerPlacement::Inline && had_activity && has_answer {
             self.trace.blank_line()?;
         }
@@ -197,7 +204,7 @@ impl<T: Write, W: Write> ShellOutput<T, W> {
         }
         self.assistant.clear();
         self.writer.flush()?;
-        if self.answer == AnswerPlacement::Inline && has_answer {
+        if self.answer == AnswerPlacement::Inline && has_answer && !answer_ends_with_blank {
             self.trace.blank_line()?;
         }
         Ok(())

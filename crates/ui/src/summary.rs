@@ -142,7 +142,10 @@ impl<W: Write> HumanTurnPresenter<W> {
         let lines = digest
             .activities
             .take_completed_rows(self.renderer.visible_activity_rows());
-        let had_activity = !lines.is_empty();
+        let had_activity = !lines.is_empty()
+            || (self.durable_plain_activity
+                && !self.renderer.can_render_activity()
+                && (digest.commands_run > 0 || self.plain_activity.is_some()));
         self.renderer.retain_activity_stack(&lines)?;
         Ok(had_activity)
     }

@@ -571,6 +571,69 @@ fn terminal_one_shot_prints_the_answer_without_repl_framing() {
 }
 
 #[test]
+fn terminal_one_shot_separates_tool_activity_answer_and_next_prompt() {
+    let server = FakeServer::new(vec![
+        tool_call_stream("call_1", "bash", json!({"command": "true"})),
+        assistant_stream("Direct answer."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let winsize = nix::pty::Winsize {
+        ws_row: 40,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let nix::pty::OpenptyResult { master, slave } =
+        nix::pty::openpty(Some(&winsize), None).unwrap();
+    let slave = fs::File::from(slave);
+    let mut child = workspace
+        .command()
+        .args(["--ephemeral", "direct prompt"])
+        .env("TERM", "xterm-256color")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let terminal_output = thread::spawn(move || {
+        let mut master = fs::File::from(master);
+        let mut combined = Vec::new();
+        if let Err(error) = master.read_to_end(&mut combined) {
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EIO));
+        }
+        combined
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("one-shot invocation must exit without terminal input");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait().unwrap();
+    let combined = terminal_output.join().unwrap();
+    let combined_text = String::from_utf8_lossy(&combined);
+    assert!(status.success(), "{combined_text}");
+    let mut parser = vt100::Parser::new(40, 120, 0);
+    parser.process(&combined);
+    let screen = parser.screen().contents();
+    assert!(
+        screen.contains("✓ ran · $ true\n\nDirect answer."),
+        "expected blank line between tool call and answer:\n{screen:?}"
+    );
+    assert!(
+        combined.ends_with(b"Direct answer.\r\n\r\n"),
+        "expected trailing blank line after answer:\n{combined_text:?}"
+    );
+    server.finish(2);
+}
+
+#[test]
 fn positional_prompt_inherits_stdin_as_separate_evidence() {
     let server = FakeServer::new(vec![assistant_stream("Summary.")]);
     let workspace = Workspace::new(&server);

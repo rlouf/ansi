@@ -90,22 +90,35 @@ impl CliOutput {
     }
 
     pub fn one_shot(turn: u64, format: EventEncoding) -> Self {
+        let stdout = io::stdout();
+        let stderr = io::stderr();
+        Self::one_shot_for_streams(
+            turn,
+            format,
+            stdout.is_terminal(),
+            stderr.is_terminal(),
+            OutputStyle::detect(&stderr),
+        )
+    }
+
+    fn one_shot_for_streams(
+        turn: u64,
+        format: EventEncoding,
+        stdout_terminal: bool,
+        stderr_terminal: bool,
+        stderr_style: OutputStyle,
+    ) -> Self {
         match format {
             EventEncoding::JsonLines => return Self::Json,
             EventEncoding::Rendered => {}
         }
-        if !io::stdout().is_terminal() && !io::stderr().is_terminal() {
+        if !stdout_terminal && !stderr_terminal {
             return Self::Pipe(PipeOutput::new(turn, OutputStyle::Plain));
         }
+        let answer = AnswerPlacement::for_streams(stdout_terminal, stderr_terminal);
         Self::OneShot(
-            ShellOutput::new(
-                io::stderr(),
-                io::stdout(),
-                turn,
-                OutputStyle::detect(&io::stderr()),
-                AnswerPlacement::Stream,
-            )
-            .with_terminal(&io::stderr(), Arc::default()),
+            ShellOutput::new(io::stderr(), io::stdout(), turn, stderr_style, answer)
+                .with_terminal(&io::stderr(), Arc::default()),
         )
     }
 
