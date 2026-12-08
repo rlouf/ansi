@@ -334,10 +334,9 @@ concern. A *turn* in ansi's transcript is one queue item on a session, numbered
 in queue order; an *attempt* is one execution of that item.
 
 `runtime.wait.created` carries `from_cursor`, the cursor of the input of the
-turn that created the wait. An event satisfies the wait only when it lies
-after that position; an event of the waiting session itself, only when it
-lies after the wait's creation. A wait recorded without `from_cursor` listens
-from its own creation. `runtime.wait.matched` names the first event that
+turn that created the wait. An event satisfies the wait only when the wait
+hears it, as defined under "Own events" below. A wait recorded without
+`from_cursor` listens from its own creation. `runtime.wait.matched` names the first event that
 satisfied the wait in `matched_event_id`, `event_type` and `payload`; when
 more than one had arrived it also lists every one, oldest first, under
 `messages` (`event_id`, `event_type`, `payload`), and counts those beyond the
@@ -366,10 +365,18 @@ that had none, with its position as `arm`.
 An arm may carry its own `from_cursor` and then listens from there instead of
 from the wait's position; it must not lie beyond the wait's creation. The
 host uses it for an arm on a child whose every turn was joined before the
-waiting turn began, so that the arm is satisfied by that last join. An event
-that carries the run of the turn that created the wait counts only when it
-lies after the wait's creation; an event that carries no run or another one,
-such as a join, counts from the position the arm listens from.
+waiting turn began, so that the arm is satisfied by that last join.
+
+**Own events.** One rule says whether a listener, an arm of a wait or a
+standing watch, hears an event. The event must lie after the position the
+listener listens from. An event written by the turn that created the listener
+is heard only when it also lies after the listener's creation: what a turn
+publishes before it starts listening is not its own answer, and what it
+schedules for later is. That turn is told by its run, which the event and the
+listener's creation both carry; a listener recorded without a run is told by
+its session. An event that carries no run or another one, such as a child's
+join or what a later turn of the session publishes, is heard from the
+position the listener listens from.
 
 A *standing watch* is what a session keeps listening for whether or not it
 waits. `runtime.watch.added` carries its `handle`, the `session_id`, an
@@ -377,9 +384,8 @@ waits. `runtime.watch.added` carries its `handle`, the `session_id`, an
 the input of the turn that added it; `runtime.watch.removed` names the
 `handle`. A session holds at most 16 watches.
 
-The session's *mail* is not journaled. It is every event that lies after a
-watch's `from_cursor`, satisfies the watch, was not published by the session
-itself, and was not consumed. `runtime.mailbox.consumed` records what a turn
+The session's *mail* is not journaled. It is every event that a watch hears
+and that satisfies it, less what the session consumed. `runtime.mailbox.consumed` records what a turn
 acknowledged: each event under `event_ids`, and, when it names `through`,
 that event and every earlier one, which moves the session's watches up to it.
 The events a `runtime.wait.matched` or `runtime.wait.timed_out` hands to a
@@ -387,7 +393,8 @@ session that holds watches are consumed as well.
 
 An arm whose `event_type` is `ansi.mailbox` stands for the mailbox: it has an
 event when the session has mail, from wherever each watch listens, not from
-the wait's position. No event has that type.
+the wait's position. As for any arm, what the waiting turn wrote before the
+wait existed does not satisfy it. No event has that type.
 
 ### Model and tool calls, owned by the agent runner
 

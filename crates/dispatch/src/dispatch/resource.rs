@@ -138,6 +138,10 @@ pub struct Watch {
     pub(crate) filter: Map<String, Value>,
     pub(crate) from_cursor: u64,
     pub(crate) created_event_id: String,
+    #[serde(default)]
+    pub(crate) created_cursor: u64,
+    #[serde(default)]
+    pub(crate) source_run_id: Option<String>,
 }
 
 impl Watch {
@@ -160,6 +164,10 @@ impl Watch {
             filter: arm.filter.clone(),
             from_cursor,
             created_event_id: String::new(),
+            // It is not journaled, so nothing was written before it by its
+            // own turn: that turn's events are journaled with it.
+            created_cursor: from_cursor,
+            source_run_id: None,
         }
     }
 
