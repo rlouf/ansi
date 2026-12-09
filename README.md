@@ -1,4 +1,9 @@
-# ansi
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/ansi-wordmark-white.svg">
+    <img alt="ansi" src="docs/logo/ansi-wordmark-black.svg" width="230">
+  </picture>
+</h1>
 
 **A place for agents to live.**
 
