@@ -8,7 +8,7 @@
 use super::*;
 
 /// How many queued commands one actor iteration handles before it refreshes.
-pub(super) const ACTOR_BATCH: usize = 64;
+pub(in crate::runtime) const ACTOR_BATCH: usize = 64;
 
 /// A reply held back until the batch's refresh has run, so a caller that
 /// changed durable state sees that change acted on when its reply arrives.
@@ -22,10 +22,41 @@ type Deferred = Box<dyn FnOnce(&Result<bool, String>)>;
 pub(super) struct Batch {
     pub(super) refresh: bool,
     pub(super) wake: bool,
-    pub(super) deferred: Vec<Deferred>,
+    deferred: Vec<Deferred>,
 }
 
 impl Batch {
+    /// Capture one bounded mailbox snapshot before invoking any callback.
+    pub(super) fn drain(
+        &mut self,
+        received: Received,
+        receiver: &mpsc::Receiver<RuntimeCommand>,
+    ) -> Option<Vec<RuntimeCommand>> {
+        match received {
+            Received::Closed => None,
+            Received::Deadline => {
+                self.refresh = true;
+                Some(Vec::new())
+            }
+            Received::Command(first) => Some(
+                std::iter::once(first)
+                    .chain(receiver.try_iter())
+                    .take(ACTOR_BATCH)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A caller with a deferred reply already sees the new wake epoch.
+    pub(super) fn complete(self, wake: &RuntimeWake, refreshed: &Result<bool, String>) {
+        if self.wake || matches!(refreshed, Ok(true)) {
+            wake.signal();
+        }
+        for deferred in self.deferred {
+            deferred(refreshed);
+        }
+    }
+
     /// Asks for a refresh and a wake once the batch is handled.
     fn changed(&mut self) {
         self.refresh = true;
@@ -70,7 +101,6 @@ pub(super) fn handle_command(
     command: RuntimeCommand,
     dispatch: &mut Dispatch,
     state: &mut ActorState,
-    sender: &mpsc::Sender<RuntimeCommand>,
     wake: &RuntimeWake,
     progress: &ProgressSink,
     batch: &mut Batch,
@@ -82,13 +112,14 @@ pub(super) fn handle_command(
             batch.reply_when_refreshed(reply, Ok(()));
         }
         RuntimeCommand::SessionControl { envelope, reply } => {
+            let read = envelope.request.is_read();
             let result = session_control(dispatch, state, envelope);
-            if result.is_ok() {
+            if !read && result.is_ok() {
                 batch.changed();
             }
             batch.reply_after_refresh(reply, result);
         }
-        RuntimeCommand::ServeProject { reply } => serve_project(state, sender, batch, reply),
+        RuntimeCommand::ServeProject { reply } => serve_project(state, batch, reply),
         RuntimeCommand::Ingest { draft, reply } => {
             let result = ingest_and_route(dispatch, &state.project.routes, draft);
             if result.is_ok() {
@@ -174,7 +205,6 @@ pub(super) fn handle_command(
 /// leaves idle.
 fn serve_project(
     state: &mut ActorState,
-    _sender: &mpsc::Sender<RuntimeCommand>,
     batch: &mut Batch,
     reply: mpsc::Sender<Result<(), RuntimeError>>,
 ) {
@@ -188,4 +218,26 @@ fn serve_project(
 fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), RuntimeError>>) {
     state.stopping = Some(reply);
     state.workers.cancel(|_| true);
+}
+
+#[test]
+fn refresh_failure_only_replaces_success_for_refresh_dependent_replies() {
+    let (wake, epochs) = RuntimeWake::new(ansi_ninep::Wake::new());
+    let mut batch = Batch::default();
+    let (accepted, receipt) = mpsc::channel();
+    let (dependent, response) = mpsc::channel();
+    let (refused, error) = mpsc::channel();
+    batch.changed();
+    batch.reply_after_refresh(accepted, Ok(1));
+    batch.reply_when_refreshed(dependent, Ok(2));
+    batch.reply_when_refreshed(refused, Err::<(), _>(RuntimeError::new("refused")));
+    assert!(receipt.try_recv().is_err());
+    batch.complete(&wake, &Err("maintenance".to_owned()));
+    assert_eq!(receipt.recv().unwrap().unwrap(), 1);
+    assert_eq!(*epochs.borrow(), 1);
+    assert_eq!(
+        response.recv().unwrap().unwrap_err().to_string(),
+        "maintenance"
+    );
+    assert_eq!(error.recv().unwrap().unwrap_err().to_string(), "refused");
 }

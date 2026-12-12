@@ -39,8 +39,12 @@ impl Inputs {
         build()
     }
 
-    pub(super) fn advance(&self, runtime: &Runtime, delta: u32) {
+    pub(super) fn elapse(&self, delta: u32) {
         self.elapsed.fetch_add(i64::from(delta), Ordering::SeqCst);
+    }
+
+    pub(super) fn advance(&self, runtime: &Runtime, delta: u32) {
+        self.elapse(delta);
         // The reply follows lease maintenance, due work and the wake signal.
         runtime
             .request(|reply| RuntimeCommand::Step { reply })

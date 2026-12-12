@@ -22,7 +22,8 @@ mod dead_end;
 mod ingress;
 mod refresh;
 mod workers;
-use commands::{ACTOR_BATCH, Batch, handle_command};
+pub(super) use commands::ACTOR_BATCH;
+use commands::{Batch, handle_command};
 pub(super) use dead_end::dead_end;
 pub(super) use ingress::*;
 pub(super) use refresh::*;
@@ -381,27 +382,23 @@ pub(super) fn run_actor(config: ActorConfig) {
         }
     }
     loop {
-        let received = match maintenance.retry_at {
-            Some(deadline) => receive_for(
-                &receiver,
-                deadline.saturating_duration_since(monotonic_now()),
+        let (received, deadline) = match maintenance.retry_at {
+            Some(retry) => (
+                receive_for(&receiver, retry.saturating_duration_since(monotonic_now())),
+                None,
             ),
             None => match next_actor_deadline(&dispatch, &state) {
-                Ok(Some(deadline)) => receive_until(&receiver, deadline),
-                Ok(None) => match receiver.recv() {
-                    Ok(command) => Received::Command(command),
-                    Err(_closed) => Received::Closed,
-                },
+                Ok(deadline) => (receive_until(&receiver, deadline), Some(deadline)),
                 Err(error) => {
                     maintenance.failed(&error.context("read maintenance deadline"));
                     continue;
                 }
             },
         };
-        if let Received::Closed = received {
-            return;
-        }
         let mut batch = Batch::default();
+        let Some(commands) = batch.drain(received, &receiver) else {
+            return;
+        };
         let mut maintain = maintenance.ready();
         if maintain {
             match renew_due_agents(&mut dispatch, &mut state) {
@@ -413,23 +410,6 @@ pub(super) fn run_actor(config: ActorConfig) {
                 }
             }
         }
-        let commands = match received {
-            Received::Command(command) => {
-                let mut commands = vec![command];
-                while commands.len() < ACTOR_BATCH {
-                    let Ok(command) = receiver.try_recv() else {
-                        break;
-                    };
-                    commands.push(command);
-                }
-                commands
-            }
-            Received::Deadline => {
-                batch.refresh = true;
-                Vec::new()
-            }
-            Received::Closed => unreachable!("closed receiver returned above"),
-        };
         let mut commands = commands.into_iter();
         loop {
             if maintain
@@ -446,7 +426,6 @@ pub(super) fn run_actor(config: ActorConfig) {
                 command,
                 &mut dispatch,
                 &mut state,
-                &sender,
                 &wake,
                 &progress,
                 &mut batch,
@@ -459,6 +438,7 @@ pub(super) fn run_actor(config: ActorConfig) {
                 &sender,
                 agent_runner.as_ref(),
                 batch.refresh || maintenance.retry_at.is_some(),
+                deadline,
             ) {
                 Ok(changed) => {
                     if shutdown_error.is_none() {
@@ -475,24 +455,13 @@ pub(super) fn run_actor(config: ActorConfig) {
         } else {
             Err(maintenance.pending_error())
         };
-        if refreshed == Ok(true) {
-            batch.wake = true;
-        }
-        // Wake before replying, so a caller that has its reply already sees
-        // the change it caused.
-        if batch.wake {
-            wake.signal();
-        }
-        for deferred in batch.deferred {
-            deferred(&refreshed);
-        }
-        if state.stopping.is_some() {
-            if let Some(error) = state
+        batch.complete(&wake, &refreshed);
+        if state.stopping.is_some()
+            && let Some(error) = state
                 .completions
                 .stop(&mut state.workers, &maintenance.pending_error())
-            {
-                shutdown_error = Some(error);
-            }
+        {
+            shutdown_error = Some(error);
         }
         if state.stopping.is_some() && state.workers.count(QueueLane::Any) == 0 {
             if let Some(reply) = state.stopping.take() {
@@ -520,6 +489,7 @@ fn refresh_due_work(
     sender: &mpsc::Sender<RuntimeCommand>,
     agent_runner: Option<&Arc<AgentRunner>>,
     mut refresh: bool,
+    deadline: Option<i64>,
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms().map_err(|error| error.context("read maintenance clock"))?;
     let mut changed = false;
@@ -529,7 +499,10 @@ fn refresh_due_work(
             > 0;
         refresh = true;
     }
-    if refresh {
+    // A queued command wins recv_timeout even after the timer expires.
+    // Recheck the deadline captured before draining the batch so an
+    // uninterrupted stream of reads cannot starve the timer.
+    if refresh || deadline.is_some_and(|at| at <= now_ms) {
         changed |= refresh_actor_state(dispatch, state, sender, agent_runner)
             .map_err(|error| error.context("refresh runtime work"))?;
         next_actor_deadline(dispatch, state)
@@ -568,24 +541,17 @@ fn receive_for(receiver: &mpsc::Receiver<RuntimeCommand>, timeout: Duration) -> 
     }
 }
 
-pub(super) fn next_actor_deadline(
-    dispatch: &Dispatch,
-    state: &ActorState,
-) -> Result<Option<i64>, RuntimeError> {
+fn next_actor_deadline(dispatch: &Dispatch, state: &ActorState) -> Result<i64, RuntimeError> {
     let now_ms = current_time_ms()?;
     if dispatch.has_due_maintenance(now_ms)? {
-        return Ok(Some(now_ms));
+        return Ok(now_ms);
     }
     let durable = dispatch.next_deadline_ms(now_ms)?;
-    let agent_heartbeat = state.workers.next_heartbeat();
-    Ok([
-        durable,
-        agent_heartbeat,
-        Some(state.project.next_schedule_tick_ms),
-    ]
-    .into_iter()
-    .flatten()
-    .min())
+    let heartbeat = state.workers.next_heartbeat();
+    Ok(durable
+        .into_iter()
+        .chain(heartbeat)
+        .fold(state.project.next_schedule_tick_ms, i64::min))
 }
 
 #[cfg(test)]

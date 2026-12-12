@@ -441,3 +441,47 @@ fn the_latest_child_turn_joins_once_after_a_failed_join_and_reopen() {
         reopened.runtime.shutdown().unwrap();
     }
 }
+
+#[test]
+fn overdue_wait_is_refreshed_even_when_the_next_batch_is_full_of_reads() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let turn = script.submit("solo");
+    script.park(turn, Some(500));
+    script.drain();
+    let (ready, blocked) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    script
+        .runtime
+        .sender
+        .send(RuntimeCommand::Query {
+            query: Box::new(move |_| {
+                ready.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }),
+        })
+        .unwrap();
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    script.clock.elapse(500);
+    let mut replies = Vec::new();
+    for _ in 0..=ACTOR_BATCH {
+        let (reply, received) = mpsc::channel();
+        script
+            .runtime
+            .sender
+            .send(RuntimeCommand::Status { reply })
+            .unwrap();
+        replies.push(received);
+    }
+    release.send(()).unwrap();
+    let last = replies
+        .pop()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let resume = script.claim("solo");
+    script.finish(resume, vec![]);
+    script.runtime.shutdown().unwrap();
+    assert_eq!(last.active_waits, 0, "a command won every deadline race");
+}
