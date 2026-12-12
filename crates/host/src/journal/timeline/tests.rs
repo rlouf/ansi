@@ -77,19 +77,25 @@ fn session_timeline_stops_before_the_triggering_event() {
     }
     let all = dispatch.list_events(&EventFilter::default()).unwrap();
     assert_eq!(all.len(), 5);
-    for before in [Some(0), all[3].cursor, Some(u64::MAX), None] {
-        let expected = all
-            .iter()
-            .filter(|e| {
-                !e.event_type.starts_with(RUNTIME_EVENT_PREFIX)
-                    && before.is_none_or(|cutoff| e.cursor.unwrap() < cutoff)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            dispatch.list_session_history("session-1", before).unwrap(),
-            expected
-        );
+    for from in [0, 1, 2, 3, 4, 5, 6, u64::MAX / 2, u64::MAX] {
+        for before in [None, Some(0), Some(3), Some(4), Some(u64::MAX)] {
+            let expected = all
+                .iter()
+                .filter(|e| {
+                    let cursor = e.cursor.unwrap();
+                    !e.event_type.starts_with(RUNTIME_EVENT_PREFIX)
+                        && cursor >= from
+                        && before.is_none_or(|end| cursor < end)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                dispatch
+                    .list_session_history_range("session-1", from, before)
+                    .unwrap(),
+                expected
+            );
+        }
     }
     let third = &all[3];
     let timeline = session_history(&dispatch, "session-1", third.cursor)
