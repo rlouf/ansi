@@ -910,3 +910,24 @@ fn blocking_unsafe_effect_dead_letters_instead_of_retrying() {
     );
     runtime.shutdown().expect("shutdown");
 }
+
+#[test]
+fn only_mutation_wakes_observers() {
+    let temporary = TempDir::new().unwrap();
+    let runtime = Runtime::start_without_agents_for_test(
+        temporary.path().join("ansi.sqlite"),
+        project(temporary.path()),
+    )
+    .unwrap();
+    let epochs = runtime.subscribe();
+    // Query replies run in the mailbox. Status fences the previous batch.
+    runtime.status().unwrap();
+    let before = *epochs.borrow();
+    runtime.query(|db| db.list_sessions().unwrap()).unwrap();
+    runtime.status().unwrap();
+    assert_eq!(*epochs.borrow(), before);
+    runtime.mutate(|_| ()).unwrap();
+    runtime.status().unwrap();
+    assert!(*epochs.borrow() > before);
+    runtime.shutdown().unwrap();
+}

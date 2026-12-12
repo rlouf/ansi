@@ -77,7 +77,7 @@ pub(super) enum RuntimeCommand {
         reply: mpsc::Sender<Vec<ansi_agent::SteerMessage>>,
     },
     Query {
-        query: Box<dyn FnOnce(&mut Dispatch) + Send>,
+        query: Box<dyn FnOnce(&Dispatch) + Send>,
     },
     Mutate {
         mutation: Box<dyn FnOnce(&mut Dispatch) + Send>,

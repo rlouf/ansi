@@ -778,6 +778,14 @@ impl Runtime {
     }
 
     /// Reads durable state through the actor's own dispatch connection.
+    /// Queries neither schedule a refresh nor wake observers. Use
+    /// [`Self::mutate`] for writes.
+    ///
+    /// ```compile_fail,E0596
+    /// fn invalid(runtime: &ansi_host::Runtime) {
+    ///     runtime.query(|db| db.rebuild_projections()).unwrap();
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
@@ -790,7 +798,7 @@ impl Runtime {
         T: Send + 'static,
     {
         let (reply, receiver) = mpsc::channel();
-        let query = Box::new(move |dispatch: &mut Dispatch| {
+        let query = Box::new(move |dispatch: &Dispatch| {
             let _sent = reply.send(query(dispatch));
         });
         self.sender
