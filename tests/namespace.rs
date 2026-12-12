@@ -262,22 +262,104 @@ fn the_served_namespace_matches_its_specification() {
     );
 }
 
+fn session_examples() -> Value {
+    serde_json::from_str(include_str!("../spec/vectors/namespace/sessions.json")).unwrap()
+}
+
+fn ctl(operation: &Value) -> Result<Value, String> {
+    let params = operation["request"]
+        .as_object()
+        .ok_or("expected a session request")?
+        .clone();
+    let envelope = ansi::host::SessionEnvelope::parse(params)?;
+    Ok(Value::Object(envelope.request.to_ctl_line()))
+}
+
+fn check_operations(examples: &Value, tree: &Value) -> Result<(), String> {
+    if examples["version"] != tree["version"] {
+        return Err("session examples and namespace version disagree".to_owned());
+    }
+    for (action, example) in examples["operations"].as_object().unwrap() {
+        let line = ctl(example)?;
+        if line["op"] != *action {
+            return Err(format!("wrong action in {action}"));
+        }
+        let kind = if action == "show" { "file" } else { "control" };
+        for scope in ["session", "root"] {
+            let path = &example[scope];
+            if !tree[scope]
+                .as_array()
+                .unwrap()
+                .contains(&json!([path, kind]))
+            {
+                return Err(format!(
+                    "{action} needs {kind} {path} on {scope} attachment"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn session_examples_match_rust_and_the_namespace_version() {
+    let tree: Value =
+        serde_json::from_str(include_str!("../spec/vectors/namespace/tree.json")).unwrap();
+    let examples = session_examples();
+    check_operations(&examples, &tree).unwrap();
+    let mut additional = examples.clone();
+    additional["operations"]["send"]["request"]["future"] = json!(1);
+    check_operations(&additional, &tree).unwrap();
+    let mut invalid = examples.clone();
+    invalid["operations"]["send"]["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("text");
+    assert!(check_operations(&invalid, &tree).is_err());
+    let mut invalid = examples.clone();
+    invalid["operations"]["cancel"]["request"]["cascade"] = json!("true");
+    assert!(check_operations(&invalid, &tree).is_err());
+    let mut invalid = examples;
+    invalid["operations"]["show"]["session"] = json!("sessions/self/renamed");
+    assert!(check_operations(&invalid, &tree).is_err());
+}
+
+fn assert_summary(reply: &Value, id: &str) {
+    assert_eq!(reply["id"], id);
+    assert_eq!(reply["session_id"], id);
+    assert!(reply["status"].is_string());
+    assert!(reply["queue_item_id"].is_string());
+    assert!(
+        reply
+            .get("answer")
+            .is_some_and(|v| v.is_null() || v.is_string())
+    );
+    assert_eq!(reply.get("context"), Some(&Value::Null));
+}
+
 #[test]
 fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
     let runtime = Runtime::start_with_agent(true);
     let id = uuid::Uuid::new_v4().to_string();
     let mut client = Client::attach(&runtime.socket(), &id).unwrap();
-    let record = json!({
-        "op": "send",
-        "agent": "researcher",
-        "text": "test",
-        "key": "same-logical-turn",
-    });
+    let examples = session_examples();
+    let operations = &examples["operations"];
+    let send_example = &operations["send"];
+    let record = ctl(send_example).unwrap();
     let line = format!("{record}\n");
     let send = |client: &mut Client| -> Value {
-        serde_json::from_slice(&client.call("sessions/self/ctl", line.as_bytes()).unwrap()).unwrap()
+        serde_json::from_slice(
+            &client
+                .call(send_example["session"].as_str().unwrap(), line.as_bytes())
+                .unwrap(),
+        )
+        .unwrap()
     };
     let first = send(&mut client);
+    assert_summary(&first, &id);
+    for key in ["event_id", "queue_item_id", "run_id"] {
+        assert!(first["queued"][key].is_string(), "missing queued.{key}");
+    }
     drop(client);
     // A new connection can retry without knowing whether the first write
     // was accepted. The retained reply must name the same turn and run.
@@ -303,6 +385,30 @@ fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
         serde_json::from_slice(&root.read(&format!("journal/events/{event_id}")).unwrap()).unwrap();
     assert_eq!(event["payload"]["agent_id"], "researcher");
     assert_eq!(event["payload"]["context"]["mode"], "standalone");
+    let show = &operations["show"];
+    for bytes in [
+        client.read(show["session"].as_str().unwrap()).unwrap(),
+        root.read(&show["root"].as_str().unwrap().replace("{session}", &id))
+            .unwrap(),
+    ] {
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_summary(&status, &id);
+        assert!(status.get("queued").is_none());
+    }
+    let cancel = &operations["cancel"];
+    let line = format!("{}\n", ctl(cancel).unwrap());
+    let reply: Value = serde_json::from_slice(
+        &client
+            .call(cancel["session"].as_str().unwrap(), line.as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_summary(&reply, &id);
+    assert!(
+        client
+            .call("sessions/self/ctl", b"{\"op\":\"send\"}\n")
+            .is_err()
+    );
 }
 
 #[test]

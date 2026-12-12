@@ -141,3 +141,20 @@ than `pending` lists. A mailbox is never read further than that.
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by
 `tests/namespace.rs`.
+
+## Checking session operations
+
+[Session examples](vectors/namespace/sessions.json) pair a Rust session
+request with the path on each attachment. The trusted control file takes
+one line with `op` in place of `action`. Its path supplies the target ID.
+Show reads the status document directly. Send and cancel return session
+summaries immediately after processing the command. Send also returns a
+queued receipt with turn number, event, queue item and run IDs. Missing
+text, an invalid field type or reuse of a key with changed input fails.
+The admission reply does not wait for a model answer.
+
+Run `scripts/dev protocol` twice to validate the examples against the Rust
+types, the live tree and the SDK. Review path changes against the version
+policy above. Keep optional additions readable by earlier clients. The
+examples cover representative records. This specification defines the
+contract, including blocking and error behavior.

@@ -1,0 +1,33 @@
+{
+  "version": "ansi-namespace-v1",
+  "operations": {
+    "send": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "send",
+        "id": "a",
+        "text": "test",
+        "agent": "researcher",
+        "key": "same-logical-turn"
+      }
+    },
+    "show": {
+      "root": "sessions/{session}/status",
+      "session": "sessions/self/status",
+      "request": {
+        "action": "show",
+        "id": "a"
+      }
+    },
+    "cancel": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "cancel",
+        "id": "a",
+        "cascade": true
+      }
+    }
+  }
+}
