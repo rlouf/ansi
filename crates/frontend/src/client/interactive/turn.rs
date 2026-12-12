@@ -63,7 +63,8 @@ impl<S: LocalRuntime> InteractiveHost<S> {
             let progress = if finished.is_some() {
                 self.backend.settle(&mut source, &submitted)
             } else {
-                self.backend.poll_progress(&mut source, &submitted)
+                self.backend
+                    .wait_progress(&mut source, &submitted, PROGRESS_POLL)
             };
             let mut reported = false;
             for update in progress {
@@ -144,7 +145,6 @@ impl<S: LocalRuntime> InteractiveHost<S> {
                 };
                 break attempt;
             }
-            std::thread::sleep(PROGRESS_POLL);
         };
         activity.finish(emit);
         let run_id = attempt
