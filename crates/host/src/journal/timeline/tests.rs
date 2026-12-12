@@ -339,7 +339,11 @@ fn only_successful_reads_and_committed_events_advance_the_snapshot() {
     };
     append(&mut db, "first").unwrap();
     drop(active.snapshot(&db, "session-1", Some(2)).unwrap());
-    conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON journal_entries BEGIN SELECT RAISE(FAIL,'refuse'); END;").unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON journal_entries
+         BEGIN SELECT RAISE(FAIL,'refuse'); END;",
+    )
+    .unwrap();
     assert!(append(&mut db, "lost").is_err());
     conn.execute_batch("DROP TRIGGER refuse").unwrap();
     append(&mut db, "second").unwrap();
@@ -347,13 +351,16 @@ fn only_successful_reads_and_committed_events_advance_the_snapshot() {
     let read = |active: &mut ActiveHistories, end| active.snapshot(&db, "session-1", Some(end));
     // Fail on the last row after one successful decode. Repair it and poison
     // the old prefix to prove the retry only reads the requested interval.
-    conn.execute_batch(
-        "BEGIN; UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=3; COMMIT;",
-    )
-    .unwrap();
+    conn.execute_batch("UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=3")
+        .unwrap();
     assert!(read(&mut active, 4).is_err());
     assert_eq!(read(&mut active, 2).unwrap().timeline.len(), 1);
-    conn.execute_batch(r#"UPDATE journal_entries SET payload_bytes=CAST('{"message":"third"}' AS BLOB) WHERE cursor=3; UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=1;"#).unwrap();
+    conn.execute_batch(
+        r#"UPDATE journal_entries SET payload_bytes=CAST('{"message":"third"}' AS BLOB)
+           WHERE cursor=3;
+           UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=1;"#,
+    )
+    .unwrap();
     let resumed = read(&mut active, 4).unwrap();
     assert_eq!(resumed.timeline.len(), 3);
     assert_eq!(resumed.timeline[1]["content"], "second");
