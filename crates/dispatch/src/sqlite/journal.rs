@@ -124,6 +124,16 @@ impl Dispatch {
         Ok(entry.map(|entry| entry.event))
     }
 
+    /// Finds the retained event by the same unique key used during append.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the journal row cannot be read or decoded.
+    pub fn event_by_idempotency_key(&self, key: &str) -> Result<Option<Event>, DispatchError> {
+        let entry = entry_by_field(&self.connection, "idempotency_key", key)?;
+        Ok(entry.map(|entry| entry.event))
+    }
+
     /// Returns cursor-ordered events matching every populated filter field.
     ///
     /// Literal prefix matching uses an exact UTF-8 byte range in SQL (matching

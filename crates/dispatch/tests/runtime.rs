@@ -5663,6 +5663,60 @@ fn resource_cancellation_is_authorized_atomic_and_idempotent() {
 }
 
 #[test]
+fn numbered_turns_match_queue_order_and_idempotency_lookups() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    let session = SessionId::from_str("direct").unwrap();
+    assert_eq!(dispatch.session_turn_count("direct").unwrap(), 0);
+    assert!(dispatch.session_turn("direct", None).unwrap().is_none());
+    for (n, name) in ["direct", "other", "direct"].into_iter().enumerate() {
+        let request = SessionMessageRequest::new(
+            "next",
+            "worker",
+            name.parse().unwrap(),
+            "revision-1",
+            format!("run-{n}").parse().unwrap(),
+        )
+        .with_idempotency_key(format!("request-{n}"));
+        let identity =
+            |suffix: &str| RuntimeEventIdentity::new(&format!("evt-{n}-{suffix}"), 100).unwrap();
+        dispatch
+            .submit_session_message(
+                &request,
+                SessionMessageIdentities::new(
+                    identity("cancel"),
+                    identity("request"),
+                    identity("queue"),
+                ),
+            )
+            .unwrap();
+    }
+    let ordered = dispatch.list_session_queue_items(&session).unwrap();
+    assert_eq!(dispatch.session_turn_count("direct").unwrap(), 2);
+    assert_eq!(
+        dispatch.session_turn("direct", None).unwrap().as_ref(),
+        ordered.last()
+    );
+    for (n, turn) in ordered.iter().enumerate() {
+        assert_eq!(
+            dispatch
+                .session_turn("direct", Some(n + 1))
+                .unwrap()
+                .as_ref(),
+            Some(turn)
+        );
+    }
+    for n in [0, 3, usize::MAX] {
+        assert!(dispatch.session_turn("direct", Some(n)).unwrap().is_none());
+    }
+    let retry = dispatch
+        .event_by_idempotency_key("request-0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.id, ordered[0].event_id());
+    assert!(dispatch.event_by_idempotency_key("new").unwrap().is_none());
+}
+
+#[test]
 fn direct_session_message_cancels_wait_and_binds_queue_atomically() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     let session_id = SessionId::from_str("session-direct").unwrap();
