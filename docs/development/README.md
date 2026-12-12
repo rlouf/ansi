@@ -79,7 +79,7 @@ when the tests exit.
 | `scripts/dev unit` | `cargo test --locked -p ansi-session -p ansi-agent -p ansi-dispatch --lib` |
 | `scripts/dev protocol` | `cargo build --locked`, then `ANSI_TEST_PYTHON_SDK=1 cargo test --locked -p ansi-cli --test namespace` and Python unittest discovery under sdk/python. |
 | `scripts/dev check` | `cargo fmt --all -- --check`, the dependency graph check and the workspace Clippy command in CI. |
-| `scripts/dev integration` | `ANSI_TEST_PYTHON_SDK=1 cargo test --workspace --all-targets --locked`. Install zsh too. |
+| `scripts/dev integration` | All workspace targets with `ANSI_TEST_PYTHON_SDK=1`. The bounded schedules run separately with tracing, using the same workspace build. Install zsh too. |
 
 The protocol tests bind loopback sockets. If a binary is missing, build the
 default workspace members together. For a failed script, replay its test
