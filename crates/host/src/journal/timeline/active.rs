@@ -134,3 +134,47 @@ fn value_bytes(value: &Value) -> usize {
         _ => 0,
     }
 }
+
+#[test]
+fn pressure_evicts_idle_sessions_and_keeps_borrowed_snapshots_charged() {
+    let mut active = ActiveHistories::default();
+    let db = Dispatch::open_in_memory().unwrap();
+    let workers: Vec<_> = (0..SESSION_LIMIT)
+        .map(|i| active.snapshot(&db, &i.to_string(), Some(1)).unwrap())
+        .collect();
+    drop(active.snapshot(&db, "overflow", Some(1)).unwrap());
+    assert_eq!(active.entries.len(), SESSION_LIMIT);
+    assert!(Arc::ptr_eq(
+        &workers[0],
+        &active.snapshot(&db, "0", Some(1)).unwrap()
+    ));
+    active.invalidate();
+    assert_eq!(active.entries.len(), SESSION_LIMIT);
+    drop(workers);
+    for i in 0..(4 * SESSION_LIMIT) {
+        let session = i.to_string();
+        drop(active.snapshot(&db, &session, Some(1)).unwrap());
+        assert_eq!(active.entries.len(), SESSION_LIMIT);
+        assert_eq!(active.entries.back().unwrap().session, session);
+    }
+
+    // Exercise byte pressure separately from count pressure, without
+    // constructing multi-megabyte JSON fixtures.
+    let half = Arc::new(SessionHistory {
+        heap_bytes: BYTE_LIMIT / 2,
+        ..Default::default()
+    });
+    active.admit("large", 1, &half);
+    active.admit("pinned", 1, &half);
+    assert_eq!(active.entries.back().unwrap().session, "large");
+    assert!(active.entries.iter().map(Entry::bytes).sum::<usize>() <= BYTE_LIMIT);
+    let oversize = Arc::new(SessionHistory {
+        heap_bytes: BYTE_LIMIT,
+        ..Default::default()
+    });
+    active.admit("oversize", 1, &oversize);
+    assert_eq!(active.entries.back().unwrap().session, "large");
+    drop(half);
+    active.invalidate();
+    assert!(active.entries.is_empty());
+}
