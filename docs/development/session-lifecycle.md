@@ -37,6 +37,8 @@ Dispatch records intent and closes queued work in one transaction. Claimed
 work remains cancelling until the worker or recovery finalizes it. The host
 signals matching live workers after persisting cancellation. A second request
 may append a session fact again but cannot replace the original queue reason.
+Redelivering a named run cancellation reuses its retained intent cursor.
+It can finish cleanup, but leaves later child turns and listeners alone.
 A cancelled session accepts a later explicit follow-up. During recovery a
 cancellation only applies through its recorded journal cursor. Historical
 records without a tree field default to a subtree.

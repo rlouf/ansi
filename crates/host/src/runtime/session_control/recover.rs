@@ -187,7 +187,8 @@ pub(super) fn recover_session_cancellations(
             cutoff,
         );
     }
-    plan.apply(dispatch, "session cancellation recovery")
+    plan.apply(dispatch, "session cancellation recovery")?;
+    Ok(())
 }
 
 /// Closes what the lost runtime left without a result in every session:

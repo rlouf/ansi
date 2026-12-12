@@ -2,7 +2,7 @@
 //! without touching newer turns or listeners. Only live commands signal workers.
 use super::*;
 use crate::runtime_services::Delegation;
-use ansi_dispatch::{CancellationIdentities, CancellationStatus, QueueItemStatus};
+use ansi_dispatch::{CancellationIdentities, CancellationStatus, QueueItemId, QueueItemStatus};
 
 #[derive(Default)]
 struct Boundary {
@@ -26,7 +26,12 @@ impl CancellationPlan {
         }
     }
 
-    pub(super) fn apply(&self, dispatch: &mut Dispatch, reason: &str) -> Result<(), RuntimeError> {
+    pub(super) fn apply(
+        &self,
+        dispatch: &mut Dispatch,
+        reason: &str,
+    ) -> Result<BTreeSet<QueueItemId>, RuntimeError> {
+        let mut claimed = BTreeSet::new();
         if self.0.values().any(|b| b.listeners.is_some()) {
             for wait in dispatch.list_active_waits()? {
                 if self
@@ -59,16 +64,12 @@ impl CancellationPlan {
             }
             for turn in crate::Projection::new(dispatch).turns(session)? {
                 if turn.input_cursor() > boundary.turns
-                    || matches!(
-                        turn.status(),
-                        QueueItemStatus::Cancelled
-                            | QueueItemStatus::Failed
-                            | QueueItemStatus::DeadLettered
-                            | QueueItemStatus::Completed
-                            | QueueItemStatus::Unhandled
-                    )
+                    || !ansi_session::delegation::SessionStatus::from(turn.status()).active()
                 {
                     continue;
+                }
+                if turn.status() == QueueItemStatus::Claimed {
+                    claimed.insert(turn.id().clone());
                 }
                 let now = current_time_ms()?;
                 dispatch.cancel_queue_item(
@@ -79,7 +80,7 @@ impl CancellationPlan {
                 )?;
             }
         }
-        Ok(())
+        Ok(claimed)
     }
 }
 
@@ -88,7 +89,7 @@ pub(super) fn cancel_child_turns(
     descendants: Option<&Tree<'_>>,
     roots: BTreeSet<String>,
     reason: &str,
-) -> Result<BTreeSet<String>, RuntimeError> {
+) -> Result<BTreeSet<QueueItemId>, RuntimeError> {
     let tree = descendants.is_some();
     let sessions = match descendants {
         Some(index) => index.expand(roots.clone()),
@@ -107,9 +108,8 @@ pub(super) fn cancel_child_turns(
         )?;
     }
     let mut plan = CancellationPlan::default();
-    plan.include(sessions.clone(), tree, u64::MAX);
-    plan.apply(dispatch, "job subtree cancelled")?;
-    Ok(sessions)
+    plan.include(sessions, tree, u64::MAX);
+    plan.apply(dispatch, "job subtree cancelled")
 }
 
 pub(super) fn cancel(
@@ -121,7 +121,7 @@ pub(super) fn cancel(
     reason: Option<&str>,
 ) -> Result<(), RuntimeError> {
     let session = id.as_str();
-    let (roots, descendants, why, run) = match scope {
+    let (claimed, run) = match scope {
         Scope::Run(requested) => {
             let now = current_time_ms()?;
             let outcome = dispatch.cancel_run(
@@ -146,7 +146,7 @@ pub(super) fn cancel(
             let Some(run) = crate::Projection::new(dispatch).turn_run(&item)? else {
                 return Ok(());
             };
-            append_child_fact(
+            let intent = append_child_fact(
                 dispatch,
                 "run_cancelled",
                 session,
@@ -155,29 +155,48 @@ pub(super) fn cancel(
                 Some(format!("job-run-cancel:{run}")),
             )?;
             let index = Tree::new(children);
-            (
-                index.spawned_by(&run),
-                Some(index),
-                "explicit subtree cancellation",
-                Some(run),
-            )
+            let roots = index.spawned_by(&run);
+            let claimed = if intent.inserted {
+                cancel_child_turns(
+                    dispatch,
+                    Some(&index),
+                    roots,
+                    "explicit subtree cancellation",
+                )?
+            } else {
+                // A retry can finish an interrupted cleanup, but appending
+                // new child facts would move the original cutoff forward.
+                let cutoff = intent
+                    .event
+                    .cursor
+                    .ok_or_else(|| RuntimeError::new("retained run cancellation has no cursor"))?;
+                let mut plan = CancellationPlan::default();
+                plan.include(index.expand(roots), true, cutoff);
+                plan.apply(dispatch, "job subtree cancelled")?
+            };
+            (claimed, Some(run))
         }
         Scope::Session => (
-            BTreeSet::from([session.to_owned()]),
-            None,
-            "explicit session cancellation",
+            cancel_child_turns(
+                dispatch,
+                None,
+                BTreeSet::from([session.to_owned()]),
+                "explicit session cancellation",
+            )?,
             None,
         ),
         Scope::Subtree => (
-            BTreeSet::from([session.to_owned()]),
-            Some(Tree::new(children)),
-            "explicit subtree cancellation",
+            cancel_child_turns(
+                dispatch,
+                Some(&Tree::new(children)),
+                BTreeSet::from([session.to_owned()]),
+                "explicit subtree cancellation",
+            )?,
             None,
         ),
     };
-    let sessions = cancel_child_turns(dispatch, descendants.as_ref(), roots, why)?;
-    state
-        .workers
-        .cancel(|active| sessions.contains(&active.session) || run.as_ref() == Some(&active.run));
+    state.workers.cancel(|active| {
+        claimed.contains(active.claim.queue_item_id()) || run.as_ref() == Some(&active.run)
+    });
     Ok(())
 }

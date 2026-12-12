@@ -8,6 +8,7 @@ struct Turn {
     session: String,
     event: String,
     item: QueueItemId,
+    cancel: CancellationToken,
     release: mpsc::Sender<AgentExecution>,
 }
 
@@ -27,9 +28,10 @@ impl Script {
     fn start(root: &Path, clock: Arc<clock::Inputs>) -> Self {
         let db = root.join("ansi.sqlite");
         let (send, turns) = mpsc::channel();
-        let runner = Arc::new(move |task: AgentTask, _cancel: CancellationToken| {
+        let runner = Arc::new(move |task: AgentTask, cancel: CancellationToken| {
             let (release, receive) = mpsc::channel();
             send.send(Turn {
+                cancel,
                 session: task.session_id,
                 event: task.event.event_type,
                 item: task.queue_item_id.parse().unwrap(),
@@ -485,3 +487,5 @@ fn overdue_wait_is_refreshed_even_when_the_next_batch_is_full_of_reads() {
     script.runtime.shutdown().unwrap();
     assert_eq!(last.active_waits, 0, "a command won every deadline race");
 }
+
+mod bounded;

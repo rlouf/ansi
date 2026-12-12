@@ -106,28 +106,29 @@ pub(in crate::runtime) fn append_child_fact(
     session: &str,
     payload: Value,
     key: Option<String>,
-) -> Result<(), RuntimeError> {
+) -> Result<ansi_journal::AppendOutcome, RuntimeError> {
     let mut payload = payload.as_object().cloned().unwrap_or_default();
     payload.insert("session_id".to_owned(), Value::String(child.to_owned()));
     let run = payload
         .get("run")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    dispatch.append_trusted_event(Event::from_draft(
-        &next_event_id("job-event"),
-        current_time_ms()?,
-        DraftEvent {
-            event_type: format!("ansi.job.{kind}"),
-            source: "ansi:jobs".to_owned(),
-            payload,
-            idempotency_key: key,
-            caused_by: None,
-            session_id: Some(session.to_owned()),
-            run_id: run,
-            turn_id: None,
-        },
-    ))?;
-    Ok(())
+    dispatch
+        .append_trusted_event(Event::from_draft(
+            &next_event_id("job-event"),
+            current_time_ms()?,
+            DraftEvent {
+                event_type: format!("ansi.job.{kind}"),
+                source: "ansi:jobs".to_owned(),
+                payload,
+                idempotency_key: key,
+                caused_by: None,
+                session_id: Some(session.to_owned()),
+                run_id: run,
+                turn_id: None,
+            },
+        ))
+        .map_err(RuntimeError::from)
 }
 
 pub(super) fn completed_parent_brief(
