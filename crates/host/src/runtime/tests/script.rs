@@ -465,6 +465,24 @@ fn summary_picks_the_latest_result_for_its_own_turn() {
 }
 
 #[test]
+fn a_failed_child_result_is_retried_without_new_journal_entries() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let root = script.submit("parent");
+    let child = script.delegate("parent");
+    script.finish(root, vec![]);
+    let conn = rusqlite::Connection::open(&script.db).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_result BEFORE INSERT ON journal_entries WHEN NEW.event_type='ansi.job.result' BEGIN SELECT RAISE(FAIL,'interrupt result'); END;").unwrap();
+    script.finish(child, vec![]);
+    assert_eq!(result_counts(&script.runtime), (0, 0));
+    // Repair storage without appending an event or restarting the actor.
+    conn.execute_batch("DROP TRIGGER reject_result").unwrap();
+    script.clock.advance(&script.runtime, 1_000);
+    assert_eq!(result_counts(&script.runtime), (1, 1));
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
 fn the_latest_child_turn_joins_once_after_a_failed_join_and_reopen() {
     let dir = TempDir::new().unwrap();
     let mut script = Script::open(dir.path());

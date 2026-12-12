@@ -93,6 +93,15 @@ impl Dispatch {
         Ok(outcome)
     }
 
+    /// Returns the newest journal cursor, or zero for an empty journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the cursor cannot be read.
+    pub fn journal_cursor(&self) -> Result<u64, DispatchError> {
+        journal_head_cursor(&self.connection)
+    }
+
     /// Returns the final retained entry address, or `None` for an empty journal.
     ///
     /// # Errors
@@ -449,6 +458,21 @@ pub(super) fn entry_by_field(
         .optional()
         .map_err(|error| database_error("select journal entry", error))?;
     stored.map(StoredEntry::into_entry).transpose()
+}
+
+/// The position of the newest journal entry, or zero for an empty journal.
+pub(super) fn journal_head_cursor(connection: &Connection) -> Result<u64, DispatchError> {
+    let head: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(cursor), 0) FROM journal_entries",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read journal head", database))?;
+    u64::try_from(head).map_err(|_error| DispatchError::CorruptJournal {
+        cursor: None,
+        field: "cursor",
+    })
 }
 
 fn last_entry_anchor(connection: &Connection) -> Result<Option<(u64, Hash)>, DispatchError> {

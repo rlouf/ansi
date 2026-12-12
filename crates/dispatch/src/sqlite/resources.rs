@@ -28,7 +28,7 @@ pub use self::mailbox::MAX_WATCHES;
 use self::mailbox::{Listener, active_watches, mail_of_watches, watch_accepts};
 pub(super) use self::mailbox::{consume_input, index_mailbox_consumed, index_watch, turn_ended};
 use super::journal::{
-    append_runtime_event, entry_by_field, load_entries_matching,
+    append_runtime_event, entry_by_field, journal_head_cursor, load_entries_matching,
     validate_distinct_runtime_identities,
 };
 use super::{Dispatch, DispatchError, corrupt_projection, database_error};
@@ -91,7 +91,7 @@ impl Dispatch {
         F: FnMut() -> Result<RuntimeEventIdentity, DispatchError>,
     {
         // A journal that has not grown holds no new mail and no new wait.
-        if journal_head_cursor(&self.connection)? == scan.head {
+        if self.journal_cursor()? == scan.head {
             return Ok(Vec::new());
         }
         let transaction = self
@@ -831,21 +831,6 @@ fn active_waits(connection: &Connection) -> Result<Vec<Wait>, DispatchError> {
         waits.push(stored.into_model()?);
     }
     Ok(waits)
-}
-
-/// The position of the newest journal entry, or zero for an empty journal.
-fn journal_head_cursor(connection: &Connection) -> Result<u64, DispatchError> {
-    let head: i64 = connection
-        .query_row(
-            "SELECT COALESCE(MAX(cursor), 0) FROM journal_entries",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|database| database_error("read journal head", database))?;
-    u64::try_from(head).map_err(|_error| DispatchError::CorruptJournal {
-        cursor: None,
-        field: "cursor",
-    })
 }
 
 /// The types of the events journaled after `after`.
