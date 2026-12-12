@@ -284,8 +284,15 @@ fn check_operations(examples: &Value, tree: &Value) -> Result<(), String> {
         if line["op"] != *action {
             return Err(format!("wrong action in {action}"));
         }
-        let kind = if action == "show" { "file" } else { "control" };
+        let kind = if matches!(action.as_str(), "show" | "list") {
+            "file"
+        } else {
+            "control"
+        };
         for scope in ["session", "root"] {
+            if scope == "session" && action == "list" {
+                continue;
+            }
             let path = &example[scope];
             if !tree[scope]
                 .as_array()
@@ -295,6 +302,20 @@ fn check_operations(examples: &Value, tree: &Value) -> Result<(), String> {
                 return Err(format!(
                     "{action} needs {kind} {path} on {scope} attachment"
                 ));
+            }
+        }
+    }
+    for kind in ["files", "streams"] {
+        for suffix in examples[kind].as_array().unwrap() {
+            for (scope, base) in [("root", "sessions/{session}"), ("session", "sessions/self")] {
+                let path = format!("{base}/{}", suffix.as_str().unwrap());
+                if !tree[scope]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!([path, "file"]))
+                {
+                    return Err(format!("missing {kind} entry {path} on {scope} attachment"));
+                }
             }
         }
     }
@@ -412,6 +433,53 @@ fn trusted_send_defaults_and_keyed_retries_preserve_identity() {
 }
 
 #[test]
+fn session_fact_and_admission_examples_work_on_a_live_attachment() {
+    let runtime = Runtime::start_with_agent(true);
+    let mut client = Client::attach(&runtime.socket(), "a").unwrap();
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let examples = session_examples();
+    let operations = &examples["operations"];
+    for (action, field) in [
+        ("send", "queued"),
+        ("bind", "workspace"),
+        ("name", "name"),
+        ("command", "event_id"),
+        ("fork", "session"),
+    ] {
+        let example = &operations[action];
+        let wire = format!("{}\n", ctl(example).unwrap());
+        let reply: Value = serde_json::from_slice(
+            &client
+                .call(example["session"].as_str().unwrap(), wire.as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            reply.get(field).is_some(),
+            "{action} response needs {field}: {reply}"
+        );
+    }
+    let admit = &operations["admit"];
+    let mut record = admit["request"].as_object().unwrap().clone();
+    record.remove("action");
+    record.remove("parent");
+    let line = format!("{}\n", Value::Object(record));
+    let path = client
+        .call(admit["session"].as_str().unwrap(), line.as_bytes())
+        .unwrap();
+    assert!(path.starts_with(b"/sessions/session-"));
+    let index = root
+        .read(operations["list"]["root"].as_str().unwrap())
+        .unwrap();
+    let entries: Vec<Value> = String::from_utf8(index)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(entries.len() >= 2, "{entries:?}");
+}
+
+#[test]
 fn typed_inputs_are_validated_and_retained() {
     let runtime = Runtime::start_with_agent(true);
     let id = uuid::Uuid::new_v4().to_string();
@@ -482,13 +550,8 @@ fn namespace_transports_and_clients_have_equivalent_effects() {
         remote.read("version").unwrap()
     );
 
-    let record = json!({
-        "op": "send",
-        "agent": "reviewer",
-        "text": "review",
-        "input": {"number": 42},
-        "key": "same-intent",
-    });
+    let examples = session_examples();
+    let record = &examples["typed_send"];
     let wire = format!("{record}\n");
     let submit = |client: &mut Client| {
         let receipt: Value =
@@ -548,18 +611,22 @@ fn namespace_transports_and_clients_have_equivalent_effects() {
         let output = Command::new("python3")
             .arg("-c")
             .arg(
-                r#"import asyncio, sys
+                r#"import asyncio, json, sys
 from ansi import Runtime
 async def main():
     async with Runtime.connect(sys.argv[1]) as runtime:
-        session = await runtime.spawn("reviewer", session_id="equivalence-python")
-        turn = await session.send("review", input={"number": 42}, key="same-intent")
+        example = json.loads(sys.argv[2])
+        session = await runtime.spawn(example["agent"], session_id="equivalence-python")
+        turn = await session.send(example["text"], input=example["input"], key=example["key"])
         assert turn.id == 1
-        assert await turn.input() == {"number": 42}
+        assert await turn.input() == example["input"]
+        assert (await session.status())["session_id"] == session.id
+        assert (await session.fork(1)).id != session.id
 asyncio.run(main())
 "#,
             )
             .arg(runtime.tcp.unwrap().to_string())
+            .arg(record.to_string())
             .env(
                 "PYTHONPATH",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/sdk/python"),

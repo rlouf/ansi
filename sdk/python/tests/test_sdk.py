@@ -22,6 +22,9 @@ def take_string(data, offset):
 
 
 QID = bytes(13)
+EXAMPLES = json.loads(
+    (Path(__file__).resolve().parents[3] / "spec/vectors/namespace/sessions.json").read_text()
+)
 
 
 class FakeRuntime:
@@ -67,6 +70,8 @@ class FakeRuntime:
                     self.controls.append((attach, fids[fid], record))
                     if record["op"] == "send":
                         replies[fid] = b'{"queued":{"turn":1,"run_id":"run-one"}}\n'
+                    elif record["op"] == "fork":
+                        replies[fid] = b'{"session":"forked"}\n'
                     else:
                         replies[fid] = b'{}\n'
                     body, response = struct.pack("<I", n), 119
@@ -76,6 +81,8 @@ class FakeRuntime:
                     self.reads.append((attach, path, offset))
                     files = {
                         "version": self.version,
+                        "sessions/index": b'{"id":"a"}\n',
+                        "sessions/self/status": b'{"status":"waiting","extra":"ok"}\n',
                         "status": b'{"project":{"agents":[{"slug":"researcher"}]}}\n',
                         "sessions/self/turns/1/answer": b"hello\n",
                         "sessions/self/turns/1/status": self.turn_status,
@@ -121,6 +128,30 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_session_examples_match_the_wire(self):
+        ops = EXAMPLES["operations"]
+        self.assertEqual(self.peer.version.decode().strip(), EXAMPLES["version"])
+        async with Runtime.connect(self.address) as rt:
+            self.assertEqual(await rt.sessions(), [{"id": "a"}])
+            self.assertIn(ops["list"]["root"], [path for _, path, _ in self.peer.reads])
+            send = EXAMPLES["typed_send"]
+            session = await rt.spawn(send["agent"], session_id="a")
+            turn = await session.send(send["text"], key=send["key"], input=send["input"])
+            self.assertEqual(self.peer.controls[-1], ("a", ops["send"]["session"], send))
+            self.assertEqual((await session.status())["status"], "waiting")
+            self.assertEqual(self.peer.reads[-1][1], ops["show"]["session"])
+            await turn.cancel()
+            self.assertEqual(self.peer.controls[-1], ("a", ops["cancel"]["session"], EXAMPLES["turn_cancel"]))
+            fork = ops["fork"]
+            self.assertEqual((await session.fork(fork["request"]["turn"])).id, "forked")
+            self.assertEqual(self.peer.controls[-1][2], {"op": "fork", "turn": 1})
+            for op in ("name", "command", "bind"):
+                fields = dict(ops[op]["request"])
+                fields.pop("id")
+                fields["op"] = fields.pop("action")
+                await session.namespace.call(ops[op]["session"], fields)
+                self.assertEqual(self.peer.controls[-1], ("a", "sessions/self/ctl", fields))
 
     async def test_send_reconnect_and_result(self):
         async with Runtime.connect(self.address) as rt:

@@ -28,6 +28,96 @@
         "id": "a",
         "cascade": true
       }
+    },
+    "list": {
+      "root": "sessions/index",
+      "request": {
+        "action": "list"
+      }
+    },
+    "admit": {
+      "root": "sessions/{session}/sessions/new",
+      "session": "sessions/new",
+      "request": {
+        "action": "admit",
+        "parent": "a",
+        "objective": "review",
+        "key": "child-1"
+      }
+    },
+    "name": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "name",
+        "id": "a",
+        "name": "one"
+      }
+    },
+    "fork": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "fork",
+        "id": "a",
+        "turn": 1
+      }
+    },
+    "bind": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "bind",
+        "id": "a",
+        "workspace": "/tmp"
+      }
+    },
+    "command": {
+      "root": "sessions/{session}/ctl",
+      "session": "sessions/self/ctl",
+      "request": {
+        "action": "command",
+        "id": "a",
+        "record": {
+          "id": "c",
+          "actor": "human",
+          "session": "a",
+          "command": "ls",
+          "cwd": "/",
+          "started_ms": 1,
+          "outcome": "running",
+          "executed": true
+        }
+      }
     }
+  },
+  "files": [
+    "config.json",
+    "session.json",
+    "turns/{turn}/input",
+    "turns/{turn}/status",
+    "turns/{turn}/attempts",
+    "turns/{turn}/item.json"
+  ],
+  "streams": [
+    "result",
+    "events",
+    "progress",
+    "turns/{turn}/answer",
+    "turns/{turn}/progress"
+  ],
+  "typed_send": {
+    "op": "send",
+    "agent": "reviewer",
+    "text": "review",
+    "input": {
+      "number": 42
+    },
+    "key": "same-intent"
+  },
+  "turn_cancel": {
+    "op": "cancel",
+    "run": "run-one",
+    "cascade": false
   }
 }

@@ -264,22 +264,20 @@ mod tests {
 
     #[test]
     fn every_action_round_trips_and_maps_to_ctl() {
-        for input in [
-            json!({"action":"list"}),
-            json!({"action":"show","id":"a"}),
-            json!({"action":"admit","parent":"a","key":"1","objective":"review"}),
-            json!({"action":"cancel","id":"a","cascade":true}),
-            json!({"action":"send","id":"a","text":"read","input":{"ids":[1,2]}}),
-            json!({"action":"name","id":"a","name":"one"}),
-            json!({"action":"fork","id":"a","turn":1}),
-            json!({"action":"bind","id":"a","workspace":"/tmp"}),
-            json!({"action":"command","id":"a","record":{"id":"c","actor":"human","session":"a","command":"ls","cwd":"/","started_ms":1,"outcome":"running","executed":true}}),
-        ] {
+        let examples: Value = serde_json::from_str(include_str!(
+            "../../../spec/vectors/namespace/sessions.json"
+        ))
+        .unwrap();
+        let operations = examples["operations"].as_object().unwrap();
+        assert_eq!(operations.len(), 9);
+        for (action, example) in operations {
+            let input = &example["request"];
             let req = parse(input.clone()).unwrap().request;
             assert_eq!(
                 SessionEnvelope::parse(req.to_params()).unwrap().request,
                 req
             );
+            assert_eq!(req.is_read(), matches!(action.as_str(), "show" | "list"));
             let line = req.to_ctl_line();
             assert_eq!(line["op"], input["action"]);
             assert!(!line.contains_key("action") && !line.contains_key("id"));
