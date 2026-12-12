@@ -191,8 +191,7 @@ pub fn waiting_on(wait: &ansi_dispatch::SessionActiveWait) -> String {
 }
 
 /// The latest turn as observed by status readers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionStatus {
     Queued,
     Running,
@@ -219,7 +218,46 @@ impl From<ansi_dispatch::QueueItemStatus> for SessionStatus {
     }
 }
 
+impl Serialize for SessionStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 impl SessionStatus {
+    /// Label used for both status documents and turn status files.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Waiting => "waiting",
+        }
+    }
+
+    /// Interruption is a journal fact, independent of the queue's terminal code.
+    #[must_use]
+    pub fn with_run(self, events: &[ansi_journal::Event]) -> Self {
+        if events
+            .iter()
+            .any(|e| e.event_type == crate::event_types::JOB_INTERRUPTED)
+        {
+            Self::Interrupted
+        } else {
+            self
+        }
+    }
+
+    /// A parent observes an answer only after the latest turn comes to rest.
+    #[must_use]
+    pub fn terminal(self) -> bool {
+        !self.active() && self != Self::Waiting
+    }
+
     /// A queued continuation or a running turn takes precedence over a wait.
     #[must_use]
     pub fn active(self) -> bool {
@@ -331,12 +369,7 @@ pub fn session_summary(
     let mut answer = None;
     if let Some(run) = &run {
         let events = projection.run_events(run)?;
-        if events
-            .iter()
-            .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)
-        {
-            status = SessionStatus::Interrupted;
-        }
+        status = status.with_run(&events);
         answer = crate::projection::completed_answer(&events)
             .ok()
             .flatten()

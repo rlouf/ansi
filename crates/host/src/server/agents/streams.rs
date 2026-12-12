@@ -6,8 +6,9 @@
 use std::io;
 use std::sync::Arc;
 
-use ansi_dispatch::{QueueItem, QueueItemStatus};
+use ansi_dispatch::QueueItem;
 use ansi_ninep::{Reader, Stream, Wake};
+use ansi_session::delegation::SessionStatus;
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -263,14 +264,7 @@ impl Reader for AnswerReader {
                 }
                 None => None,
             };
-            let over = matches!(
-                item.status(),
-                QueueItemStatus::Completed
-                    | QueueItemStatus::Cancelled
-                    | QueueItemStatus::Failed
-                    | QueueItemStatus::DeadLettered
-                    | QueueItemStatus::Unhandled
-            );
+            let over = SessionStatus::from(item.status()).terminal();
             Ok(match (answer, over) {
                 (Some(answer), _over) => Some(answer),
                 (None, true) => Some(String::new()),

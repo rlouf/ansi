@@ -393,3 +393,51 @@ fn one_wait_receives_one_continuation_across_duplicate_delivery_and_reopen() {
     );
     script.runtime.shutdown().unwrap();
 }
+
+fn result_counts(runtime: &Runtime) -> (usize, usize) {
+    runtime
+        .query(|db| {
+            let count = |kind: &str| {
+                db.list_events(&EventFilter {
+                    event_type: Some(kind.to_owned()),
+                    ..EventFilter::default()
+                })
+                .unwrap()
+                .len()
+            };
+            (count("ansi.job.result"), count("ansi.job.joined"))
+        })
+        .unwrap()
+}
+
+#[test]
+fn the_latest_child_turn_joins_once_after_a_failed_join_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let root = script.submit("parent");
+    let child = script.delegate("parent");
+    let id = child.session.clone();
+    script.finish(root, vec![]);
+    let follow = script.control(json!({"action":"send","id":id,"text":"again"}));
+    script.finish(child, vec![]);
+    let latest = script.claim(&id);
+    assert_eq!(result_counts(&script.runtime), (0, 0));
+    let conn = rusqlite::Connection::open(&script.db).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_join BEFORE INSERT ON journal_entries WHEN NEW.event_type='ansi.job.joined' BEGIN SELECT RAISE(FAIL,'interrupt join'); END;").unwrap();
+    script.finish(latest, vec![]);
+    assert_eq!(result_counts(&script.runtime), (1, 0));
+    script.runtime.shutdown().unwrap();
+    conn.execute_batch("DROP TRIGGER reject_join").unwrap();
+    for _ in 0..2 {
+        let mut reopened = Script::start(dir.path(), script.clock.clone());
+        reopened.drain();
+        let status = reopened.control(json!({"action":"show","id":id}));
+        assert_eq!(
+            status["result"]["queue_item_id"],
+            follow["queued"]["queue_item_id"]
+        );
+        assert_eq!(status["result"]["status"], status["status"]);
+        assert_eq!(result_counts(&reopened.runtime), (1, 1));
+        reopened.runtime.shutdown().unwrap();
+    }
+}

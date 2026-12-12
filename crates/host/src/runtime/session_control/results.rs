@@ -1,6 +1,7 @@
 //! Joining finished children into their parents: the result fact, the
 //! join fact, and the brief a child receives about completed parent turns.
 use super::*;
+use ansi_session::delegation::SessionStatus;
 
 pub(in crate::runtime) fn record_child_results(
     dispatch: &mut Dispatch,
@@ -20,15 +21,12 @@ pub(in crate::runtime) fn record_child_results(
     }
     // One queue scan serves every child; the items arrive in queue order, so
     // each session's turns keep the order a projection would return.
-    let mut turns_by_session: BTreeMap<String, Vec<ansi_dispatch::QueueItem>> = BTreeMap::new();
+    let mut latest = BTreeMap::new();
     for item in dispatch.list_queue_items()? {
         let Some(session) = item.session_id() else {
             continue;
         };
-        turns_by_session
-            .entry(session.as_str().to_owned())
-            .or_default()
-            .push(item);
+        latest.insert(session.as_str().to_owned(), item);
     }
     // A child is joined when its session comes to rest: its latest turn is
     // over and it waits for nothing. A child that ended a turn on a wait is
@@ -37,21 +35,11 @@ pub(in crate::runtime) fn record_child_results(
     let mut parked: Option<BTreeSet<String>> = None;
     let mut changed = false;
     for child in children {
-        let turns = turns_by_session
-            .remove(&child.session_id)
-            .unwrap_or_default();
-        if let Some(turn) = turns.last() {
-            let status = match turn.status() {
-                ansi_dispatch::QueueItemStatus::Completed => "completed",
-                ansi_dispatch::QueueItemStatus::Cancelled => "cancelled",
-                ansi_dispatch::QueueItemStatus::Failed
-                | ansi_dispatch::QueueItemStatus::DeadLettered
-                | ansi_dispatch::QueueItemStatus::Unhandled => "failed",
-                ansi_dispatch::QueueItemStatus::Pending
-                | ansi_dispatch::QueueItemStatus::Available
-                | ansi_dispatch::QueueItemStatus::Claimed
-                | ansi_dispatch::QueueItemStatus::RetryScheduled => continue,
-            };
+        if let Some(turn) = latest.get(&child.session_id) {
+            let status = SessionStatus::from(turn.status());
+            if status.active() {
+                continue;
+            }
             let queue = turn.id().as_str();
             if joined.contains(queue) {
                 continue;
@@ -60,7 +48,10 @@ pub(in crate::runtime) fn record_child_results(
                 Some(parked) => parked,
                 None => parked.insert(dispatch.waiting_sessions()?),
             };
-            if parked.contains(&child.session_id) {
+            if !status
+                .with_wait(parked.contains(&child.session_id))
+                .terminal()
+            {
                 continue;
             }
             let result = match results.get(queue) {
@@ -72,13 +63,7 @@ pub(in crate::runtime) fn record_child_results(
                         Some(run) => projection.run_events(run)?,
                         None => Vec::new(),
                     };
-                    let mut status = status;
-                    if events
-                        .iter()
-                        .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)
-                    {
-                        status = "interrupted";
-                    }
+                    let status = status.with_run(&events);
                     let answer = crate::projection::completed_answer(&events)
                         .ok()
                         .flatten()
