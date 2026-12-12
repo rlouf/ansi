@@ -241,3 +241,49 @@ fn replay_prompt_id_pins_order_and_trigger_boundary() {
         "b3:2dbe1bc030e5a65d95fcd341347d050d6bfac8d2bacabfba8ca972187329e1fe"
     );
 }
+
+#[test]
+fn resuming_at_each_cutoff_matches_uninterrupted_replay() {
+    let db = history_fixture();
+    // Cursor 4 is a fork. A new fork always restarts the ancestor walk.
+    for split in 5..=14 {
+        let mut history = session_history(&db, "child", Some(split)).unwrap();
+        for end in split..=14 {
+            if end > split {
+                for event in db
+                    .list_session_history_range("child", end - 1, Some(end))
+                    .unwrap()
+                {
+                    history.apply(event);
+                }
+            }
+            let replay = session_history(&db, "child", Some(end)).unwrap();
+            assert_eq!(history, replay, "split {split}, end {end}");
+            assert_eq!(history_prompt(&history), history_prompt(&replay));
+        }
+    }
+}
+
+#[test]
+fn fork_walk_visits_each_session_once_even_in_a_cycle() {
+    let mut db = history_fixture();
+    for (id, child, parent) in [("cycle", "parent", "leaf"), ("again", "leaf", "child")] {
+        let mut fork = event(
+            id,
+            FORK_EVENT,
+            json!({"parent_session":parent,"parent_cursor":99}),
+            0,
+        );
+        fork.session_id = Some(child.into());
+        fork.cursor = None;
+        db.append_trusted_event(fork).unwrap();
+    }
+    let history = session_history(&db, "parent", None).unwrap();
+    let messages: Vec<_> = history
+        .timeline
+        .iter()
+        .map(|row| row["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[..4], ["root", "too late", "answer", "joined"]);
+}

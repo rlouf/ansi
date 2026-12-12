@@ -260,6 +260,7 @@ fn build_agent_task(
     let timeline::SessionHistory {
         timeline,
         context_state,
+        ..
     } = timeline::session_history(dispatch, &session_id, event.cursor)?;
     let invocation = InvocationContext::from_value(
         if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {

@@ -479,6 +479,7 @@ async fn end_to_end_intra_turn_cross_turn_fork_restore_and_session_confinement()
     let SessionHistory {
         timeline: turn2_timeline,
         context_state: turn2_context,
+        ..
     } = session_history(&dispatch, session_id, Some(turn2_cursor.saturating_add(1))).unwrap();
     assert_eq!(
         turn2_context,

@@ -73,9 +73,31 @@ fn walk_session_history_inner(
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct SessionHistory {
     pub(crate) timeline: Vec<Map<String, Value>>,
     pub(crate) context_state: ansi_agent::ContextState,
+    // Visible at the end of a snapshot, but still waiting for a direct message.
+    pending_joins: usize,
+}
+
+impl SessionHistory {
+    fn apply(&mut self, event: Event) {
+        crate::context_state::apply_context_event(&mut self.context_state, &event);
+        if event.event_type == USER_MESSAGE_EVENT {
+            self.pending_joins = 0;
+        }
+        let joined = event.event_type == JOB_JOINED;
+        if let Some(entry) = timeline_entry(event) {
+            if joined {
+                self.pending_joins += 1;
+                self.timeline.push(entry);
+            } else {
+                self.timeline
+                    .insert(self.timeline.len() - self.pending_joins, entry);
+            }
+        }
+    }
 }
 
 /// Folds the timeline and context edits over the same fork boundaries and cursor cutoff.
@@ -88,29 +110,11 @@ pub(crate) fn session_history(
     session_id: &str,
     before: Option<u64>,
 ) -> Result<SessionHistory, RuntimeError> {
-    let mut context_state = ansi_agent::ContextState::default();
-    let mut timeline = Vec::new();
-    let mut joins = Vec::new();
+    let mut history = SessionHistory::default();
     walk_session_history(dispatch, session_id, before, &mut |event| {
-        crate::context_state::apply_context_event(&mut context_state, &event);
-        if event.event_type == JOB_JOINED {
-            if let Some(entry) = timeline_entry(event) {
-                joins.push(entry);
-            }
-            return;
-        }
-        if event.event_type == USER_MESSAGE_EVENT {
-            timeline.append(&mut joins);
-        }
-        if let Some(entry) = timeline_entry(event) {
-            timeline.push(entry);
-        }
+        history.apply(event)
     })?;
-    timeline.append(&mut joins);
-    Ok(SessionHistory {
-        timeline,
-        context_state,
-    })
+    Ok(history)
 }
 
 /// Returns the message a direct user turn carries, or none for other ingress.
