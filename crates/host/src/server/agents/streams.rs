@@ -176,15 +176,18 @@ impl Stream for Progress {
 
 /// The queue item of turn `number` in `session`.
 pub(super) fn turn_item(agents: &Agents, session: &str, number: usize) -> io::Result<QueueItem> {
-    let session = session.to_owned();
-    agents.read(move |dispatch| {
-        Projection::new(dispatch)
-            .turns(&session)
-            .map_err(io::Error::other)?
-            .into_iter()
-            .nth(number.wrapping_sub(1))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such turn"))
-    })
+    agents.read(|dispatch| read_turn(dispatch, session, number))
+}
+
+fn read_turn(
+    dispatch: &ansi_dispatch::Dispatch,
+    session: &str,
+    number: usize,
+) -> io::Result<QueueItem> {
+    dispatch
+        .session_turn(session, Some(number))
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such turn"))
 }
 
 /// `turns/N/answer`: the turn's completed answer. A read waits until the
@@ -248,12 +251,7 @@ impl Reader for AnswerReader {
         let number = self.turn;
         let answer = self.agents.read(move |dispatch| {
             let projection = Projection::new(dispatch);
-            let item = projection
-                .turns(&session)
-                .map_err(io::Error::other)?
-                .into_iter()
-                .nth(number.wrapping_sub(1))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such turn"))?;
+            let item = read_turn(dispatch, &session, number)?;
             let answer = match projection.turn_run(&item).map_err(io::Error::other)? {
                 Some(run) => {
                     let events = projection.run_events(&run).map_err(io::Error::other)?;
@@ -339,11 +337,9 @@ impl Reader for SessionResultReader {
                 return Ok(None);
             }
             let projection = Projection::new(dispatch);
-            let Some(last) = projection
-                .turns(&session)
+            let Some(last) = dispatch
+                .session_turn(&session, None)
                 .map_err(io::Error::other)?
-                .into_iter()
-                .next_back()
             else {
                 return Ok(Some(String::new()));
             };

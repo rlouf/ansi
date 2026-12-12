@@ -24,14 +24,13 @@ pub(super) fn submit(
     }
     caller.send(delegation.map(|d| d.parent_session.as_str()))?;
 
-    let turns = crate::Projection::new(dispatch).turns(id)?;
     let retry_key = message
         .key
         .as_deref()
         .filter(|k| !k.is_empty())
         .map(|key| format!("job-send:{id}:{key}"));
     if let Some(key) = &retry_key
-        && let Some(queued) = prior_submission(dispatch, &turns, key, &message)?
+        && let Some(queued) = prior_submission(dispatch, id, key, &message)?
     {
         return Ok(Reply::Sent {
             session: Box::new(session_summary(dispatch, id, delegation)?),
@@ -46,9 +45,10 @@ pub(super) fn submit(
             ));
         }
     }
-    let turn_number = turns.len() + 1;
-    let latest = turns
-        .last()
+    let turn_number = dispatch.session_turn_count(id)? + 1;
+    let last = dispatch.session_turn(id, None)?;
+    let latest = last
+        .as_ref()
         .map(|turn| -> Result<_, RuntimeError> {
             let event = dispatch
                 .get_event(turn.event_id())?
@@ -136,26 +136,30 @@ pub(super) fn submit(
 
 fn prior_submission(
     dispatch: &Dispatch,
-    turns: &[QueueItem],
+    session: &str,
     key: &str,
     message: &Message,
 ) -> Result<Option<Queued>, RuntimeError> {
-    for (index, turn) in turns.iter().enumerate() {
-        let event = dispatch
-            .get_event(turn.event_id())?
-            .ok_or_else(|| RuntimeError::new("the session's request is missing"))?;
-        if event.idempotency_key.as_deref() == Some(key) {
-            same_request(message, turn, &event)?;
-            let run = event
-                .run_id
-                .ok_or_else(|| RuntimeError::new("the retained request has no run id"))?;
-            return Ok(Some(Queued {
-                turn: index + 1,
-                event_id: turn.event_id().to_owned(),
-                queue_item_id: turn.id().as_str().to_owned(),
-                run_id: run,
-            }));
-        }
+    let Some(event) = dispatch.event_by_idempotency_key(key)? else {
+        return Ok(None);
+    };
+    // Only a retry needs the original ordinal. Keep it scoped to this session.
+    let turns = crate::Projection::new(dispatch).turns(session)?;
+    if let Some((index, turn)) = turns
+        .iter()
+        .enumerate()
+        .find(|(_, turn)| turn.event_id() == event.id)
+    {
+        same_request(message, turn, &event)?;
+        let run = event
+            .run_id
+            .ok_or_else(|| RuntimeError::new("the retained request has no run id"))?;
+        return Ok(Some(Queued {
+            turn: index + 1,
+            event_id: turn.event_id().to_owned(),
+            queue_item_id: turn.id().as_str().to_owned(),
+            run_id: run,
+        }));
     }
     Ok(None)
 }

@@ -310,25 +310,26 @@ pub fn build_prompt(
     let mut trace = TraceBatch::default();
     let mut occurrences: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for component in &mut components {
-        let base_id = component_object_id(component)?;
-        let count = occurrences.entry(base_id).or_insert(0);
-        let mut occurrence = *count;
-        *count = occurrence.saturating_add(1);
-        let object_id = loop {
-            if occurrence > 0 {
+        // The trace already indexes component IDs. Only repeated components
+        // need an occurrence number and another canonical encoding.
+        let (base, inserted) = trace.try_insert_object(component_object(component))?;
+        let id = if inserted {
+            base
+        } else {
+            let count = occurrences.entry(base).or_default();
+            loop {
+                *count = count.saturating_add(1);
                 component
                     .data
-                    .insert("occurrence".to_owned(), json!(occurrence));
+                    .insert("occurrence".to_owned(), json!(*count));
+                let (candidate, inserted) = trace.try_insert_object(component_object(component))?;
+                if inserted {
+                    break candidate;
+                }
             }
-            let candidate = component_object_id(component)?;
-            if seen_ids.insert(candidate) {
-                break insert_component(&mut trace, component)?;
-            }
-            occurrence = occurrence.saturating_add(1);
         };
-        component.object_id = Some(object_id);
+        component.object_id = Some(id);
     }
     let components = compaction::apply(components, context_state, transform, &mut trace)?;
     let mut component_object_ids = Vec::new();
@@ -339,7 +340,7 @@ pub fn build_prompt(
     }
     let messages = component_messages(&components);
     let model_input = ModelInput {
-        messages: messages.clone(),
+        messages,
         tools: tools.clone(),
         tool_choice: tool_choice.clone(),
         max_tokens: *max_tokens,
@@ -418,13 +419,6 @@ fn component_object(component: &PromptComponent) -> Object {
         data,
         links: component.links.clone(),
     }
-}
-
-fn component_object_id(component: &PromptComponent) -> Result<String, AgentError> {
-    component_object(component)
-        .content_address()
-        .map(|id| id.to_string())
-        .map_err(|error| AgentError::trace(error.to_string()))
 }
 
 pub(super) fn insert_component(

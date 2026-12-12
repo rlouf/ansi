@@ -40,6 +40,14 @@ impl TraceBatch {
     }
 
     pub(crate) fn insert_object(&mut self, object: Object) -> Result<String, AgentError> {
+        self.try_insert_object(object).map(|(id, _)| id)
+    }
+
+    /// Returns the content address and whether this batch gained a new object.
+    pub(crate) fn try_insert_object(
+        &mut self,
+        object: Object,
+    ) -> Result<(String, bool), AgentError> {
         let id = object
             .content_address()
             .map_err(|error| AgentError::trace(error.to_string()))?
@@ -55,8 +63,9 @@ impl TraceBatch {
                     object,
                 },
             );
+            return Ok((id, true));
         }
-        Ok(id)
+        Ok((id, false))
     }
 
     pub(crate) fn insert_derivation(

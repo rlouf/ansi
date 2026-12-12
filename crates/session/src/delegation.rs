@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ansi_dispatch::DispatchError;
-use ansi_journal::EventFilter;
 use ansi_manifest::AgentSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,10 +91,7 @@ pub struct Delegation {
 /// Lists all delegated child sessions recorded in the journal.
 pub fn delegations(dispatch: &dyn crate::JournalRead) -> Result<Vec<Delegation>, DispatchError> {
     let mut children = BTreeMap::new();
-    for event in dispatch.list_events(&EventFilter {
-        event_type: Some(ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED.to_owned()),
-        ..EventFilter::default()
-    })? {
+    for event in dispatch.delegation_candidates()? {
         let Some(child) = delegation_of(&event)? else {
             continue;
         };

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::event_types::{CONTEXT_COMPACTED, CONTEXT_PINNED, CONTEXT_RESTORED, CONTEXT_UNPINNED};
 use crate::runtime::AgentEventSink;
 
-use super::{ContextBackend, ContextInner, ContextRunMeta, ensure_hydrated, refresh_documents};
+use super::{ContextBackend, ContextInner, ContextRunMeta, ensure_hydrated, invalidate_documents};
 
 const MAX_CTL_LINE_BYTES: usize = 64 * 1024;
 
@@ -204,7 +204,7 @@ fn handle_compact(
             .elided_by_compaction
             .insert(prepared.compaction.object_id.clone(), elided);
     }
-    refresh_documents(&mut guard)?;
+    invalidate_documents(&mut guard);
 
     Ok(json!({
         "ok": true,
@@ -275,7 +275,7 @@ fn handle_restore(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Resu
         }
         snapshot.components = next;
     }
-    refresh_documents(&mut guard)?;
+    invalidate_documents(&mut guard);
 
     Ok(json!({
         "ok": true,
@@ -317,7 +317,7 @@ fn handle_pin(
         .pins
         .retain(|existing| existing.object_id != pin.object_id);
     guard.context_state.pins.push(pin.clone());
-    refresh_documents(&mut guard)?;
+    invalidate_documents(&mut guard);
 
     Ok(json!({
         "ok": true,
@@ -367,7 +367,7 @@ fn handle_unpin(inner: &Arc<Mutex<ContextInner>>, object_id: &str) -> io::Result
         .context_state
         .pins
         .retain(|existing| existing.object_id != removed.object_id);
-    refresh_documents(&mut guard)?;
+    invalidate_documents(&mut guard);
 
     Ok(json!({
         "ok": true,
