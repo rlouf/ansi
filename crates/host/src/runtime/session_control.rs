@@ -21,11 +21,13 @@ mod results;
 use results::*;
 pub(super) use results::{append_child_fact, record_child_results};
 
-/// Which lookup a selector takes: a cancel may name any session by its name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lookup {
-    Cancel,
-    Other,
+mod policy;
+use ansi_dispatch::SessionId;
+use policy::{Caller, Scope};
+
+enum Selector<'a> {
+    Existing(&'a str),
+    Cancel(&'a str),
 }
 
 /// A field the request carries only in some cases, which this case needs.
@@ -37,15 +39,18 @@ fn required<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, RuntimeEr
 
 fn resolve_session_id(
     dispatch: &Dispatch,
-    lookup: Lookup,
-    selector: &str,
-) -> Result<String, RuntimeError> {
+    lookup: Selector<'_>,
+) -> Result<SessionId, RuntimeError> {
+    let (selector, allow_names) = match lookup {
+        Selector::Cancel(s) => (s, true),
+        Selector::Existing(s) => (s, false),
+    };
     let mut ids = BTreeSet::new();
     for session in dispatch.list_sessions()? {
         ids.insert(session.session_id().as_str().to_owned());
     }
     let mut names = BTreeMap::new();
-    if lookup == Lookup::Cancel {
+    if allow_names {
         let projection = crate::Projection::new(dispatch);
         names = projection.session_names()?;
         for id in projection.first_turns()?.keys() {
@@ -56,7 +61,7 @@ fn resolve_session_id(
         .iter()
         .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
     match crate::select_session(candidates, selector) {
-        crate::Selection::Unique(id) => Ok(id),
+        crate::Selection::Unique(id) => Ok(id.parse()?),
         crate::Selection::Ambiguous => Err(RuntimeError::new(format!(
             "ambiguous session ID {selector:?}; use a longer prefix"
         ))),
@@ -96,9 +101,10 @@ pub(super) fn session_read(
             Ok(serde_json::json!({ "sessions": result }))
         }
         SessionRequest::Show { id } => {
-            let id = resolve_session_id(dispatch, Lookup::Other, id)?;
+            let resolved = resolve_session_id(dispatch, Selector::Existing(id))?;
+            let id = resolved.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
-            crate::runtime_services::session_status(dispatch, &id, delegation)
+            crate::runtime_services::session_status(dispatch, id, delegation)
                 .map_err(RuntimeError::from)
         }
         _write => Err(RuntimeError::new("this session action changes state")),
@@ -110,47 +116,22 @@ pub(super) fn session_control(
     state: &mut ActorState,
     envelope: SessionEnvelope,
 ) -> Result<Value, RuntimeError> {
-    let SessionEnvelope {
-        origin,
-        caller_session,
-        mut request,
-    } = envelope;
     let children = state.children(dispatch)?;
-    if request.is_read() {
-        return session_read(dispatch, &children, &request);
+    if envelope.request.is_read() {
+        return session_read(dispatch, &children, &envelope.request);
     }
-    match &mut request {
-        // A first turn names a session that does not exist until it is
-        // queued, so its id is taken as given, never as a prefix or a name.
-        SessionRequest::Send(message) if message.agent.is_some() => {
-            message.id.parse::<ansi_dispatch::SessionId>()?;
-        }
-        SessionRequest::Send(Message { id, .. }) | SessionRequest::Show { id } => {
-            *id = resolve_session_id(dispatch, Lookup::Other, id)?;
-        }
-        SessionRequest::Cancel { id, .. } => {
-            *id = resolve_session_id(dispatch, Lookup::Cancel, id)?;
-        }
-        _unresolved => {}
-    }
-    let is_guest = origin.as_deref() == Some("guest");
+    let caller = Caller::writer(
+        envelope.origin.as_deref(),
+        envelope.caller_session.as_deref(),
+    )?;
+    let is_guest = matches!(caller, Caller::Guest(_));
+    let request = envelope.request;
     match request {
         SessionRequest::Admit(admission) => {
             if state.stopping.is_some() {
                 return Err(RuntimeError::new("the runtime is stopping"));
             }
-            if is_guest && caller_session.as_deref() != Some(admission.parent.as_str()) {
-                return Err(RuntimeError::new(
-                    "an agent can spawn children only under its own session",
-                ));
-            }
-            // A request from the session's own namespace, written to
-            // /sessions/new, is the session acting for itself; the socket
-            // never accepts that origin.
-            let origin = match origin.as_deref() {
-                Some("namespace" | "guest") => AdmissionOrigin::Namespace,
-                _other => AdmissionOrigin::Shell,
-            };
+            let origin = caller.admission(&admission.parent)?;
             admit_child(dispatch, state, &admission, origin, &children)
         }
         SessionRequest::Cancel {
@@ -159,24 +140,12 @@ pub(super) fn session_control(
             reason,
             cascade,
         } => {
-            let id = id.as_str();
-            if is_guest {
-                let target_delegation = children.iter().find(|child| child.session_id == id);
-                let authorized = caller_session.as_deref() == Some(id)
-                    || target_delegation.is_some_and(|d| {
-                        caller_session.as_deref() == Some(d.parent_session.as_str())
-                    });
-                if !authorized {
-                    return Err(RuntimeError::new(
-                        "an agent can cancel only itself or its direct children",
-                    ));
-                }
-            }
-            // A cancel that names a run ends that run alone, as a frontend
-            // cancels the turn it submitted; without one it ends the
-            // session's active turns.
-            if let Some(run) = run {
-                let run_id = run.parse::<ansi_dispatch::RunId>()?;
+            let resolved = resolve_session_id(dispatch, Selector::Cancel(&id))?;
+            let id = resolved.as_str();
+            let delegation = children.iter().find(|child| child.session_id == id);
+            caller.cancel(&resolved, delegation.map(|d| d.parent_session.as_str()))?;
+            let scope = Scope::from_wire(run.as_deref(), cascade)?;
+            if let Scope::Run(run_id) = scope {
                 let reason = reason.as_deref().unwrap_or("explicit run cancellation");
                 let now = current_time_ms()?;
                 let outcome = dispatch.cancel_run(
@@ -204,7 +173,7 @@ pub(super) fn session_control(
                 .map_err(RuntimeError::from);
             }
             let sessions = BTreeSet::from([id.to_owned()]);
-            let sessions = if cascade {
+            let sessions = if matches!(scope, Scope::Subtree) {
                 cancel_child_turns(
                     dispatch,
                     &children,
@@ -255,21 +224,19 @@ pub(super) fn session_control(
                 input,
                 key,
             } = message;
-            let id = id.as_str();
+            // A new session's id cannot be looked up as a prefix.
+            let resolved = if agent.is_some() {
+                id.parse::<SessionId>()?
+            } else {
+                resolve_session_id(dispatch, Selector::Existing(&id))?
+            };
+            let id = resolved.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
             {
                 if state.stopping.is_some() {
                     return Err(RuntimeError::new("the runtime is stopping"));
                 }
-                if is_guest
-                    && !delegation.is_some_and(|d| {
-                        caller_session.as_deref() == Some(d.parent_session.as_str())
-                    })
-                {
-                    return Err(RuntimeError::new(
-                        "an agent can send follow-ups only to its direct children",
-                    ));
-                }
+                caller.send(delegation.map(|d| d.parent_session.as_str()))?;
                 let turns = crate::Projection::new(dispatch).turns(id)?;
                 // A retried submission must resolve before allocating a new run,
                 // or applying admission limits to work already admitted.
@@ -399,7 +366,7 @@ pub(super) fn session_control(
                 let request = ansi_dispatch::SessionMessageRequest::new(
                     &text,
                     &agent_slug,
-                    id.parse::<ansi_dispatch::SessionId>()?,
+                    resolved.clone(),
                     revision_id,
                     run_id.parse::<ansi_dispatch::RunId>()?,
                 )

@@ -161,3 +161,40 @@ fn transport_and_actor_agree_on_reads_and_reject_bad_envelopes() {
     );
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn guest_writes_require_verified_ownership_before_any_changes() {
+    let (_temp, runtime, request) = child_runtime();
+    let child = runtime
+        .session_control(request.as_object().unwrap().clone())
+        .unwrap();
+    let id = &child["id"];
+    let history = || {
+        runtime
+            .query(|db| db.list_events(&EventFilter::default()).unwrap())
+            .unwrap()
+    };
+    let before = history();
+    for (action, caller) in [
+        ("cancel", None),
+        ("cancel", Some("other")),
+        ("send", Some("other")),
+        ("name", Some("parent")),
+        ("fork", Some("parent")),
+    ] {
+        let v = serde_json::json!({"origin":"guest","caller_session":caller,"id":id,"action":action,"turn":1,"text":"next","name":"wrong"});
+        runtime
+            .session_control(v.as_object().unwrap().clone())
+            .unwrap_err();
+    }
+    assert_eq!(before, history());
+    let permitted =
+        serde_json::json!({"origin":"guest","caller_session":"parent","id":id,"action":"cancel"});
+    assert_eq!(
+        runtime
+            .session_control(permitted.as_object().unwrap().clone())
+            .unwrap()["status"],
+        "cancelled"
+    );
+    runtime.shutdown().unwrap();
+}
