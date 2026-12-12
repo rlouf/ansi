@@ -203,6 +203,40 @@ pub enum SessionStatus {
     Waiting,
 }
 
+impl From<ansi_dispatch::QueueItemStatus> for SessionStatus {
+    fn from(status: ansi_dispatch::QueueItemStatus) -> Self {
+        match status {
+            ansi_dispatch::QueueItemStatus::Pending
+            | ansi_dispatch::QueueItemStatus::Available
+            | ansi_dispatch::QueueItemStatus::RetryScheduled => SessionStatus::Queued,
+            ansi_dispatch::QueueItemStatus::Claimed => SessionStatus::Running,
+            ansi_dispatch::QueueItemStatus::Completed => SessionStatus::Completed,
+            ansi_dispatch::QueueItemStatus::Cancelled => SessionStatus::Cancelled,
+            ansi_dispatch::QueueItemStatus::Failed
+            | ansi_dispatch::QueueItemStatus::DeadLettered
+            | ansi_dispatch::QueueItemStatus::Unhandled => SessionStatus::Failed,
+        }
+    }
+}
+
+impl SessionStatus {
+    /// A queued continuation or a running turn takes precedence over a wait.
+    #[must_use]
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    /// The latest turn may be over while the session is still parked.
+    #[must_use]
+    pub fn with_wait(self, waiting: bool) -> Self {
+        if waiting && !self.active() {
+            Self::Waiting
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Details {
@@ -265,17 +299,7 @@ pub fn session_summary(
             field: "job.turn",
         });
     };
-    let mut status = match turn.status() {
-        ansi_dispatch::QueueItemStatus::Pending
-        | ansi_dispatch::QueueItemStatus::Available
-        | ansi_dispatch::QueueItemStatus::RetryScheduled => SessionStatus::Queued,
-        ansi_dispatch::QueueItemStatus::Claimed => SessionStatus::Running,
-        ansi_dispatch::QueueItemStatus::Completed => SessionStatus::Completed,
-        ansi_dispatch::QueueItemStatus::Cancelled => SessionStatus::Cancelled,
-        ansi_dispatch::QueueItemStatus::Failed
-        | ansi_dispatch::QueueItemStatus::DeadLettered
-        | ansi_dispatch::QueueItemStatus::Unhandled => SessionStatus::Failed,
-    };
+    let mut status = SessionStatus::from(turn.status());
     let event = dispatch
         .get_event(turn.event_id())?
         .ok_or(DispatchError::CorruptJournal {
@@ -319,12 +343,11 @@ pub fn session_summary(
             .map(str::to_owned);
     }
     let mut waiting = None;
-    if !matches!(status, SessionStatus::Queued | SessionStatus::Running)
+    if !status.active()
         && let Ok(id) = session.parse::<ansi_dispatch::SessionId>()
         && let Ok(catalog) = dispatch.session_status(&id)
         && let Some(wait) = catalog.active_wait()
     {
-        status = SessionStatus::Waiting;
         waiting = Some(waiting_on(wait));
     }
     let queue_item_id = turn.id().as_str();
@@ -340,7 +363,7 @@ pub fn session_summary(
         id: session.to_owned(),
         context,
         details,
-        status,
+        status: status.with_wait(waiting.is_some()),
         queue_item_id: queue_item_id.to_owned(),
         run_id: run,
         answer,

@@ -353,3 +353,43 @@ fn childless_cascade_prevents_late_delivery_after_restart() {
         script.runtime.shutdown().unwrap();
     }
 }
+
+#[test]
+fn one_wait_receives_one_continuation_across_duplicate_delivery_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let turn = script.submit("solo");
+    script.park(turn, Some(1000));
+    let show = json!({"action":"show","id":"solo"});
+    assert_eq!(script.control(show.clone())["status"], "waiting");
+    script.runtime.shutdown().unwrap();
+    let mut script = Script::start(dir.path(), script.clock);
+    assert_eq!(script.control(show.clone())["status"], "waiting");
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    let resume = script.claim("solo");
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    assert_eq!(script.control(show.clone())["status"], "running");
+    script.finish(resume, vec![]);
+    script.runtime.shutdown().unwrap();
+    let mut script = Script::start(dir.path(), script.clock);
+    script.clock.advance(&script.runtime, 1001);
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    script.drain();
+    assert_eq!(script.control(show)["status"], "completed");
+    assert_eq!(
+        script
+            .runtime
+            .query(|db| (
+                db.list_events(&EventFilter {
+                    event_type: Some("runtime.wait.matched".to_owned()),
+                    ..EventFilter::default()
+                })
+                .unwrap()
+                .len(),
+                crate::Projection::new(db).turns("solo").unwrap().len()
+            ))
+            .unwrap(),
+        (1, 2)
+    );
+    script.runtime.shutdown().unwrap();
+}

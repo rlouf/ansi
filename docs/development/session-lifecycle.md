@@ -50,3 +50,19 @@ scope, projection rebuild, multi-session waits and parent loss. See
 named-run precedence, retries, nested trees, cutoff and unrelated siblings.
 [children.rs](../../crates/host/src/runtime/tests/children.rs) tests admission
 between durable cancellation and the worker receiving its signal.
+
+## Parking and delivery
+
+The latest queued or running turn is active. When the turn ends, an active
+wait makes the session waiting. A blocking answer read keeps its lane and
+locks. A delegated reader gets a deadlock error when the queued child needs
+its lock, a full delegated lane or a saturated tree. Parking releases the
+slot and locks so the child can run.
+
+Dispatch checks mail from the turn's input cursor, including events that
+arrived before the wait committed. It appends the match and continuation
+together in a transaction. The scan cursor advances after commit. Reopening
+starts a fresh scan of durable waits. A failed delivery is retried and a
+consumed wait cannot match twice. Event, watch, mailbox, child and deadline
+matching remain in dispatch. See [delivery](../../crates/dispatch/src/sqlite/resources.rs)
+and [actor tests](../../crates/host/src/runtime/tests/script.rs).

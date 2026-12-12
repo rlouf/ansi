@@ -231,16 +231,8 @@ pub(super) fn tree_outstanding(
             count += 1;
         }
         for turn in crate::Projection::new(dispatch).turns(&child.session_id)? {
-            match turn.status() {
-                ansi_dispatch::QueueItemStatus::Pending
-                | ansi_dispatch::QueueItemStatus::Available
-                | ansi_dispatch::QueueItemStatus::Claimed
-                | ansi_dispatch::QueueItemStatus::RetryScheduled => count += 1,
-                ansi_dispatch::QueueItemStatus::Completed
-                | ansi_dispatch::QueueItemStatus::Cancelled
-                | ansi_dispatch::QueueItemStatus::Failed
-                | ansi_dispatch::QueueItemStatus::DeadLettered
-                | ansi_dispatch::QueueItemStatus::Unhandled => {}
+            if ansi_session::delegation::SessionStatus::from(turn.status()).active() {
+                count += 1;
             }
         }
     }
