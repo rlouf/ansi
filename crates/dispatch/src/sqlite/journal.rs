@@ -199,9 +199,30 @@ impl Dispatch {
         session_id: &str,
         before: Option<u64>,
     ) -> Result<Vec<Event>, DispatchError> {
+        self.list_session_history_range(session_id, 0, before)
+    }
+
+    /// Lists non-runtime facts for one session in the half-open cursor range
+    /// `[from, before)`. An absent upper bound includes the current head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a selected entry is malformed.
+    pub fn list_session_history_range(
+        &self,
+        session_id: &str,
+        from: u64,
+        before: Option<u64>,
+    ) -> Result<Vec<Event>, DispatchError> {
+        if before.is_some_and(|end| from >= end) {
+            return Ok(Vec::new());
+        }
+        let Ok(from) = i64::try_from(from) else {
+            return Ok(Vec::new());
+        };
         let sql = format!(
             "SELECT {ENTRY_COLUMNS} FROM journal_entries
-             WHERE session_id = ?1 AND cursor <= ?2 AND event_type NOT GLOB ?3
+             WHERE session_id = ?1 AND cursor >= ?2 AND cursor <= ?3 AND event_type NOT GLOB ?4
              ORDER BY cursor"
         );
         let through = before
@@ -211,7 +232,10 @@ impl Dispatch {
         let read = |error| database_error("read session history", error);
         let mut stmt = self.connection.prepare(&sql).map_err(read)?;
         let rows = stmt
-            .query_map(params![session_id, through, runtime], StoredEntry::from_row)
+            .query_map(
+                params![session_id, from, through, runtime],
+                StoredEntry::from_row,
+            )
             .map_err(read)?;
         rows.map(|row| Ok(row.map_err(read)?.into_entry()?.event))
             .collect()

@@ -622,8 +622,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
         invocation: InvocationContext::Standalone {
             cwd: temporary.path().to_path_buf(),
         },
-        timeline: Vec::new(),
-        context_state: ansi_agent::ContextState::default(),
+        history: Default::default(),
         agent: revision.agent("worker").expect("worker").clone(),
         agent_assets: Default::default(),
         event: Event {
@@ -778,8 +777,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         invocation: InvocationContext::Standalone {
             cwd: temporary.path().to_path_buf(),
         },
-        timeline: Vec::new(),
-        context_state: ansi_agent::ContextState::default(),
+        history: Default::default(),
         agent: revision.agent("worker").expect("worker").clone(),
         agent_assets: Default::default(),
         event: Event {

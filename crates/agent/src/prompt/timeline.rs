@@ -10,18 +10,17 @@ use crate::error::AgentError;
 use super::PromptComponent;
 use super::values::{compact_json, event_text, nonempty_event_text, object, runtime_json_object};
 
-#[derive(Clone)]
-struct MessageEntry {
-    event: Map<String, Value>,
+struct MessageEntry<'a> {
+    event: &'a Map<String, Value>,
     message: Map<String, Value>,
 }
 
-pub(super) fn from_message_boundary(events: &[Map<String, Value>]) -> Vec<Map<String, Value>> {
+pub(super) fn from_message_boundary(events: &[Map<String, Value>]) -> &[Map<String, Value>] {
     let mut start = 0;
     while start < events.len() && event_text(&events[start], "type") == "tool_result" {
         start += 1;
     }
-    events[start..].to_vec()
+    &events[start..]
 }
 
 pub(super) fn project_timeline(
@@ -41,7 +40,7 @@ pub(super) fn project_timeline(
         } else {
             "user_message"
         };
-        let tool_call_id = event_text(&entry.event, "tool_call_id");
+        let tool_call_id = event_text(entry.event, "tool_call_id");
         let tool_name = tool_names.get(tool_call_id).cloned().unwrap_or_default();
         let data = timeline_component_data(&entry, &tool_name);
         record_tool_names(&entry.message, &mut tool_names);
@@ -59,17 +58,14 @@ pub(super) fn project_timeline(
     Ok(components)
 }
 
-fn message_entries(events: &[Map<String, Value>]) -> Result<Vec<MessageEntry>, AgentError> {
+fn message_entries(events: &[Map<String, Value>]) -> Result<Vec<MessageEntry<'_>>, AgentError> {
     let mut entries = Vec::new();
     let mut tool_call_ids = HashSet::new();
     for (index, event) in events.iter().enumerate() {
         let message = project_message(event, index, &tool_call_ids)?;
         let Some(message) = message else { continue };
         record_call_ids(&message, &mut tool_call_ids);
-        entries.push(MessageEntry {
-            event: event.clone(),
-            message,
-        });
+        entries.push(MessageEntry { event, message });
     }
     Ok(entries)
 }
@@ -343,7 +339,7 @@ fn repair_tool_calls(tool_calls: &[Value]) -> Vec<Value> {
     repaired
 }
 
-fn answered_entries(entries: Vec<MessageEntry>) -> Vec<MessageEntry> {
+fn answered_entries(entries: Vec<MessageEntry<'_>>) -> Vec<MessageEntry<'_>> {
     let mut answered_ids = HashSet::new();
     for entry in &entries {
         if event_text(&entry.message, "role") == "tool" {
@@ -423,11 +419,11 @@ fn record_tool_names(message: &Map<String, Value>, names: &mut HashMap<String, S
     }
 }
 
-fn timeline_component_data(entry: &MessageEntry, tool_name: &str) -> Map<String, Value> {
+fn timeline_component_data(entry: &MessageEntry<'_>, tool_name: &str) -> Map<String, Value> {
     let mut data = object(json!({
         "message": entry.message,
-        "source_event_type": event_text(&entry.event, "type"),
-        "source_event_role": event_text(&entry.event, "role"),
+        "source_event_type": event_text(entry.event, "type"),
+        "source_event_role": event_text(entry.event, "role"),
     }));
     if !tool_name.is_empty() {
         data.insert(
@@ -435,11 +431,11 @@ fn timeline_component_data(entry: &MessageEntry, tool_name: &str) -> Map<String,
             Value::String(tool_name.to_owned()),
         );
     }
-    let event_type = event_text(&entry.event, "type");
+    let event_type = event_text(entry.event, "type");
     if event_type == "tool_result" {
         data.insert(
             "source_tool_call_id".to_owned(),
-            Value::String(event_text(&entry.event, "tool_call_id").to_owned()),
+            Value::String(event_text(entry.event, "tool_call_id").to_owned()),
         );
         if let Some(result) = entry.event.get("result").and_then(Value::as_object) {
             data.insert(
@@ -448,13 +444,13 @@ fn timeline_component_data(entry: &MessageEntry, tool_name: &str) -> Map<String,
             );
         }
     } else if event_type == "tool_call" {
-        let call_id = nonempty_event_text(&entry.event, "tool_call_id")
-            .or_else(|| nonempty_event_text(&entry.event, "id"))
+        let call_id = nonempty_event_text(entry.event, "tool_call_id")
+            .or_else(|| nonempty_event_text(entry.event, "id"))
             .unwrap_or_default();
         data.insert("source_tool_call_id".to_owned(), Value::String(call_id));
         data.insert(
             "source_tool_name".to_owned(),
-            Value::String(event_text(&entry.event, "name").to_owned()),
+            Value::String(event_text(entry.event, "name").to_owned()),
         );
         let input = entry
             .event

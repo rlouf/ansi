@@ -78,9 +78,21 @@ impl SessionRunner for NativeRunner {
         let context_meta = crate::services::context::ContextRunMeta {
             run_id: Some(task.run_id.clone()),
             turn_id: task.event.turn_id.clone(),
+            history: Some(
+                task.history
+                    .timeline
+                    .iter()
+                    .chain(turn.prompt.trigger.as_ref())
+                    .map(Into::into)
+                    .collect(),
+            ),
         };
         turn.environment
-            .begin_context(&task.session_id, task.context_state.clone(), context_meta)
+            .begin_context(
+                &task.session_id,
+                task.history.context_state.clone(),
+                context_meta,
+            )
             .map_err(|error| {
                 execution_failed(format!("cannot initialize /context namespace: {error}"))
             })?;

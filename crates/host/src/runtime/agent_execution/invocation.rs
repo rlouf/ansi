@@ -130,6 +130,18 @@ impl TurnPrompt {
     }
 }
 
+// A non-user trigger occupies the last slot of the same window. Leave
+// tool-result boundary repair to the prompt builder, including for limit zero.
+pub(super) fn model_timeline(
+    history: &[Map<String, Value>],
+    trigger: Option<&Map<String, Value>>,
+    limit: Option<usize>,
+) -> Vec<Map<String, Value>> {
+    let count = history.len() + usize::from(trigger.is_some());
+    let skip = count.saturating_sub(limit.unwrap_or(ansi_agent::TIMELINE_TAIL_LIMIT));
+    history.iter().chain(trigger).skip(skip).cloned().collect()
+}
+
 pub(super) fn agent_invocation(
     task: &AgentTask,
     model: model::ModelSelection,
@@ -137,12 +149,14 @@ pub(super) fn agent_invocation(
     prompt: &TurnPrompt,
 ) -> Result<ansi_agent::AgentInvocation, AgentExecutionError> {
     let objective = prompt.objective.clone();
-    let mut timeline = task.timeline.clone();
+    let timeline_tail_limit = task.agent.context.as_ref().and_then(|ctx| ctx.keep_turns);
+    let timeline = model_timeline(
+        &task.history.timeline,
+        prompt.trigger.as_ref(),
+        timeline_tail_limit,
+    );
     let context = match &prompt.trigger {
-        Some(trigger) => {
-            timeline.push(trigger.clone());
-            serde_json::to_string(trigger).unwrap_or_else(|_| "{}".to_owned())
-        }
+        Some(trigger) => serde_json::to_string(trigger).unwrap_or_else(|_| "{}".to_owned()),
         None => String::new(),
     };
     let mut system_prompt = prompt.instructions.clone();
@@ -170,7 +184,6 @@ pub(super) fn agent_invocation(
         .and_then(|spec| spec.max_tokens)
         .unwrap_or(8_192);
     let temperature = task.agent.model.as_ref().and_then(|spec| spec.temperature);
-    let timeline_tail_limit = task.agent.context.as_ref().and_then(|ctx| ctx.keep_turns);
     let prompt_transform = agent_prompt_transform(&task.agent);
     Ok(ansi_agent::AgentInvocation {
         objective,

@@ -201,9 +201,20 @@ pub fn build_prompt(
     input: &PromptInput,
     environment: &PromptEnvironment,
 ) -> Result<PromptBuild, AgentError> {
+    build_prompt_from_timeline(input, environment, &input.timeline, None)
+}
+
+/// The runner already owns an immutable invocation. Avoid copying its history
+/// into a temporary PromptInput on each model step.
+pub(crate) fn build_prompt_from_timeline(
+    input: &PromptInput,
+    environment: &PromptEnvironment,
+    timeline: &[Map<String, Value>],
+    prepared: Option<Vec<PromptComponent>>,
+) -> Result<PromptBuild, AgentError> {
     let PromptInput {
         objective,
-        timeline,
+        timeline: _,
         system,
         allowed_capabilities,
         context,
@@ -274,8 +285,15 @@ pub fn build_prompt(
         });
     }
     components.extend(content_components.clone());
-    let timeline = from_message_boundary(timeline_tail(timeline, *timeline_tail_limit));
-    components.extend(project_timeline(&timeline, true)?);
+    let history_start = components.len();
+    let reused = prepared.is_some();
+    if let Some(history) = prepared {
+        components.extend(history);
+    } else {
+        let timeline = from_message_boundary(timeline_tail(timeline, *timeline_tail_limit));
+        components.extend(project_timeline(timeline, true)?);
+    }
+    let history_end = components.len();
     let mut objective_sections = vec![
         objective.clone(),
         format!("cwd:\n{}", environment.working_directory),
@@ -310,7 +328,16 @@ pub fn build_prompt(
     let mut trace = TraceBatch::default();
     let mut occurrences: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    for component in &mut components {
+    for (index, component) in components.iter_mut().enumerate() {
+        // Only the runner's private, previously addressed selection may
+        // reuse these IDs. Public inputs and later events are always hashed.
+        if reused
+            && (history_start..history_end).contains(&index)
+            && let Some(id) = &component.object_id
+        {
+            trace.insert_addressed(id.clone(), component_object(component));
+            continue;
+        }
         // The trace already indexes component IDs. Only repeated components
         // need an occurrence number and another canonical encoding.
         let (base, inserted) = trace.try_insert_object(component_object(component))?;
@@ -472,4 +499,67 @@ fn request_payload(input: &ModelInput) -> Map<String, Value> {
         payload.insert("response_format".to_owned(), chat_response_format(schema));
     }
     payload
+}
+
+#[test]
+fn prepared_history_preserves_trace_occurrences_and_live_context() {
+    let events = [
+        json!({"type":"user_message","content":"same"}),
+        json!({"type":"user_message","content":"same"}),
+        json!({"type":"tool_call","id":"a","name":"bash"}),
+        json!({"type":"tool_result","tool_call_id":"a","result":{"ok":true}}),
+        json!({"type":"tool_call","id":"a","name":"bash"}),
+        json!({"type":"tool_call","id":"b","name":"bash"}),
+        json!({"type":"tool_result","tool_call_id":"b","result":{"ok":true}}),
+        json!({"type":"tool_call","id":"unanswered","name":"bash"}),
+    ]
+    .map(object);
+    let env = PromptEnvironment {
+        working_directory: "/".into(),
+        calendar_date: "2026-12-12".into(),
+    };
+    let mut input = PromptInput {
+        objective: "continue".into(),
+        timeline: events.to_vec(),
+        ..Default::default()
+    };
+    let original = build_prompt(&input, &env).unwrap();
+    let history: Vec<_> = original
+        .components
+        .iter()
+        .filter(|c| c.historical)
+        .cloned()
+        .collect();
+    let compact = prepare_compaction(
+        &original.components,
+        &input.context_state,
+        &original.component_object_ids[2..3],
+        "summary",
+    )
+    .unwrap();
+    let compare = |step: &PromptInput| {
+        let expected = build_prompt(step, &env).unwrap();
+        let actual =
+            build_prompt_from_timeline(step, &env, &step.timeline, Some(history.clone())).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    };
+    compare(&input);
+    input.current_events.push(events[0].clone());
+    input.current_events.extend_from_slice(&events[2..4]);
+    input.context_state.pins.push(ContextPin {
+        object_id: original.component_object_ids[3].clone(),
+        reason: None,
+    });
+    compare(&input);
+    input.context_state.compactions.push(compact.compaction);
+    compare(&input);
+    input.context_state = ContextState::default();
+    input.current_events.push(object(
+        json!({"type":"user_message","content":"stop early"}),
+    ));
+    compare(&input);
 }
