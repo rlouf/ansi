@@ -237,6 +237,7 @@ async fn end_to_end_intra_turn_cross_turn_fork_restore_and_session_confinement()
             ContextRunMeta {
                 run_id: Some("run-1".to_owned()),
                 turn_id: Some("turn-1".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -498,6 +499,7 @@ async fn end_to_end_intra_turn_cross_turn_fork_restore_and_session_confinement()
             ContextRunMeta {
                 run_id: Some("run-2".to_owned()),
                 turn_id: Some("turn-2".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
