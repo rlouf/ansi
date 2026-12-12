@@ -6908,6 +6908,27 @@ fn append_session_wait(dispatch: &mut Dispatch) {
 }
 
 #[test]
+fn delegated_requests_keep_both_admission_modes_in_journal_order() {
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    for (id, mode) in [("old", "job"), ("ordinary", "shell"), ("new", "delegated")] {
+        let mut event = journal_event(id, None);
+        event.event_type = ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED.to_owned();
+        event
+            .payload
+            .insert("context".into(), json!({"mode": mode}));
+        dispatch.append_trusted_event(event).unwrap();
+    }
+    let requests = dispatch.delegated_requests().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["old", "new"]
+    );
+}
+
+#[test]
 fn delegated_requests_use_their_own_lane_including_legacy_jobs() {
     let mut dispatch = Dispatch::open_in_memory().unwrap();
     for mode in ["job", "delegated"] {

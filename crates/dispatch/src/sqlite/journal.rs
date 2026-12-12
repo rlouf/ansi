@@ -162,6 +162,31 @@ impl Dispatch {
         Ok(events)
     }
 
+    /// Lists delegated session requests, including legacy jobs, in cursor order.
+    /// Filter before decoding unrelated messages, just as queue lane selection does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a selected entry is malformed.
+    pub fn delegated_requests(&self) -> Result<Vec<Event>, DispatchError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal_entries
+             WHERE event_type = ?1
+               AND json_extract(CAST(payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')
+             ORDER BY cursor"
+        );
+        let read = |error| database_error("read delegated requests", error);
+        let mut stmt = self.connection.prepare(&sql).map_err(read)?;
+        let rows = stmt
+            .query_map(
+                [crate::event_types::SESSION_MESSAGE_REQUESTED],
+                StoredEntry::from_row,
+            )
+            .map_err(read)?;
+        rows.map(|row| Ok(row.map_err(read)?.into_entry()?.event))
+            .collect()
+    }
+
     /// Lists the non-runtime events in one session before an exclusive
     /// cursor, in journal order. Timeline and context projections never
     /// consume runtime lifecycle facts, so omit them before decoding JSON.
