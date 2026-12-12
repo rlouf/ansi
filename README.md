@@ -132,6 +132,43 @@ curl -fsSL https://raw.githubusercontent.com/rlouf/ansi/main/install.sh | sh
 
 Release binaries support **Apple Silicon macOS** (uses `vfkit`) and **Linux `x86_64` and `aarch64`** (uses QEMU/KVM; see [Linux VM setup](crates/shell/LINUX.md)). No Rust toolchain is required. To build from a checkout instead (Rust 1.91+), run `./install.sh --source`.
 
+#### Windows via WSL2 (experimental)
+
+Download `ansi-<version>-windows-wsl2.zip` from [Releases](https://github.com/rlouf/ansi/releases)
+and extract the entire archive. It installs the matching Linux release inside
+WSL2 and adds an `ansi.cmd` launcher to your Windows user PATH.
+
+1. Run `wsl --list --verbose` in PowerShell. Use a version 2 distribution with
+   a regular default user. For a fresh install, run `wsl --install -d Ubuntu`
+   and complete Ubuntu's first-run setup.
+2. In Ubuntu on x86-64, run `sudo apt update && sudo apt install curl qemu-system-x86`.
+   On ARM64 the package is `qemu-system-arm`. Both require KVM inside WSL2.
+3. In PowerShell, from the extracted directory, run:
+
+   ```powershell
+   .\install.ps1 -Distribution Ubuntu -CheckOnly
+   .\install.ps1 -Distribution Ubuntu
+   ansi --version
+   ```
+
+Omit `-Distribution Ubuntu` to use your default distribution. Both commands
+test nested virtualization by having QEMU create a paused VM with KVM before
+any download. If PowerShell blocks the downloaded script, review the extracted
+files and run `Unblock-File .\install.ps1` if you trust the release.
+
+If `/dev/kvm` is missing, check firmware virtualization, run `wsl --update`,
+and check that `nestedVirtualization=true` under `[wsl2]` in
+`%UserProfile%\.wslconfig`. Save work in all distributions before running
+`wsl --shutdown` to apply changes. If the device belongs to group `kvm` and
+access is denied, run `sudo usermod -aG kvm "$USER"` in Ubuntu and restart
+WSL. Some Windows hosts cannot expose nested virtualization. If the probe
+still fails, the local runtime cannot run there.
+
+Run `ansi` from your project directory in PowerShell or Command Prompt.
+Configuration, credentials and tools live in the selected Linux distribution.
+Use Linux paths for file arguments. To upgrade, extract the new ZIP and
+rerun its installer.
+
 ### 2. Connect a model
 
 If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a Codex login (`~/.codex/auth.json`), ansi detects it automatically. Otherwise, run:
