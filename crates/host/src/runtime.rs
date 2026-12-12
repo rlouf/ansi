@@ -63,12 +63,13 @@ pub use agent_execution::{AgentProgress, PLAN9_RUNNER_GUIDE};
 #[path = "../../../tests/support/mcp.rs"]
 mod mcp_support;
 mod session_control;
+pub(crate) use session_control::Selector;
 
 #[cfg(test)]
 mod tests;
 use session_control::{
-    append_child_fact, is_read_action, record_child_results, recover_interrupted_children,
-    recover_open_calls, session_control, session_read,
+    append_child_fact, record_child_results, recover_interrupted_children, recover_open_calls,
+    session_control, session_read,
 };
 
 const DUE_ADVANCE_LIMIT: usize = 128;
@@ -84,7 +85,7 @@ const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
 /// from a journal reader instead of the actor's mailbox.
 #[must_use]
 pub fn session_read_action(params: &Map<String, Value>) -> bool {
-    is_read_action(params)
+    crate::SessionEnvelope::parse(params.clone()).is_ok_and(|envelope| envelope.request.is_read())
 }
 
 /// Answers a read-only session-control request against a journal reader.
@@ -742,6 +743,7 @@ impl Runtime {
         self.request(|reply| RuntimeCommand::ServeProject { reply })
     }
 
+    #[cfg(test)]
     pub(crate) fn session_control(
         &self,
         params: Map<String, Value>,

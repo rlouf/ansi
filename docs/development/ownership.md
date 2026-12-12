@@ -61,3 +61,28 @@ The public [host exports](../../crates/host/src/lib.rs) support the
 integration fixtures. Preserve public names across internal moves and check
 the headless build with
 `cargo check --locked -p ansi --lib --no-default-features`.
+
+## Tracing a request
+
+| Request | Earlier path | Current path |
+| --- | --- | --- |
+| Cancel by name | Server and actor built separate name and ID sets. Live and recovery code walked descendants separately. | `Selector::Named` builds one candidate set per lookup. `Caller::cancel` authorizes the target. `Scope`, `Tree` and `CancellationPlan` determine affected work. Dispatch persists the change before the registry signals selected claims. |
+| Show | Classify a map, parse again in the selected path, assemble a summary by inserting JSON keys. | `SessionEnvelope::parse` chooses an immutable reader or the actor. Both pass the request to `session_read`. `session_summary` projects the latest state. `Reply::encode` serializes the record for the caller. |
+| Publish to a session | Queue and idle steer constructed separate maps for the same send. | The [server](../../crates/host/src/server.rs) offers a live steer once. Idle steer and queue use the same typed send. An unknown publication target still falls through to the operation's validation. |
+
+### Compatibility decisions
+
+* The public `session_read_action` and `answer_session_read` accept maps
+  for embedding callers. The server uses the parsed request directly.
+  The private map entry point on Runtime remains only in test builds so
+  malformed input can be exercised through the mailbox adapter.
+* The session namespace and host projection callers still consume the
+  JSON form of `session_status`. The typed version owns the projection.
+  `JournalRead` supports local dispatch and remote readers. The worker
+  callback lets tests substitute controlled outcomes.
+* The host's re-exports remain the names downstream libraries use.
+  `runtime_services` collects the scheduled, identity and lifecycle
+  services. Implementations stay at their owning crate or module.
+* Historical event names, idempotency keys and stored queue statuses
+  remain unchanged. The projection translates them for display. A turn's
+  completion and a session's readiness to join answer different questions.

@@ -15,7 +15,7 @@ pub(super) fn submit(
     let resolved = if message.agent.is_some() {
         message.id.parse::<SessionId>()?
     } else {
-        resolve_session_id(dispatch, Selector::Existing(&message.id))?
+        Selector::Existing(&message.id).resolve(dispatch)?
     };
     let id = resolved.as_str();
     let delegation = children.iter().find(|child| child.session_id == id);

@@ -2,7 +2,7 @@
 //! outstanding, and the durable record of the admission.
 use super::*;
 
-pub(super) fn retained_tree_limits(
+fn retained_tree_limits(
     dispatch: &mut Dispatch,
     state: &ActorState,
     root: &str,
@@ -54,7 +54,10 @@ pub(super) fn admit_child(
 ) -> Result<Reply, RuntimeError> {
     use crate::runtime_services::Delegation;
     use ansi_dispatch::{RunId, SessionId, SessionMessageIdentities, SessionMessageRequest};
-    let parent = required(Some(&admission.parent), "parent")?;
+    let parent = admission.parent.as_str();
+    if parent.is_empty() {
+        return Err(RuntimeError::new("job request requires parent"));
+    }
     let objective = admission.objective.as_str();
     let key = admission.key.as_str();
     let bindings = crate::Projection::new(dispatch).shell_bindings()?;
@@ -103,13 +106,7 @@ pub(super) fn admit_child(
     validate_turn_input(agent_spec, admission.input.as_ref(), true)?;
     let parent_delegation = children.iter().find(|child| child.session_id == parent);
     let root = parent_delegation.map_or(parent, |child| child.root_session.as_str());
-    let limits = retained_tree_limits(
-        dispatch,
-        state,
-        root,
-        required(Some(&admission.revision_id), "revision_id")?,
-        required(Some(&admission.agent), "agent")?,
-    )?;
+    let limits = retained_tree_limits(dispatch, state, root, revision_id, agent)?;
     let depth = parent_delegation.map_or(1, |child| child.depth + 1);
     check_capacity(depth, limits, || tree_outstanding(dispatch, children, root))?;
     let inherited_cwd;
@@ -197,13 +194,7 @@ pub(super) fn admit_child(
     )
     .with_input(admission.input.clone())
     .with_idempotency_key(format!("job-admit:{parent}:{key}"))
-    .with_lock_keys(
-        revision
-            .agent(agent)
-            .expect("the agent was validated")
-            .locks
-            .clone(),
-    );
+    .with_lock_keys(agent_spec.locks.clone());
     dispatch.submit_session_message(
         &request,
         SessionMessageIdentities::new(

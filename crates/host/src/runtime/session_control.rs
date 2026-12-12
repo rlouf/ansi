@@ -13,16 +13,16 @@ use ansi_session::delegation::session_summary;
 use reply::Queued;
 pub(super) use reply::{Rejection, Reply};
 mod admit;
-use admit::*;
+use admit::{AdmissionOrigin, admit_child, tree_outstanding};
 mod cancel;
-use cancel::*;
+use cancel::{CancellationPlan, cancel, cancel_child_turns};
 mod facts;
-use facts::*;
+use facts::{bind_shell, fork_session, name_session, record_shell_command};
 mod recover;
 pub(super) use recover::{recover_interrupted_children, recover_open_calls};
 mod results;
 mod send;
-use results::*;
+use results::completed_parent_brief;
 pub(super) use results::{append_child_fact, record_child_results};
 
 mod tree;
@@ -31,53 +31,50 @@ mod policy;
 use ansi_dispatch::SessionId;
 use policy::{Caller, Scope};
 
-enum Selector<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Selector<'a> {
     Existing(&'a str),
-    Cancel(&'a str),
+    Named(&'a str),
 }
 
-/// A field the request carries only in some cases, which this case needs.
-fn required<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, RuntimeError> {
-    value
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| RuntimeError::new(format!("job request requires {name}")))
-}
-
-fn resolve_session_id(
-    dispatch: &Dispatch,
-    lookup: Selector<'_>,
-) -> Result<SessionId, RuntimeError> {
-    let (selector, allow_names) = match lookup {
-        Selector::Cancel(s) => (s, true),
-        Selector::Existing(s) => (s, false),
-    };
-    let mut ids = BTreeSet::new();
-    for session in dispatch.list_sessions()? {
-        ids.insert(session.session_id().as_str().to_owned());
-    }
-    let mut names = BTreeMap::new();
-    if allow_names {
-        let projection = crate::Projection::new(dispatch);
-        names = projection.session_names()?;
-        for id in projection.first_turns()?.keys() {
-            ids.insert(id.clone());
+impl<'a> Selector<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Self::Existing(text) | Self::Named(text) => text,
         }
     }
-    let candidates = ids
-        .iter()
-        .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
-    match crate::select_session(candidates, selector) {
-        crate::Selection::Unique(id) => Ok(id.parse()?),
-        crate::Selection::Ambiguous => Err(Rejection::Ambiguous(selector.to_owned()).into()),
-        crate::Selection::None => Err(Rejection::Unknown(selector.to_owned()).into()),
-    }
-}
 
-/// Whether a request only reads, so the reader pool may answer it: see
-/// [`SessionRequest::is_read`]. A request that does not parse is not a read,
-/// and the actor refuses it.
-pub(super) fn is_read_action(params: &Map<String, Value>) -> bool {
-    SessionEnvelope::parse(params.clone()).is_ok_and(|envelope| envelope.request.is_read())
+    /// Publishing and cancellation accept names. Status and follow-ups
+    /// retain the narrower ID and prefix lookup.
+    pub(crate) fn select(
+        self,
+        dispatch: &Dispatch,
+    ) -> Result<crate::Selection, ansi_dispatch::DispatchError> {
+        let mut ids = BTreeSet::new();
+        for session in dispatch.list_sessions()? {
+            ids.insert(session.session_id().as_str().to_owned());
+        }
+        let mut names = BTreeMap::new();
+        if matches!(self, Self::Named(_)) {
+            let projection = crate::Projection::new(dispatch);
+            names = projection.session_names()?;
+            for id in projection.first_turns()?.keys() {
+                ids.insert(id.clone());
+            }
+        }
+        let candidates = ids
+            .iter()
+            .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
+        Ok(crate::select_session(candidates, self.text()))
+    }
+
+    fn resolve(self, dispatch: &Dispatch) -> Result<SessionId, RuntimeError> {
+        match self.select(dispatch)? {
+            crate::Selection::Unique(id) => Ok(id.parse()?),
+            crate::Selection::Ambiguous => Err(Rejection::Ambiguous(self.text().to_owned()).into()),
+            crate::Selection::None => Err(Rejection::Unknown(self.text().to_owned()).into()),
+        }
+    }
 }
 
 /// Answers a read-only request from the journal.
@@ -103,7 +100,7 @@ pub(super) fn session_read(
             Ok(Reply::List { sessions: result })
         }
         SessionRequest::Show { id } => {
-            let resolved = resolve_session_id(dispatch, Selector::Existing(id))?;
+            let resolved = Selector::Existing(id).resolve(dispatch)?;
             let id = resolved.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
             Reply::status(dispatch, id, delegation)
@@ -141,7 +138,7 @@ pub(super) fn session_control(
             reason,
             cascade,
         } => {
-            let resolved = resolve_session_id(dispatch, Selector::Cancel(&id))?;
+            let resolved = Selector::Named(&id).resolve(dispatch)?;
             let id = resolved.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
             caller.cancel(&resolved, delegation.map(|d| d.parent_session.as_str()))?;

@@ -86,15 +86,11 @@ impl Batch {
                 refreshed
                     .as_ref()
                     .map(|_changed| value)
-                    .map_err(|error| refresh_failure(error))
+                    .map_err(|error| RuntimeError::new(error.to_owned()))
             });
             let _sent = reply.send(result);
         }));
     }
-}
-
-fn refresh_failure(error: &str) -> RuntimeError {
-    RuntimeError::new(error.to_owned())
 }
 
 pub(super) fn handle_command(
