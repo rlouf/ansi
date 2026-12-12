@@ -12,9 +12,8 @@ use crate::timeline::SHELL_COMMAND_EVENT;
 pub(in crate::runtime) fn recover_interrupted_children(
     dispatch: &mut Dispatch,
 ) -> Result<(), RuntimeError> {
-    let events = dispatch.list_events(&EventFilter::default())?;
     let children = crate::runtime_services::delegations(dispatch)?;
-    recover_session_cancellations(dispatch, &children, &events)?;
+    recover_session_cancellations(dispatch, &children)?;
     let attempts = dispatch.list_attempts()?;
     let mut interrupted = Vec::new();
     let mut dead = BTreeSet::new();
@@ -150,42 +149,47 @@ pub(in crate::runtime) fn recover_interrupted_children(
     Ok(())
 }
 
-pub(super) fn recover_session_cancellations(
+fn recover_session_cancellations(
     dispatch: &mut Dispatch,
     delegations: &[crate::runtime_services::Delegation],
-    events: &[Event],
 ) -> Result<(), RuntimeError> {
     let tree = Tree::new(delegations);
     let mut plan = CancellationPlan::default();
-    for event in events {
-        if event.event_type != crate::event_types::JOB_CANCELLED
-            && event.event_type != crate::event_types::JOB_RUN_CANCELLED
-        {
-            continue;
-        }
-        let Some(session) = &event.session_id else {
-            continue;
-        };
-        let Some(cutoff) = event.cursor else { continue };
-        let roots = if event.event_type == crate::event_types::JOB_CANCELLED {
-            BTreeSet::from([session.clone()])
-        } else {
-            // A missing run cannot identify the children of a named run.
-            let Some(run) = event.payload.get("run").and_then(Value::as_str) else {
+    // Each boundary takes the greatest applicable cursor independently.
+    // The two indexed streams can therefore be folded in either order.
+    for kind in [
+        crate::event_types::JOB_CANCELLED,
+        crate::event_types::JOB_RUN_CANCELLED,
+    ] {
+        let events = dispatch.list_events(&EventFilter {
+            event_type: Some(kind.to_owned()),
+            ..EventFilter::default()
+        })?;
+        for event in events {
+            let Some(session) = &event.session_id else {
                 continue;
             };
-            tree.spawned_by(run)
-        };
-        let cascade = event
-            .payload
-            .get("tree")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        plan.include(
-            if cascade { tree.expand(roots) } else { roots },
-            cascade,
-            cutoff,
-        );
+            let Some(cutoff) = event.cursor else { continue };
+            let roots = if event.event_type == crate::event_types::JOB_CANCELLED {
+                BTreeSet::from([session.clone()])
+            } else {
+                // A missing run cannot identify the children of a named run.
+                let Some(run) = event.payload.get("run").and_then(Value::as_str) else {
+                    continue;
+                };
+                tree.spawned_by(run)
+            };
+            let cascade = event
+                .payload
+                .get("tree")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            plan.include(
+                if cascade { tree.expand(roots) } else { roots },
+                cascade,
+                cutoff,
+            );
+        }
     }
     plan.apply(dispatch, "session cancellation recovery")?;
     Ok(())
