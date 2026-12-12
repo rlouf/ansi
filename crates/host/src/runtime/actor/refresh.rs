@@ -4,7 +4,7 @@
 
 use super::*;
 
-pub(in crate::runtime) fn refresh_actor_state(
+pub(super) fn refresh_actor_state(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     sender: &mpsc::Sender<RuntimeCommand>,
@@ -25,10 +25,7 @@ pub(in crate::runtime) fn refresh_actor_state(
     Ok(joined || recovered || resumed || advanced || claimed_agents)
 }
 
-pub(in crate::runtime) fn advance_actor_state(
-    dispatch: &mut Dispatch,
-    routes: &[Route],
-) -> Result<bool, RuntimeError> {
+fn advance_actor_state(dispatch: &mut Dispatch, routes: &[Route]) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms()?;
     let reconciled = dispatch.reconcile_expired_claims(now_ms)?;
     let due = dispatch.advance_due(now_ms, DUE_ADVANCE_LIMIT, || Ok(runtime_identity(now_ms)))?;
@@ -36,7 +33,7 @@ pub(in crate::runtime) fn advance_actor_state(
     Ok(reconciled > 0 || !due.is_empty() || routed > 0)
 }
 
-pub(in crate::runtime) fn fill_agent_lane(
+fn fill_agent_lane(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     sender: &mpsc::Sender<RuntimeCommand>,
@@ -186,7 +183,7 @@ pub(in crate::runtime) fn fill_agent_lane(
     Ok(claimed)
 }
 
-pub(in crate::runtime) fn saturated_delegated_sessions(
+pub(super) fn saturated_delegated_sessions(
     dispatch: &Dispatch,
     state: &ActorState,
 ) -> Result<BTreeSet<String>, RuntimeError> {
@@ -216,7 +213,7 @@ pub(in crate::runtime) fn saturated_delegated_sessions(
     Ok(excluded)
 }
 
-pub(in crate::runtime) fn build_agent_task(
+fn build_agent_task(
     dispatch: &Dispatch,
     state: &ActorState,
     claim: &QueueClaim,
@@ -324,10 +321,7 @@ pub(in crate::runtime) fn build_agent_task(
     })
 }
 
-pub(in crate::runtime) fn retry_policy_for_agent(
-    agent_id: &str,
-    revision: &ProjectRevision,
-) -> RetryPolicy {
+fn retry_policy_for_agent(agent_id: &str, revision: &ProjectRevision) -> RetryPolicy {
     let Some(retry) = revision
         .agent(agent_id)
         .and_then(|agent| agent.retry.as_ref())
@@ -349,7 +343,7 @@ pub(in crate::runtime) fn retry_policy_for_agent(
 /// one requested while a claim that never started an attempt was expiring.
 /// Runs after renewal, so a lease this runtime just lost is closed as the
 /// cancellation renewal requested rather than retried.
-pub(in crate::runtime) fn recover_abandoned_attempts(
+fn recover_abandoned_attempts(
     dispatch: &mut Dispatch,
     state: &ActorState,
 ) -> Result<bool, RuntimeError> {
@@ -395,7 +389,7 @@ pub(in crate::runtime) fn recover_abandoned_attempts(
 /// journaled while the waiting turn was still running. A pass that follows a
 /// crash finds the same events again, so nothing depends on having run at
 /// the moment one was written.
-pub(in crate::runtime) fn deliver_mail(
+pub(super) fn deliver_mail(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
 ) -> Result<bool, RuntimeError> {
@@ -433,7 +427,7 @@ pub(in crate::runtime) fn route_unrouted(
     Ok(route_count)
 }
 
-pub(in crate::runtime) fn status(
+pub(super) fn status(
     dispatch: &Dispatch,
     wake: &RuntimeWake,
     state: &ActorState,

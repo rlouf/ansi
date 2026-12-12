@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Check the graph that ships. Workspace tests may use the host as a fixture.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for package in ansi-transport ansi-client ansi-protocol ansi-remote ansi-cli ansi-acp ansi-shell; do
+  graph=$(cargo tree --locked -p "$package" --edges normal,build --prefix none --color never)
+  forbidden='ansi(-host|-session|-agent|-dispatch|-journal|-plugin-client|-oci|-frontend|-manifest|-ninep)?|rusqlite|libsqlite3-sys|reqwest|oauth2|jsonschema'
+  if [[ "$package" != ansi-shell ]]; then forbidden+='|tokio'; fi
+  if grep -E "^($forbidden) " <<< "$graph"; then
+    echo "$package depends on local execution, storage, or provisioning"
+    exit 1
+  fi
+done
+
+# Session projections already depend on dispatch. They still run without
+# the host, a transport server, or the agent executor.
+graph=$(cargo tree --locked -p ansi-session --edges normal,build --prefix none --color never)
+if grep -E '^ansi-(host|frontend|agent|oci|ninep|plugin-client) ' <<< "$graph"; then
+  echo "ansi-session depends on host wiring or execution"
+  exit 1
+fi

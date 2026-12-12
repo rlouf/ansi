@@ -166,7 +166,7 @@ pub(in crate::runtime) fn commit_agent_execution(
     }
 }
 
-pub(in crate::runtime) fn fail_claimed_agent(
+pub(super) fn fail_claimed_agent(
     dispatch: &mut Dispatch,
     claim: &QueueClaim,
     retry_policy: RetryPolicy,
@@ -181,7 +181,7 @@ pub(in crate::runtime) fn fail_claimed_agent(
     )
 }
 
-pub(in crate::runtime) fn fail_claimed_agent_with_code(
+fn fail_claimed_agent_with_code(
     dispatch: &mut Dispatch,
     claim: &QueueClaim,
     retry_policy: RetryPolicy,
@@ -199,7 +199,7 @@ pub(in crate::runtime) fn fail_claimed_agent_with_code(
     Ok(!events.is_empty())
 }
 
-pub(in crate::runtime) fn renew_due_agents(
+pub(super) fn renew_due_agents(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
 ) -> Result<bool, RuntimeError> {

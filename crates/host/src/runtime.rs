@@ -321,27 +321,7 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let readers = Arc::new(crate::journal_read::SharedReaders::new(
-            database_path.as_ref().to_path_buf(),
-        ));
-        let namespace = crate::services::namespace::Namespace::new()?;
-        let (agent_runner, environment) = built_in_agent_runner(
-            database_path.as_ref(),
-            Arc::clone(&readers),
-            Arc::clone(&namespace),
-        )?;
-        let runtime = Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            Lanes::server(),
-            readers,
-            namespace,
-        )?;
-        runtime.mount_agents(&environment)?;
-        runtime.configure_context(&environment)?;
-        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
-        Ok(runtime)
+        Self::start_builtin(database_path.as_ref(), revision, Lanes::server())
     }
 
     /// Opens an actor for human turns and delegated children.
@@ -355,26 +335,31 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
+        Self::start_builtin(database_path.as_ref(), revision, Lanes::interactive_only())
+    }
+
+    fn start_builtin(
+        database_path: &Path,
+        revision: ProjectRevision,
+        lanes: Lanes,
+    ) -> Result<Self, RuntimeError> {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
-            database_path.as_ref().to_path_buf(),
+            database_path.to_path_buf(),
         ));
         let namespace = crate::services::namespace::Namespace::new()?;
-        let (agent_runner, environment) = built_in_agent_runner(
-            database_path.as_ref(),
-            Arc::clone(&readers),
-            Arc::clone(&namespace),
-        )?;
+        let (agent_runner, environment) =
+            built_in_agent_runner(database_path, Arc::clone(&readers), Arc::clone(&namespace))?;
         let runtime = Self::start_inner(
-            database_path.as_ref(),
+            database_path,
             revision,
             Some(agent_runner),
-            Lanes::interactive_only(),
+            lanes,
             readers,
             namespace,
         )?;
         runtime.mount_agents(&environment)?;
         runtime.configure_context(&environment)?;
-        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
+        runtime.configure_direct_sessions(&environment, database_path)?;
         Ok(runtime)
     }
 

@@ -90,7 +90,7 @@ impl Script {
         let now = self.runtime.query(|_| current_time_ms().unwrap()).unwrap();
         turn.release
             .send(AgentExecution::Completed(AttemptCompletion::new(
-                &format_timestamp(now).unwrap(),
+                format_timestamp(now).unwrap(),
                 ansi_dispatch::AttemptCompletionDisposition::Succeeded,
                 Map::new(),
                 controls,

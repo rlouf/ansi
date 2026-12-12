@@ -1,7 +1,7 @@
 //! The runtime actor: its mailbox, its state, and the loop that drains the
 //! one and refreshes the other. What each command does is in `commands`;
-//! what enters from outside is in `ingress`; the refresh pass that claims,
-//! renews, commits, and reports is in `refresh`.
+//! what enters from outside is in `ingress`;
+//! `completion` handles saves and leases. `refresh` claims new work.
 
 use super::*;
 use std::io::Write;
@@ -17,16 +17,21 @@ fn monotonic_now() -> Instant {
 
 mod commands;
 mod completion;
-pub(super) use completion::*;
+#[cfg(test)]
+pub(super) use completion::commit_agent_execution;
+use completion::{Completions, fail_claimed_agent, finish_pending_agents, renew_due_agents};
 mod dead_end;
 mod ingress;
 mod refresh;
 mod workers;
+#[cfg(test)]
 pub(super) use commands::ACTOR_BATCH;
 use commands::{Batch, handle_command};
-pub(super) use dead_end::dead_end;
-pub(super) use ingress::*;
-pub(super) use refresh::*;
+use dead_end::dead_end;
+pub(super) use ingress::ingest_and_route;
+use ingress::{record_agent_draft, record_agent_trace, reload_actor, tick_schedules};
+pub(super) use refresh::route_unrouted;
+use refresh::{deliver_mail, refresh_actor_state, saturated_delegated_sessions, status};
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum RuntimeCommand {

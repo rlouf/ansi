@@ -281,7 +281,7 @@ enum Details {
     Delegated(std::sync::Arc<Delegation>),
     Direct {
         session_id: String,
-        workspace: Workspace,
+        workspace: Box<Workspace>,
         objective: String,
         agent: String,
         parent_session: (),
@@ -356,10 +356,10 @@ pub fn session_summary(
                 .cloned();
             Details::Direct {
                 session_id: session.to_owned(),
-                workspace: Workspace {
+                workspace: Box::new(Workspace {
                     directory: cwd.clone(),
                     cwd,
-                },
+                }),
                 objective: projection.turn_input(turn)?,
                 agent: turn.target_agent().to_owned(),
                 parent_session: (),

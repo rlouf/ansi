@@ -15,7 +15,7 @@ use super::*;
 /// Only a turn in the delegated lane holds what a child needs: a root
 /// session's children run in a lane of their own. A target that is running,
 /// or has nothing queued, needs nothing more.
-pub(in crate::runtime) fn dead_end(
+pub(super) fn dead_end(
     dispatch: &Dispatch,
     state: &ActorState,
     reader: &str,
