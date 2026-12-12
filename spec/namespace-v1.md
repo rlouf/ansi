@@ -179,7 +179,7 @@ The v1 tree classifies both snapshots and streams as files.
 | `T/input`, `T/status` | read | Original text or queue status label |
 | `T/item.json`, `T/attempts` | read | Queue item or one attempt per line |
 
-The [version policy](namespace-v0.md) applies to stable paths and behavior.
+The [version policy](README.md#changing-a-contract) applies to stable paths and behavior.
 The Python SDK uses the same examples in its test peer and a live TCP check.
 It reads no fixture at runtime. Raw namespace calls remain available for
 operations without a dedicated method. Plugin-defined records, action

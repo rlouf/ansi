@@ -86,3 +86,18 @@ the headless build with
 * Historical event names, idempotency keys and stored queue statuses
   remain unchanged. The projection translates them for display. A turn's
   completion and a session's readiness to join answer different questions.
+
+## Restart and external effects
+
+The actor can [retry a worker outcome](actor.md) while it retains the
+outcome in memory. After process loss, recovery can use only durable
+evidence. Follow [the lifecycle table](session-lifecycle.md) for cancellation
+and joins. A remote call may have succeeded before its result was saved.
+
+For a journaled external effect, check the
+[recorded delivery semantics](../../crates/dispatch/src/dispatch/effect.rs)
+before adding a retry. Reuse the provider key for `IdempotentWithKey`.
+With `ConnectorDeduplicated` the connector must recognize a retry.
+`AtLeastOnce` permits duplicates. An interrupted `UnsafeToRetry` operation
+requires manual resolution. The [verification guide](../../tests/verification/README.md)
+explains what the crash tests and models establish.

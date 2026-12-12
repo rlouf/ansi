@@ -80,8 +80,8 @@ resume to read at once instead of walking each directory);
 `project/revisions` and `project/record`; `plugins/lease` and
 `plugins/release`. It keeps two kinds of request apart. Reads go to a pool of
 read-only database connections (`host/journal/journal_read.rs`), and the
-session actions that only look, listing sessions or showing one,
-go there too. Writes go to the runtime actor. A frontend's read
+server parses each session command once. A list or show uses the reader
+pool. Writes go to the [runtime actor](docs/development/actor.md). A frontend's read
 therefore completes while the actor is busy committing someone else's turn.
 
 What a frontend states about a session, its name, a fork at one of its
@@ -93,8 +93,10 @@ write: the CLI's rename and the integrated shell's bind and record start a
 runtime when none serves. What a lost runtime left open, a tool call or an
 agent command without a result, the next runtime closes when it starts,
 so the model sees it on its next turn and nothing is re-run. The root's
-`journal/publish` is for what comes from outside, routed by the project's
-rules, and refuses a fact that names a session.
+`journal/publish` routes outside events through the project rules. A
+targeted publication can queue a follow-up, steer an active worker or
+cancel the session. See [runtime ownership](docs/development/ownership.md)
+for the selector rules and the paths these commands take.
 
 The client's end is the same crate's `Client`, inside the backend. It
 attaches at the session's directory, writes the turn to `ctl`, and follows

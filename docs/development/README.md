@@ -6,6 +6,15 @@ from the checkout. It parks a session on a real SQLite store with scripted
 workers, cancels it, rebuilds the projections and checks the surviving resources.
 No provider or VM is needed.
 
+Try [five contributor recipes](recipes.md) for focused changes to a provider,
+the CLI, a session action, the namespace or a plugin.
+
+Use [runtime ownership](ownership.md) for the call paths, [the actor loop](actor.md)
+for command ordering and [session lifecycle](session-lifecycle.md) for
+cancellation, resumption and restart. The [namespace reference](../../spec/namespace-v1.md)
+covers the files clients read. The [verification guide](../../tests/verification/README.md)
+explains the bounds of the tests and formal models.
+
 ## Find the owner
 
 | Change | Entry point | Check first |
@@ -66,9 +75,10 @@ when the tests exit.
 | --- | --- |
 | `scripts/dev demo` | `cargo test --locked -p ansi-host --lib runtime::tests::script::scripted_ -- --nocapture` |
 | `scripts/dev runtime tests::parking` | `cargo test --locked -p ansi-host --lib runtime::tests::parking`. Omit the filter for the full runtime. |
+| `scripts/dev scenarios` | Twelve deterministic schedules. Use the printed test and order to reproduce a failure. |
 | `scripts/dev unit` | `cargo test --locked -p ansi-session -p ansi-agent -p ansi-dispatch --lib` |
 | `scripts/dev protocol` | `cargo build --locked`, then `ANSI_TEST_PYTHON_SDK=1 cargo test --locked -p ansi-cli --test namespace` and Python unittest discovery under sdk/python. |
-| `scripts/dev check` | `cargo fmt --all -- --check` and the workspace Clippy command in CI. |
+| `scripts/dev check` | `cargo fmt --all -- --check`, the dependency graph check and the workspace Clippy command in CI. |
 | `scripts/dev integration` | `ANSI_TEST_PYTHON_SDK=1 cargo test --workspace --all-targets --locked`. Install zsh too. |
 
 The protocol tests bind loopback sockets. If a binary is missing, build the
