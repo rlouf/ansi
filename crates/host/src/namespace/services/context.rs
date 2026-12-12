@@ -106,10 +106,8 @@ pub(super) struct PreparedSnapshot {
     max_output: u64,
     pub(super) components: Vec<PromptComponent>,
     pub(super) elided_by_compaction: HashMap<String, Vec<PromptComponent>>,
-    current_bytes: Vec<u8>,
-    pins_bytes: Vec<u8>,
-    status_bytes: Vec<u8>,
-    pins_table_bytes: Vec<u8>,
+    // Built on the first read, shared by all four files until the prompt or pins change.
+    documents: Option<RenderedContextDocs>,
 }
 
 impl ContextView {
@@ -150,7 +148,7 @@ impl ContextView {
         inner.context_state = state;
         inner.meta = meta;
         inner.hydrated = true;
-        refresh_documents(&mut inner)?;
+        invalidate_documents(&mut inner);
         Ok(())
     }
 
@@ -258,15 +256,6 @@ impl ContextView {
             .allowed_objects
             .insert(prompt.prompt_object_id.clone());
 
-        let rendered = render_documents(
-            &identity,
-            &model_input,
-            &history_value,
-            &transform,
-            prompt.model_input.max_tokens,
-            &prompt.components,
-            &inner.context_state,
-        )?;
         inner.prepared = Some(PreparedSnapshot {
             identity,
             model_input,
@@ -275,10 +264,7 @@ impl ContextView {
             max_output: prompt.model_input.max_tokens,
             components: prompt.components.clone(),
             elided_by_compaction: HashMap::new(),
-            current_bytes: rendered.current_bytes,
-            pins_bytes: rendered.pins_bytes,
-            status_bytes: rendered.status_bytes,
-            pins_table_bytes: rendered.pins_table_bytes,
+            documents: None,
         });
         Ok(())
     }
@@ -538,8 +524,13 @@ struct Document {
 
 impl View for Document {
     fn read(&self) -> io::Result<Vec<u8>> {
-        let inner = self.inner.lock().map_err(super::poison)?;
-        let Some(prepared) = inner.prepared.as_ref() else {
+        let mut inner = self.inner.lock().map_err(super::poison)?;
+        let ContextInner {
+            prepared,
+            context_state,
+            ..
+        } = &mut *inner;
+        let Some(prepared) = prepared else {
             return match self.kind {
                 DocumentKind::Current | DocumentKind::Pins => {
                     Ok(crate::documents::line(&json!({"status": "not_prepared"})))
@@ -549,11 +540,26 @@ impl View for Document {
                 }
             };
         };
+        let docs = match &prepared.documents {
+            Some(docs) => docs,
+            None => {
+                let docs = render_documents(
+                    &prepared.identity,
+                    &prepared.model_input,
+                    &prepared.history,
+                    &prepared.transform,
+                    prepared.max_output,
+                    &prepared.components,
+                    context_state,
+                )?;
+                prepared.documents.insert(docs)
+            }
+        };
         match self.kind {
-            DocumentKind::Current => Ok(prepared.current_bytes.clone()),
-            DocumentKind::Pins => Ok(prepared.pins_bytes.clone()),
-            DocumentKind::StatusTable => Ok(prepared.status_bytes.clone()),
-            DocumentKind::PinsTable => Ok(prepared.pins_table_bytes.clone()),
+            DocumentKind::Current => Ok(docs.current_bytes.clone()),
+            DocumentKind::Pins => Ok(docs.pins_bytes.clone()),
+            DocumentKind::StatusTable => Ok(docs.status_bytes.clone()),
+            DocumentKind::PinsTable => Ok(docs.pins_table_bytes.clone()),
         }
     }
 }
@@ -680,30 +686,15 @@ pub(super) fn ensure_hydrated(inner: &Arc<Mutex<ContextInner>>) -> io::Result<()
     if !guard.hydrated {
         guard.context_state = state;
         guard.hydrated = true;
-        refresh_documents(&mut guard)?;
+        invalidate_documents(&mut guard);
     }
     Ok(())
 }
 
-pub(super) fn refresh_documents(inner: &mut ContextInner) -> io::Result<()> {
-    let state = inner.context_state.clone();
-    let Some(prepared) = inner.prepared.as_mut() else {
-        return Ok(());
-    };
-    let rendered = render_documents(
-        &prepared.identity,
-        &prepared.model_input,
-        &prepared.history,
-        &prepared.transform,
-        prepared.max_output,
-        &prepared.components,
-        &state,
-    )?;
-    prepared.current_bytes = rendered.current_bytes;
-    prepared.pins_bytes = rendered.pins_bytes;
-    prepared.status_bytes = rendered.status_bytes;
-    prepared.pins_table_bytes = rendered.pins_table_bytes;
-    Ok(())
+fn invalidate_documents(inner: &mut ContextInner) {
+    if let Some(prepared) = &mut inner.prepared {
+        prepared.documents = None;
+    }
 }
 
 struct RenderedContextDocs {
