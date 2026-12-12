@@ -94,7 +94,7 @@ pub(crate) fn session_history(
     walk_session_history(dispatch, session_id, before, &mut |event| {
         crate::context_state::apply_context_event(&mut context_state, &event);
         if event.event_type == JOB_JOINED {
-            if let Some(entry) = timeline_entry(&event) {
+            if let Some(entry) = timeline_entry(event) {
                 joins.push(entry);
             }
             return;
@@ -102,7 +102,7 @@ pub(crate) fn session_history(
         if event.event_type == USER_MESSAGE_EVENT {
             timeline.append(&mut joins);
         }
-        if let Some(entry) = timeline_entry(&event) {
+        if let Some(entry) = timeline_entry(event) {
             timeline.push(entry);
         }
     })?;
@@ -128,8 +128,8 @@ pub(crate) fn user_objective(event: &Event) -> Option<String> {
 
 /// Normalizes one journal event into a timeline entry, or none when the
 /// event is a runtime fact the model never sees.
-pub(crate) fn timeline_entry(event: &Event) -> Option<Map<String, Value>> {
-    if let Some(message) = user_objective(event) {
+fn timeline_entry(event: Event) -> Option<Map<String, Value>> {
+    if let Some(message) = user_objective(&event) {
         let mut entry = Map::new();
         entry.insert("type".to_owned(), Value::String("user_message".to_owned()));
         entry.insert("content".to_owned(), Value::String(message));
@@ -139,9 +139,9 @@ pub(crate) fn timeline_entry(event: &Event) -> Option<Map<String, Value>> {
         return None;
     }
     if event.event_type.starts_with(ANSI_EVENT_PREFIX) {
-        let timeline_type = event.payload.get("_timeline_type")?.as_str()?;
-        let mut entry = event.payload.clone();
-        entry.insert("type".to_owned(), Value::String(timeline_type.to_owned()));
+        let timeline_type = event.payload.get("_timeline_type")?.as_str()?.to_owned();
+        let mut entry = event.payload;
+        entry.insert("type".to_owned(), Value::String(timeline_type));
         return Some(entry);
     }
     let mut entry = Map::new();
@@ -152,7 +152,7 @@ pub(crate) fn timeline_entry(event: &Event) -> Option<Map<String, Value>> {
             "Event {} from {}:\n{}",
             event.event_type,
             event.source,
-            Value::Object(event.payload.clone())
+            Value::Object(event.payload)
         )),
     );
     Some(entry)

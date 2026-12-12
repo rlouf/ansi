@@ -202,8 +202,7 @@ pub fn session_summary(
     delegation: Option<&Delegation>,
 ) -> Result<SessionSummary, DispatchError> {
     let projection = crate::projection::Projection::new(dispatch);
-    let turns = projection.turns(session)?;
-    let Some(turn) = turns.last() else {
+    let Some(ref turn) = dispatch.session_turn(session, None)? else {
         return Err(DispatchError::CorruptJournal {
             cursor: None,
             field: "job.turn",

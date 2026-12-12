@@ -65,6 +65,36 @@ impl Dispatch {
         load_session_queue_items(&self.connection, session_id.as_str())
     }
 
+    /// Counts turns without decoding each queued request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the queue cannot be read.
+    pub fn session_turn_count(&self, session: &str) -> Result<usize, DispatchError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM queue_items WHERE session_id = ?1",
+                [session],
+                |row| row.get(0),
+            )
+            .map_err(|error| database_error("count session turns", error))?;
+        usize::try_from(count).map_err(|_| super::corrupt_projection("queue_items", "session_id"))
+    }
+
+    /// Returns a one-based turn in session queue order, or the latest for `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the queue item cannot be read or decoded.
+    pub fn session_turn(
+        &self,
+        session: &str,
+        number: Option<usize>,
+    ) -> Result<Option<QueueItem>, DispatchError> {
+        load::session_turn(&self.connection, session, number)
+    }
+
     /// Counts durable queue items routed to a concrete agent for `event_id`.
     ///
     /// # Errors

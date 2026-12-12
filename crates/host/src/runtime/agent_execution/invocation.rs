@@ -71,7 +71,6 @@ pub(super) fn mounted_tools_section(groups: &[(String, Option<String>)]) -> Stri
 pub(super) struct TurnPrompt {
     pub(super) objective: String,
     pub(super) trigger: Option<Map<String, Value>>,
-    pub(super) timeline: Vec<Map<String, Value>>,
     pub(super) instructions: String,
     pub(super) mounts: String,
 }
@@ -110,7 +109,6 @@ impl TurnPrompt {
         Self {
             objective,
             trigger,
-            timeline: task.timeline.clone(),
             instructions,
             mounts,
         }
@@ -139,7 +137,7 @@ pub(super) fn agent_invocation(
     prompt: &TurnPrompt,
 ) -> Result<ansi_agent::AgentInvocation, AgentExecutionError> {
     let objective = prompt.objective.clone();
-    let mut timeline = prompt.timeline.clone();
+    let mut timeline = task.timeline.clone();
     let context = match &prompt.trigger {
         Some(trigger) => {
             timeline.push(trigger.clone());

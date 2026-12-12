@@ -23,6 +23,13 @@ impl Dispatch {
             .connection
             .transaction()
             .map_err(|error| database_error("begin trace persistence", error))?;
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO substrate_objects (object_id, object_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(object_id) DO NOTHING",
+            )
+            .map_err(|error| database_error("prepare trace object insert", error))?;
         for (identifier, object) in objects {
             let bytes = object
                 .canonical_bytes()
@@ -37,15 +44,11 @@ impl Dispatch {
                     field: "object_id",
                 });
             }
-            transaction
-                .execute(
-                    "INSERT INTO substrate_objects (object_id, object_json)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(object_id) DO NOTHING",
-                    params![identifier, bytes],
-                )
+            insert
+                .execute(params![identifier, bytes])
                 .map_err(|error| database_error("store trace object", error))?;
         }
+        drop(insert);
         for (identifier, derivation) in derivations {
             let bytes =
                 derivation

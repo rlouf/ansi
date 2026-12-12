@@ -197,7 +197,7 @@ fn recover_session_cancellations(
 
 /// Closes what the lost runtime left without a result in every session:
 /// the tool calls it started and the agent commands it ran. Only the
-/// sessions with something open are visited, found by three reads of the
+/// sessions with something open are visited, found by reading the
 /// journal by event type.
 pub(in crate::runtime) fn recover_open_calls(dispatch: &mut Dispatch) -> Result<(), RuntimeError> {
     let by_type = |dispatch: &Dispatch, event_type: &str| {
@@ -206,36 +206,59 @@ pub(in crate::runtime) fn recover_open_calls(dispatch: &mut Dispatch) -> Result<
             ..EventFilter::default()
         })
     };
-    let mut closed = BTreeSet::new();
+    // A provider can reuse a tool id. Only a later result in the same
+    // session closes a start, even across a restart.
+    let mut closed = BTreeMap::new();
     for event_type in [TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT] {
         for event in by_type(dispatch, event_type)? {
-            if let Some(id) = event.payload.get("tool_call_id").and_then(Value::as_str) {
-                closed.insert(id.to_owned());
+            if let Some(key) = call_key(&event, "tool_call_id") {
+                let cursor = closed.entry(key).or_insert(0);
+                *cursor = (*cursor).max(event.cursor.unwrap_or(0));
             }
         }
     }
     let mut sessions = BTreeSet::new();
     for event in by_type(dispatch, TOOL_STARTED_EVENT)? {
-        let open = event
-            .payload
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !closed.contains(id));
-        if open && let Some(session) = event.session_id {
-            sessions.insert(session);
-        }
-    }
-    for event in by_type(dispatch, SHELL_COMMAND_EVENT)? {
-        if event.payload.get("actor").and_then(Value::as_str) == Some("agent")
-            && let Some(session) = event.session_id
+        if let Some(key) = call_key(&event, "tool_call_id")
+            && closed
+                .get(&key)
+                .is_none_or(|end| *end < event.cursor.unwrap_or(0))
         {
-            sessions.insert(session);
+            sessions.insert(key.0);
         }
     }
+    // Shell facts carry the outcome alongside the object reference. Fold
+    // them in cursor order so a finished command doesn't force replay of
+    // every event and command object on every startup.
+    let mut pending = BTreeSet::new();
+    for event in by_type(dispatch, SHELL_COMMAND_EVENT)? {
+        if event.payload.get("actor").and_then(Value::as_str) != Some("agent") {
+            continue;
+        }
+        let Some(key) = call_key(&event, "id") else {
+            // Let the full projection diagnose a malformed record.
+            sessions.extend(event.session_id);
+            continue;
+        };
+        match event.payload.get("outcome").and_then(Value::as_str) {
+            Some("completed" | "timed_out" | "interrupted" | "not_executed" | "unknown") => {
+                pending.remove(&key);
+            }
+            _ => {
+                pending.insert(key);
+            }
+        }
+    }
+    sessions.extend(pending.into_iter().map(|(session, _)| session));
     for session in sessions {
         recover_open_calls_in(dispatch, &session)?;
     }
     Ok(())
+}
+
+fn call_key(event: &Event, field: &str) -> Option<(String, String)> {
+    let id = event.payload.get(field)?.as_str()?;
+    Some((event.session_id.clone()?, id.to_owned()))
 }
 
 /// Finishes what the lost runtime left open in `session`, when nothing runs

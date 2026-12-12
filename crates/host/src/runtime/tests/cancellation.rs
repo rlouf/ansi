@@ -437,3 +437,45 @@ fn named_run_takes_precedence_over_cascade_and_keeps_later_turns() {
         runtime.shutdown().unwrap();
     }
 }
+
+#[test]
+fn recovery_only_pairs_tool_calls_with_later_results_in_the_same_session() {
+    use crate::projection::{TOOL_COMPLETED_EVENT, TOOL_FAILED_EVENT, TOOL_STARTED_EVENT};
+    let mut dispatch = Dispatch::open_in_memory().unwrap();
+    // Two sessions share an id, and one session uses it again after completing a call.
+    for (index, (session, kind)) in [
+        ("other", TOOL_STARTED_EVENT),
+        ("again", TOOL_STARTED_EVENT),
+        ("again", TOOL_COMPLETED_EVENT),
+        ("again", TOOL_STARTED_EVENT),
+        ("done", TOOL_STARTED_EVENT),
+        ("done", TOOL_COMPLETED_EVENT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut call = draft(index);
+        call.session_id = Some(session.to_owned());
+        call.event_type = kind.to_owned();
+        call.payload
+            .insert("tool_call_id".to_owned(), Value::from("shared"));
+        dispatch
+            .append_trusted_event(Event::from_draft(&format!("call-{index}"), 100, call))
+            .unwrap();
+    }
+    for _ in 0..2 {
+        session_control::recover_open_calls(&mut dispatch).unwrap();
+    }
+    let failures = dispatch
+        .list_events(&EventFilter {
+            event_type: Some(TOOL_FAILED_EVENT.to_owned()),
+            ..EventFilter::default()
+        })
+        .unwrap();
+    let mut causes: Vec<_> = failures
+        .iter()
+        .map(|event| event.caused_by.as_deref().unwrap())
+        .collect();
+    causes.sort_unstable();
+    assert_eq!(causes, ["call-0", "call-3"]);
+}

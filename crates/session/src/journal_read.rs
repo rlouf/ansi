@@ -6,6 +6,14 @@ use ansi_substrate::{Derivation, Object};
 pub trait JournalRead {
     /// Lists events matching `filter` in cursor order.
     fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError>;
+    /// Returns candidates for child admission in journal order. A remote
+    /// reader may include ordinary messages, which delegation_of ignores.
+    fn delegation_candidates(&self) -> Result<Vec<Event>, DispatchError> {
+        self.list_events(&EventFilter {
+            event_type: Some(ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED.to_owned()),
+            ..EventFilter::default()
+        })
+    }
     /// Returns one event by id.
     fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError>;
     /// Lists every queue item.
@@ -60,6 +68,10 @@ pub trait JournalRead {
 impl JournalRead for Dispatch {
     fn list_events(&self, filter: &EventFilter) -> Result<Vec<Event>, DispatchError> {
         Dispatch::list_events(self, filter)
+    }
+
+    fn delegation_candidates(&self) -> Result<Vec<Event>, DispatchError> {
+        self.delegated_requests()
     }
 
     fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {

@@ -62,6 +62,14 @@ fn context_is_private_read_only_and_stable_for_each_open() {
     );
     assert_eq!(current["history"]["selected_start_index"], 5);
     assert_eq!(
+        current["history"]["input_events"][0],
+        json!({"id": "event-0", "type": "user_message"})
+    );
+    assert_eq!(
+        current["history"]["excluded_prefix_events"][0],
+        current["history"]["input_events"][0]
+    );
+    assert_eq!(
         current["history"]["excluded_prefix_events"]
             .as_array()
             .unwrap()

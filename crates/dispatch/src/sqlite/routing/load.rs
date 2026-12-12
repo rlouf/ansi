@@ -69,6 +69,39 @@ pub(in crate::sqlite) fn load_session_queue_items(
     read_queue_items(connection, &sql, params![session_id])
 }
 
+pub(super) fn session_turn(
+    connection: &Connection,
+    session: &str,
+    number: Option<usize>,
+) -> Result<Option<QueueItem>, DispatchError> {
+    let (direction, offset) = match number {
+        Some(n) => {
+            let Some(offset) = n.checked_sub(1).and_then(|i| i64::try_from(i).ok()) else {
+                return Ok(None);
+            };
+            ("ASC", offset)
+        }
+        None => ("DESC", 0),
+    };
+    let sql = format!(
+        "SELECT {QUEUE_ITEM_COLUMNS}
+         FROM queue_items AS queue
+         LEFT JOIN queue_claims AS claim ON claim.queue_item_id = queue.queue_item_id
+         WHERE queue.session_id = ?1
+         ORDER BY queue.input_cursor {direction}, queue.queue_item_id {direction}
+         LIMIT 1 OFFSET ?2"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| database_error("prepare session turn", error))?;
+    statement
+        .query_row(params![session, offset], StoredQueueItem::from_row)
+        .optional()
+        .map_err(|error| database_error("read session turn", error))?
+        .map(StoredQueueItem::into_model)
+        .transpose()
+}
+
 pub(in crate::sqlite) fn count_routed_queue_items_for_event(
     connection: &Connection,
     event_id: &str,

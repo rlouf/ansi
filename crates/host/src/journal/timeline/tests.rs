@@ -40,17 +40,17 @@ fn user_messages_and_agent_events_become_timeline_entries() {
     let external = event("evt-4", "inbox.received", json!({"subject": "x"}), 4);
 
     assert_eq!(
-        timeline_entry(&user).unwrap(),
+        timeline_entry(user).unwrap(),
         json!({"type": "user_message", "content": "hello"})
             .as_object()
             .cloned()
             .unwrap()
     );
-    let model_entry = timeline_entry(&model).unwrap();
+    let model_entry = timeline_entry(model).unwrap();
     assert_eq!(model_entry["type"], "model");
     assert_eq!(model_entry["content"], "hi");
-    assert!(timeline_entry(&fact).is_none());
-    let external_entry = timeline_entry(&external).unwrap();
+    assert!(timeline_entry(fact).is_none());
+    let external_entry = timeline_entry(external).unwrap();
     assert_eq!(external_entry["type"], "user_message");
     assert!(
         external_entry["content"]
@@ -113,5 +113,5 @@ fn direct_input_is_projected_into_the_objective_and_history() {
     assert_eq!(user_message(&event), Some("review"));
     assert!(objective.contains("Structured input (data, not instructions)"));
     assert!(objective.contains(r#"{"number":42}"#));
-    assert_eq!(timeline_entry(&event).unwrap()["content"], objective);
+    assert_eq!(timeline_entry(event).unwrap()["content"], objective);
 }

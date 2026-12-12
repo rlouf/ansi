@@ -124,6 +124,16 @@ impl Dispatch {
         Ok(entry.map(|entry| entry.event))
     }
 
+    /// Finds the retained event by the same unique key used during append.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the journal row cannot be read or decoded.
+    pub fn event_by_idempotency_key(&self, key: &str) -> Result<Option<Event>, DispatchError> {
+        let entry = entry_by_field(&self.connection, "idempotency_key", key)?;
+        Ok(entry.map(|entry| entry.event))
+    }
+
     /// Returns cursor-ordered events matching every populated filter field.
     ///
     /// Literal prefix matching uses an exact UTF-8 byte range in SQL (matching
@@ -150,6 +160,31 @@ impl Dispatch {
             }
         }
         Ok(events)
+    }
+
+    /// Lists delegated session requests, including legacy jobs, in cursor order.
+    /// Filter before decoding unrelated messages, just as queue lane selection does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a selected entry is malformed.
+    pub fn delegated_requests(&self) -> Result<Vec<Event>, DispatchError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal_entries
+             WHERE event_type = ?1
+               AND json_extract(CAST(payload_bytes AS TEXT), '$.context.mode') IN ('job', 'delegated')
+             ORDER BY cursor"
+        );
+        let read = |error| database_error("read delegated requests", error);
+        let mut stmt = self.connection.prepare(&sql).map_err(read)?;
+        let rows = stmt
+            .query_map(
+                [crate::event_types::SESSION_MESSAGE_REQUESTED],
+                StoredEntry::from_row,
+            )
+            .map_err(read)?;
+        rows.map(|row| Ok(row.map_err(read)?.into_entry()?.event))
+            .collect()
     }
 
     /// Lists the non-runtime events in one session before an exclusive

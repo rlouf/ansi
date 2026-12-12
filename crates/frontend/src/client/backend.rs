@@ -598,6 +598,27 @@ impl Backend {
         source: &mut ProgressSource,
         turn: &SubmittedTurn,
     ) -> Vec<TurnProgress> {
+        self.wait_progress(source, turn, Duration::ZERO)
+    }
+
+    /// Wake on the first observation or durable event, then drain the batch.
+    /// The timeout bounds the interval between cancellation and activity checks.
+    pub(crate) fn wait_progress(
+        &self,
+        source: &mut ProgressSource,
+        turn: &SubmittedTurn,
+        wait: Duration,
+    ) -> Vec<TurnProgress> {
+        // With no stream to wake us, keep the old bounded polling cadence.
+        let started = Instant::now();
+        let remaining = || wait.saturating_sub(started.elapsed());
+        let unavailable = || {
+            let delay = remaining();
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            Vec::new()
+        };
         let mut progress = Vec::new();
         let queue_item = turn.queue_item_id.as_str();
         if source.runs.is_empty() {
@@ -606,10 +627,10 @@ impl Backend {
         if source.mode == Mode::Replay && source.events.is_none() {
             let Ok(Some(item)) = self.query(|journal| journal.queue_item(&turn.queue_item_id))
             else {
-                return progress;
+                return unavailable();
             };
             let Some(session) = item.session_id() else {
-                return progress;
+                return unavailable();
             };
             match follow(
                 &self.namespace,
@@ -622,7 +643,7 @@ impl Backend {
                     source.events = Some(events);
                     source.session = Some(session.as_str().to_owned());
                 }
-                Err(_unavailable) => return progress,
+                Err(_unavailable) => return unavailable(),
             }
         }
         let followed = self.followed.borrow();
@@ -631,9 +652,12 @@ impl Backend {
             Mode::Live | Mode::Fallback => followed.as_ref().map(|followed| &followed.events.items),
         };
         let Some(lines) = lines else {
-            return progress;
+            return unavailable();
         };
-        while let Ok(line) = lines.try_recv() {
+        let Ok(first) = lines.recv_timeout(remaining()) else {
+            return unavailable();
+        };
+        for line in std::iter::once(first).chain(lines.try_iter()) {
             match line {
                 Line::Observation(update) => {
                     if source.mode == Mode::Live && update.queue_item_id == queue_item {
@@ -696,8 +720,11 @@ impl Backend {
         };
         let deadline = Instant::now() + SETTLE_TIMEOUT;
         while source.seen_cursor < latest && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-            progress.extend(self.poll_progress(source, turn));
+            progress.extend(self.wait_progress(
+                source,
+                turn,
+                deadline.saturating_duration_since(Instant::now()),
+            ));
         }
         progress
     }

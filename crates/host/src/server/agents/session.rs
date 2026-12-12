@@ -12,7 +12,6 @@
 use std::io;
 use std::sync::Arc;
 
-use ansi_dispatch::QueueItem;
 use ansi_ninep::{Control, Entry, Listing, View};
 use ansi_session::summary::SessionStatus;
 use serde_json::{Map, Value, json};
@@ -163,11 +162,10 @@ struct Turns {
 }
 
 impl Turns {
-    fn turns(&self) -> io::Result<Vec<QueueItem>> {
-        let session = self.session.clone();
+    fn count(&self) -> io::Result<usize> {
         self.agents.read(|dispatch| {
-            Projection::new(dispatch)
-                .turns(&session)
+            dispatch
+                .session_turn_count(&self.session)
                 .map_err(io::Error::other)
         })
     }
@@ -183,7 +181,7 @@ impl Turns {
 
 impl Listing for Turns {
     fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
-        Ok((1..=self.turns()?.len())
+        Ok((1..=self.count()?)
             .map(|number| (number.to_string(), self.turn(number)))
             .collect())
     }
@@ -192,7 +190,7 @@ impl Listing for Turns {
         let Ok(number) = name.parse::<usize>() else {
             return Ok(None);
         };
-        if number == 0 || number > self.turns()?.len() {
+        if number == 0 || number > self.count()? {
             return Ok(None);
         }
         Ok(Some(self.turn(number)))
