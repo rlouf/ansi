@@ -93,8 +93,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run tests
         env:
-          ANSI_TEST_PYTHON_SDK: "1"
-        run: cargo +stable test --workspace --all-targets --locked
+          RUSTUP_TOOLCHAIN: stable
+        run: scripts/dev integration
       - name: Test Python SDK
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests

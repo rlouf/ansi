@@ -51,3 +51,29 @@ No provider or VM is needed.
 | Effect, event | An operation with delivery guarantees and a recorded fact. A missing result does not prove that the effect never happened. |
 | Wait, watch, mailbox | A condition for resumption, a standing subscription, and the pending messages for that session. Ending a turn can leave a wait active. |
 | Projection | A view derived from journal facts. Historical `ansi.job.*` event names and `job-*` keys are persisted identities. Keep them stable. |
+
+## Local test loop
+
+Use the stable Rust toolchain (workspace minimum 1.91) with rustfmt and
+Clippy, a C compiler, CMake, Git and Bash. Use Python 3.10+ for the SDK.
+Run `cargo fetch --locked` once with network access before setting
+`CARGO_NET_OFFLINE=true`. No provider keys or VM setup are needed for the
+scripted tests. From a clean checkout run `scripts/dev demo`. Look for
+passing deadline and cancellation cases. The temporary databases go away
+when the tests exit.
+
+| Command | Underlying check |
+| --- | --- |
+| `scripts/dev demo` | `cargo test --locked -p ansi-host --lib runtime::tests::script::scripted_ -- --nocapture` |
+| `scripts/dev runtime tests::parking` | `cargo test --locked -p ansi-host --lib runtime::tests::parking`. Omit the filter for the full runtime. |
+| `scripts/dev unit` | `cargo test --locked -p ansi-session -p ansi-agent -p ansi-dispatch --lib` |
+| `scripts/dev protocol` | `cargo build --locked`, then `ANSI_TEST_PYTHON_SDK=1 cargo test --locked -p ansi-cli --test namespace` and Python unittest discovery under sdk/python. |
+| `scripts/dev check` | `cargo fmt --all -- --check` and the workspace Clippy command in CI. |
+| `scripts/dev integration` | `ANSI_TEST_PYTHON_SDK=1 cargo test --workspace --all-targets --locked`. Install zsh too. |
+
+The protocol tests bind loopback sockets. If a binary is missing, build the
+default workspace members together. For a failed script, replay its test
+name with `cargo test -p ansi-host --lib NAME -- --nocapture`. Keep the
+claim trace in the issue. Run `cargo test --workspace --doc --locked`
+separately. Live provider and real VM exercises require the additional
+configuration described in the [README](../../README.md).
