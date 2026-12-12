@@ -98,8 +98,15 @@ pub fn answer_session_read(
     params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
     let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+    answer_parsed_read(dispatch, &envelope.request)
+}
+
+pub(crate) fn answer_parsed_read(
+    dispatch: &Dispatch,
+    request: &crate::SessionRequest,
+) -> Result<Value, RuntimeError> {
     let children = crate::runtime_services::delegations(dispatch)?;
-    session_read(dispatch, &children, &envelope.request)
+    session_read(dispatch, &children, request)
 }
 
 /// Reports a native runtime failure: what went wrong, and the lower-level
@@ -503,10 +510,10 @@ impl Runtime {
     /// client under `sessions/`.
     pub(crate) fn session_directories(&self) -> Arc<crate::agents::Directories> {
         let control_sender = self.sender.clone();
-        let control: crate::agents::SessionControl = Arc::new(move |params| {
+        let control: crate::agents::SessionControl = Arc::new(move |envelope| {
             let (reply, receiver) = mpsc::channel();
             control_sender
-                .send(RuntimeCommand::SessionControl { params, reply })
+                .send(RuntimeCommand::SessionControl { envelope, reply })
                 .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
             receiver
                 .recv()
@@ -748,7 +755,14 @@ impl Runtime {
         &self,
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
-        self.request(|reply| RuntimeCommand::SessionControl { params, reply })
+        self.session_request(crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?)
+    }
+
+    pub(crate) fn session_request(
+        &self,
+        envelope: crate::SessionEnvelope,
+    ) -> Result<Value, RuntimeError> {
+        self.request(|reply| RuntimeCommand::SessionControl { envelope, reply })
     }
 
     /// Returns durable queue and timer state.

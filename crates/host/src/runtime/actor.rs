@@ -19,7 +19,7 @@ pub(super) use refresh::*;
 #[allow(clippy::large_enum_variant)]
 pub(super) enum RuntimeCommand {
     SessionControl {
-        params: Map<String, Value>,
+        envelope: crate::SessionEnvelope,
         reply: mpsc::Sender<Result<Value, RuntimeError>>,
     },
     ServeProject {

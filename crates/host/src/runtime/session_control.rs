@@ -108,13 +108,13 @@ pub(super) fn session_read(
 pub(super) fn session_control(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
-    params: Map<String, Value>,
+    envelope: SessionEnvelope,
 ) -> Result<Value, RuntimeError> {
     let SessionEnvelope {
         origin,
         caller_session,
         mut request,
-    } = SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+    } = envelope;
     let children = state.children(dispatch)?;
     if request.is_read() {
         return session_read(dispatch, &children, &request);

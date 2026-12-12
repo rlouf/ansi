@@ -76,8 +76,8 @@ pub(super) fn handle_command(
     batch: &mut Batch,
 ) {
     match command {
-        RuntimeCommand::SessionControl { params, reply } => {
-            let result = session_control(dispatch, state, params);
+        RuntimeCommand::SessionControl { envelope, reply } => {
+            let result = session_control(dispatch, state, envelope);
             if result.is_ok() {
                 batch.changed();
             }

@@ -116,3 +116,48 @@ fn public_child_prefixes_persist_canonical_ids() {
     assert_eq!(cancellations, 1);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn transport_and_actor_agree_on_reads_and_reject_bad_envelopes() {
+    let (_temp, runtime, request) = child_runtime();
+    let child = runtime
+        .session_control(request.as_object().unwrap().clone())
+        .unwrap();
+    for params in [
+        serde_json::json!({"action":"list"}),
+        serde_json::json!({"action":"show","id":child["id"]}),
+    ] {
+        let params = params.as_object().unwrap().clone();
+        assert!(session_read_action(&params));
+        let answer = runtime.session_control(params.clone()).unwrap();
+        assert_eq!(
+            runtime
+                .query(move |db| answer_session_read(db, params))
+                .unwrap()
+                .unwrap(),
+            answer
+        );
+    }
+    for bad in [
+        serde_json::json!({"action":"send","id":"child","text":""}),
+        serde_json::json!({"action":"list","origin":1}),
+        serde_json::json!({"action":"unknown"}),
+    ] {
+        let bad = bad.as_object().unwrap().clone();
+        assert!(!session_read_action(&bad));
+        let err = runtime.session_control(bad.clone()).unwrap_err();
+        let other = runtime
+            .query(move |db| answer_session_read(db, bad))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), other.to_string());
+    }
+    let params = request.as_object().unwrap().clone();
+    assert!(
+        runtime
+            .query(move |db| answer_session_read(db, params))
+            .unwrap()
+            .is_err()
+    );
+    runtime.shutdown().unwrap();
+}

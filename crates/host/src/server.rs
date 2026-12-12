@@ -221,12 +221,13 @@ impl ApplicationState {
                 "the request origin is set by the runtime, not by clients",
             ));
         }
-        if crate::runtime::session_read_action(&params) {
-            return self
-                .readers
-                .read_runtime(|dispatch| crate::runtime::answer_session_read(dispatch, params))?;
+        let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+        if envelope.request.is_read() {
+            return self.readers.read_runtime(|dispatch| {
+                crate::runtime::answer_parsed_read(dispatch, &envelope.request)
+            })?;
         }
-        self.runtime.session_control(params)
+        self.runtime.session_request(envelope)
     }
 
     /// The runtime's identity and what it serves: the active project's
