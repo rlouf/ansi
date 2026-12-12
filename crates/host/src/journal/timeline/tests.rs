@@ -89,7 +89,9 @@ fn session_timeline_stops_before_the_triggering_event() {
         .find(|event| event.id == "evt-2")
         .expect("third event");
 
-    let timeline = session_timeline(&dispatch, "session-1", third.cursor).expect("timeline");
+    let timeline = session_history(&dispatch, "session-1", third.cursor)
+        .expect("timeline")
+        .timeline;
 
     assert_eq!(timeline.len(), 2);
     assert_eq!(timeline[0]["content"], "first");

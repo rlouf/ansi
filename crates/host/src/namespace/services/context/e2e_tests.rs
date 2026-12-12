@@ -23,7 +23,7 @@ use crate::context_state::{session_allowed_objects, session_context_state};
 use crate::journal_read::SharedReaders;
 use crate::services::context::{ContextBackend, ContextRunMeta};
 use crate::services::namespace::Namespace;
-use crate::timeline::{FORK_EVENT, session_timeline};
+use crate::timeline::{FORK_EVENT, SessionHistory, session_history};
 use crate::{ProjectRevision, Runtime, SystemClock, UuidIdSource};
 
 struct ScriptedModel {
@@ -476,9 +476,14 @@ async fn end_to_end_intra_turn_cross_turn_fork_restore_and_session_confinement()
         .last()
         .and_then(|e| e.cursor)
         .unwrap();
-    let turn2_timeline =
-        session_timeline(&dispatch, session_id, Some(turn2_cursor.saturating_add(1))).unwrap();
-    let turn2_context = session_context_state(&dispatch, session_id, None).unwrap();
+    let SessionHistory {
+        timeline: turn2_timeline,
+        context_state: turn2_context,
+    } = session_history(&dispatch, session_id, Some(turn2_cursor.saturating_add(1))).unwrap();
+    assert_eq!(
+        turn2_context,
+        session_context_state(&dispatch, session_id, None).unwrap()
+    );
     assert_eq!(turn2_context.compactions.len(), 1);
     assert_eq!(turn2_context.compactions[0].object_id, sum_id);
     assert_eq!(turn2_context.pins.len(), 1);

@@ -257,9 +257,10 @@ fn build_agent_task(
         .as_str()
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
-    let timeline = timeline::session_timeline(dispatch, &session_id, event.cursor)?;
-    let context_state =
-        crate::context_state::session_context_state(dispatch, &session_id, event.cursor)?;
+    let timeline::SessionHistory {
+        timeline,
+        context_state,
+    } = timeline::session_history(dispatch, &session_id, event.cursor)?;
     let invocation = InvocationContext::from_value(
         if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
             event.payload.get("context")
