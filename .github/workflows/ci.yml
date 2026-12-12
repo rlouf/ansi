@@ -64,6 +64,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo +stable doc --workspace --no-deps --locked
+      - name: Check routing globs against CPython
+        run: python3 tests/verification/fnmatch_reference.py
       - name: Run ShellCheck
         run: git ls-files '*.sh' '*.bash' | xargs shellcheck --severity=warning
 
