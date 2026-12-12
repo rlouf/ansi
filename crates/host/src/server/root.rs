@@ -463,21 +463,6 @@ struct Sessions {
 }
 
 impl Sessions {
-    /// Every id a client may name: sessions, sessions with a first turn,
-    /// and children whose setup never finished; and the names sessions go by.
-    fn known(&self) -> io::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
-        read(&self.state, |dispatch| {
-            let projection = crate::Projection::new(dispatch);
-            let mut ids: std::collections::BTreeSet<String> = dispatch
-                .list_sessions()?
-                .iter()
-                .map(|session| session.session_id().as_str().to_owned())
-                .collect();
-            ids.extend(projection.first_turns()?.into_keys());
-            Ok((ids.into_iter().collect(), projection.session_names()?))
-        })
-    }
-
     /// `sessions/index`: one line per session, what a picker or a resume
     /// needs, computed in one pass.
     fn index(&self) -> Entry {
@@ -524,25 +509,18 @@ impl Listing for Sessions {
         if name == "index" {
             return Ok(Some(self.index()));
         }
-        let (ids, names) = self.known()?;
-        if ids.iter().any(|id| id == name) {
-            return Ok(Some(self.directories.session(name)?));
-        }
-        let mut selected: Option<&str> = None;
-        for id in &ids {
-            if !id.starts_with(name) && names.get(id).map(String::as_str) != Some(name) {
-                continue;
-            }
-            if selected.is_some() {
+        let selector = name.to_owned();
+        match read(&self.state, move |dispatch| {
+            crate::runtime::Selector::Named(&selector).select(dispatch)
+        })? {
+            crate::Selection::Unique(id) => return Ok(Some(self.directories.session(&id)?)),
+            crate::Selection::Ambiguous => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("ambiguous session ID {name:?}; use a longer prefix"),
                 ));
             }
-            selected = Some(id);
-        }
-        if let Some(id) = selected {
-            return Ok(Some(self.directories.session(id)?));
+            crate::Selection::None => {}
         }
         let minted = (name.starts_with("session-") || name.starts_with("shell-"))
             && name.len() <= 128

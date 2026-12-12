@@ -477,6 +477,18 @@ fn session_fact_and_admission_examples_work_on_a_live_attachment() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert!(entries.len() >= 2, "{entries:?}");
+
+    // The child has a session- id. An exact parent name must take
+    // precedence over that prefix when walking from the root.
+    client
+        .call(
+            "sessions/self/ctl",
+            b"{\"op\":\"name\",\"name\":\"session-\"}\n",
+        )
+        .unwrap();
+    let status: Value =
+        serde_json::from_slice(&root.read("sessions/session-/status").unwrap()).unwrap();
+    assert_eq!(status["id"], "a");
 }
 
 #[test]

@@ -50,21 +50,15 @@ impl<'a> Selector<'a> {
         self,
         dispatch: &Dispatch,
     ) -> Result<crate::Selection, ansi_dispatch::DispatchError> {
-        let mut ids = BTreeSet::new();
-        for session in dispatch.list_sessions()? {
-            ids.insert(session.session_id().as_str().to_owned());
-        }
-        let mut names = BTreeMap::new();
-        if matches!(self, Self::Named(_)) {
-            let projection = crate::Projection::new(dispatch);
-            names = projection.session_names()?;
-            for id in projection.first_turns()?.keys() {
-                ids.insert(id.clone());
-            }
-        }
-        let candidates = ids
-            .iter()
-            .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
+        let sessions = dispatch.list_sessions()?;
+        let names = match self {
+            Self::Named(_) => crate::Projection::new(dispatch).session_names()?,
+            Self::Existing(_) => BTreeMap::new(),
+        };
+        let candidates = sessions.iter().map(|session| {
+            let id = session.session_id().as_str();
+            (id, names.get(id).map(String::as_str))
+        });
         Ok(crate::select_session(candidates, self.text()))
     }
 
