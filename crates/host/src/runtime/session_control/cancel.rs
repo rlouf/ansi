@@ -176,12 +176,8 @@ pub(super) fn cancel(
         ),
     };
     let sessions = cancel_child_turns(dispatch, descendants.as_ref(), roots, why)?;
-    for active in state.active_agents.values() {
-        if sessions.contains(&active.session) || run.as_ref() == Some(&active.run) {
-            let _cancelled = active
-                .cancellation
-                .cancel(ansi_agent::AbortReason::Cancelled);
-        }
-    }
+    state
+        .workers
+        .cancel(|active| sessions.contains(&active.session) || run.as_ref() == Some(&active.run));
     Ok(())
 }

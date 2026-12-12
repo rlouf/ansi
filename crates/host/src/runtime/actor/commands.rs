@@ -144,7 +144,7 @@ pub(super) fn handle_command(
             execution,
             retry_policy,
         } => {
-            if state.active_agents.contains_key(claim.token().as_str()) {
+            if state.workers.owns(&claim) {
                 state
                     .pending_completions
                     .push((claim, execution, retry_policy));
@@ -155,21 +155,11 @@ pub(super) fn handle_command(
             message,
             reply,
         } => {
-            let active = state
-                .active_agents
-                .values()
-                .any(|agent| agent.session == session_id);
-            if active {
-                state
-                    .steer_inboxes
-                    .entry(session_id)
-                    .or_default()
-                    .push(message);
-            }
+            let active = state.workers.steer(session_id, message);
             let _sent = reply.send(active);
         }
         RuntimeCommand::DrainSteer { session_id, reply } => {
-            let drained = state.steer_inboxes.remove(&session_id).unwrap_or_default();
+            let drained = state.workers.drain(&session_id);
             let _sent = reply.send(drained);
         }
         RuntimeCommand::Query { query } => {
@@ -199,11 +189,7 @@ fn serve_project(
 /// last of it finish.
 fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), RuntimeError>>) {
     state.stopping = Some(reply);
-    for active in state.active_agents.values() {
-        let _cancelled = active
-            .cancellation
-            .cancel(ansi_agent::AbortReason::Cancelled);
-    }
+    state.workers.cancel(|_| true);
 }
 
 /// Keeps terminal proposals owned until persistence succeeds, without rerunning workers.
@@ -219,8 +205,7 @@ pub(super) fn finish_pending_agents(
     for (claim, execution, retry_policy) in std::mem::take(&mut state.pending_completions) {
         match persist_agent_outcome(dispatch, &claim, &execution, retry_policy) {
             Ok(changed) => {
-                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
-                    state.steer_inboxes.remove(&active.session);
+                if let Some(active) = state.workers.finish(&claim) {
                     let _joined = active.thread.join();
                 }
                 batch.refresh = true;

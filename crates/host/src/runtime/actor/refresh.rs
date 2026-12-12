@@ -51,18 +51,18 @@ pub(in crate::runtime) fn fill_agent_lane(
     loop {
         let (active, capacity) = match lane {
             QueueLane::Interactive => (
-                active_in_lane(state, QueueLane::Interactive),
+                state.workers.count(QueueLane::Interactive),
                 state.lanes.interactive,
             ),
             QueueLane::Delegated => (
-                active_in_lane(state, QueueLane::Delegated),
+                state.workers.count(QueueLane::Delegated),
                 state.lanes.delegated,
             ),
             QueueLane::Background => (
-                active_in_lane(state, QueueLane::Background),
+                state.workers.count(QueueLane::Background),
                 state.lanes.background,
             ),
-            QueueLane::Any => (state.active_agents.len(), state.lanes.capacity()),
+            QueueLane::Any => (state.workers.count(QueueLane::Any), state.lanes.capacity()),
         };
         if active >= capacity {
             if lane == QueueLane::Interactive {
@@ -173,19 +173,16 @@ pub(in crate::runtime) fn fill_agent_lane(
                 continue;
             }
         };
-        state.active_agents.insert(
-            claim.token().as_str().to_owned(),
-            ActiveAgent {
-                claim,
-                cancellation,
-                heartbeat_at_ms: now_ms.saturating_add(state.lanes.heartbeat_ms),
-                thread,
-                lane,
-                session,
-                run,
-                lease_failure: None,
-            },
-        );
+        state.workers.register(ActiveAgent {
+            claim,
+            cancellation,
+            heartbeat_at_ms: now_ms.saturating_add(state.lanes.heartbeat_ms),
+            thread,
+            lane,
+            session,
+            run,
+            lease_failure: None,
+        });
     }
     Ok(claimed)
 }
@@ -194,19 +191,12 @@ pub(in crate::runtime) fn saturated_delegated_sessions(
     dispatch: &Dispatch,
     state: &ActorState,
 ) -> Result<BTreeSet<String>, RuntimeError> {
-    if !state
-        .active_agents
-        .values()
-        .any(|active| active.lane == QueueLane::Delegated)
-    {
+    if state.workers.count(QueueLane::Delegated) == 0 {
         return Ok(BTreeSet::new());
     }
     let children = state.children(dispatch)?;
     let mut active_per_root: BTreeMap<&str, usize> = BTreeMap::new();
-    for active in state.active_agents.values() {
-        if active.lane != QueueLane::Delegated {
-            continue;
-        }
+    for active in state.workers.delegated() {
         if let Some(child) = children
             .iter()
             .find(|child| child.session_id == active.session)
@@ -225,14 +215,6 @@ pub(in crate::runtime) fn saturated_delegated_sessions(
         }
     }
     Ok(excluded)
-}
-
-pub(in crate::runtime) fn active_in_lane(state: &ActorState, lane: QueueLane) -> usize {
-    state
-        .active_agents
-        .values()
-        .filter(|active| active.lane == lane)
-        .count()
 }
 
 pub(in crate::runtime) fn build_agent_task(
@@ -474,10 +456,7 @@ pub(in crate::runtime) fn renew_due_agents(
     let now_ms = current_time_ms()?;
     let mut changed = false;
     let mut failure = None;
-    for active in state.active_agents.values_mut() {
-        if active.heartbeat_at_ms > now_ms {
-            continue;
-        }
+    for active in state.workers.due(now_ms) {
         match renew_agent(dispatch, active, now_ms, state.lanes.heartbeat_ms) {
             Ok(()) => changed = true,
             Err(error) => {
@@ -629,7 +608,7 @@ pub(in crate::runtime) fn status(
     Ok(RuntimeStatus {
         wake_epoch: wake.epoch(),
         queue,
-        active_agents: state.active_agents.len(),
+        active_agents: state.workers.count(QueueLane::Any),
         agent_capacity: state.lanes.capacity(),
         active_waits,
         pending_publications,

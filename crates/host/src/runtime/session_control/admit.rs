@@ -152,12 +152,7 @@ pub(super) fn admit_child(
     };
     let now = current_time_ms()?;
     let active_parent = matches!(origin, AdmissionOrigin::Namespace)
-        .then(|| {
-            state
-                .active_agents
-                .values()
-                .find(|active| active.session == parent)
-        })
+        .then(|| state.workers.session(parent))
         .flatten();
     if let Some(active) = active_parent {
         let cancel_requested = dispatch

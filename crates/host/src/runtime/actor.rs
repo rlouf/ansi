@@ -19,6 +19,7 @@ mod commands;
 mod dead_end;
 mod ingress;
 mod refresh;
+mod workers;
 use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
 pub(super) use dead_end::dead_end;
 pub(super) use ingress::*;
@@ -99,13 +100,12 @@ pub(super) enum RuntimeCommand {
 /// Everything the actor owns between commands.
 pub(super) struct ActorState {
     pub(super) project: ServedProject,
-    pub(super) active_agents: BTreeMap<String, ActiveAgent>,
+    pub(super) workers: workers::Workers,
     /// Retains exited workers until their outcome or cancellation is durable.
     pub(super) pending_completions: Vec<(QueueClaim, AgentExecution, RetryPolicy)>,
     /// Replays durable ANSI events after restart without repeating matched waits.
     /// What the delivery passes have already read of the journal.
     pub(super) mail: ansi_dispatch::MailScan,
-    pub(super) steer_inboxes: BTreeMap<String, Vec<ansi_agent::SteerMessage>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     /// Child facts folded from the journal once, then advanced by cursor.
@@ -354,10 +354,9 @@ pub(super) fn run_actor(config: ActorConfig) {
     } = config;
     let mut state = ActorState {
         project,
-        active_agents: BTreeMap::new(),
+        workers: workers::Workers::default(),
         pending_completions: Vec::new(),
         mail: ansi_dispatch::MailScan::default(),
-        steer_inboxes: BTreeMap::new(),
         lanes,
         index: std::cell::RefCell::default(),
         stopping: None,
@@ -488,9 +487,8 @@ pub(super) fn run_actor(config: ActorConfig) {
         if state.stopping.is_some() {
             for (claim, _execution, _retry_policy) in std::mem::take(&mut state.pending_completions)
             {
-                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
+                if let Some(active) = state.workers.finish(&claim) {
                     let _joined = active.thread.join();
-                    state.steer_inboxes.remove(&active.session);
                     let outcome = match active.lease_failure {
                         Some(_reason) => "cancellation",
                         None => "completion",
@@ -504,7 +502,7 @@ pub(super) fn run_actor(config: ActorConfig) {
                 }
             }
         }
-        if state.stopping.is_some() && state.active_agents.is_empty() {
+        if state.stopping.is_some() && state.workers.count(QueueLane::Any) == 0 {
             if let Some(reply) = state.stopping.take() {
                 let result = match shutdown_error {
                     Some(error) => {
@@ -587,11 +585,7 @@ pub(super) fn next_actor_deadline(
         return Ok(Some(now_ms));
     }
     let durable = dispatch.next_deadline_ms(now_ms)?;
-    let agent_heartbeat = state
-        .active_agents
-        .values()
-        .map(|active| active.heartbeat_at_ms)
-        .min();
+    let agent_heartbeat = state.workers.next_heartbeat();
     Ok([
         durable,
         agent_heartbeat,

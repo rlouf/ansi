@@ -22,17 +22,13 @@ pub(in crate::runtime) fn dead_end(
     target: &str,
 ) -> Result<Option<String>, RuntimeError> {
     let Some(holder) = state
-        .active_agents
-        .values()
-        .find(|active| active.session == reader && active.lane == QueueLane::Delegated)
+        .workers
+        .session(reader)
+        .filter(|a| a.lane == QueueLane::Delegated)
     else {
         return Ok(None);
     };
-    if state
-        .active_agents
-        .values()
-        .any(|active| active.session == target)
-    {
+    if state.workers.session(target).is_some() {
         return Ok(None);
     }
     let Ok(target_id) = target.parse::<ansi_dispatch::SessionId>() else {
@@ -63,7 +59,7 @@ pub(in crate::runtime) fn dead_end(
             "it needs the lock {key:?}, which this turn holds"
         )));
     }
-    if active_in_lane(state, QueueLane::Delegated) >= state.lanes.delegated {
+    if state.workers.count(QueueLane::Delegated) >= state.lanes.delegated {
         return Ok(Some(
             "no delegated slot is free for it while this turn holds one".to_owned(),
         ));
