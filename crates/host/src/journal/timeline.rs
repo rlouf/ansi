@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use ansi_dispatch::Dispatch;
-use ansi_journal::{Event, EventFilter};
+use ansi_journal::Event;
 use serde_json::{Map, Value};
 
 use crate::RuntimeError;
@@ -16,11 +16,11 @@ use crate::event_types::{ANSI_EVENT_PREFIX, JOB_JOINED, RUNTIME_EVENT_PREFIX};
 
 const USER_MESSAGE_EVENT: &str = ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED;
 pub use ansi_session::timeline::{FORK_EVENT, SHELL_COMMAND_EVENT};
-/// Walks a session's committed events in cursor order, recursively expanding
+/// Walks non-runtime events in cursor order, recursively expanding
 /// [`FORK_EVENT`] boundaries into ancestor sessions with cycle protection.
 ///
 /// When `before` is `Some(cursor)`, only events strictly before `cursor` are
-/// visited; when `None`, all committed events on the session are visited.
+/// visited. Without a cutoff the walk includes the latest committed history.
 ///
 /// # Errors
 ///
@@ -45,12 +45,7 @@ fn walk_session_history_inner(
     if !visited.insert(session_id.to_owned()) {
         return Ok(());
     }
-    let events = dispatch.list_events(&EventFilter {
-        session_id: Some(session_id.to_owned()),
-        before_cursor: before,
-        ..EventFilter::default()
-    })?;
-    for event in events {
+    for event in dispatch.list_session_history(session_id, before)? {
         if event.event_type == FORK_EVENT {
             let parent = event
                 .payload

@@ -1,4 +1,4 @@
-use ansi_journal::DraftEvent;
+use ansi_journal::{DraftEvent, EventFilter};
 use serde_json::json;
 
 use super::*;
@@ -63,32 +63,35 @@ fn user_messages_and_agent_events_become_timeline_entries() {
 #[test]
 fn session_timeline_stops_before_the_triggering_event() {
     let mut dispatch = Dispatch::open_in_memory().expect("in-memory dispatch");
-    for (index, message) in ["first", "second", "third"].iter().enumerate() {
-        let event = Event::from_draft(
-            &format!("evt-{index}"),
-            1_000 + index as i64,
-            DraftEvent {
-                event_type: "session.message.requested".to_owned(),
-                source: "user".to_owned(),
-                payload: json!({"message": message}).as_object().cloned().unwrap(),
-                idempotency_key: None,
-                caused_by: None,
-                session_id: Some("session-1".to_owned()),
-                run_id: None,
-                turn_id: None,
-            },
-        );
+    for mut fact in [
+        event("evt-0", USER_MESSAGE_EVENT, json!({"message":"first"}), 0),
+        event("ignored", "runtime.internal", json!({}), 0),
+        event("evt-1", USER_MESSAGE_EVENT, json!({"message":"second"}), 0),
+        event("evt-2", USER_MESSAGE_EVENT, json!({"message":"third"}), 0),
+        event("external", "Runtime.changed", json!({}), 0),
+    ] {
+        fact.cursor = None;
         dispatch
-            .append_trusted_event(event)
+            .append_trusted_event(fact)
             .expect("event is appended");
     }
-    let third = dispatch
-        .list_events(&EventFilter::default())
-        .expect("events")
-        .into_iter()
-        .find(|event| event.id == "evt-2")
-        .expect("third event");
-
+    let all = dispatch.list_events(&EventFilter::default()).unwrap();
+    assert_eq!(all.len(), 5);
+    for before in [Some(0), all[3].cursor, Some(u64::MAX), None] {
+        let expected = all
+            .iter()
+            .filter(|e| {
+                !e.event_type.starts_with(RUNTIME_EVENT_PREFIX)
+                    && before.is_none_or(|cutoff| e.cursor.unwrap() < cutoff)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            dispatch.list_session_history("session-1", before).unwrap(),
+            expected
+        );
+    }
+    let third = &all[3];
     let timeline = session_history(&dispatch, "session-1", third.cursor)
         .expect("timeline")
         .timeline;

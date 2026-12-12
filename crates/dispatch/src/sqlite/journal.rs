@@ -152,6 +152,36 @@ impl Dispatch {
         Ok(events)
     }
 
+    /// Lists the non-runtime events in one session before an exclusive
+    /// cursor, in journal order. Timeline and context projections never
+    /// consume runtime lifecycle facts, so omit them before decoding JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a selected entry is malformed.
+    pub fn list_session_history(
+        &self,
+        session_id: &str,
+        before: Option<u64>,
+    ) -> Result<Vec<Event>, DispatchError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal_entries
+             WHERE session_id = ?1 AND cursor <= ?2 AND event_type NOT GLOB ?3
+             ORDER BY cursor"
+        );
+        let through = before
+            .and_then(|cursor| i64::try_from(cursor.saturating_sub(1)).ok())
+            .unwrap_or(i64::MAX);
+        let runtime = format!("{}*", ansi_protocol::event_types::RUNTIME_EVENT_PREFIX);
+        let read = |error| database_error("read session history", error);
+        let mut stmt = self.connection.prepare(&sql).map_err(read)?;
+        let rows = stmt
+            .query_map(params![session_id, through, runtime], StoredEntry::from_row)
+            .map_err(read)?;
+        rows.map(|row| Ok(row.map_err(read)?.into_entry()?.event))
+            .collect()
+    }
+
     /// Returns cursor-ordered direct causal children.
     ///
     /// # Errors
