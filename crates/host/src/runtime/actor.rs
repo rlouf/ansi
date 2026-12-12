@@ -16,11 +16,13 @@ fn monotonic_now() -> Instant {
 }
 
 mod commands;
+mod completion;
+pub(super) use completion::*;
 mod dead_end;
 mod ingress;
 mod refresh;
 mod workers;
-use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
+use commands::{ACTOR_BATCH, Batch, handle_command};
 pub(super) use dead_end::dead_end;
 pub(super) use ingress::*;
 pub(super) use refresh::*;
@@ -102,7 +104,7 @@ pub(super) struct ActorState {
     pub(super) project: ServedProject,
     pub(super) workers: workers::Workers,
     /// Retains exited workers until their outcome or cancellation is durable.
-    pub(super) pending_completions: Vec<(QueueClaim, AgentExecution, RetryPolicy)>,
+    completions: Completions,
     /// Replays durable ANSI events after restart without repeating matched waits.
     /// What the delivery passes have already read of the journal.
     pub(super) mail: ansi_dispatch::MailScan,
@@ -355,7 +357,7 @@ pub(super) fn run_actor(config: ActorConfig) {
     let mut state = ActorState {
         project,
         workers: workers::Workers::default(),
-        pending_completions: Vec::new(),
+        completions: Completions::default(),
         mail: ansi_dispatch::MailScan::default(),
         lanes,
         index: std::cell::RefCell::default(),
@@ -485,21 +487,11 @@ pub(super) fn run_actor(config: ActorConfig) {
             deferred(&refreshed);
         }
         if state.stopping.is_some() {
-            for (claim, _execution, _retry_policy) in std::mem::take(&mut state.pending_completions)
+            if let Some(error) = state
+                .completions
+                .stop(&mut state.workers, &maintenance.pending_error())
             {
-                if let Some(active) = state.workers.finish(&claim) {
-                    let _joined = active.thread.join();
-                    let outcome = match active.lease_failure {
-                        Some(_reason) => "cancellation",
-                        None => "completion",
-                    };
-                    shutdown_error = Some(format!(
-                        "stopped with an unpersisted {outcome} for session {} (queue item {}): {}",
-                        active.session,
-                        claim.queue_item_id(),
-                        maintenance.pending_error(),
-                    ));
-                }
+                shutdown_error = Some(error);
             }
         }
         if state.stopping.is_some() && state.workers.count(QueueLane::Any) == 0 {

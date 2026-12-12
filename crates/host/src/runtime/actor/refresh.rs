@@ -1,6 +1,5 @@
 //! The refresh pass: after each batch of commands the actor advances due
-//! work, fills its lanes with claimable turns, starts agent runs, commits
-//! or fails what they return, renews the leases of those still running,
+//! work, fills its lanes with claimable turns, starts agent runs,
 //! routes what nothing claimed, and reports its status.
 
 use super::*;
@@ -325,66 +324,6 @@ pub(in crate::runtime) fn build_agent_task(
     })
 }
 
-pub(in crate::runtime) fn commit_agent_execution(
-    dispatch: &mut Dispatch,
-    claim: &QueueClaim,
-    execution: &AgentExecution,
-    retry_policy: RetryPolicy,
-) -> Result<bool, RuntimeError> {
-    let now_ms = current_time_ms()?;
-    match execution {
-        AgentExecution::Completed(completion) => {
-            let mut identities = Vec::with_capacity(completion.controls().len() + 2);
-            for _ in 0..completion.controls().len() + 2 {
-                identities.push(runtime_identity(now_ms));
-            }
-            let events =
-                dispatch.complete_claimed_attempt(claim, now_ms, &identities, completion)?;
-            Ok(!events.is_empty())
-        }
-        AgentExecution::Failed(error) => fail_claimed_agent_with_code(
-            dispatch,
-            claim,
-            retry_policy,
-            error.detail.clone(),
-            error.code,
-        ),
-    }
-}
-
-pub(in crate::runtime) fn fail_claimed_agent(
-    dispatch: &mut Dispatch,
-    claim: &QueueClaim,
-    retry_policy: RetryPolicy,
-    detail: String,
-) -> Result<bool, RuntimeError> {
-    fail_claimed_agent_with_code(
-        dispatch,
-        claim,
-        retry_policy,
-        detail,
-        AttemptFailureCode::AgentExecutionFailed,
-    )
-}
-
-pub(in crate::runtime) fn fail_claimed_agent_with_code(
-    dispatch: &mut Dispatch,
-    claim: &QueueClaim,
-    retry_policy: RetryPolicy,
-    detail: String,
-    code: AttemptFailureCode,
-) -> Result<bool, RuntimeError> {
-    let now_ms = current_time_ms()?;
-    let failure = AttemptFailure::new(format_timestamp(now_ms)?, detail, code, retry_policy);
-    let events = dispatch.fail_claimed_attempt(
-        claim,
-        now_ms,
-        [runtime_identity(now_ms), runtime_identity(now_ms)],
-        &failure,
-    )?;
-    Ok(!events.is_empty())
-}
-
 pub(in crate::runtime) fn retry_policy_for_agent(
     agent_id: &str,
     revision: &ProjectRevision,
@@ -447,95 +386,6 @@ pub(in crate::runtime) fn recover_abandoned_attempts(
         }
         recovered = true;
     }
-}
-
-pub(in crate::runtime) fn renew_due_agents(
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-) -> Result<bool, RuntimeError> {
-    let now_ms = current_time_ms()?;
-    let mut changed = false;
-    let mut failure = None;
-    for active in state.workers.due(now_ms) {
-        match renew_agent(dispatch, active, now_ms, state.lanes.heartbeat_ms) {
-            Ok(()) => changed = true,
-            Err(error) => {
-                if failure.is_none() {
-                    failure = Some(error);
-                }
-            }
-        }
-    }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(changed),
-    }
-}
-
-fn renew_agent(
-    dispatch: &mut Dispatch,
-    active: &mut ActiveAgent,
-    now_ms: i64,
-    heartbeat_ms: i64,
-) -> Result<(), RuntimeError> {
-    if active.lease_failure.is_none() {
-        match dispatch.renew_claim(&active.claim, AGENT_LEASE_MS, now_ms) {
-            Ok(true) => {
-                active.heartbeat_at_ms = now_ms.saturating_add(heartbeat_ms);
-                return Ok(());
-            }
-            Ok(false) => {
-                active.lease_failure =
-                    Some("runtime lease expired; inspect before continuing".to_owned());
-            }
-            Err(error) => {
-                active.lease_failure = Some(format!("runtime lease renewal failed: {error}"));
-                let _cancelled = active
-                    .cancellation
-                    .cancel(ansi_agent::AbortReason::Cancelled);
-                return Err(RuntimeError::from(error).context(&format!(
-                    "session {} (queue item {})",
-                    active.session,
-                    active.claim.queue_item_id(),
-                )));
-            }
-        }
-    }
-    let _cancelled = active
-        .cancellation
-        .cancel(ansi_agent::AbortReason::Cancelled);
-    persist_lease_cancellation(dispatch, active, now_ms)?;
-    active.heartbeat_at_ms = now_ms.saturating_add(heartbeat_ms);
-    Ok(())
-}
-
-fn persist_lease_cancellation(
-    dispatch: &mut Dispatch,
-    active: &mut ActiveAgent,
-    now_ms: i64,
-) -> Result<(), RuntimeError> {
-    let Some(reason) = active.lease_failure.as_deref() else {
-        return Ok(());
-    };
-    append_child_fact(
-        dispatch,
-        "interrupted",
-        &active.session,
-        &active.session,
-        serde_json::json!({"run": active.run, "reason": reason}),
-        Some(format!("job-interrupted:{}", active.run)),
-    )?;
-    dispatch.cancel_queue_item(
-        active.claim.queue_item_id(),
-        Some(&active.session),
-        Some(reason),
-        ansi_dispatch::CancellationIdentities::new(
-            runtime_identity(now_ms),
-            runtime_identity(now_ms),
-        ),
-    )?;
-    active.lease_failure = None;
-    Ok(())
 }
 
 /// Resumes every session whose wait is satisfied by what the journal holds.
