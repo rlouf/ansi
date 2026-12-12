@@ -384,14 +384,20 @@ pub fn session_summary(
         waiting = Some(waiting_on(wait));
     }
     let queue_item_id = turn.id().as_str();
-    let mut result = None;
-    for event in projection.session_events(session)? {
-        if event.event_type == crate::event_types::JOB_RESULT
-            && event.payload.get("queue_item_id").and_then(Value::as_str) == Some(queue_item_id)
-        {
-            result = Some(event.payload);
-        }
-    }
+    // A previous turn's result can arrive after this turn's result. Keep
+    // the queue identity check even when reading the newest records first.
+    let result = dispatch
+        .list_events(&EventFilter {
+            event_type: Some(crate::event_types::JOB_RESULT.to_owned()),
+            session_id: Some(session.to_owned()),
+            newest_first: true,
+            ..EventFilter::default()
+        })?
+        .into_iter()
+        .find(|event| {
+            event.payload.get("queue_item_id").and_then(Value::as_str) == Some(queue_item_id)
+        })
+        .map(|event| event.payload);
     Ok(SessionSummary {
         id: session.to_owned(),
         context,

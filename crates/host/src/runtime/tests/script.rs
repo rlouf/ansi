@@ -413,6 +413,41 @@ fn result_counts(runtime: &Runtime) -> (usize, usize) {
 }
 
 #[test]
+fn summary_picks_the_latest_result_for_its_own_turn() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let first = script.submit("solo");
+    let previous = first.item.clone();
+    script.finish(first, vec![]);
+    let second = script.submit("solo");
+    let current = second.item.clone();
+    script.finish(second, vec![]);
+    script
+        .runtime
+        .mutate(move |db| {
+            for (item, text) in [
+                (&current, "draft"),
+                (&current, "final"),
+                (&previous, "late"),
+            ] {
+                append_child_fact(
+                    db,
+                    "result",
+                    "solo",
+                    "solo",
+                    json!({"queue_item_id":item.as_str(),"summary":text}),
+                    None,
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+    let status = script.control(json!({"action":"show","id":"solo"}));
+    assert_eq!(status["result"]["summary"], "final");
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
 fn the_latest_child_turn_joins_once_after_a_failed_join_and_reopen() {
     let dir = TempDir::new().unwrap();
     let mut script = Script::open(dir.path());
