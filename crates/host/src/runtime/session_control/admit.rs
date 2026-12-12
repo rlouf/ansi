@@ -111,19 +111,7 @@ pub(super) fn admit_child(
         required(Some(&admission.agent), "agent")?,
     )?;
     let depth = parent_delegation.map_or(1, |child| child.depth + 1);
-    if depth > limits.max_depth {
-        return Err(RuntimeError::new(format!(
-            "the job tree reached its maximum depth ({})",
-            limits.max_depth
-        )));
-    }
-    let outstanding = tree_outstanding(dispatch, children, root)?;
-    if outstanding >= limits.max_outstanding {
-        return Err(RuntimeError::new(format!(
-            "the job tree reached its outstanding job limit ({})",
-            limits.max_outstanding
-        )));
-    }
+    check_capacity(depth, limits, || tree_outstanding(dispatch, children, root))?;
     let inherited_cwd;
     let cwd = match admission
         .cwd
@@ -257,4 +245,33 @@ pub(super) fn tree_outstanding(
         }
     }
     Ok(count)
+}
+
+// Checking depth first avoids a queue scan for an impossible admission.
+fn check_capacity(
+    depth: usize,
+    limits: crate::runtime_services::TreeLimits,
+    outstanding: impl FnOnce() -> Result<usize, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if depth > limits.max_depth {
+        return Err(RuntimeError::new(format!(
+            "the job tree reached its maximum depth ({})",
+            limits.max_depth
+        )));
+    }
+    if outstanding()? >= limits.max_outstanding {
+        return Err(RuntimeError::new(format!(
+            "the job tree reached its outstanding job limit ({})",
+            limits.max_outstanding
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn capacity_applies_only_to_new_admissions() {
+    let limits = crate::runtime_services::TreeLimits::default();
+    assert!(check_capacity(limits.max_depth + 1, limits, || unreachable!()).is_err());
+    assert!(check_capacity(1, limits, || Ok(limits.max_outstanding)).is_err());
+    assert!(check_capacity(limits.max_depth, limits, || Ok(limits.max_outstanding - 1)).is_ok());
 }
