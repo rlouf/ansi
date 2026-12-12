@@ -15,7 +15,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use ansi_agent::{
-    AgentInvocation, ContextState, PromptBuild, PromptComponent, TIMELINE_TAIL_LIMIT,
+    AgentInvocation, ContextState, ModelInput, PromptBuild, PromptComponent, TIMELINE_TAIL_LIMIT,
     estimated_component_tokens, harness_pin_info, matching_agent_pin, validate_b3_object_id,
 };
 use ansi_ninep::{
@@ -100,14 +100,23 @@ pub(super) struct ContextInner {
 
 pub(super) struct PreparedSnapshot {
     identity: Value,
-    model_input: Value,
-    history: Value,
+    model_input: ModelInput,
+    history: Vec<HistoryEvent>,
+    tail_limit: usize,
+    selected_start: usize,
     transform: Value,
-    max_output: u64,
     pub(super) components: Vec<PromptComponent>,
     pub(super) elided_by_compaction: HashMap<String, Vec<PromptComponent>>,
     // Built on the first read, shared by all four files until the prompt or pins change.
     documents: Option<RenderedContextDocs>,
+}
+
+// Retain only the fields exposed by current.json. The excluded prefix
+// refers to the same events and is serialized only if the file is read.
+#[derive(serde::Serialize)]
+struct HistoryEvent {
+    id: Option<Value>,
+    r#type: Option<Value>,
 }
 
 impl ContextView {
@@ -195,10 +204,14 @@ impl ContextView {
         prompt: &PromptBuild,
         invocation: &AgentInvocation,
     ) -> io::Result<()> {
-        let mut history = Vec::new();
-        for event in &invocation.timeline {
-            history.push(json!({"id": event.get("id"), "type": event.get("type")}));
-        }
+        let history = invocation
+            .timeline
+            .iter()
+            .map(|event| HistoryEvent {
+                id: event.get("id").cloned(),
+                r#type: event.get("type").cloned(),
+            })
+            .collect();
         let tail_limit = invocation
             .timeline_tail_limit
             .unwrap_or(TIMELINE_TAIL_LIMIT);
@@ -218,15 +231,6 @@ impl ContextView {
             "turn_id": invocation.turn_id,
             "source_event_id": invocation.caused_by,
             "prompt_object_id": prompt.prompt_object_id,
-        });
-        let model_input = serde_json::to_value(&prompt.model_input).map_err(io::Error::other)?;
-        let history_value = json!({
-            "input_events": history,
-            "tail_limit": tail_limit,
-            "selected_start_index": start,
-            "excluded_prefix_events": &history[..start],
-            "projection": "Selected events are projected to messages; unmatched tool exchanges and non-message events may be omitted. Component event_index values are relative to the selected history or the current run, as indicated by historical.",
-            "retrieval": "/sessions/self/turns/",
         });
         let transform =
             serde_json::to_value(&invocation.prompt_transform).map_err(io::Error::other)?;
@@ -258,10 +262,11 @@ impl ContextView {
 
         inner.prepared = Some(PreparedSnapshot {
             identity,
-            model_input,
-            history: history_value,
+            model_input: prompt.model_input.clone(),
+            history,
+            tail_limit,
+            selected_start: start,
             transform,
-            max_output: prompt.model_input.max_tokens,
             components: prompt.components.clone(),
             elided_by_compaction: HashMap::new(),
             documents: None,
@@ -543,15 +548,7 @@ impl View for Document {
         let docs = match &prepared.documents {
             Some(docs) => docs,
             None => {
-                let docs = render_documents(
-                    &prepared.identity,
-                    &prepared.model_input,
-                    &prepared.history,
-                    &prepared.transform,
-                    prepared.max_output,
-                    &prepared.components,
-                    context_state,
-                )?;
+                let docs = render_documents(prepared, context_state)?;
                 prepared.documents.insert(docs)
             }
         };
@@ -705,14 +702,19 @@ struct RenderedContextDocs {
 }
 
 fn render_documents(
-    identity: &Value,
-    model_input: &Value,
-    history: &Value,
-    transform: &Value,
-    max_output: u64,
-    components: &[PromptComponent],
+    prepared: &PreparedSnapshot,
     context_state: &ContextState,
 ) -> io::Result<RenderedContextDocs> {
+    let PreparedSnapshot {
+        identity,
+        model_input,
+        history,
+        tail_limit,
+        selected_start,
+        transform,
+        components,
+        ..
+    } = prepared;
     let mut rendered_components = Vec::with_capacity(components.len());
     let mut estimated_input: usize = 0;
     let mut pins = Vec::new();
@@ -819,17 +821,24 @@ fn render_documents(
 
     let mut current = identity.clone();
     current["schema"] = json!("ansi.context.current.v1");
-    current["model_input"] = model_input.clone();
+    current["model_input"] = serde_json::to_value(model_input).map_err(io::Error::other)?;
     current["components"] = Value::Array(rendered_components);
     current["compactions"] = Value::Array(compactions);
-    current["history"] = history.clone();
+    current["history"] = json!({
+        "input_events": history,
+        "tail_limit": tail_limit,
+        "selected_start_index": *selected_start,
+        "excluded_prefix_events": &history[..*selected_start],
+        "projection": "Selected events are projected to messages; unmatched tool exchanges and non-message events may be omitted. Component event_index values are relative to the selected history or the current run, as indicated by historical.",
+        "retrieval": "/sessions/self/turns/",
+    });
     current["transform"] = transform.clone();
     current["tokens"] = json!({
         "input": null,
         "input_source": "unavailable_before_response",
         "estimated_input": estimated_input,
         "context_window": null,
-        "max_output": max_output,
+        "max_output": model_input.max_tokens,
     });
 
     let mut pinned = identity.clone();
