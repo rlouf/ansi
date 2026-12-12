@@ -21,6 +21,7 @@ mod dead_end;
 mod lanes;
 mod mailbox;
 mod parking;
+mod script;
 mod selectors;
 
 fn project(root: &Path) -> ProjectRevision {

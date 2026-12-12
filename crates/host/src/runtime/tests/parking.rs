@@ -157,7 +157,7 @@ fn next_resumed(reports: &mpsc::Receiver<Report>) -> Report {
     }
 }
 
-fn approval() -> DraftEvent {
+pub(super) fn approval() -> DraftEvent {
     DraftEvent {
         event_type: "approval.granted".to_owned(),
         source: "external".to_owned(),

@@ -1,0 +1,196 @@
+//! Exercise the real mailbox, worker threads and store in a chosen order.
+//! A script releases one worker at a time. Only the watchdog uses real time.
+use super::*;
+use ansi_dispatch::{AttemptControl, QueueItemStatus};
+use serde_json::json;
+
+struct Turn {
+    session: String,
+    event: String,
+    item: QueueItemId,
+    release: mpsc::Sender<AgentExecution>,
+}
+
+struct Script {
+    db: PathBuf,
+    clock: Arc<clock::Inputs>,
+    runtime: Runtime,
+    turns: mpsc::Receiver<Turn>,
+    trace: Vec<String>,
+}
+
+impl Script {
+    fn open(root: &Path) -> Self {
+        Self::start(root, clock::Inputs::new())
+    }
+
+    fn start(root: &Path, clock: Arc<clock::Inputs>) -> Self {
+        let db = root.join("ansi.sqlite");
+        let (send, turns) = mpsc::channel();
+        let runner = Arc::new(move |task: AgentTask, _cancel: CancellationToken| {
+            let (release, receive) = mpsc::channel();
+            send.send(Turn {
+                session: task.session_id,
+                event: task.event.event_type,
+                item: task.queue_item_id.parse().unwrap(),
+                release,
+            })
+            .unwrap();
+            receive
+                .recv_timeout(Duration::from_secs(15))
+                .expect("script left worker blocked")
+        });
+        let runtime = clock
+            .start(|| {
+                Runtime::start_with_test_agent_runner(&db, project(&root.join("repo")), runner)
+            })
+            .unwrap();
+        Self {
+            db,
+            clock,
+            runtime,
+            turns,
+            trace: vec![],
+        }
+    }
+
+    fn control(&mut self, command: Value) -> Value {
+        self.trace.push(command.to_string());
+        self.runtime
+            .session_control(command.as_object().unwrap().clone())
+            .unwrap()
+    }
+
+    fn submit(&mut self, id: &str) -> Turn {
+        self.control(json!({"action":"send","agent":"worker","id":id,"text":"run"}));
+        self.claim(id)
+    }
+
+    fn delegate(&mut self, parent: &str) -> Turn {
+        let revision = self.runtime.revision_id.lock().unwrap().clone();
+        let child=self.control(json!({"origin":"namespace","action":"admit","parent":parent,"agent":"worker","revision_id":revision,"key":"child","objective":"work"}));
+        self.claim(child["id"].as_str().unwrap())
+    }
+
+    fn claim(&mut self, id: &str) -> Turn {
+        let turn = self
+            .turns
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("missing claim for {id} after {:?}", self.trace));
+        assert_eq!(turn.session, id, "{:?}", self.trace);
+        self.trace
+            .push(format!("claim {id} {} {}", turn.item, turn.event));
+        turn
+    }
+
+    fn finish(&mut self, turn: Turn, controls: Vec<AttemptControl>) {
+        let item = turn.item;
+        self.trace.push(format!("finish {item}"));
+        let mut wake = self.runtime.subscribe();
+        let now = self.runtime.query(|_| current_time_ms().unwrap()).unwrap();
+        turn.release
+            .send(AgentExecution::Completed(AttemptCompletion::new(
+                &format_timestamp(now).unwrap(),
+                ansi_dispatch::AttemptCompletionDisposition::Succeeded,
+                Map::new(),
+                controls,
+            )))
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for _ in 0..32 {
+                tokio::time::timeout(Duration::from_secs(10), wake.changed())
+                    .await
+                    .unwrap_or_else(|_| panic!("stalled at {item} {:?}", self.trace))
+                    .unwrap();
+                let id = item.clone();
+                let state = self
+                    .runtime
+                    .query(move |db| db.queue_item(&id).unwrap().unwrap().status())
+                    .unwrap();
+                if matches!(
+                    state,
+                    QueueItemStatus::Completed | QueueItemStatus::Cancelled
+                ) {
+                    return;
+                }
+            }
+            panic!("exceeded wake budget at {item} {:?}", self.trace)
+        });
+    }
+
+    fn park(&mut self, turn: Turn, after: Option<i64>) {
+        let now = self.runtime.query(|_| current_time_ms().unwrap()).unwrap();
+        let handle = ansi_dispatch::wait_handle(&turn.item, 0);
+        let watch = format!("watch_{}", turn.item);
+        self.finish(
+            turn,
+            vec![
+                AttemptControl::wait(
+                    handle.to_string(),
+                    "approval.granted",
+                    Map::new(),
+                    after.map(|ms| format_timestamp(now + ms).unwrap()),
+                    0,
+                ),
+                AttemptControl::watch(
+                    watch,
+                    ansi_dispatch::WaitArm::new("note.posted", Map::new(), Map::new()),
+                    1,
+                ),
+            ],
+        );
+    }
+
+    fn drain(&mut self) {
+        self.clock.advance(&self.runtime, 0);
+        let status = self.runtime.status().unwrap();
+        assert_eq!(
+            status.active_agents, 0,
+            "undrained {status:?} {:?}",
+            self.trace
+        );
+        assert!(self.turns.try_recv().is_err(), "{:?}", self.trace);
+    }
+}
+
+#[test]
+fn scripted_wait_deadline_is_repeatable() {
+    let scenario = || {
+        let temp = TempDir::new().unwrap();
+        let mut script = Script::open(temp.path());
+        let turn = script.submit("solo");
+        script.park(turn, Some(1000));
+        script.clock.advance(&script.runtime, 999);
+        script.drain();
+        assert_eq!(script.runtime.status().unwrap().active_waits, 1);
+        script.clock.advance(&script.runtime, 1);
+        let deadline = script.claim("solo");
+        assert!(deadline.event.starts_with("runtime.wait."));
+        script.finish(deadline, vec![]);
+        script.clock.advance(&script.runtime, 1);
+        script.drain();
+        script.runtime.shutdown().unwrap();
+        assert!(script.db.exists());
+        script.trace
+    };
+    assert_eq!(scenario(), scenario());
+}
+
+#[test]
+fn scripted_cancel_before_delivery() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    let root = script.submit("parent");
+    let child = script.delegate("parent");
+    script.park(child, None);
+    script.park(root, None);
+    script.control(json!({"action":"cancel","id":"parent","cascade":true}));
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    script.drain();
+    assert_eq!(script.runtime.status().unwrap().active_waits, 0);
+    script.runtime.shutdown().unwrap();
+}
