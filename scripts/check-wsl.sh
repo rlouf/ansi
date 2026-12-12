@@ -12,8 +12,8 @@ fail() {
     fail 'No read/write access to /dev/kvm. Check its group. For group kvm, run sudo usermod -aG kvm "$USER" and restart WSL.'
 
 case $(uname -m) in
-    x86_64) qemu=qemu-system-x86_64; machine=q35; package=qemu-system-x86 ;;
-    aarch64) qemu=qemu-system-aarch64; machine=virt; package=qemu-system-arm ;;
+    x86_64) qemu='qemu-system-x86_64'; machine=q35; package='qemu-system-x86' ;;
+    aarch64) qemu='qemu-system-aarch64'; machine=virt; package='qemu-system-arm' ;;
     *) fail 'Unsupported Linux architecture.' ;;
 esac
 for tool in curl tar sha256sum timeout "$qemu"; do
