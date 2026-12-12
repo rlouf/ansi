@@ -52,20 +52,19 @@ impl TraceBatch {
             .content_address()
             .map_err(|error| AgentError::trace(error.to_string()))?
             .to_string();
+        let inserted = self.insert_addressed(id.clone(), object);
+        Ok((id, inserted))
+    }
+
+    pub(crate) fn insert_addressed(&mut self, id: String, object: Object) -> bool {
         if let Err(index) = self
             .objects
             .binary_search_by(|row| row.id.as_str().cmp(&id))
         {
-            self.objects.insert(
-                index,
-                AddressedObject {
-                    id: id.clone(),
-                    object,
-                },
-            );
-            return Ok((id, true));
+            self.objects.insert(index, AddressedObject { id, object });
+            return true;
         }
-        Ok((id, false))
+        false
     }
 
     pub(crate) fn insert_derivation(
