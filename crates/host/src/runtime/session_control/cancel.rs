@@ -4,20 +4,10 @@ use super::*;
 pub(super) fn cancel_child_turns(
     dispatch: &mut Dispatch,
     children: &[crate::runtime_services::Delegation],
-    mut sessions: BTreeSet<String>,
+    sessions: BTreeSet<String>,
     reason: &str,
 ) -> Result<BTreeSet<String>, RuntimeError> {
-    loop {
-        let before = sessions.len();
-        for child in children {
-            if sessions.contains(&child.parent_session) {
-                sessions.insert(child.session_id.clone());
-            }
-        }
-        if sessions.len() == before {
-            break;
-        }
-    }
+    let sessions = Tree::new(children).expand(sessions);
     // A subtree that is cancelled stops waiting too: a session parked on a
     // wait would otherwise resume later, into a tree that was told to stop.
     if !children.is_empty() {
@@ -112,12 +102,7 @@ pub(in crate::runtime) fn cancel_turn_tree(
         return Ok(false);
     };
     let delegations = state.children(dispatch)?;
-    let mut children = BTreeSet::new();
-    for child in &delegations {
-        if child.parent_run.as_deref() == Some(run.as_str()) {
-            children.insert(child.session_id.clone());
-        }
-    }
+    let children = Tree::new(&delegations).spawned_by(&run);
     append_child_fact(
         dispatch,
         "run_cancelled",

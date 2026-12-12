@@ -21,6 +21,8 @@ mod results;
 use results::*;
 pub(super) use results::{append_child_fact, record_child_results};
 
+mod tree;
+use tree::Tree;
 mod policy;
 use ansi_dispatch::SessionId;
 use policy::{Caller, Scope};

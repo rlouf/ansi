@@ -68,20 +68,8 @@ pub(in crate::runtime) fn recover_interrupted_children(
     for (_item, session, _run) in &interrupted {
         dead.insert(session.clone());
     }
-    let mut orphaned = BTreeSet::new();
-    loop {
-        let before = orphaned.len();
-        for child in &children {
-            if (dead.contains(&child.parent_session) || orphaned.contains(&child.parent_session))
-                && !dead.contains(&child.session_id)
-            {
-                orphaned.insert(child.session_id.clone());
-            }
-        }
-        if orphaned.len() == before {
-            break;
-        }
-    }
+    let mut orphaned = Tree::new(&children).expand(dead.clone());
+    orphaned.retain(|id| !dead.contains(id));
     // A child parked on a wait has no item in the queue, but would resume
     // later for a parent that is gone. Its wait is cancelled with its turns,
     // and it is then joined as interrupted.
@@ -173,6 +161,7 @@ pub(super) fn recover_session_cancellations(
     delegations: &[crate::runtime_services::Delegation],
     events: &[Event],
 ) -> Result<(), RuntimeError> {
+    let tree = Tree::new(delegations);
     for event in events {
         if event.event_type != crate::event_types::JOB_CANCELLED
             && event.event_type != crate::event_types::JOB_RUN_CANCELLED
@@ -183,36 +172,25 @@ pub(super) fn recover_session_cancellations(
             continue;
         };
         let Some(cutoff) = event.cursor else { continue };
-        let mut sessions = BTreeSet::new();
-        if event.event_type == crate::event_types::JOB_CANCELLED {
-            sessions.insert(session.clone());
+        let roots = if event.event_type == crate::event_types::JOB_CANCELLED {
+            BTreeSet::from([session.clone()])
         } else {
-            for delegation in delegations {
-                if delegation.parent_run.as_deref()
-                    == event.payload.get("run").and_then(Value::as_str)
-                {
-                    sessions.insert(delegation.session_id.clone());
-                }
-            }
-        }
-        if event
+            // A missing run cannot identify the children of a named run.
+            let Some(run) = event.payload.get("run").and_then(Value::as_str) else {
+                continue;
+            };
+            tree.spawned_by(run)
+        };
+        let sessions = if event
             .payload
             .get("tree")
             .and_then(Value::as_bool)
             .unwrap_or(true)
         {
-            loop {
-                let before = sessions.len();
-                for delegation in delegations {
-                    if sessions.contains(&delegation.parent_session) {
-                        sessions.insert(delegation.session_id.clone());
-                    }
-                }
-                if before == sessions.len() {
-                    break;
-                }
-            }
-        }
+            tree.expand(roots)
+        } else {
+            roots
+        };
         for session in sessions {
             let turns = crate::Projection::new(dispatch).turns(&session)?;
             for turn in turns {
