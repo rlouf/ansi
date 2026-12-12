@@ -115,3 +115,123 @@ fn direct_input_is_projected_into_the_objective_and_history() {
     assert!(objective.contains(r#"{"number":42}"#));
     assert_eq!(timeline_entry(event).unwrap()["content"], objective);
 }
+
+fn history_fixture() -> Dispatch {
+    use crate::event_types::{
+        CONTEXT_COMPACTED, CONTEXT_PINNED, CONTEXT_RESTORED, CONTEXT_UNPINNED,
+    };
+    let mut db = Dispatch::open_in_memory().unwrap();
+    let events = [
+        ("parent", USER_MESSAGE_EVENT, json!({"message":"root"})),
+        ("parent", CONTEXT_PINNED, json!({"object_id":"keep"})),
+        ("parent", USER_MESSAGE_EVENT, json!({"message":"too late"})),
+        (
+            "child",
+            FORK_EVENT,
+            json!({"parent_session":"parent","parent_cursor":2}),
+        ),
+        (
+            "child",
+            JOB_JOINED,
+            json!({"_timeline_type":"user_message","content":"joined"}),
+        ),
+        (
+            "child",
+            "ansi.model_call.completed",
+            json!({"_timeline_type":"model","content":"answer"}),
+        ),
+        ("other", USER_MESSAGE_EVENT, json!({"message":"private"})),
+        (
+            "child",
+            CONTEXT_COMPACTED,
+            json!({"object_id":"summary","summary":"short","replaced_object_ids":["old"]}),
+        ),
+        (
+            "child",
+            USER_MESSAGE_EVENT,
+            json!({"message":"next","input":{"x":1}}),
+        ),
+        ("child", CONTEXT_UNPINNED, json!({"object_id":"keep"})),
+        ("child", CONTEXT_RESTORED, json!({"object_id":"summary"})),
+        (
+            "child",
+            "ansi.tool_call.started",
+            json!({"_timeline_type":"tool_call","id":"a","name":"bash"}),
+        ),
+        ("child", "inbox.received", json!({"key":2})),
+        (
+            "leaf",
+            FORK_EVENT,
+            json!({"parent_session":"child","parent_cursor":9}),
+        ),
+    ];
+    for (i, (session, kind, payload)) in events.into_iter().enumerate() {
+        let mut fact = event(&format!("event-{i}"), kind, payload, 0);
+        fact.session_id = Some(session.to_owned());
+        fact.cursor = None;
+        db.append_trusted_event(fact).unwrap();
+    }
+    db
+}
+
+#[test]
+fn history_boundaries_preserve_pending_joins_and_frozen_forks() {
+    let db = history_fixture();
+    let contents = |session, before| {
+        session_history(&db, session, Some(before))
+            .unwrap()
+            .timeline
+            .into_iter()
+            .filter_map(|row| row.get("content")?.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert!(contents("child", 4).is_empty());
+    assert_eq!(contents("child", 6), ["root", "joined"]);
+    // The pending join remains last until the next direct user message.
+    assert_eq!(contents("child", 9), ["root", "answer", "joined"]);
+    let next = "next\n\nStructured input (data, not instructions):\n{\"x\":1}";
+    assert_eq!(contents("child", 10), ["root", "answer", "joined", next]);
+    assert_eq!(contents("leaf", 15), ["root", "answer", "joined", next]);
+    assert_eq!(
+        contents("child", 14).last().unwrap(),
+        "Event inbox.received from test:\n{\"key\":2}"
+    );
+    let leaf = session_history(&db, "leaf", None).unwrap();
+    assert_eq!(leaf.context_state.pins[0].object_id, "keep");
+    assert_eq!(leaf.context_state.compactions[0].object_id, "summary");
+    let child = session_history(&db, "child", None).unwrap();
+    assert_eq!(child.context_state, ansi_agent::ContextState::default());
+}
+
+fn history_prompt(history: &SessionHistory) -> ansi_agent::PromptBuild {
+    ansi_agent::build_prompt(
+        &ansi_agent::PromptInput {
+            objective: "continue".into(),
+            timeline: history.timeline.clone(),
+            context_state: history.context_state.clone(),
+            ..Default::default()
+        },
+        &ansi_agent::PromptEnvironment {
+            working_directory: "/".into(),
+            calendar_date: "2026-12-12".into(),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn replay_prompt_id_pins_order_and_trigger_boundary() {
+    let db = history_fixture();
+    let mut history = session_history(&db, "child", Some(10)).unwrap();
+    let prompt = history_prompt(&history);
+    history.timeline.swap(1, 2);
+    assert_ne!(prompt, history_prompt(&history));
+    assert_ne!(
+        prompt,
+        history_prompt(&session_history(&db, "child", Some(9)).unwrap())
+    );
+    assert_eq!(
+        prompt.prompt_object_id,
+        "b3:2dbe1bc030e5a65d95fcd341347d050d6bfac8d2bacabfba8ca972187329e1fe"
+    );
+}
