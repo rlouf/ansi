@@ -162,6 +162,65 @@ esac
             text=True,
         )
 
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_wsl_installer(self):
+        self.write_uname("Linux", "x86_64")
+        self.env.update(
+            LOCALAPPDATA=str(self.root / "Local AppData"),
+            WSL_DISTRO_NAME="Ubuntu Test",
+            FIXTURE_ARCHIVE_NAME="ansi-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            FIXTURE_TAG="unexpected-latest",
+        )
+        for name in ("install.sh", "install.ps1"):
+            shutil.copy(SCRIPT.parent / name, self.root)
+        (self.root / "VERSION").write_text(self.tag + "\n")
+        probe = self.root / "scripts/check-wsl.sh"
+        probe.parent.mkdir()
+        original = (SCRIPT.parent / "scripts/check-wsl.sh").read_text()
+        # Exercise the actual scripts without requiring Windows or virtualization.
+        for command, body in {
+            "id": "echo 1000",
+            "qemu-system-x86_64": 'read cmd && test "$cmd" = quit && test "$4" = kvm && test "$KVM" = yes',
+            "wsl.exe": """
+if [ "$1" = --distribution ]; then
+    test "$2" = "$WSL_DISTRO_NAME"
+    shift 2
+fi
+test "$1" = --exec
+shift
+exec "$@"
+""",
+        }.items():
+            path = self.bin / command
+            path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            path.chmod(0o755)
+
+        def run(*args, kvm="yes"):
+            return subprocess.run(
+                [shutil.which("pwsh"), "-NoProfile", "-File", self.root / "install.ps1", *args],
+                env=dict(self.env, KVM=kvm), capture_output=True, text=True,
+            )
+
+        launcher = self.root / "Local AppData/ansi/bin/ansi.cmd"
+        probe.write_text(original.replace("/dev/kvm", "/dev/missing-kvm"))
+        self.assertIn("Missing", run().stderr)
+        probe.write_text(original.replace("/dev/kvm", "/dev/null"))
+        self.assertIn("could not create", run(kvm="no").stderr)
+        check = run("-CheckOnly")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertFalse(launcher.exists())
+        self.assertFalse(self.log.exists())
+
+        self.env["FIXTURE_SHA256"] = "0" * 64
+        self.assertIn("checksum mismatch", run().stderr)
+        self.assertFalse(launcher.exists())
+        self.env["FIXTURE_SHA256"] = self.sha256
+        result = run("-Distribution", "Ubuntu Test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('runtime restart', self.log.read_text())
+        self.assertIn(f'--distribution "Ubuntu Test" --exec "{self.home}/.local/bin/ansi" %*',
+                      launcher.read_text())
+
     def test_posix_syntax(self):
         result = subprocess.run(
             ["/bin/sh", "-n", str(SCRIPT)],

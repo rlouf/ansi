@@ -133,6 +133,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Package Windows WSL2 installer
+        run: |
+          printf '%s\n' "$RELEASE_TAG" > VERSION
+          name="ansi-${RELEASE_TAG#v}-windows-wsl2.zip"
+          zip "dist/$name" install.ps1 install.sh scripts/check-wsl.sh VERSION
+          (cd dist && sha256sum "$name" > "$name.sha256")
       - name: Attach binaries to the release
         env:
           GH_TOKEN: ${{ github.token }}
