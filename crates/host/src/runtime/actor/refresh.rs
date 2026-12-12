@@ -215,7 +215,7 @@ pub(super) fn saturated_delegated_sessions(
 
 fn build_agent_task(
     dispatch: &Dispatch,
-    state: &ActorState,
+    state: &mut ActorState,
     claim: &QueueClaim,
     attempt: &ansi_dispatch::Attempt,
 ) -> Result<AgentTask, RuntimeError> {
@@ -257,10 +257,9 @@ fn build_agent_task(
         .as_str()
         .to_owned();
     let retry_policy = retry_policy_for_agent(&agent.slug, &revision);
-    let timeline::SessionHistory {
-        timeline,
-        context_state,
-    } = timeline::session_history(dispatch, &session_id, event.cursor)?;
+    let history = state
+        .histories
+        .snapshot(dispatch, &session_id, event.cursor)?;
     let invocation = InvocationContext::from_value(
         if event.event_type == ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED {
             event.payload.get("context")
@@ -305,8 +304,7 @@ fn build_agent_task(
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
         invocation,
-        timeline,
-        context_state,
+        history,
         agent,
         agent_assets,
         event,

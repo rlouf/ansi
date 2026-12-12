@@ -119,8 +119,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
         invocation: InvocationContext::Standalone {
             cwd: root.to_path_buf(),
         },
-        timeline: Vec::new(),
-        context_state: ansi_agent::ContextState::default(),
+        history: Default::default(),
         agent,
         agent_assets: Default::default(),
         event: Event {
@@ -440,4 +439,42 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
     );
     assert_eq!(call.header("ansi-agent"), Some("worker"));
     assert_eq!(call.header("ansi-root-session-id"), Some("session-root"));
+}
+
+#[test]
+fn model_window_counts_the_trigger_and_keeps_prompt_identity() {
+    let events = [
+        json!({"type":"user_message","content":"first"}),
+        json!({"type":"tool_call","name":"bash","id":"a"}),
+        json!({"type":"tool_result","call_id":"a","content":"output"}),
+        json!({"type":"user_message","content":"next"}),
+        json!({"type":"inbox.received","payload":{"subject":"x"}}),
+    ]
+    .map(|v| v.as_object().unwrap().clone());
+    for trigger in [None, Some(&events[4])] {
+        let all: Vec<_> = events[..4].iter().chain(trigger).cloned().collect();
+        for limit in [None, Some(0), Some(1), Some(2), Some(3), Some(usize::MAX)] {
+            let selected = super::invocation::model_timeline(&events[..4], trigger, limit);
+            let start = all
+                .len()
+                .saturating_sub(limit.unwrap_or(ansi_agent::TIMELINE_TAIL_LIMIT));
+            assert_eq!(selected, all[start..]);
+            let build = |timeline| {
+                ansi_agent::build_prompt(
+                    &ansi_agent::PromptInput {
+                        timeline,
+                        timeline_tail_limit: limit,
+                        objective: "continue".into(),
+                        ..Default::default()
+                    },
+                    &ansi_agent::PromptEnvironment {
+                        working_directory: "/".into(),
+                        calendar_date: "2026-12-12".into(),
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(build(selected), build(all.clone()));
+        }
+    }
 }
