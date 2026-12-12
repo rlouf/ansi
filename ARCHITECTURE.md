@@ -1,5 +1,7 @@
 # How a prompt becomes a turn
 
+[Contributor map, vocabulary and focused tests](docs/development/README.md)
+
 This is the second chapter. The [README](README.md) is the first: it shows
 what ansi does. This one follows a single prompt through the code and names
 each crate and module at the moment it enters the story. Read it top to
