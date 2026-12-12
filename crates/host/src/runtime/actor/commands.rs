@@ -8,7 +8,7 @@
 use super::*;
 
 /// How many queued commands one actor iteration handles before it refreshes.
-pub(super) const ACTOR_BATCH: usize = 64;
+pub(in crate::runtime) const ACTOR_BATCH: usize = 64;
 
 /// A reply held back until the batch's refresh has run, so a caller that
 /// changed durable state sees that change acted on when its reply arrives.
@@ -22,10 +22,41 @@ type Deferred = Box<dyn FnOnce(&Result<bool, String>)>;
 pub(super) struct Batch {
     pub(super) refresh: bool,
     pub(super) wake: bool,
-    pub(super) deferred: Vec<Deferred>,
+    deferred: Vec<Deferred>,
 }
 
 impl Batch {
+    /// Capture one bounded mailbox snapshot before invoking any callback.
+    pub(super) fn drain(
+        &mut self,
+        received: Received,
+        receiver: &mpsc::Receiver<RuntimeCommand>,
+    ) -> Option<Vec<RuntimeCommand>> {
+        match received {
+            Received::Closed => None,
+            Received::Deadline => {
+                self.refresh = true;
+                Some(Vec::new())
+            }
+            Received::Command(first) => Some(
+                std::iter::once(first)
+                    .chain(receiver.try_iter())
+                    .take(ACTOR_BATCH)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A caller with a deferred reply already sees the new wake epoch.
+    pub(super) fn complete(self, wake: &RuntimeWake, refreshed: &Result<bool, String>) {
+        if self.wake || matches!(refreshed, Ok(true)) {
+            wake.signal();
+        }
+        for deferred in self.deferred {
+            deferred(refreshed);
+        }
+    }
+
     /// Asks for a refresh and a wake once the batch is handled.
     fn changed(&mut self) {
         self.refresh = true;
@@ -55,35 +86,36 @@ impl Batch {
                 refreshed
                     .as_ref()
                     .map(|_changed| value)
-                    .map_err(|error| refresh_failure(error))
+                    .map_err(|error| RuntimeError::new(error.to_owned()))
             });
             let _sent = reply.send(result);
         }));
     }
 }
 
-fn refresh_failure(error: &str) -> RuntimeError {
-    RuntimeError::new(error.to_owned())
-}
-
 pub(super) fn handle_command(
     command: RuntimeCommand,
     dispatch: &mut Dispatch,
     state: &mut ActorState,
-    sender: &mpsc::Sender<RuntimeCommand>,
     wake: &RuntimeWake,
     progress: &ProgressSink,
     batch: &mut Batch,
 ) {
     match command {
-        RuntimeCommand::SessionControl { params, reply } => {
-            let result = session_control(dispatch, state, params);
-            if result.is_ok() {
+        #[cfg(test)]
+        RuntimeCommand::Step { reply } => {
+            batch.refresh = true;
+            batch.reply_when_refreshed(reply, Ok(()));
+        }
+        RuntimeCommand::SessionControl { envelope, reply } => {
+            let read = envelope.request.is_read();
+            let result = session_control(dispatch, state, envelope);
+            if !read && result.is_ok() {
                 batch.changed();
             }
             batch.reply_after_refresh(reply, result);
         }
-        RuntimeCommand::ServeProject { reply } => serve_project(state, sender, batch, reply),
+        RuntimeCommand::ServeProject { reply } => serve_project(state, batch, reply),
         RuntimeCommand::Ingest { draft, reply } => {
             let result = ingest_and_route(dispatch, &state.project.routes, draft);
             if result.is_ok() {
@@ -139,32 +171,20 @@ pub(super) fn handle_command(
             execution,
             retry_policy,
         } => {
-            if state.active_agents.contains_key(claim.token().as_str()) {
-                state
-                    .pending_completions
-                    .push((claim, execution, retry_policy));
-            }
+            state
+                .completions
+                .accept(&state.workers, claim, execution, retry_policy);
         }
         RuntimeCommand::PushSteer {
             session_id,
             message,
             reply,
         } => {
-            let active = state
-                .active_agents
-                .values()
-                .any(|agent| agent.session == session_id);
-            if active {
-                state
-                    .steer_inboxes
-                    .entry(session_id)
-                    .or_default()
-                    .push(message);
-            }
+            let active = state.workers.steer(session_id, message);
             let _sent = reply.send(active);
         }
         RuntimeCommand::DrainSteer { session_id, reply } => {
-            let drained = state.steer_inboxes.remove(&session_id).unwrap_or_default();
+            let drained = state.workers.drain(&session_id);
             let _sent = reply.send(drained);
         }
         RuntimeCommand::Query { query } => {
@@ -181,7 +201,6 @@ pub(super) fn handle_command(
 /// leaves idle.
 fn serve_project(
     state: &mut ActorState,
-    _sender: &mpsc::Sender<RuntimeCommand>,
     batch: &mut Batch,
     reply: mpsc::Sender<Result<(), RuntimeError>>,
 ) {
@@ -194,84 +213,27 @@ fn serve_project(
 /// last of it finish.
 fn begin_shutdown(state: &mut ActorState, reply: mpsc::Sender<Result<(), RuntimeError>>) {
     state.stopping = Some(reply);
-    for active in state.active_agents.values() {
-        let _cancelled = active
-            .cancellation
-            .cancel(ansi_agent::AbortReason::Cancelled);
-    }
+    state.workers.cancel(|_| true);
 }
 
-/// Keeps terminal proposals owned until persistence succeeds, without rerunning workers.
-pub(super) fn finish_pending_agents(
-    dispatch: &mut Dispatch,
-    state: &mut ActorState,
-    batch: &mut Batch,
-) -> Result<(), RuntimeError> {
-    if state.pending_completions.is_empty() {
-        return Ok(());
-    }
-    let mut failure = None;
-    for (claim, execution, retry_policy) in std::mem::take(&mut state.pending_completions) {
-        match persist_agent_outcome(dispatch, &claim, &execution, retry_policy) {
-            Ok(changed) => {
-                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
-                    state.steer_inboxes.remove(&active.session);
-                    let _joined = active.thread.join();
-                }
-                batch.refresh = true;
-                batch.wake |= changed;
-            }
-            Err(error) => {
-                if failure.is_none() {
-                    failure = Some(error.context(&format!(
-                        "persist agent outcome for queue item {}",
-                        claim.queue_item_id(),
-                    )));
-                }
-                state
-                    .pending_completions
-                    .push((claim, execution, retry_policy));
-            }
-        }
-    }
-    match failure {
-        Some(error) => Err(error),
-        None => {
-            batch.wake |= route_unrouted(dispatch, &state.project.routes)
-                .map_err(|error| error.context("route completed agent events"))?
-                > 0;
-            batch.wake |= deliver_mail(dispatch, state)
-                .map_err(|error| error.context("resume waits for completed agent events"))?;
-            Ok(())
-        }
-    }
-}
-
-fn persist_agent_outcome(
-    dispatch: &mut Dispatch,
-    claim: &QueueClaim,
-    execution: &AgentExecution,
-    retry_policy: RetryPolicy,
-) -> Result<bool, RuntimeError> {
-    if !dispatch.claim_is_current(claim, current_time_ms()?)? {
-        let item = dispatch.queue_item(claim.queue_item_id())?;
-        if item.is_some_and(|item| item.cancellation_requested_event_id().is_some()) {
-            return Ok(false);
-        }
-    }
-    match commit_agent_execution(dispatch, claim, execution, retry_policy) {
-        Ok(changed) => Ok(changed),
-        Err(error) => match execution {
-            AgentExecution::Failed(_failure) => Err(error),
-            AgentExecution::Completed(_completion) => {
-                fail_claimed_agent(dispatch, claim, retry_policy, error.to_string()).map_err(
-                    |fallback| {
-                        fallback.context(&format!(
-                            "{error}; fallback failure persistence also failed",
-                        ))
-                    },
-                )
-            }
-        },
-    }
+#[test]
+fn refresh_failure_only_replaces_success_for_refresh_dependent_replies() {
+    let (wake, epochs) = RuntimeWake::new(ansi_ninep::Wake::new());
+    let mut batch = Batch::default();
+    let (accepted, receipt) = mpsc::channel();
+    let (dependent, response) = mpsc::channel();
+    let (refused, error) = mpsc::channel();
+    batch.changed();
+    batch.reply_after_refresh(accepted, Ok(1));
+    batch.reply_when_refreshed(dependent, Ok(2));
+    batch.reply_when_refreshed(refused, Err::<(), _>(RuntimeError::new("refused")));
+    assert!(receipt.try_recv().is_err());
+    batch.complete(&wake, &Err("maintenance".to_owned()));
+    assert_eq!(receipt.recv().unwrap().unwrap(), 1);
+    assert_eq!(*epochs.borrow(), 1);
+    assert_eq!(
+        response.recv().unwrap().unwrap_err().to_string(),
+        "maintenance"
+    );
+    assert_eq!(error.recv().unwrap().unwrap_err().to_string(), "refused");
 }

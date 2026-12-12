@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Keep the fast local loop on the same fixtures and flags as CI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+  check) cargo fmt --all -- --check
+         scripts/check-dependencies
+         cargo clippy --workspace --all-targets --all-features --locked -- -D warnings ;;
+  unit) cargo test --locked -p ansi-session -p ansi-agent -p ansi-dispatch --lib ;;
+  runtime) cargo test --locked -p ansi-host --lib "runtime::${2:-}" ;;
+  scenarios) echo "12 schedules, two orders per pair, one actor and at most one child"
+             time cargo test --locked -p ansi-host --lib tests::script::bounded -- --test-threads=1 --nocapture ;;
+  demo) cargo test --locked -p ansi-host --lib runtime::tests::script::scripted_ -- --nocapture ;;
+  protocol) cargo build --locked
+            ANSI_TEST_PYTHON_SDK=1 cargo test --locked -p ansi-cli --test namespace
+            (cd sdk/python && python3 -m unittest discover -s tests) ;;
+  integration) ANSI_TEST_PYTHON_SDK=1 cargo test --workspace --all-targets --locked ;;
+  *) echo 'Usage: scripts/dev {check|unit|runtime [filter]|demo|scenarios|protocol|integration}' >&2
+     exit 2 ;;
+esac

@@ -503,3 +503,67 @@ fn a_wait_on_children_that_already_finished_resumes_when_the_turn_commits() {
     assert_eq!(Managed::reported(&payload).len(), 3);
     managed.runtime.shutdown().unwrap();
 }
+
+#[test]
+fn keyed_retries_at_the_tree_limit_survive_reopen() {
+    let (temp, runtime, admission) = child_runtime();
+    runtime
+        .mutate(|db| {
+            append_child_fact(
+                db,
+                "limits",
+                "parent",
+                "parent",
+                serde_json::json!({"limits":{"max_depth":1,"max_outstanding":2,"max_executing":1}}),
+                Some("job-limits:parent".to_owned()),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let child = runtime
+        .session_control(admission.as_object().unwrap().clone())
+        .unwrap();
+    let follow = serde_json::json!({"id":child["id"],"action":"send","key":"second","text":"next"});
+    let queued = runtime
+        .session_control(follow.as_object().unwrap().clone())
+        .unwrap();
+    runtime.shutdown().unwrap();
+    let revision = ProjectRevision::load(&temp.path().join("repository")).unwrap();
+    let runtime =
+        Runtime::start_without_agents_for_test(temp.path().join("ansi.sqlite"), revision).unwrap();
+    let submit = |v: &Value| runtime.session_control(v.as_object().unwrap().clone());
+    assert_eq!(submit(&admission).unwrap()["id"], child["id"]);
+    assert_eq!(submit(&follow).unwrap()["queued"], queued["queued"]);
+    for (field, value) in [
+        ("text", serde_json::json!("changed")),
+        ("agent", serde_json::json!("other")),
+        ("context", serde_json::json!({"cwd":"/"})),
+        ("input", serde_json::json!({"changed":true})),
+        ("revision_id", serde_json::json!("missing")),
+    ] {
+        let mut conflict = follow.clone();
+        conflict[field] = value;
+        assert!(
+            submit(&conflict)
+                .unwrap_err()
+                .to_string()
+                .contains("different request"),
+            "{field}"
+        );
+    }
+    let mut next = follow;
+    next["key"] = Value::String("new".to_owned());
+    assert!(
+        submit(&next)
+            .unwrap_err()
+            .to_string()
+            .contains("outstanding turn limit")
+    );
+    assert_eq!(
+        runtime
+            .query(|db| db.list_queue_items().unwrap().len())
+            .unwrap(),
+        2
+    );
+    runtime.shutdown().unwrap();
+}

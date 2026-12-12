@@ -261,4 +261,26 @@ mod tests {
         assert!(parse(json!({"action": "shout"})).is_err());
         assert!(parse(json!({"id": "session-a"})).is_err());
     }
+
+    #[test]
+    fn every_action_round_trips_and_maps_to_ctl() {
+        let examples: Value = serde_json::from_str(include_str!(
+            "../../../spec/vectors/namespace/sessions.json"
+        ))
+        .unwrap();
+        let operations = examples["operations"].as_object().unwrap();
+        assert_eq!(operations.len(), 9);
+        for (action, example) in operations {
+            let input = &example["request"];
+            let req = parse(input.clone()).unwrap().request;
+            assert_eq!(
+                SessionEnvelope::parse(req.to_params()).unwrap().request,
+                req
+            );
+            assert_eq!(req.is_read(), matches!(action.as_str(), "show" | "list"));
+            let line = req.to_ctl_line();
+            assert_eq!(line["op"], input["action"]);
+            assert!(!line.contains_key("action") && !line.contains_key("id"));
+        }
+    }
 }

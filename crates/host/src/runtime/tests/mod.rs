@@ -16,10 +16,12 @@ mod actor;
 mod agents;
 mod cancellation;
 mod children;
+pub(super) mod clock;
 mod dead_end;
 mod lanes;
 mod mailbox;
 mod parking;
+mod script;
 mod selectors;
 
 fn project(root: &Path) -> ProjectRevision {

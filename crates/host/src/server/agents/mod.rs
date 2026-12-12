@@ -53,7 +53,7 @@ pub(crate) type DeadEnd = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync
 
 /// Sends one session-control request to the runtime actor.
 pub(crate) type SessionControl =
-    Arc<dyn Fn(Map<String, Value>) -> Result<Value, RuntimeError> + Send + Sync>;
+    Arc<dyn Fn(crate::SessionEnvelope) -> Result<Value, RuntimeError> + Send + Sync>;
 const HELP: &str = "/sessions holds this session at self and its children beside it, one \
 directory per child, named by the child's name or session id.\n\n\
 Executable commands (run any with --help or --describe):\n\
@@ -218,7 +218,9 @@ impl Agents {
         if !trusted {
             params.insert("caller_session".to_owned(), json!(self.root_session));
         }
-        (self.control)(params).map_err(io::Error::other)
+        let envelope = crate::SessionEnvelope::parse(params)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        (self.control)(envelope).map_err(io::Error::other)
     }
 
     /// One adapter boundary for addressed session operations. Target selection
@@ -281,11 +283,7 @@ impl Agents {
                 ));
             }
         }
-        // Deserialize through the same request type used by the actor.
-        let request = crate::session_request::SessionEnvelope::parse(params)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
-            .request;
-        self.act_with_trust(request.to_params(), trusted)
+        self.act_with_trust(params, trusted)
     }
 
     fn directory(self: &Arc<Self>, child: Delegation) -> Entry {

@@ -201,6 +201,11 @@ impl Watch {
         &self.filter
     }
 
+    /// Immutable creation position, independent of later mailbox scans.
+    pub fn created_cursor(&self) -> u64 {
+        self.created_cursor
+    }
+
     /// Returns the journal position the watch listens after.
     pub fn from_cursor(&self) -> u64 {
         self.from_cursor

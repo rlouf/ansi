@@ -1,26 +1,47 @@
 //! The runtime actor: its mailbox, its state, and the loop that drains the
 //! one and refreshes the other. What each command does is in `commands`;
-//! what enters from outside is in `ingress`; the refresh pass that claims,
-//! renews, commits, and reports is in `refresh`.
+//! what enters from outside is in `ingress`;
+//! `completion` handles saves and leases. `refresh` claims new work.
 
 use super::*;
 use std::io::Write;
 use std::time::Instant;
 
+fn monotonic_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::clock::instant() {
+        return now;
+    }
+    Instant::now()
+}
+
 mod commands;
+mod completion;
+#[cfg(test)]
+pub(super) use completion::commit_agent_execution;
+use completion::{Completions, fail_claimed_agent, finish_pending_agents, renew_due_agents};
 mod dead_end;
 mod ingress;
 mod refresh;
-use commands::{ACTOR_BATCH, Batch, finish_pending_agents, handle_command};
-pub(super) use dead_end::dead_end;
-pub(super) use ingress::*;
-pub(super) use refresh::*;
+mod workers;
+#[cfg(test)]
+pub(super) use commands::ACTOR_BATCH;
+use commands::{Batch, handle_command};
+use dead_end::dead_end;
+pub(super) use ingress::ingest_and_route;
+use ingress::{record_agent_draft, record_agent_trace, reload_actor, tick_schedules};
+pub(super) use refresh::route_unrouted;
+use refresh::{deliver_mail, refresh_actor_state, saturated_delegated_sessions, status};
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum RuntimeCommand {
+    #[cfg(test)]
+    Step {
+        reply: mpsc::Sender<Result<(), RuntimeError>>,
+    },
     SessionControl {
-        params: Map<String, Value>,
-        reply: mpsc::Sender<Result<Value, RuntimeError>>,
+        envelope: crate::SessionEnvelope,
+        reply: mpsc::Sender<Result<session_control::Reply, RuntimeError>>,
     },
     ServeProject {
         reply: mpsc::Sender<Result<(), RuntimeError>>,
@@ -77,7 +98,7 @@ pub(super) enum RuntimeCommand {
         reply: mpsc::Sender<Vec<ansi_agent::SteerMessage>>,
     },
     Query {
-        query: Box<dyn FnOnce(&mut Dispatch) + Send>,
+        query: Box<dyn FnOnce(&Dispatch) + Send>,
     },
     Mutate {
         mutation: Box<dyn FnOnce(&mut Dispatch) + Send>,
@@ -87,13 +108,12 @@ pub(super) enum RuntimeCommand {
 /// Everything the actor owns between commands.
 pub(super) struct ActorState {
     pub(super) project: ServedProject,
-    pub(super) active_agents: BTreeMap<String, ActiveAgent>,
+    pub(super) workers: workers::Workers,
     /// Retains exited workers until their outcome or cancellation is durable.
-    pub(super) pending_completions: Vec<(QueueClaim, AgentExecution, RetryPolicy)>,
+    completions: Completions,
     /// Replays durable ANSI events after restart without repeating matched waits.
     /// What the delivery passes have already read of the journal.
     pub(super) mail: ansi_dispatch::MailScan,
-    pub(super) steer_inboxes: BTreeMap<String, Vec<ansi_agent::SteerMessage>>,
     pub(super) lanes: Lanes,
     pub(super) plugins: Arc<LazyPluginService>,
     /// Child facts folded from the journal once, then advanced by cursor.
@@ -292,7 +312,7 @@ struct Maintenance {
 impl Maintenance {
     fn failed(&mut self, error: &RuntimeError) {
         self.retry_delay_ms = self.retry_delay_ms.saturating_mul(2).clamp(1_000, 30_000);
-        self.retry_at = Some(Instant::now() + Duration::from_millis(self.retry_delay_ms));
+        self.retry_at = Some(monotonic_now() + Duration::from_millis(self.retry_delay_ms));
         let error = error.to_string();
         if self.health.borrow().error.as_ref() != Some(&error) {
             let _written = writeln!(
@@ -317,7 +337,7 @@ impl Maintenance {
 
     fn ready(&self) -> bool {
         match self.retry_at {
-            Some(deadline) => Instant::now() >= deadline,
+            Some(deadline) => monotonic_now() >= deadline,
             None => true,
         }
     }
@@ -342,10 +362,9 @@ pub(super) fn run_actor(config: ActorConfig) {
     } = config;
     let mut state = ActorState {
         project,
-        active_agents: BTreeMap::new(),
-        pending_completions: Vec::new(),
+        workers: workers::Workers::default(),
+        completions: Completions::default(),
         mail: ansi_dispatch::MailScan::default(),
-        steer_inboxes: BTreeMap::new(),
         lanes,
         index: std::cell::RefCell::default(),
         stopping: None,
@@ -368,27 +387,23 @@ pub(super) fn run_actor(config: ActorConfig) {
         }
     }
     loop {
-        let received = match maintenance.retry_at {
-            Some(deadline) => receive_for(
-                &receiver,
-                deadline.saturating_duration_since(Instant::now()),
+        let (received, deadline) = match maintenance.retry_at {
+            Some(retry) => (
+                receive_for(&receiver, retry.saturating_duration_since(monotonic_now())),
+                None,
             ),
             None => match next_actor_deadline(&dispatch, &state) {
-                Ok(Some(deadline)) => receive_until(&receiver, deadline),
-                Ok(None) => match receiver.recv() {
-                    Ok(command) => Received::Command(command),
-                    Err(_closed) => Received::Closed,
-                },
+                Ok(deadline) => (receive_until(&receiver, deadline), Some(deadline)),
                 Err(error) => {
                     maintenance.failed(&error.context("read maintenance deadline"));
                     continue;
                 }
             },
         };
-        if let Received::Closed = received {
-            return;
-        }
         let mut batch = Batch::default();
+        let Some(commands) = batch.drain(received, &receiver) else {
+            return;
+        };
         let mut maintain = maintenance.ready();
         if maintain {
             match renew_due_agents(&mut dispatch, &mut state) {
@@ -400,23 +415,6 @@ pub(super) fn run_actor(config: ActorConfig) {
                 }
             }
         }
-        let commands = match received {
-            Received::Command(command) => {
-                let mut commands = vec![command];
-                while commands.len() < ACTOR_BATCH {
-                    let Ok(command) = receiver.try_recv() else {
-                        break;
-                    };
-                    commands.push(command);
-                }
-                commands
-            }
-            Received::Deadline => {
-                batch.refresh = true;
-                Vec::new()
-            }
-            Received::Closed => unreachable!("closed receiver returned above"),
-        };
         let mut commands = commands.into_iter();
         loop {
             if maintain
@@ -433,7 +431,6 @@ pub(super) fn run_actor(config: ActorConfig) {
                 command,
                 &mut dispatch,
                 &mut state,
-                &sender,
                 &wake,
                 &progress,
                 &mut batch,
@@ -446,6 +443,7 @@ pub(super) fn run_actor(config: ActorConfig) {
                 &sender,
                 agent_runner.as_ref(),
                 batch.refresh || maintenance.retry_at.is_some(),
+                deadline,
             ) {
                 Ok(changed) => {
                     if shutdown_error.is_none() {
@@ -462,37 +460,15 @@ pub(super) fn run_actor(config: ActorConfig) {
         } else {
             Err(maintenance.pending_error())
         };
-        if refreshed == Ok(true) {
-            batch.wake = true;
+        batch.complete(&wake, &refreshed);
+        if state.stopping.is_some()
+            && let Some(error) = state
+                .completions
+                .stop(&mut state.workers, &maintenance.pending_error())
+        {
+            shutdown_error = Some(error);
         }
-        // Wake before replying, so a caller that has its reply already sees
-        // the change it caused.
-        if batch.wake {
-            wake.signal();
-        }
-        for deferred in batch.deferred {
-            deferred(&refreshed);
-        }
-        if state.stopping.is_some() {
-            for (claim, _execution, _retry_policy) in std::mem::take(&mut state.pending_completions)
-            {
-                if let Some(active) = state.active_agents.remove(claim.token().as_str()) {
-                    let _joined = active.thread.join();
-                    state.steer_inboxes.remove(&active.session);
-                    let outcome = match active.lease_failure {
-                        Some(_reason) => "cancellation",
-                        None => "completion",
-                    };
-                    shutdown_error = Some(format!(
-                        "stopped with an unpersisted {outcome} for session {} (queue item {}): {}",
-                        active.session,
-                        claim.queue_item_id(),
-                        maintenance.pending_error(),
-                    ));
-                }
-            }
-        }
-        if state.stopping.is_some() && state.active_agents.is_empty() {
+        if state.stopping.is_some() && state.workers.count(QueueLane::Any) == 0 {
             if let Some(reply) = state.stopping.take() {
                 let result = match shutdown_error {
                     Some(error) => {
@@ -518,6 +494,7 @@ fn refresh_due_work(
     sender: &mpsc::Sender<RuntimeCommand>,
     agent_runner: Option<&Arc<AgentRunner>>,
     mut refresh: bool,
+    deadline: Option<i64>,
 ) -> Result<bool, RuntimeError> {
     let now_ms = current_time_ms().map_err(|error| error.context("read maintenance clock"))?;
     let mut changed = false;
@@ -527,7 +504,10 @@ fn refresh_due_work(
             > 0;
         refresh = true;
     }
-    if refresh {
+    // A queued command wins recv_timeout even after the timer expires.
+    // Recheck the deadline captured before draining the batch so an
+    // uninterrupted stream of reads cannot starve the timer.
+    if refresh || deadline.is_some_and(|at| at <= now_ms) {
         changed |= refresh_actor_state(dispatch, state, sender, agent_runner)
             .map_err(|error| error.context("refresh runtime work"))?;
         next_actor_deadline(dispatch, state)
@@ -555,6 +535,10 @@ pub(super) fn receive_until(
 }
 
 fn receive_for(receiver: &mpsc::Receiver<RuntimeCommand>, timeout: Duration) -> Received {
+    #[cfg(test)]
+    if tests::clock::current().is_some() && !timeout.is_zero() {
+        return receiver.recv().map_or(Received::Closed, Received::Command);
+    }
     match receiver.recv_timeout(timeout) {
         Ok(command) => Received::Command(command),
         Err(mpsc::RecvTimeoutError::Timeout) => Received::Deadline,
@@ -562,28 +546,17 @@ fn receive_for(receiver: &mpsc::Receiver<RuntimeCommand>, timeout: Duration) -> 
     }
 }
 
-pub(super) fn next_actor_deadline(
-    dispatch: &Dispatch,
-    state: &ActorState,
-) -> Result<Option<i64>, RuntimeError> {
+fn next_actor_deadline(dispatch: &Dispatch, state: &ActorState) -> Result<i64, RuntimeError> {
     let now_ms = current_time_ms()?;
     if dispatch.has_due_maintenance(now_ms)? {
-        return Ok(Some(now_ms));
+        return Ok(now_ms);
     }
     let durable = dispatch.next_deadline_ms(now_ms)?;
-    let agent_heartbeat = state
-        .active_agents
-        .values()
-        .map(|active| active.heartbeat_at_ms)
-        .min();
-    Ok([
-        durable,
-        agent_heartbeat,
-        Some(state.project.next_schedule_tick_ms),
-    ]
-    .into_iter()
-    .flatten()
-    .min())
+    let heartbeat = state.workers.next_heartbeat();
+    Ok(durable
+        .into_iter()
+        .chain(heartbeat)
+        .fold(state.project.next_schedule_tick_ms, i64::min))
 }
 
 #[cfg(test)]

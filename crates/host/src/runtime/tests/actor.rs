@@ -606,59 +606,45 @@ fn overdue_deadline_still_receives_queued_commands() {
 #[test]
 fn queued_mutations_share_one_refresh_and_one_wake() {
     let temporary = TempDir::new().expect("temporary directory");
-    let runtime = Arc::new(
-        Runtime::start_without_agents_for_test(
-            temporary.path().join("ansi.sqlite"),
-            project(temporary.path()),
-        )
-        .expect("runtime"),
-    );
+    let runtime = Runtime::start_without_agents_for_test(
+        temporary.path().join("ansi.sqlite"),
+        project(temporary.path()),
+    )
+    .unwrap();
     let epochs = runtime.subscribe();
-    let gate = Arc::new(Barrier::new(2));
-    let blocker = {
-        let runtime = Arc::clone(&runtime);
-        let gate = Arc::clone(&gate);
-        thread::spawn(move || {
-            runtime
-                .query(move |_dispatch| {
-                    gate.wait();
-                })
-                .expect("the actor runs the blocking query");
+    let (ready, blocked) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    runtime
+        .sender
+        .send(RuntimeCommand::Query {
+            query: Box::new(move |_| {
+                ready.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }),
         })
-    };
-    thread::sleep(Duration::from_millis(50));
+        .unwrap();
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
     let before = *epochs.borrow();
-
-    let mutations = 40;
-    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let writers: Vec<_> = (0..mutations)
-        .map(|_| {
-            let runtime = Arc::clone(&runtime);
-            let sent = Arc::clone(&sent);
-            thread::spawn(move || {
-                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                runtime.mutate(|_dispatch| ()).expect("the mutation runs");
+    for _ in 0..ACTOR_BATCH {
+        runtime
+            .sender
+            .send(RuntimeCommand::Mutate {
+                mutation: Box::new(|_| {}),
             })
-        })
-        .collect();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sent.load(std::sync::atomic::Ordering::SeqCst) < mutations {
-        assert!(std::time::Instant::now() < deadline, "writers must start");
-        thread::sleep(Duration::from_millis(5));
+            .unwrap();
     }
-    thread::sleep(Duration::from_millis(50));
-    gate.wait();
-    for writer in writers {
-        writer.join().expect("every mutation completes");
-    }
-    blocker.join().expect("the blocking query completes");
-
-    let after = *epochs.borrow();
-    assert!(
-        after - before <= 2,
-        "{mutations} queued mutations woke the runtime {} times",
-        after - before
-    );
+    let (reply, received) = mpsc::channel();
+    runtime
+        .sender
+        .send(RuntimeCommand::Status { reply })
+        .unwrap();
+    release.send(()).unwrap();
+    let status = received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.wake_epoch, before + 1);
+    assert_eq!(*epochs.borrow(), before + 1);
     runtime.shutdown().expect("runtime shutdown");
 }
 
@@ -909,4 +895,33 @@ fn blocking_unsafe_effect_dead_letters_instead_of_retrying() {
         "must not retry once an unsafe_to_retry effect started without a terminal outcome"
     );
     runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn only_mutation_wakes_observers() {
+    let temporary = TempDir::new().unwrap();
+    let runtime = Runtime::start_without_agents_for_test(
+        temporary.path().join("ansi.sqlite"),
+        project(temporary.path()),
+    )
+    .unwrap();
+    let epochs = runtime.subscribe();
+    // Query replies run in the mailbox. Status fences the previous batch.
+    runtime.status().unwrap();
+    let before = *epochs.borrow();
+    runtime.query(|db| db.list_sessions().unwrap()).unwrap();
+    runtime
+        .session_control(
+            serde_json::json!({"action":"list"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+    runtime.status().unwrap();
+    assert_eq!(*epochs.borrow(), before);
+    runtime.mutate(|_| ()).unwrap();
+    runtime.status().unwrap();
+    assert!(*epochs.borrow() > before);
+    runtime.shutdown().unwrap();
 }

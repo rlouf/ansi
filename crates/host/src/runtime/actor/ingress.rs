@@ -4,7 +4,7 @@
 
 use super::*;
 
-pub(in crate::runtime) fn reload_actor(
+pub(super) fn reload_actor(
     state: &mut ActorState,
     revision: ProjectRevision,
 ) -> Result<(), RuntimeError> {
@@ -18,7 +18,7 @@ pub(in crate::runtime) fn reload_actor(
     Ok(())
 }
 
-pub(in crate::runtime) fn tick_schedules(
+pub(super) fn tick_schedules(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     now_ms: i64,
@@ -51,7 +51,7 @@ pub(in crate::runtime) fn ingest_and_route(
     })
 }
 
-pub(in crate::runtime) fn record_agent_draft(
+pub(super) fn record_agent_draft(
     dispatch: &mut Dispatch,
     event_id: &str,
     draft: DraftEvent,
@@ -63,7 +63,7 @@ pub(in crate::runtime) fn record_agent_draft(
     Ok(outcome.event.id)
 }
 
-pub(in crate::runtime) fn record_agent_trace(
+pub(super) fn record_agent_trace(
     dispatch: &mut Dispatch,
     trace: &ansi_agent::TraceBatch,
 ) -> Result<(), String> {

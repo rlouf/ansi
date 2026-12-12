@@ -410,3 +410,30 @@ fn recovery_interrupts_claimed_children_and_cancels_their_orphaned_children() {
                 .is_some_and(|reason| reason.contains("runtime loss"))
     }));
 }
+
+#[test]
+fn named_run_takes_precedence_over_cascade_and_keeps_later_turns() {
+    for cascade in [false, true] {
+        let (_temporary, runtime, _) = child_runtime();
+        let control = |v: Value| {
+            runtime
+                .session_control(v.as_object().unwrap().clone())
+                .unwrap()
+        };
+        let first =
+            control(serde_json::json!({"action":"send","id":"solo","agent":"worker","text":"one"}));
+        control(serde_json::json!({"action":"send","id":"solo","text":"two"}));
+        for _ in 0..2 {
+            control(serde_json::json!({
+                "action":"cancel","id":"solo","run":first["queued"]["run_id"],"cascade":cascade
+            }));
+        }
+        let turns = runtime
+            .query(|db| crate::Projection::new(db).turns("solo").unwrap())
+            .unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].status(), ansi_dispatch::QueueItemStatus::Cancelled);
+        assert_ne!(turns[1].status(), ansi_dispatch::QueueItemStatus::Cancelled);
+        runtime.shutdown().unwrap();
+    }
+}

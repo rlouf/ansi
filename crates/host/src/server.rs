@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use crate::builtin_agent::{INTERACTIVE_AGENT, built_in_agent};
 use crate::journal_read::SharedReaders;
 use crate::runtime_services::RuntimePaths;
+use crate::session_request::{Message, SessionEnvelope, SessionRequest};
 use crate::{ProjectRevision, Runtime, RuntimeError};
 use ansi_interpreter::StepBudget;
 
@@ -221,12 +222,13 @@ impl ApplicationState {
                 "the request origin is set by the runtime, not by clients",
             ));
         }
-        if crate::runtime::session_read_action(&params) {
-            return self
-                .readers
-                .read_runtime(|dispatch| crate::runtime::answer_session_read(dispatch, params))?;
+        let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+        if envelope.request.is_read() {
+            return self.readers.read_runtime(|dispatch| {
+                crate::runtime::answer_parsed_read(dispatch, &envelope.request)
+            })?;
         }
-        self.runtime.session_control(params)
+        self.runtime.session_request(envelope)
     }
 
     /// The runtime's identity and what it serves: the active project's
@@ -384,7 +386,6 @@ impl ApplicationState {
             return self.publish_to_session(
                 &session_id,
                 event_type,
-                source,
                 payload,
                 idempotency_key,
                 caused_by,
@@ -412,21 +413,8 @@ impl ApplicationState {
     }
 
     fn resolve_target_session(&self, selector: &str) -> Result<String, RuntimeError> {
-        let resolved = self.read_journal(|dispatch| {
-            let projection = crate::Projection::new(dispatch);
-            let names = projection.session_names()?;
-            let mut ids = std::collections::BTreeSet::new();
-            for session in dispatch.list_sessions()? {
-                ids.insert(session.session_id().as_str().to_owned());
-            }
-            for id in projection.first_turns()?.keys() {
-                ids.insert(id.clone());
-            }
-            let candidates = ids
-                .iter()
-                .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
-            Ok(crate::select_session(candidates, selector))
-        })?;
+        let resolved =
+            self.read_journal(|db| crate::runtime::Selector::Named(selector).select(db))?;
         match resolved {
             crate::Selection::Unique(id) => Ok(id),
             crate::Selection::Ambiguous => Err(RuntimeError::new(format!(
@@ -436,82 +424,62 @@ impl ApplicationState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn publish_to_session(
         &self,
         session_id: &str,
         event_type: &str,
-        _source: String,
         payload: Map<String, Value>,
         idempotency_key: Option<String>,
         caused_by: Option<String>,
         delivery: Option<&str>,
     ) -> Result<Value, RuntimeError> {
         let session_id = self.resolve_target_session(session_id)?;
-        let mode = delivery.unwrap_or("queue");
-        match mode {
-            "cancel" => {
-                let mut req = Map::new();
-                req.insert("action".to_owned(), Value::String("cancel".to_owned()));
-                req.insert("id".to_owned(), Value::String(session_id.clone()));
-                let reply = self.runtime.session_control(req)?;
-                Ok(json!({
-                    "session_id": session_id,
-                    "delivered": "cancelled",
-                    "result": reply,
-                }))
-            }
-            "steer" => {
-                let content = session_event_content(event_type, &payload);
-                let steered = self.runtime.push_steer(
-                    &session_id,
-                    ansi_agent::SteerMessage {
-                        content: content.clone(),
-                        event_id: caused_by,
-                        event_type: event_type.to_owned(),
-                    },
-                )?;
-                if steered {
-                    Ok(json!({
-                        "session_id": session_id,
-                        "delivered": "steered",
-                    }))
-                } else {
-                    let mut req = Map::new();
-                    req.insert("action".to_owned(), Value::String("send".to_owned()));
-                    req.insert("id".to_owned(), Value::String(session_id.clone()));
-                    req.insert("text".to_owned(), Value::String(content));
-                    if let Some(key) = idempotency_key {
-                        req.insert("key".to_owned(), Value::String(key));
-                    }
-                    let reply = self.runtime.session_control(req)?;
-                    Ok(json!({
-                        "session_id": session_id,
-                        "delivered": "queued",
-                        "result": reply,
-                    }))
-                }
-            }
-            "queue" => {
+        let (delivered, request) = match delivery.unwrap_or("queue") {
+            "cancel" => (
+                "cancelled",
+                SessionRequest::Cancel {
+                    id: session_id.clone(),
+                    run: None,
+                    reason: None,
+                    cascade: false,
+                },
+            ),
+            mode @ ("queue" | "steer") => {
                 let text = session_event_content(event_type, &payload);
-                let mut req = Map::new();
-                req.insert("action".to_owned(), Value::String("send".to_owned()));
-                req.insert("id".to_owned(), Value::String(session_id.clone()));
-                req.insert("text".to_owned(), Value::String(text));
-                if let Some(key) = idempotency_key {
-                    req.insert("key".to_owned(), Value::String(key));
+                if mode == "steer"
+                    && self.runtime.push_steer(
+                        &session_id,
+                        ansi_agent::SteerMessage {
+                            content: text.clone(),
+                            event_id: caused_by,
+                            event_type: event_type.to_owned(),
+                        },
+                    )?
+                {
+                    return Ok(json!({"session_id":session_id,"delivered":"steered"}));
                 }
-                let reply = self.runtime.session_control(req)?;
-                Ok(json!({
-                    "session_id": session_id,
-                    "delivered": "queued",
-                    "result": reply,
-                }))
+                (
+                    "queued",
+                    SessionRequest::Send(Message {
+                        id: session_id.clone(),
+                        text,
+                        key: idempotency_key,
+                        ..Message::default()
+                    }),
+                )
             }
-            other => Err(RuntimeError::new(format!(
-                "delivery must be 'queue', 'steer', or 'cancel', got {other:?}"
-            ))),
-        }
+            other => {
+                return Err(RuntimeError::new(format!(
+                    "delivery must be 'queue', 'steer', or 'cancel', got {other:?}"
+                )));
+            }
+        };
+        let reply = self.runtime.session_request(SessionEnvelope {
+            request,
+            origin: None,
+            caller_session: None,
+        })?;
+        Ok(json!({"session_id":session_id,"delivered":delivered,"result":reply}))
     }
 
     /// Re-enqueues a terminal failed, cancelled, or dead-lettered queue item

@@ -63,12 +63,13 @@ pub use agent_execution::{AgentProgress, PLAN9_RUNNER_GUIDE};
 #[path = "../../../tests/support/mcp.rs"]
 mod mcp_support;
 mod session_control;
+pub(crate) use session_control::Selector;
 
 #[cfg(test)]
 mod tests;
 use session_control::{
-    append_child_fact, is_read_action, record_child_results, recover_interrupted_children,
-    recover_open_calls, session_control, session_read,
+    append_child_fact, record_child_results, recover_interrupted_children, recover_open_calls,
+    session_control, session_read,
 };
 
 const DUE_ADVANCE_LIMIT: usize = 128;
@@ -84,7 +85,7 @@ const SCHEDULE_TICK_INTERVAL_MS: i64 = 30_000;
 /// from a journal reader instead of the actor's mailbox.
 #[must_use]
 pub fn session_read_action(params: &Map<String, Value>) -> bool {
-    is_read_action(params)
+    crate::SessionEnvelope::parse(params.clone()).is_ok_and(|envelope| envelope.request.is_read())
 }
 
 /// Answers a read-only session-control request against a journal reader.
@@ -98,8 +99,15 @@ pub fn answer_session_read(
     params: Map<String, Value>,
 ) -> Result<Value, RuntimeError> {
     let envelope = crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?;
+    answer_parsed_read(dispatch, &envelope.request)
+}
+
+pub(crate) fn answer_parsed_read(
+    dispatch: &Dispatch,
+    request: &crate::SessionRequest,
+) -> Result<Value, RuntimeError> {
     let children = crate::runtime_services::delegations(dispatch)?;
-    session_read(dispatch, &children, &envelope.request)
+    session_read(dispatch, &children, request)?.encode()
 }
 
 /// Reports a native runtime failure: what went wrong, and the lower-level
@@ -156,6 +164,7 @@ macro_rules! runtime_error_from {
 }
 
 runtime_error_from!(
+    session_control::Rejection,
     ansi_dispatch::DispatchError,
     ansi_dispatch::RetryPolicyError,
     ansi_dispatch::RuntimeIdParseError,
@@ -313,27 +322,7 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
-        let readers = Arc::new(crate::journal_read::SharedReaders::new(
-            database_path.as_ref().to_path_buf(),
-        ));
-        let namespace = crate::services::namespace::Namespace::new()?;
-        let (agent_runner, environment) = built_in_agent_runner(
-            database_path.as_ref(),
-            Arc::clone(&readers),
-            Arc::clone(&namespace),
-        )?;
-        let runtime = Self::start_inner(
-            database_path.as_ref(),
-            revision,
-            Some(agent_runner),
-            Lanes::server(),
-            readers,
-            namespace,
-        )?;
-        runtime.mount_agents(&environment)?;
-        runtime.configure_context(&environment)?;
-        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
-        Ok(runtime)
+        Self::start_builtin(database_path.as_ref(), revision, Lanes::server())
     }
 
     /// Opens an actor for human turns and delegated children.
@@ -347,26 +336,31 @@ impl Runtime {
         database_path: impl AsRef<Path>,
         revision: ProjectRevision,
     ) -> Result<Self, RuntimeError> {
+        Self::start_builtin(database_path.as_ref(), revision, Lanes::interactive_only())
+    }
+
+    fn start_builtin(
+        database_path: &Path,
+        revision: ProjectRevision,
+        lanes: Lanes,
+    ) -> Result<Self, RuntimeError> {
         let readers = Arc::new(crate::journal_read::SharedReaders::new(
-            database_path.as_ref().to_path_buf(),
+            database_path.to_path_buf(),
         ));
         let namespace = crate::services::namespace::Namespace::new()?;
-        let (agent_runner, environment) = built_in_agent_runner(
-            database_path.as_ref(),
-            Arc::clone(&readers),
-            Arc::clone(&namespace),
-        )?;
+        let (agent_runner, environment) =
+            built_in_agent_runner(database_path, Arc::clone(&readers), Arc::clone(&namespace))?;
         let runtime = Self::start_inner(
-            database_path.as_ref(),
+            database_path,
             revision,
             Some(agent_runner),
-            Lanes::interactive_only(),
+            lanes,
             readers,
             namespace,
         )?;
         runtime.mount_agents(&environment)?;
         runtime.configure_context(&environment)?;
-        runtime.configure_direct_sessions(&environment, database_path.as_ref())?;
+        runtime.configure_direct_sessions(&environment, database_path)?;
         Ok(runtime)
     }
 
@@ -503,14 +497,15 @@ impl Runtime {
     /// client under `sessions/`.
     pub(crate) fn session_directories(&self) -> Arc<crate::agents::Directories> {
         let control_sender = self.sender.clone();
-        let control: crate::agents::SessionControl = Arc::new(move |params| {
+        let control: crate::agents::SessionControl = Arc::new(move |envelope| {
             let (reply, receiver) = mpsc::channel();
             control_sender
-                .send(RuntimeCommand::SessionControl { params, reply })
+                .send(RuntimeCommand::SessionControl { envelope, reply })
                 .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
             receiver
                 .recv()
-                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
+                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))??
+                .encode()
         });
         crate::agents::Directories::new(self.readers(), control, self.streams())
     }
@@ -554,9 +549,13 @@ impl Runtime {
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
         let actor_plugins = Arc::clone(&plugins);
+        #[cfg(test)]
+        let inputs = tests::clock::current();
         let thread = thread::Builder::new()
             .name("ansi-dispatch".to_owned())
             .spawn(move || {
+                #[cfg(test)]
+                tests::clock::install(inputs);
                 run_actor(ActorConfig {
                     dispatch,
                     project: ServedProject {
@@ -744,11 +743,20 @@ impl Runtime {
         self.request(|reply| RuntimeCommand::ServeProject { reply })
     }
 
+    #[cfg(test)]
     pub(crate) fn session_control(
         &self,
         params: Map<String, Value>,
     ) -> Result<Value, RuntimeError> {
-        self.request(|reply| RuntimeCommand::SessionControl { params, reply })
+        self.session_request(crate::SessionEnvelope::parse(params).map_err(RuntimeError::new)?)
+    }
+
+    pub(crate) fn session_request(
+        &self,
+        envelope: crate::SessionEnvelope,
+    ) -> Result<Value, RuntimeError> {
+        self.request(|reply| RuntimeCommand::SessionControl { envelope, reply })?
+            .encode()
     }
 
     /// Returns durable queue and timer state.
@@ -778,6 +786,14 @@ impl Runtime {
     }
 
     /// Reads durable state through the actor's own dispatch connection.
+    /// Queries neither schedule a refresh nor wake observers. Use
+    /// [`Self::mutate`] for writes.
+    ///
+    /// ```compile_fail,E0596
+    /// fn invalid(runtime: &ansi_host::Runtime) {
+    ///     runtime.query(|db| db.rebuild_projections()).unwrap();
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
@@ -790,7 +806,7 @@ impl Runtime {
         T: Send + 'static,
     {
         let (reply, receiver) = mpsc::channel();
-        let query = Box::new(move |dispatch: &mut Dispatch| {
+        let query = Box::new(move |dispatch: &Dispatch| {
             let _sent = reply.send(query(dispatch));
         });
         self.sender
@@ -862,6 +878,10 @@ impl Drop for Runtime {
 }
 
 pub(crate) fn current_time_ms() -> Result<i64, RuntimeError> {
+    #[cfg(test)]
+    if let Some(now) = tests::clock::now() {
+        return Ok(now);
+    }
     let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
     duration
         .as_millis()
@@ -879,8 +899,16 @@ fn format_timestamp_now() -> String {
     format!("{:.3}", Timestamp::now())
 }
 
+fn next_uuid() -> Uuid {
+    #[cfg(test)]
+    if let Some(id) = tests::clock::uuid() {
+        return id;
+    }
+    Uuid::new_v4()
+}
+
 fn next_event_id(prefix: &str) -> String {
-    format!("{prefix}_{}", Uuid::new_v4())
+    format!("{prefix}_{}", next_uuid())
 }
 
 fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {

@@ -11,7 +11,7 @@ may change in any commit.
 | `substrate-v0`: canonical JSON and BLAKE3 addresses | [substrate-v0.md](substrate-v0.md) | `vectors/substrate/`, shared with the Python implementation | in every `b3:` address, implicitly: the bytes hashed are defined here |
 | `journal-v0`: events, payload identity, the hash chain | [journal-v0.md](journal-v0.md) | `vectors/journal/` | the leading `0` of every chain value, §4 |
 | `ansi-namespace-v0`: legacy 9P tree | [namespace-v0.md](namespace-v0.md) | superseded by `ansi-namespace-v1` | the `version` file at the root and in every session |
-| `ansi-namespace-v1`: uniform resource and typed-action 9P tree | [namespace-v1.md](namespace-v1.md) | `vectors/namespace/tree.json`, walked from a live runtime by `tests/namespace.rs` | the `version` file at the root and in every session |
+| `ansi-namespace-v1`: uniform resource and typed-action 9P tree | [namespace-v1.md](namespace-v1.md) | `vectors/namespace/tree.json` and `vectors/namespace/sessions.json`, checked against a live runtime by `tests/namespace.rs` | the `version` file at the root and in every session |
 | Shell protocol v1: host to VM shell controller | `crates/shell-protocol` | the host and the controller compile against one set of types | `hello` and `ready` carry `version`; the controller refuses another |
 
 The durable database also carries a base epoch and a projection epoch

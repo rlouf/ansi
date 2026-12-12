@@ -141,3 +141,46 @@ than `pending` lists. A mailbox is never read further than that.
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both
 attach points under `ansi-namespace-v1`, verified against a live runtime by
 `tests/namespace.rs`.
+
+## Checking session operations
+
+[Session examples](vectors/namespace/sessions.json) pair a Rust session
+request with the path on each attachment. The trusted control file takes
+one line with `op` in place of `action`. Its path supplies the target ID.
+Show reads the status document directly. Send and cancel return session
+summaries immediately after processing the command. Send also returns a
+queued receipt with turn number, event, queue item and run IDs. Missing
+text, an invalid field type or reuse of a key with changed input fails.
+The admission reply does not wait for a model answer.
+
+Run `scripts/dev protocol` twice to validate the examples against the Rust
+types, the live tree and the SDK. Review path changes against the version
+policy above. Keep optional additions readable by earlier clients. The
+examples cover representative records. This specification defines the
+contract, including blocking and error behavior.
+
+### Session paths and records
+
+In this table `S` means `sessions/{session}` at the root or `sessions/self`
+on the session attachment. `T` means `S/turns/{turn}` with a one-based number.
+The request names match [SessionRequest](../crates/session/src/session_request.rs).
+The v1 tree classifies both snapshots and streams as files.
+
+| Path | Operation or read | Response |
+| --- | --- | --- |
+| `sessions/index` at root | list | One session index entry per line |
+| `S/status` | show | Session summary, including waiting status when parked |
+| `S/ctl` | send, cancel | Summary, plus a queued receipt for send |
+| `S/ctl` | name, fork, bind, command | Session and name, new session ID, session and workspace, or event ID and insertion flag |
+| `S/sessions/new` or `sessions/new` on a session attachment | admit | Child path as a line of text. The parent comes from the attachment or directory |
+| `S/config.json`, `S/session.json` | read | Configuration and activity records |
+| `S/events`, `S/progress`, `T/progress` | stream | Event or progress records. Durable events carry a cursor |
+| `S/result`, `T/answer` | blocking stream | Session or turn answer under section 6 |
+| `T/input`, `T/status` | read | Original text or queue status label |
+| `T/item.json`, `T/attempts` | read | Queue item or one attempt per line |
+
+The [version policy](README.md#changing-a-contract) applies to stable paths and behavior.
+The Python SDK uses the same examples in its test peer and a live TCP check.
+It reads no fixture at runtime. Raw namespace calls remain available for
+operations without a dedicated method. Plugin-defined records, action
+discovery and unrelated namespaces are outside these session examples.

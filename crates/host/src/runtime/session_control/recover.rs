@@ -68,20 +68,8 @@ pub(in crate::runtime) fn recover_interrupted_children(
     for (_item, session, _run) in &interrupted {
         dead.insert(session.clone());
     }
-    let mut orphaned = BTreeSet::new();
-    loop {
-        let before = orphaned.len();
-        for child in &children {
-            if (dead.contains(&child.parent_session) || orphaned.contains(&child.parent_session))
-                && !dead.contains(&child.session_id)
-            {
-                orphaned.insert(child.session_id.clone());
-            }
-        }
-        if orphaned.len() == before {
-            break;
-        }
-    }
+    let mut orphaned = Tree::new(&children).expand(dead.clone());
+    orphaned.retain(|id| !dead.contains(id));
     // A child parked on a wait has no item in the queue, but would resume
     // later for a parent that is gone. Its wait is cancelled with its turns,
     // and it is then joined as interrupted.
@@ -90,13 +78,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
         parked.contains(session)
             || items.iter().any(|item| {
                 item.session_id().map(|id| id.as_str()) == Some(session.as_str())
-                    && matches!(
-                        item.status(),
-                        ansi_dispatch::QueueItemStatus::Pending
-                            | ansi_dispatch::QueueItemStatus::Available
-                            | ansi_dispatch::QueueItemStatus::Claimed
-                            | ansi_dispatch::QueueItemStatus::RetryScheduled
-                    )
+                    && ansi_session::delegation::SessionStatus::from(item.status()).active()
             })
     });
     for session in orphaned.iter().filter(|session| parked.contains(*session)) {
@@ -122,7 +104,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
     if !orphaned.is_empty() {
         cancel_child_turns(
             dispatch,
-            &children,
+            Some(&Tree::new(&children)),
             orphaned,
             "parent interrupted by runtime loss; the child was never joined",
         )?;
@@ -173,6 +155,8 @@ pub(super) fn recover_session_cancellations(
     delegations: &[crate::runtime_services::Delegation],
     events: &[Event],
 ) -> Result<(), RuntimeError> {
+    let tree = Tree::new(delegations);
+    let mut plan = CancellationPlan::default();
     for event in events {
         if event.event_type != crate::event_types::JOB_CANCELLED
             && event.event_type != crate::event_types::JOB_RUN_CANCELLED
@@ -183,57 +167,27 @@ pub(super) fn recover_session_cancellations(
             continue;
         };
         let Some(cutoff) = event.cursor else { continue };
-        let mut sessions = BTreeSet::new();
-        if event.event_type == crate::event_types::JOB_CANCELLED {
-            sessions.insert(session.clone());
+        let roots = if event.event_type == crate::event_types::JOB_CANCELLED {
+            BTreeSet::from([session.clone()])
         } else {
-            for delegation in delegations {
-                if delegation.parent_run.as_deref()
-                    == event.payload.get("run").and_then(Value::as_str)
-                {
-                    sessions.insert(delegation.session_id.clone());
-                }
-            }
-        }
-        if event
+            // A missing run cannot identify the children of a named run.
+            let Some(run) = event.payload.get("run").and_then(Value::as_str) else {
+                continue;
+            };
+            tree.spawned_by(run)
+        };
+        let cascade = event
             .payload
             .get("tree")
             .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            loop {
-                let before = sessions.len();
-                for delegation in delegations {
-                    if sessions.contains(&delegation.parent_session) {
-                        sessions.insert(delegation.session_id.clone());
-                    }
-                }
-                if before == sessions.len() {
-                    break;
-                }
-            }
-        }
-        for session in sessions {
-            let turns = crate::Projection::new(dispatch).turns(&session)?;
-            for turn in turns {
-                let request = dispatch.get_event(turn.event_id())?;
-                if request.is_none_or(|request| request.cursor.is_none_or(|cursor| cursor > cutoff))
-                {
-                    continue;
-                }
-                let now = current_time_ms()?;
-                dispatch.cancel_queue_item(
-                    turn.id(),
-                    Some(&session),
-                    Some("session cancellation recovery"),
-                    ansi_dispatch::CancellationIdentities::new(
-                        runtime_identity(now),
-                        runtime_identity(now),
-                    ),
-                )?;
-            }
-        }
+            .unwrap_or(true);
+        plan.include(
+            if cascade { tree.expand(roots) } else { roots },
+            cascade,
+            cutoff,
+        );
     }
+    plan.apply(dispatch, "session cancellation recovery")?;
     Ok(())
 }
 

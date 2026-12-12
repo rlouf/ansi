@@ -215,9 +215,9 @@ fn completion_before_reload_routes_with_the_previous_revision() {
     blocking.recv_timeout(Duration::from_secs(5)).unwrap();
     let completion = finished.recv_timeout(Duration::from_secs(5)).unwrap();
     let RuntimeCommand::AgentFinished {
-        claim: _claim,
+        claim,
         execution: _execution,
-        retry_policy: _retry_policy,
+        retry_policy,
     } = &completion
     else {
         panic!("the worker must report its completion");
@@ -230,7 +230,14 @@ fn completion_before_reload_routes_with_the_previous_revision() {
     let revision = ProjectRevision::load(temporary.path()).unwrap();
     let (reload, reloaded) = mpsc::channel();
     let (shutdown, stopped) = mpsc::channel();
+    // A duplicate from the same worker must not be persisted or release another slot.
+    let duplicate = RuntimeCommand::AgentFinished {
+        claim: claim.clone(),
+        execution: completed_with_publication(),
+        retry_policy: *retry_policy,
+    };
     commands.send(completion).unwrap();
+    commands.send(duplicate).unwrap();
     commands
         .send(RuntimeCommand::Reload {
             revision,

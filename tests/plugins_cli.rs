@@ -77,6 +77,7 @@ fn ansi_cmd(home: &TempDir, workspace: &TempDir) -> Command {
         )
         .env_remove("ANSI_SESSION")
         .env_remove("ANSI_SESSION_STORE")
+        .env_remove("CODEX_HOME")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENROUTER_API_KEY")

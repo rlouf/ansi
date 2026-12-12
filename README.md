@@ -180,6 +180,8 @@ Want to dive into the implementation, protocol contracts, or internals?
 
 ## Development
 
+Start with the [contributor map and local test](docs/development/README.md).
+
 `cargo build --locked` builds the CLI, the standalone ACP server, and the
 runtime together. Keep the default `ansi-runtime` beside the frontends for
 local sessions, workspace commands, VM setup and offline administration.

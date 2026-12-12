@@ -18,7 +18,7 @@ pub(super) fn name_session(
     dispatch: &mut Dispatch,
     session: &str,
     name: Option<&str>,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     let name = name
         .map(validate_session_name)
         .transpose()
@@ -39,7 +39,10 @@ pub(super) fn name_session(
         name.as_deref(),
         current_time_ms()?,
     ))?;
-    Ok(serde_json::json!({"session": session, "name": name}))
+    Ok(Reply::Named {
+        session: session.to_owned(),
+        name,
+    })
 }
 
 /// Forks `session` at one of its turns: the fork's history is the parent's
@@ -48,7 +51,7 @@ pub(super) fn fork_session(
     dispatch: &mut Dispatch,
     session: &str,
     number: u64,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     let (item, mut parent_cursor) = {
         let projection = Projection::new(dispatch);
         let item = projection
@@ -87,7 +90,7 @@ pub(super) fn fork_session(
             turn_id: None,
         },
     ))?;
-    Ok(serde_json::json!({"session": fork}))
+    Ok(Reply::Forked { session: fork })
 }
 
 /// Binds a shell to `session` in `workspace`, so the session is resumable
@@ -96,14 +99,17 @@ pub(super) fn bind_shell(
     dispatch: &mut Dispatch,
     session: &str,
     workspace: &str,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     if !Path::new(workspace).is_absolute() {
         return Err(RuntimeError::new("a shell binds to an absolute workspace"));
     }
     let event = shell_binding_event(session, Path::new(workspace), current_time_ms()?);
     let workspace = event.payload.get("workspace").cloned();
     dispatch.append_trusted_event(event)?;
-    Ok(serde_json::json!({"session": session, "workspace": workspace}))
+    Ok(Reply::Bound {
+        session: session.to_owned(),
+        workspace,
+    })
 }
 
 /// Records one state of a command the session's shell ran.
@@ -111,10 +117,13 @@ pub(super) fn record_shell_command(
     dispatch: &mut Dispatch,
     session: &str,
     record: &ShellCommandRecord,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     if record.session != session {
         return Err(RuntimeError::new("the record names another session"));
     }
     let outcome = crate::append_session_event(dispatch, shell_command_event(session, record))?;
-    Ok(serde_json::json!({"event_id": outcome.event.id, "inserted": outcome.inserted}))
+    Ok(Reply::Recorded {
+        event_id: outcome.event.id,
+        inserted: outcome.inserted,
+    })
 }

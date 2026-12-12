@@ -12,8 +12,9 @@
 use std::io;
 use std::sync::Arc;
 
-use ansi_dispatch::{QueueItem, QueueItemStatus};
+use ansi_dispatch::QueueItem;
 use ansi_ninep::{Control, Entry, Listing, View};
+use ansi_session::delegation::SessionStatus;
 use serde_json::{Map, Value, json};
 
 use super::streams::{Answer, Events, Progress, SessionResult, turn_item};
@@ -289,26 +290,13 @@ impl View for TurnFile {
                 }
                 Ok(input.into_bytes())
             }),
-            TurnKind::Status => Ok(format!("{}\n", turn_status(&item)).into_bytes()),
+            TurnKind::Status => {
+                Ok(format!("{}\n", SessionStatus::from(item.status()).as_str()).into_bytes())
+            }
             TurnKind::Item => document(&serde_json::to_value(&item).map_err(io::Error::other)?),
             TurnKind::Attempts => self.agents.read(|dispatch| {
                 lines(dispatch.attempts_for(item.id()).map_err(io::Error::other)?)
             }),
-        }
-    }
-}
-
-/// A turn's state in the words `status` uses for a session.
-fn turn_status(item: &QueueItem) -> &'static str {
-    match item.status() {
-        QueueItemStatus::Pending | QueueItemStatus::Available | QueueItemStatus::RetryScheduled => {
-            "queued"
-        }
-        QueueItemStatus::Claimed => "running",
-        QueueItemStatus::Completed => "completed",
-        QueueItemStatus::Cancelled => "cancelled",
-        QueueItemStatus::Failed | QueueItemStatus::DeadLettered | QueueItemStatus::Unhandled => {
-            "failed"
         }
     }
 }

@@ -134,7 +134,26 @@ impl Shell {
             .stderr(writer)
             .process_group(0)
             .spawn()?;
-        let input = child.stdin.take().expect("stdin was piped");
+        let mut input = child.stdin.take().expect("stdin was piped");
+        // The VM mounts this session's directory at /workspace. Hooks
+        // change back there after executing a command. A host that also
+        // has /workspace must never send a test hook to the host checkout.
+        if directory != "/" && Path::new("/workspace").is_dir() {
+            input.write_all(
+                br#"
+readonly __ansi_test_workspace="$PWD"
+ansi_test_change_directory() {
+    if [[ $# == 1 && $1 == /workspace ]]; then
+        builtin cd -- "$__ansi_test_workspace"
+    else
+        builtin cd "$@"
+    fi
+}
+shopt -s expand_aliases
+alias cd=ansi_test_change_directory
+"#,
+            )?;
+        }
         let (chunks, output) = mpsc::channel();
         thread::spawn(move || {
             let mut buffer = [0; 65536];

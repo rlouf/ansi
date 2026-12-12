@@ -8,7 +8,6 @@
 //! use, so a service can be split without its callers changing.
 
 use ansi_session::delegation;
-pub(crate) use delegation::delegated_session_status;
 pub use delegation::{
     ChildWorkspace, Delegation, TreeLimits, delegation_of, delegations, session_status,
 };

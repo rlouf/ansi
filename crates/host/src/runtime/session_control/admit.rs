@@ -2,7 +2,7 @@
 //! outstanding, and the durable record of the admission.
 use super::*;
 
-pub(super) fn retained_tree_limits(
+fn retained_tree_limits(
     dispatch: &mut Dispatch,
     state: &ActorState,
     root: &str,
@@ -51,10 +51,13 @@ pub(super) fn admit_child(
     admission: &Admission,
     origin: AdmissionOrigin,
     children: &[crate::runtime_services::Delegation],
-) -> Result<Value, RuntimeError> {
-    use crate::runtime_services::{Delegation, delegated_session_status};
+) -> Result<Reply, RuntimeError> {
+    use crate::runtime_services::Delegation;
     use ansi_dispatch::{RunId, SessionId, SessionMessageIdentities, SessionMessageRequest};
-    let parent = required(Some(&admission.parent), "parent")?;
+    let parent = admission.parent.as_str();
+    if parent.is_empty() {
+        return Err(RuntimeError::new("job request requires parent"));
+    }
     let objective = admission.objective.as_str();
     let key = admission.key.as_str();
     let bindings = crate::Projection::new(dispatch).shell_bindings()?;
@@ -66,9 +69,10 @@ pub(super) fn admit_child(
     for child in children {
         if child.parent_session == parent && child.key == key {
             if child.objective != objective {
-                return Err(RuntimeError::new(
+                return Err(Rejection::Conflict(
                     "the admission key already names a different objective",
-                ));
+                )
+                .into());
             }
             let first = crate::Projection::new(dispatch)
                 .turns(&child.session_id)?
@@ -79,11 +83,12 @@ pub(super) fn admit_child(
                 .get_event(first.event_id())?
                 .ok_or_else(|| RuntimeError::new("the admitted child's request is missing"))?;
             if admission.input.as_ref() != event.payload.get("input").and_then(Value::as_object) {
-                return Err(RuntimeError::new(
+                return Err(Rejection::Conflict(
                     "the admission key already names different structured input",
-                ));
+                )
+                .into());
             }
-            return delegated_session_status(dispatch, child).map_err(RuntimeError::from);
+            return Reply::status(dispatch, &child.session_id, Some(child));
         }
     }
     let revision_id = admission.revision_id.as_str();
@@ -101,27 +106,9 @@ pub(super) fn admit_child(
     validate_turn_input(agent_spec, admission.input.as_ref(), true)?;
     let parent_delegation = children.iter().find(|child| child.session_id == parent);
     let root = parent_delegation.map_or(parent, |child| child.root_session.as_str());
-    let limits = retained_tree_limits(
-        dispatch,
-        state,
-        root,
-        required(Some(&admission.revision_id), "revision_id")?,
-        required(Some(&admission.agent), "agent")?,
-    )?;
+    let limits = retained_tree_limits(dispatch, state, root, revision_id, agent)?;
     let depth = parent_delegation.map_or(1, |child| child.depth + 1);
-    if depth > limits.max_depth {
-        return Err(RuntimeError::new(format!(
-            "the job tree reached its maximum depth ({})",
-            limits.max_depth
-        )));
-    }
-    let outstanding = tree_outstanding(dispatch, children, root)?;
-    if outstanding >= limits.max_outstanding {
-        return Err(RuntimeError::new(format!(
-            "the job tree reached its outstanding job limit ({})",
-            limits.max_outstanding
-        )));
-    }
+    check_capacity(depth, limits, || tree_outstanding(dispatch, children, root))?;
     let inherited_cwd;
     let cwd = match admission
         .cwd
@@ -140,7 +127,7 @@ pub(super) fn admit_child(
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }
     let (parent_cursor, brief) = completed_parent_brief(dispatch, parent)?;
-    let id = format!("session-{}", Uuid::new_v4());
+    let id = format!("session-{}", next_uuid());
     let directory = if cwd.starts_with(revision.project_root()) {
         revision.project_root().to_path_buf()
     } else {
@@ -152,12 +139,7 @@ pub(super) fn admit_child(
     };
     let now = current_time_ms()?;
     let active_parent = matches!(origin, AdmissionOrigin::Namespace)
-        .then(|| {
-            state
-                .active_agents
-                .values()
-                .find(|active| active.session == parent)
-        })
+        .then(|| state.workers.session(parent))
         .flatten();
     if let Some(active) = active_parent {
         let cancel_requested = dispatch
@@ -202,7 +184,7 @@ pub(super) fn admit_child(
         agent,
         id.parse::<SessionId>()?,
         revision_id,
-        format!("run-{}", Uuid::new_v4()).parse::<RunId>()?,
+        format!("run-{}", next_uuid()).parse::<RunId>()?,
     )
     .with_context(
         context
@@ -212,13 +194,7 @@ pub(super) fn admit_child(
     )
     .with_input(admission.input.clone())
     .with_idempotency_key(format!("job-admit:{parent}:{key}"))
-    .with_lock_keys(
-        revision
-            .agent(agent)
-            .expect("the agent was validated")
-            .locks
-            .clone(),
-    );
+    .with_lock_keys(agent_spec.locks.clone());
     dispatch.submit_session_message(
         &request,
         SessionMessageIdentities::new(
@@ -227,7 +203,7 @@ pub(super) fn admit_child(
             runtime_identity(now),
         ),
     )?;
-    delegated_session_status(dispatch, &child).map_err(RuntimeError::from)
+    Reply::status(dispatch, &child.session_id, Some(&child))
 }
 
 pub(super) fn tree_outstanding(
@@ -246,18 +222,39 @@ pub(super) fn tree_outstanding(
             count += 1;
         }
         for turn in crate::Projection::new(dispatch).turns(&child.session_id)? {
-            match turn.status() {
-                ansi_dispatch::QueueItemStatus::Pending
-                | ansi_dispatch::QueueItemStatus::Available
-                | ansi_dispatch::QueueItemStatus::Claimed
-                | ansi_dispatch::QueueItemStatus::RetryScheduled => count += 1,
-                ansi_dispatch::QueueItemStatus::Completed
-                | ansi_dispatch::QueueItemStatus::Cancelled
-                | ansi_dispatch::QueueItemStatus::Failed
-                | ansi_dispatch::QueueItemStatus::DeadLettered
-                | ansi_dispatch::QueueItemStatus::Unhandled => {}
+            if ansi_session::delegation::SessionStatus::from(turn.status()).active() {
+                count += 1;
             }
         }
     }
     Ok(count)
+}
+
+// Checking depth first avoids a queue scan for an impossible admission.
+fn check_capacity(
+    depth: usize,
+    limits: crate::runtime_services::TreeLimits,
+    outstanding: impl FnOnce() -> Result<usize, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if depth > limits.max_depth {
+        return Err(RuntimeError::new(format!(
+            "the job tree reached its maximum depth ({})",
+            limits.max_depth
+        )));
+    }
+    if outstanding()? >= limits.max_outstanding {
+        return Err(RuntimeError::new(format!(
+            "the job tree reached its outstanding job limit ({})",
+            limits.max_outstanding
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn capacity_applies_only_to_new_admissions() {
+    let limits = crate::runtime_services::TreeLimits::default();
+    assert!(check_capacity(limits.max_depth + 1, limits, || unreachable!()).is_err());
+    assert!(check_capacity(1, limits, || Ok(limits.max_outstanding)).is_err());
+    assert!(check_capacity(limits.max_depth, limits, || Ok(limits.max_outstanding - 1)).is_ok());
 }
