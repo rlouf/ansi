@@ -76,6 +76,11 @@ pub(super) fn handle_command(
     batch: &mut Batch,
 ) {
     match command {
+        #[cfg(test)]
+        RuntimeCommand::Step { reply } => {
+            batch.refresh = true;
+            batch.reply_when_refreshed(reply, Ok(()));
+        }
         RuntimeCommand::SessionControl { envelope, reply } => {
             let result = session_control(dispatch, state, envelope);
             if result.is_ok() {

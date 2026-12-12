@@ -2,8 +2,8 @@
 
 use super::{
     ActorState, BTreeMap, BTreeSet, Dispatch, DraftEvent, Event, EventFilter, InvocationContext,
-    Map, Path, QueueItemId, RuntimeError, Uuid, Value, current_time_ms, format_timestamp,
-    next_event_id, runtime_identity,
+    Map, Path, QueueItemId, RuntimeError, Value, current_time_ms, format_timestamp, next_event_id,
+    next_uuid, runtime_identity,
 };
 
 use crate::session_request::{Admission, Message, SessionEnvelope, SessionRequest};
@@ -395,7 +395,7 @@ pub(super) fn session_control(
                 } else {
                     context
                 };
-                let run_id = format!("run-{}", Uuid::new_v4());
+                let run_id = format!("run-{}", next_uuid());
                 let request = ansi_dispatch::SessionMessageRequest::new(
                     &text,
                     &agent_slug,

@@ -561,9 +561,13 @@ impl Runtime {
         let actor_sender = sender.clone();
         let actor_progress = progress.clone();
         let actor_plugins = Arc::clone(&plugins);
+        #[cfg(test)]
+        let inputs = tests::clock::current();
         let thread = thread::Builder::new()
             .name("ansi-dispatch".to_owned())
             .spawn(move || {
+                #[cfg(test)]
+                tests::clock::install(inputs);
                 run_actor(ActorConfig {
                     dispatch,
                     project: ServedProject {
@@ -884,6 +888,10 @@ impl Drop for Runtime {
 }
 
 pub(crate) fn current_time_ms() -> Result<i64, RuntimeError> {
+    #[cfg(test)]
+    if let Some(now) = tests::clock::now() {
+        return Ok(now);
+    }
     let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
     duration
         .as_millis()
@@ -901,8 +909,16 @@ fn format_timestamp_now() -> String {
     format!("{:.3}", Timestamp::now())
 }
 
+fn next_uuid() -> Uuid {
+    #[cfg(test)]
+    if let Some(id) = tests::clock::uuid() {
+        return id;
+    }
+    Uuid::new_v4()
+}
+
 fn next_event_id(prefix: &str) -> String {
-    format!("{prefix}_{}", Uuid::new_v4())
+    format!("{prefix}_{}", next_uuid())
 }
 
 fn runtime_identity(now_ms: i64) -> RuntimeEventIdentity {

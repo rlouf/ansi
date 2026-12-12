@@ -7,6 +7,14 @@ use super::*;
 use std::io::Write;
 use std::time::Instant;
 
+fn monotonic_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::clock::instant() {
+        return now;
+    }
+    Instant::now()
+}
+
 mod commands;
 mod dead_end;
 mod ingress;
@@ -18,6 +26,10 @@ pub(super) use refresh::*;
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum RuntimeCommand {
+    #[cfg(test)]
+    Step {
+        reply: mpsc::Sender<Result<(), RuntimeError>>,
+    },
     SessionControl {
         envelope: crate::SessionEnvelope,
         reply: mpsc::Sender<Result<Value, RuntimeError>>,
@@ -292,7 +304,7 @@ struct Maintenance {
 impl Maintenance {
     fn failed(&mut self, error: &RuntimeError) {
         self.retry_delay_ms = self.retry_delay_ms.saturating_mul(2).clamp(1_000, 30_000);
-        self.retry_at = Some(Instant::now() + Duration::from_millis(self.retry_delay_ms));
+        self.retry_at = Some(monotonic_now() + Duration::from_millis(self.retry_delay_ms));
         let error = error.to_string();
         if self.health.borrow().error.as_ref() != Some(&error) {
             let _written = writeln!(
@@ -317,7 +329,7 @@ impl Maintenance {
 
     fn ready(&self) -> bool {
         match self.retry_at {
-            Some(deadline) => Instant::now() >= deadline,
+            Some(deadline) => monotonic_now() >= deadline,
             None => true,
         }
     }
@@ -371,7 +383,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         let received = match maintenance.retry_at {
             Some(deadline) => receive_for(
                 &receiver,
-                deadline.saturating_duration_since(Instant::now()),
+                deadline.saturating_duration_since(monotonic_now()),
             ),
             None => match next_actor_deadline(&dispatch, &state) {
                 Ok(Some(deadline)) => receive_until(&receiver, deadline),
@@ -555,6 +567,10 @@ pub(super) fn receive_until(
 }
 
 fn receive_for(receiver: &mpsc::Receiver<RuntimeCommand>, timeout: Duration) -> Received {
+    #[cfg(test)]
+    if tests::clock::current().is_some() && !timeout.is_zero() {
+        return receiver.recv().map_or(Received::Closed, Received::Command);
+    }
     match receiver.recv_timeout(timeout) {
         Ok(command) => Received::Command(command),
         Err(mpsc::RecvTimeoutError::Timeout) => Received::Deadline,

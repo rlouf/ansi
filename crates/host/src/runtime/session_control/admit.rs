@@ -140,7 +140,7 @@ pub(super) fn admit_child(
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }
     let (parent_cursor, brief) = completed_parent_brief(dispatch, parent)?;
-    let id = format!("session-{}", Uuid::new_v4());
+    let id = format!("session-{}", next_uuid());
     let directory = if cwd.starts_with(revision.project_root()) {
         revision.project_root().to_path_buf()
     } else {
@@ -202,7 +202,7 @@ pub(super) fn admit_child(
         agent,
         id.parse::<SessionId>()?,
         revision_id,
-        format!("run-{}", Uuid::new_v4()).parse::<RunId>()?,
+        format!("run-{}", next_uuid()).parse::<RunId>()?,
     )
     .with_context(
         context

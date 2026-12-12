@@ -16,6 +16,7 @@ mod actor;
 mod agents;
 mod cancellation;
 mod children;
+pub(super) mod clock;
 mod dead_end;
 mod lanes;
 mod mailbox;
