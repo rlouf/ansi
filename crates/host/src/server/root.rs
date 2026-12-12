@@ -7,12 +7,10 @@
 //! not about one session lives here. Each thing is a file: one event at
 //! `journal/events/ID`, one object at `journal/objects/ID`, one queue item
 //! at `journal/queue/ID/` with its attempts beside it, one session at
-//! `sessions/ID/` in the shape `/agents/self` has. A filtered read of events
-//! is the one question a directory cannot answer, so `journal/query` takes
-//! the filter as a line and answers with the events, the way Plan 9's
-//! connection server answers a query. These are files for the host's own
-//! clients; a private connection, a guest's, cannot walk to them, and the
-//! namespace enforces that, not this module.
+//! `sessions/ID/` in the shape `/agents/self` has. Journal controls answer filtered
+//! reads and resolve turn metadata for a page of events. The namespace
+//! restricts these files to the host's own clients. A guest cannot walk
+//! to them over its private connection.
 
 use std::io;
 use std::sync::Arc;
@@ -66,6 +64,10 @@ pub(crate) fn entries(
                 (
                     "publish".to_owned(),
                     Entry::Control(Arc::new(Publish(Arc::clone(state)))),
+                ),
+                (
+                    "observation".to_owned(),
+                    Entry::Control(Arc::new(Observation(Arc::clone(state)))),
                 ),
                 (
                     "query".to_owned(),
@@ -246,6 +248,18 @@ impl Control for Publish {
             .publish_fact(record(line_bytes)?)
             .map_err(io::Error::other)?;
         Ok(line(&result))
+    }
+}
+
+struct Observation(Arc<ApplicationState>);
+
+impl Control for Observation {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let window = serde_json::from_slice(line_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        lines([read(&self.0, move |dispatch| {
+            dispatch.observation_context(&window)
+        })?])
     }
 }
 
@@ -463,21 +477,6 @@ struct Sessions {
 }
 
 impl Sessions {
-    /// Every id a client may name: sessions, sessions with a first turn,
-    /// and children whose setup never finished; and the names sessions go by.
-    fn known(&self) -> io::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
-        read(&self.state, |dispatch| {
-            let projection = crate::Projection::new(dispatch);
-            let mut ids: std::collections::BTreeSet<String> = dispatch
-                .list_sessions()?
-                .iter()
-                .map(|session| session.session_id().as_str().to_owned())
-                .collect();
-            ids.extend(projection.first_turns()?.into_keys());
-            Ok((ids.into_iter().collect(), projection.session_names()?))
-        })
-    }
-
     /// `sessions/index`: one line per session, what a picker or a resume
     /// needs, computed in one pass.
     fn index(&self) -> Entry {
@@ -524,25 +523,18 @@ impl Listing for Sessions {
         if name == "index" {
             return Ok(Some(self.index()));
         }
-        let (ids, names) = self.known()?;
-        if ids.iter().any(|id| id == name) {
-            return Ok(Some(self.directories.session(name)?));
-        }
-        let mut selected: Option<&str> = None;
-        for id in &ids {
-            if !id.starts_with(name) && names.get(id).map(String::as_str) != Some(name) {
-                continue;
-            }
-            if selected.is_some() {
+        let selector = name.to_owned();
+        match read(&self.state, move |dispatch| {
+            crate::runtime::Selector::Named(&selector).select(dispatch)
+        })? {
+            crate::Selection::Unique(id) => return Ok(Some(self.directories.session(&id)?)),
+            crate::Selection::Ambiguous => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("ambiguous session ID {name:?}; use a longer prefix"),
                 ));
             }
-            selected = Some(id);
-        }
-        if let Some(id) = selected {
-            return Ok(Some(self.directories.session(id)?));
+            crate::Selection::None => {}
         }
         let minted = (name.starts_with("session-") || name.starts_with("shell-"))
             && name.len() <= 128

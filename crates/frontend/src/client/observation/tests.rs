@@ -100,3 +100,95 @@ fn switching_sessions_does_not_accept_an_undelivered_batch() {
             .is_none()
     );
 }
+
+#[test]
+fn a_later_page_keeps_queue_order_and_attributes_the_attempt_to_its_input() {
+    use ansi_dispatch::{
+        ClaimToken, RuntimeEventIdentity, SessionMessageIdentities, SessionMessageRequest,
+    };
+
+    let mut db = Dispatch::open_in_memory().unwrap();
+    let identity = |id| RuntimeEventIdentity::new(id, 1).unwrap();
+    let submit = |db: &mut Dispatch, run: &str, frontend: &str| {
+        let request = SessionMessageRequest::new(
+            "hello",
+            "worker",
+            "session".parse().unwrap(),
+            "revision",
+            run.parse().unwrap(),
+        )
+        .with_context(
+            json!({"frontend_id": frontend})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        db.submit_session_message(
+            &request,
+            SessionMessageIdentities::new(
+                identity(format!("wait-{run}")),
+                identity(format!("input-{run}")),
+                identity(format!("queued-{run}")),
+            ),
+        )
+        .unwrap();
+    };
+    submit(&mut db, "original", "mine");
+    let claim = db
+        .claim_next_queue_item("worker", ClaimToken::new("claim").unwrap(), 1_000, 100)
+        .unwrap()
+        .unwrap();
+    db.start_claimed_attempt(
+        &claim,
+        101,
+        identity("claimed".into()),
+        identity("started".into()),
+        "2026-08-12T10:00:00Z",
+        Some("replacement"),
+    )
+    .unwrap();
+    let mut observer = Subscription::default();
+    let initial = observer.read(&db, "session", "mine").unwrap().unwrap();
+    assert!(initial.items.is_empty());
+    observer.acknowledge(&initial).unwrap();
+
+    for run in ["original", "replacement"] {
+        db.append_trusted_event(Event::from_draft(
+            &format!("answer-{run}"),
+            102,
+            DraftEvent {
+                event_type: crate::projection::MODEL_CALL_EVENT.into(),
+                source: "worker".into(),
+                payload: json!({"content":"answer"}).as_object().unwrap().clone(),
+                session_id: Some("session".into()),
+                run_id: Some(run.into()),
+                idempotency_key: None,
+                caused_by: None,
+                turn_id: None,
+            },
+        ))
+        .unwrap();
+    }
+    submit(&mut db, "other", "theirs");
+    let batch = observer.read(&db, "session", "mine").unwrap().unwrap();
+    assert!(matches!(
+        batch.items.as_slice(),
+        [Item::Message { turn: 2, .. }]
+    ));
+    assert_eq!(batch.next_turn, 3);
+    let theirs = observer.read(&db, "session", "theirs").unwrap().unwrap();
+    assert!(matches!(
+        theirs.items.as_slice(),
+        [Item::Output(_), Item::Output(_)]
+    ));
+    let full = individual_reads(&db, "session", "mine").unwrap();
+    let page = db
+        .observation_context(&ObservationWindow {
+            session: "session".into(),
+            frontend: "mine".into(),
+            after: 0,
+            through: batch.next,
+        })
+        .unwrap();
+    assert_eq!(page, full);
+}

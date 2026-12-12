@@ -36,72 +36,73 @@ pub(crate) fn session_context_state(
     before: Option<u64>,
 ) -> Result<ContextState, RuntimeError> {
     let mut state = ContextState::default();
-    walk_session_history(
-        dispatch,
-        session_id,
-        before,
-        &mut |event| match event.event_type.as_str() {
-            CONTEXT_COMPACTED => {
-                let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let Some(summary) = event.payload.get("summary").and_then(Value::as_str) else {
-                    return;
-                };
-                let replaced_object_ids = string_array(event.payload.get("replaced_object_ids"));
-                if replaced_object_ids.is_empty() {
-                    return;
-                }
-                let tool_call_id = event
-                    .payload
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+    walk_session_history(dispatch, session_id, before, &mut |event| {
+        apply_context_event(&mut state, &event);
+    })?;
+    Ok(state)
+}
+
+pub(crate) fn apply_context_event(state: &mut ContextState, event: &ansi_journal::Event) {
+    match event.event_type.as_str() {
+        CONTEXT_COMPACTED => {
+            let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(summary) = event.payload.get("summary").and_then(Value::as_str) else {
+                return;
+            };
+            let replaced_object_ids = string_array(event.payload.get("replaced_object_ids"));
+            if replaced_object_ids.is_empty() {
+                return;
+            }
+            let tool_call_id = event
+                .payload
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state
+                .compactions
+                .retain(|existing| existing.object_id != object_id);
+            state.compactions.push(ContextCompaction {
+                object_id: object_id.to_owned(),
+                replaced_object_ids,
+                summary: summary.to_owned(),
+                tool_call_id,
+            });
+        }
+        CONTEXT_RESTORED => {
+            if let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) {
                 state
                     .compactions
                     .retain(|existing| existing.object_id != object_id);
-                state.compactions.push(ContextCompaction {
-                    object_id: object_id.to_owned(),
-                    replaced_object_ids,
-                    summary: summary.to_owned(),
-                    tool_call_id,
-                });
             }
-            CONTEXT_RESTORED => {
-                if let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) {
-                    state
-                        .compactions
-                        .retain(|existing| existing.object_id != object_id);
-                }
-            }
-            CONTEXT_PINNED => {
-                let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let reason = event
-                    .payload
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+        }
+        CONTEXT_PINNED => {
+            let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) else {
+                return;
+            };
+            let reason = event
+                .payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state
+                .pins
+                .retain(|existing| existing.object_id != object_id);
+            state.pins.push(ContextPin {
+                object_id: object_id.to_owned(),
+                reason,
+            });
+        }
+        CONTEXT_UNPINNED => {
+            if let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) {
                 state
                     .pins
                     .retain(|existing| existing.object_id != object_id);
-                state.pins.push(ContextPin {
-                    object_id: object_id.to_owned(),
-                    reason,
-                });
             }
-            CONTEXT_UNPINNED => {
-                if let Some(object_id) = event.payload.get("object_id").and_then(Value::as_str) {
-                    state
-                        .pins
-                        .retain(|existing| existing.object_id != object_id);
-                }
-            }
-            _ => {}
-        },
-    )?;
-    Ok(state)
+        }
+        _ => {}
+    }
 }
 
 /// Collects every `b3:...` trace object address reachable from this session's

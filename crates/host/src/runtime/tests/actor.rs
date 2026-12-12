@@ -39,14 +39,7 @@ fn failed_completion_persistence_recovers_without_replaying_the_worker() {
         )
         .expect("install terminal persistence faults");
     release.send(()).expect("finish worker");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let health = loop {
-        let health = runtime.health();
-        if health.retry_delay_ms == Some(2_000) || std::time::Instant::now() >= deadline {
-            break health;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    let health = wait_for_runtime_health(&runtime, |health| health.retry_delay_ms == Some(2_000));
     let status = runtime.status().expect("status during backoff");
     let still_degraded = runtime.health();
     connection
@@ -119,10 +112,7 @@ fn shutdown_reports_unpersisted_completion_without_waiting_for_database_repair()
         )
         .expect("install persistence fault");
     release.send(()).expect("finish worker");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while runtime.health().error.is_none() && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_runtime_health(&runtime, |health| health.error.is_some());
     let (stopped, stopping) = mpsc::channel();
     let shutdown = {
         let runtime = Arc::clone(&runtime);
@@ -339,10 +329,20 @@ fn failed_lease_renewal_cancels_the_worker_without_replaying_it() {
     );
 }
 
-#[test]
-fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
-    let temporary = TempDir::new().expect("temporary directory");
+struct FailedCancellation {
+    runtime: Runtime,
+    connection: rusqlite::Connection,
+    item: String,
+    received: mpsc::Receiver<String>,
+}
+
+// Make renewal fail, then let the cancelled worker finish while the database
+// still refuses the durable cancellation. The tests take different paths
+// from that point, either repairing storage or shutting down.
+fn fail_worker_cancellation(temporary: &TempDir) -> FailedCancellation {
     let database = temporary.path().join("ansi.sqlite");
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
     let (started, received) = mpsc::channel();
     let (exited, exiting) = mpsc::channel();
     let runtime = Runtime::start_with_test_lanes(
@@ -350,13 +350,12 @@ fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
         project(temporary.path()),
         Arc::new(move |task, cancellation| {
             let _sent = started.send(task.queue_item_id);
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while ansi_agent::AbortSignal::reason(&cancellation).is_none()
-                && std::time::Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            let _sent = exited.send(());
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release cancelled worker");
+            let _sent = exited.send(ansi_agent::AbortSignal::reason(&cancellation));
             completed_agent_execution()
         }),
         Lanes::server().with_heartbeat_ms(200),
@@ -376,20 +375,43 @@ fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
              BEGIN SELECT RAISE(FAIL, 'injected cancellation failure'); END;",
         )
         .expect("install lease and cancellation faults");
-    let exited = exiting.recv_timeout(Duration::from_secs(5));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let health = loop {
-        let health = runtime.health();
-        if health
+    wait_for_runtime_health(&runtime, |health| {
+        health
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("injected cancellation failure"))
-            || std::time::Instant::now() >= deadline
-        {
-            break health;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+            .is_some_and(|e| e.contains("injected renewal failure"))
+    });
+    release.send(()).expect("release worker");
+    assert_eq!(
+        exiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker exit"),
+        Some(ansi_agent::AbortReason::Cancelled)
+    );
+    wait_for_runtime_health(&runtime, |health| {
+        health
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("injected cancellation failure"))
+    });
+    FailedCancellation {
+        runtime,
+        connection,
+        item,
+        received,
+    }
+}
+
+#[test]
+fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let FailedCancellation {
+        runtime,
+        connection,
+        item,
+        received,
+    } = fail_worker_cancellation(&temporary);
     let before = connection.query_row(
         "SELECT status, cancel_requested_event_id FROM queue_items WHERE queue_item_id = ?1",
         [&item],
@@ -399,14 +421,6 @@ fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
         .execute_batch("DROP TRIGGER reject_renewal; DROP TRIGGER reject_cancellation;")
         .expect("repair lease and cancellation faults");
 
-    exited.expect("worker exits immediately after cancellation");
-    assert!(
-        health
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("injected cancellation failure")
-    );
     assert_eq!(
         before.expect("retained queue item"),
         ("claimed".to_owned(), None)
@@ -430,56 +444,12 @@ fn cancelled_worker_completion_waits_until_cancellation_is_durable() {
 #[test]
 fn shutdown_reports_unpersisted_cancellation_without_waiting_for_database_repair() {
     let temporary = TempDir::new().expect("temporary directory");
-    let database = temporary.path().join("ansi.sqlite");
-    let (started, received) = mpsc::channel();
-    let (exited, exiting) = mpsc::channel();
-    let runtime = Arc::new(
-        Runtime::start_with_test_lanes(
-            &database,
-            project(temporary.path()),
-            Arc::new(move |_task, cancellation| {
-                let _sent = started.send(());
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while ansi_agent::AbortSignal::reason(&cancellation).is_none()
-                    && std::time::Instant::now() < deadline
-                {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let _sent = exited.send(());
-                completed_agent_execution()
-            }),
-            Lanes::server().with_heartbeat_ms(200),
-        )
-        .expect("runtime"),
-    );
-    runtime.ingest(draft(0)).expect("ingress");
-    received
-        .recv_timeout(Duration::from_secs(5))
-        .expect("worker");
-    let connection = rusqlite::Connection::open(&database).expect("fault connection");
-    connection
-        .execute_batch(
-            "CREATE TRIGGER reject_renewal BEFORE UPDATE ON queue_claims
-         BEGIN SELECT RAISE(FAIL, 'injected renewal failure'); END;
-         CREATE TRIGGER reject_cancellation BEFORE INSERT ON journal_entries
-         WHEN NEW.event_type = 'runtime.queue_item.cancel_requested'
-         BEGIN SELECT RAISE(FAIL, 'injected cancellation failure'); END;",
-        )
-        .expect("install lease and cancellation faults");
-    let exited = exiting.recv_timeout(Duration::from_secs(5));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let health = loop {
-        let health = runtime.health();
-        if health
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("injected cancellation failure"))
-            || std::time::Instant::now() >= deadline
-        {
-            break health;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    let FailedCancellation {
+        runtime,
+        connection,
+        ..
+    } = fail_worker_cancellation(&temporary);
+    let runtime = Arc::new(runtime);
     let (stopped, stopping) = mpsc::channel();
     let shutdown = {
         let runtime = Arc::clone(&runtime);
@@ -494,14 +464,6 @@ fn shutdown_reports_unpersisted_cancellation_without_waiting_for_database_repair
         .expect("repair faults before any assertion can unwind");
     shutdown.join().expect("shutdown thread");
 
-    exited.expect("worker exits after cancellation");
-    assert!(
-        health
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("injected cancellation failure")
-    );
     let error = result
         .expect("shutdown responds while persistence is broken")
         .expect_err("shutdown must report the unpersisted cancellation");
@@ -512,22 +474,39 @@ fn shutdown_reports_unpersisted_cancellation_without_waiting_for_database_repair
     );
 }
 
+fn within_watchdog<T>(future: impl Future<Output = T>) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), future).await })
+}
+
 fn wait_for_runtime_health(
     runtime: &Runtime,
     predicate: impl Fn(&RuntimeHealth) -> bool,
 ) -> RuntimeHealth {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let health = runtime.health();
-        if predicate(&health) {
-            return health;
+    let mut health = runtime.health.clone();
+    within_watchdog(health.wait_for(predicate))
+        .unwrap_or_else(|_| {
+            panic!(
+                "runtime health did not change as expected: {:?}",
+                runtime.health()
+            )
+        })
+        .expect("health channel closed")
+        .clone()
+}
+
+fn wait_for_status(runtime: &Runtime, ready: impl Fn(&RuntimeStatus) -> bool) {
+    // Subscribe before checking the state so a concurrent commit cannot be missed.
+    let mut wake = runtime.subscribe();
+    within_watchdog(async {
+        while !ready(&runtime.status().unwrap()) {
+            wake.changed().await.expect("runtime stopped");
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "runtime health did not recover: {health:?}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    })
+    .unwrap_or_else(|_| panic!("unexpected runtime status: {:?}", runtime.status()));
 }
 
 #[test]
@@ -696,16 +675,11 @@ fn matching_ingress_resumes_active_wait_without_self_matching_earlier_publish() 
     let (first_type, session_id) = ran_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first_type, "example.created");
 
-    // Wait must stay active and NOT self-match the event published at position 0.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while runtime.status().unwrap().active_waits != 1 {
-        assert!(std::time::Instant::now() < deadline, "wait was not created");
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        ran_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-        "wait must not self-match an event created earlier in the same attempt"
-    );
+    // A full refresh must leave the wait parked despite the earlier publish.
+    wait_for_status(&runtime, |status| status.active_waits == 1);
+    runtime.mutate(|_| ()).unwrap();
+    assert_eq!(runtime.status().unwrap().active_waits, 1);
+    assert!(ran_rx.try_recv().is_err());
 
     // A later matching ingress event resumes the wait on the same session.
     let mut payload = Map::new();
@@ -791,7 +765,11 @@ fn a_reply_that_arrives_while_the_turn_runs_resumes_it_when_the_turn_commits() {
             turn_id: None,
         })
         .expect("ingest the reply");
-    assert!(ran_rx.recv_timeout(Duration::from_millis(150)).is_err());
+    // Status fences the ingress batch while the first worker is still blocked.
+    let status = runtime.status().unwrap();
+    assert_eq!(status.active_agents, 1);
+    assert_eq!(status.active_waits, 0);
+    assert!(ran_rx.try_recv().is_err());
 
     // The wait is created after the reply, and is satisfied by it at once.
     commit_tx.send(()).unwrap();
@@ -812,83 +790,65 @@ fn blocking_unsafe_effect_dead_letters_instead_of_retrying() {
     );
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let attempts_runner = Arc::clone(&attempts);
-    let runtime = Runtime::start_with_test_agent_runner(
-        &database,
-        revision,
-        Arc::new(move |task, _cancellation| {
-            attempts_runner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let sink = task.event_sink.unwrap();
-            let effect_key = format!("effect:unsafe:{}", task.queue_item_id);
-            let base = serde_json::json!({
-                "effect_key": effect_key,
-                "scope": task.queue_item_id,
-                "operation": "ansi.bash",
-                "params": {},
-                "semantics": "unsafe_to_retry",
-                "queue_item_id": task.queue_item_id,
-                "attempt_id": format!("att_{}_1", task.queue_item_id),
-                "target_agent": task.agent.slug,
-                "tool_call_id": "call-1",
-            });
-            for (suffix, event_type, idem_prefix) in [
-                (
-                    "planned",
-                    "runtime.effect.planned",
-                    "runtime.effect.planned",
-                ),
-                (
-                    "started",
-                    "runtime.effect.started",
-                    "runtime.effect.started",
-                ),
-            ] {
-                let mut payload = base.as_object().unwrap().clone();
-                payload.insert("status".to_owned(), Value::String(suffix.to_owned()));
-                if suffix == "started" {
-                    payload.insert("delivery_attempt".to_owned(), serde_json::json!(1));
-                }
-                let idem = if suffix == "planned" {
-                    format!("{idem_prefix}:{effect_key}")
-                } else {
-                    format!("{idem_prefix}:{effect_key}:1")
-                };
-                sink.record(
-                    &format!("eff-{suffix}-1"),
-                    &DraftEvent {
-                        event_type: event_type.to_owned(),
-                        source: "ansi".to_owned(),
-                        payload,
-                        idempotency_key: Some(idem),
-                        caused_by: Some(task.event.id.clone()),
-                        session_id: Some(task.session_id.clone()),
-                        run_id: Some(task.run_id.clone()),
-                        turn_id: None,
-                    },
-                )
-                .unwrap();
+    let clock = clock::Inputs::new();
+    let runner = Arc::new(move |task: AgentTask, _cancellation: CancellationToken| {
+        attempts_runner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let sink = task.event_sink.unwrap();
+        let effect_key = format!("effect:unsafe:{}", task.queue_item_id);
+        let base = serde_json::json!({
+            "effect_key": effect_key,
+            "scope": task.queue_item_id,
+            "operation": "ansi.bash",
+            "params": {},
+            "semantics": "unsafe_to_retry",
+            "queue_item_id": task.queue_item_id,
+            "attempt_id": format!("att_{}_1", task.queue_item_id),
+            "target_agent": task.agent.slug,
+            "tool_call_id": "call-1",
+        });
+        for (suffix, event_type) in [
+            ("planned", "runtime.effect.planned"),
+            ("started", "runtime.effect.started"),
+        ] {
+            let mut payload = base.as_object().unwrap().clone();
+            payload.insert("status".to_owned(), Value::String(suffix.to_owned()));
+            if suffix == "started" {
+                payload.insert("delivery_attempt".to_owned(), serde_json::json!(1));
             }
-            AgentExecution::Failed(AgentExecutionError::new(
-                "provider timed out mid-command",
-                AttemptFailureCode::ProviderTimeout,
-            ))
-        }),
-    )
-    .expect("runtime");
+            let idem = if suffix == "planned" {
+                format!("{event_type}:{effect_key}")
+            } else {
+                format!("{event_type}:{effect_key}:1")
+            };
+            sink.record(
+                &format!("eff-{suffix}-1"),
+                &DraftEvent {
+                    event_type: event_type.to_owned(),
+                    source: "ansi".to_owned(),
+                    payload,
+                    idempotency_key: Some(idem),
+                    caused_by: Some(task.event.id.clone()),
+                    session_id: Some(task.session_id.clone()),
+                    run_id: Some(task.run_id.clone()),
+                    turn_id: None,
+                },
+            )
+            .unwrap();
+        }
+        AgentExecution::Failed(AgentExecutionError::new(
+            "provider timed out mid-command",
+            AttemptFailureCode::ProviderTimeout,
+        ))
+    });
+    let runtime = clock
+        .start(|| Runtime::start_with_test_agent_runner(&database, revision, runner))
+        .expect("runtime");
 
     runtime.ingest(draft(1)).expect("ingest");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = runtime.status().unwrap();
-        if status.queue.get("dead_lettered") == Some(&1) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "queue item with started unsafe effect must dead-letter: {status:?}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_millis(150));
+    wait_for_status(&runtime, |status| {
+        status.queue.get("dead_lettered") == Some(&1)
+    });
+    clock.advance(&runtime, 150);
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::SeqCst),
         1,

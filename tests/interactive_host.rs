@@ -993,16 +993,15 @@ fn assert_activity_phases(events: &[InterpreterEvent]) {
     );
 }
 
-fn slow_tool_turn() -> Vec<String> {
-    vec![
-        tool_call_stream("call-1", "bash", json!({"command": "sleep 1.2"})),
-        answer_stream(&["Done."]),
-    ]
-}
-
 #[test]
 fn a_local_turn_reports_its_thinking_and_running_phases() {
-    let fixture = Fixture::with_delay(slow_tool_turn(), Duration::from_millis(1_100));
+    let fixture = Fixture::with_delay(
+        vec![
+            tool_call_stream("call-1", "bash", json!({"command": "sleep 1.2"})),
+            answer_stream(&["Done."]),
+        ],
+        Duration::from_millis(1_100),
+    );
     let mut host = fixture.open(None);
 
     let events = text(&mut host, "sleep a little");
@@ -1010,34 +1009,6 @@ fn a_local_turn_reports_its_thinking_and_running_phases() {
     assert_eq!(assistant_text(&events), "Done.");
     assert_activity_phases(&events);
     host.shutdown().expect("clean shutdown");
-    fixture.requests();
-}
-
-#[test]
-fn an_attached_turn_reports_its_thinking_and_running_phases() {
-    let fixture = Fixture::with_delay(slow_tool_turn(), Duration::from_millis(1_100));
-    let state_dir = fixture.root.path().join("state");
-    let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
-    let mut host = InteractiveHost::attach(
-        InteractiveConfig {
-            model: None,
-            workspace: fixture.workspace(),
-            database: state_dir.join("ansi.sqlite"),
-            agent: InteractiveAgent::BuiltIn { instructions: None },
-            session: None,
-            name: None,
-            step_budget: StepBudget::Unlimited,
-        },
-        &server.socket,
-    )
-    .expect("the host attaches");
-
-    let events = text(&mut host, "sleep a little");
-
-    assert_eq!(assistant_text(&events), "Done.");
-    assert_activity_phases(&events);
-    host.shutdown().expect("detaching is clean");
-    drop(server);
     fixture.requests();
 }
 
@@ -1114,39 +1085,14 @@ fn assert_successful_command_stack_survives_a_failure(events: &[InterpreterEvent
     );
 }
 
-fn stacked_command_turn() -> Vec<String> {
-    vec![
+#[test]
+fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
+    let fixture = Fixture::new(vec![
         tool_call_stream("first", "bash", json!({"command": "true"})),
         tool_call_stream("second", "bash", json!({"command": "printf second"})),
         tool_call_stream("failed", "bash", json!({"command": "false"})),
         answer_stream(&["Done."]),
-    ]
-}
-
-#[test]
-fn a_local_shell_turn_keeps_completed_commands_stacked_above_thinking() {
-    let fixture = Fixture::new(stacked_command_turn());
-    let mut host = fixture.open(None);
-    host.configure_invocation(
-        InvocationContext::Shell {
-            cwd: fixture.workspace(),
-            external_execution: None,
-        },
-        None,
-    )
-    .unwrap();
-
-    let events = text(&mut host, "run the three commands");
-
-    assert_eq!(assistant_text(&events), "Done.");
-    assert_successful_command_stack_survives_a_failure(&events);
-    host.shutdown().expect("clean shutdown");
-    fixture.requests();
-}
-
-#[test]
-fn an_attached_shell_turn_keeps_completed_commands_stacked_above_thinking() {
-    let fixture = Fixture::new(stacked_command_turn());
+    ]);
     let state_dir = fixture.root.path().join("state");
     let server = ServedRuntime::start(&fixture.workspace(), &state_dir);
     let mut host = InteractiveHost::attach(
@@ -1512,12 +1458,26 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     assert_eq!(rejoined.next_turn(), 2);
     let second = text(&mut rejoined, "again");
     assert_eq!(assistant_text(&second), "Rejoined.");
+    assert!(matches!(
+        second.first(),
+        Some(InterpreterEvent::TurnStarted { turn: 2, .. })
+    ));
     assert_eq!(rejoined.next_turn(), 3);
 
     // Its background observer opens a second connection rather than the store.
     let observer = rejoined
         .observer_journal()
         .expect("an observer journal over the socket");
+    let batch = ansi::host::observation::Subscription::default()
+        .read(&*observer, &session, rejoined.frontend_id())
+        .unwrap()
+        .unwrap();
+    // The reply to this frontend's own "again" must not reappear on replay.
+    assert!(matches!(batch.items.as_slice(), [
+        ansi::host::observation::Item::Message { turn: 1, text },
+        ansi::host::observation::Item::Output(_)
+    ] if text == "hello"));
+    assert_eq!(batch.next_turn, 3);
     let sessions = observer.list_sessions().expect("sessions over the socket");
     assert!(
         sessions

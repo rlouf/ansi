@@ -26,10 +26,12 @@ Keep credentials out of recorded examples.
 Declare the arguments in [args.rs](../../src/cli/args.rs) and follow
 [CLI dispatch](../../src/cli/mod.rs) to the client call. For operations
 that require the runtime executable, see [runtime operations](../../crates/ansi/src/cli/ops).
-Extend [the help assertions](../../tests/cli.rs) for the new command.
+Check help and flag combinations in the parser tests in [args.rs](../../src/cli/args.rs).
+Keep a [binary check](../../tests/cli.rs) for process exit and output streams.
 
 ```sh
-cargo test --locked -p ansi-cli --test cli help_surface_and_scoping
+cargo test --locked -p ansi-cli --lib cli::args::tests
+cargo test --locked -p ansi-cli --test cli help_exits_successfully_on_stdout
 ```
 
 Check that help advertises the command at the intended level and flags

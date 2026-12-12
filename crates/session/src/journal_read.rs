@@ -1,5 +1,6 @@
 use ansi_dispatch::{Attempt, Dispatch, DispatchError, QueueItem, QueueItemId, Session, SessionId};
 use ansi_journal::{Event, EventFilter};
+pub use ansi_protocol::{ObservationContext, ObservationWindow};
 use ansi_substrate::{Derivation, Object};
 /// The journal reads a frontend needs, independent of where the store lives.
 pub trait JournalRead {
@@ -25,6 +26,21 @@ pub trait JournalRead {
             .collect();
         attempts.sort_by_key(Attempt::attempt_number);
         Ok(attempts)
+    }
+    /// Returns metadata for one observed page. None selects the individual reads
+    /// used by clients attached to older runtimes.
+    fn observation_context(
+        &self,
+        _window: &ObservationWindow,
+    ) -> Result<Option<ObservationContext>, DispatchError> {
+        Ok(None)
+    }
+    /// Optional batch read for the picker. Rows cover sessions with turns,
+    /// ordered by ID. The caller supplies names and workspace paths.
+    fn session_previews(
+        &self,
+    ) -> Result<Option<Vec<ansi_protocol::SessionIndexEntry>>, DispatchError> {
+        Ok(None)
     }
     /// Lists session projections.
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError>;
@@ -71,6 +87,19 @@ impl JournalRead for Dispatch {
 
     fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
         Dispatch::list_attempts_for_queue_item(self, id)
+    }
+
+    fn observation_context(
+        &self,
+        window: &ObservationWindow,
+    ) -> Result<Option<ObservationContext>, DispatchError> {
+        Dispatch::observation_context(self, window).map(Some)
+    }
+
+    fn session_previews(
+        &self,
+    ) -> Result<Option<Vec<ansi_protocol::SessionIndexEntry>>, DispatchError> {
+        self.list_session_previews().map(Some)
     }
 
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {

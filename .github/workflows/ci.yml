@@ -64,6 +64,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo +stable doc --workspace --no-deps --locked
+      - name: Check routing globs against CPython
+        run: python3 tests/verification/fnmatch_reference.py
       - name: Run ShellCheck
         run: git ls-files '*.sh' '*.bash' | xargs shellcheck --severity=warning
 
@@ -87,10 +89,6 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: scripts/dev integration
-      - name: Report bounded lifecycle schedules
-        env:
-          RUSTUP_TOOLCHAIN: stable
-        run: scripts/dev scenarios
       - name: Test Python SDK
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests

@@ -280,7 +280,11 @@ impl<'a> AgentRunner<'a> {
         let prompt = build_prompt(
             &PromptInput {
                 objective: invocation.objective.clone(),
-                timeline: invocation.timeline.clone(),
+                timeline: crate::prompt::timeline_tail(
+                    &invocation.timeline,
+                    invocation.timeline_tail_limit,
+                )
+                .to_vec(),
                 system: invocation.system_prompt.clone(),
                 allowed_capabilities: capabilities.allowed_ids.clone(),
                 context: invocation.context.clone(),

@@ -1,22 +1,17 @@
 //! Joining finished children into their parents: the result fact, the
 //! join fact, and the brief a child receives about completed parent turns.
 use super::*;
-use ansi_session::delegation::SessionStatus;
+use ansi_session::summary::SessionStatus;
 
 pub(in crate::runtime) fn record_child_results(
     dispatch: &mut Dispatch,
     state: &ActorState,
 ) -> Result<bool, RuntimeError> {
-    let (children, results, joined) = {
-        let mut index = state.index.borrow_mut();
-        index.refresh(dispatch)?;
-        (
-            index.children.values().cloned().collect::<Vec<_>>(),
-            index.results.clone(),
-            index.joined.clone(),
-        )
-    };
-    if children.is_empty() {
+    let index = &mut *state.index.borrow_mut();
+    index.refresh(dispatch)?;
+    // Queue transitions and wait changes are journaled atomically. An idle
+    // tick cannot change a join decision once the previous pass succeeded.
+    if index.children.is_empty() || index.joins_checked_through == index.cursor {
         return Ok(false);
     }
     // One queue scan serves every child; the items arrive in queue order, so
@@ -34,14 +29,14 @@ pub(in crate::runtime) fn record_child_results(
     // child's answer.
     let mut parked: Option<BTreeSet<String>> = None;
     let mut changed = false;
-    for child in children {
+    for child in index.children.values() {
         if let Some(turn) = latest.get(&child.session_id) {
             let status = SessionStatus::from(turn.status());
             if status.active() {
                 continue;
             }
             let queue = turn.id().as_str();
-            if joined.contains(queue) {
+            if index.joined.contains(queue) {
                 continue;
             }
             let parked = match &parked {
@@ -54,7 +49,7 @@ pub(in crate::runtime) fn record_child_results(
             {
                 continue;
             }
-            let result = match results.get(queue) {
+            let result = match index.results.get(queue) {
                 Some(result) => result.clone(),
                 None => {
                     let projection = crate::Projection::new(dispatch);
@@ -92,10 +87,12 @@ pub(in crate::runtime) fn record_child_results(
                     "_timeline_type": "user_message", "content": serde_json::json!({"observation": result}).to_string()}),
                 Some(format!("job-join:{queue}")),
             )?;
-            state.index.borrow_mut().joined.insert(queue.to_owned());
+            index.joined.insert(queue.to_owned());
             changed = true;
         }
     }
+    // A failed append must be retried even if no new events arrive.
+    index.joins_checked_through = index.cursor;
     Ok(changed)
 }
 

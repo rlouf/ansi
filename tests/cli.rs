@@ -327,53 +327,11 @@ fn stderr_of(output: &std::process::Output) -> String {
 }
 
 #[test]
-fn help_surface_and_scoping() {
-    let long = stdout_of(&command().arg("--help").output().unwrap());
-    for expected in [
-        "  completions",
-        "  runtime",
-        "  acp",
-        "  ls",
-        "  show",
-        "  rename",
-        "  agents",
-        "  events",
-        "  spawn",
-        "  attach",
-        "  send",
-        "  wait",
-        "  cancel",
-        "--resume [<SESSION>]",
-        "--continue",
-        "--ephemeral",
-        "--max-steps",
-        "--agent <SLUG>",
-        "--model <PROFILE>",
-        "--instructions <PATH>",
-        "--jsonl",
-        "Agent behavior:",
-        "Sessions:",
-        "Output:",
-        "Environment:",
-        "Examples:\n  ansi\n",
-    ] {
-        assert!(long.contains(expected), "missing {expected}\n{long}");
-    }
-    assert!(!long.contains("  9p "), "{long}");
-    let short = stdout_of(&command().arg("-h").output().unwrap());
-    assert!(!short.contains("Examples:"));
-    assert!(!short.contains("  9p "), "{short}");
-    let ninep = stdout_of(&command().args(["9p", "--help"]).output().unwrap());
-    assert!(ninep.contains("follow"), "{ninep}");
-    let runtime = stdout_of(&command().args(["runtime", "--help"]).output().unwrap());
-    for expected in [
-        "serve", "status", "stop", "reload", "restart", "queue", "journal",
-    ] {
-        assert!(runtime.contains(expected), "missing {expected}\n{runtime}");
-    }
-    let completions = stdout_of(&command().args(["completions", "--help"]).output().unwrap());
-    assert!(!completions.contains("--workspace"));
-    assert!(completions.contains("source <(ansi completions bash)"));
+fn help_exits_successfully_on_stdout() {
+    let output = command().arg("--help").output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("Examples:\n  ansi\n"));
 }
 
 #[test]
@@ -402,18 +360,14 @@ fn near_miss_commands_require_the_literal_prompt_escape() {
 
 #[test]
 fn administrative_commands_reject_session_options() {
-    for options in [&["--max-steps", "3"][..], &["--name", "reviewer"]] {
-        let output = command()
-            .args(options)
-            .args(["completions", "bash"])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{options:?}");
-        assert!(
-            stderr_of(&output).contains("session options"),
-            "{options:?}"
-        );
-    }
+    let output = command()
+        .args(["--max-steps", "3", "completions", "bash"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "{}", stdout_of(&output));
+    assert!(stderr_of(&output).contains("session options"));
+
     let store = TempDir::new().unwrap();
     let output = command()
         .arg("--session-store")

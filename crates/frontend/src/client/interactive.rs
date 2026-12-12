@@ -555,15 +555,10 @@ impl<S: LocalRuntime> InteractiveHost<S> {
         emit: &mut dyn FnMut(InterpreterEvent),
     ) -> Result<InterpreterOutcome, InterpreterError> {
         let text = self.shell_prompt(text)?;
-        let turn = self.next_turn();
         let started = Instant::now();
-        emit(InterpreterEvent::TurnStarted {
-            turn,
-            input: text.clone(),
-        });
         self.cancellation.store(false, Ordering::SeqCst);
         let source = self.backend.progress();
-        let submitted = self.backend.submit_turn(
+        let (turn, submitted) = self.backend.submit_numbered_turn(
             &text,
             &self.agent,
             &self.session,
@@ -571,6 +566,7 @@ impl<S: LocalRuntime> InteractiveHost<S> {
             &self.invocation,
             &self.frontend,
         )?;
+        emit(InterpreterEvent::TurnStarted { turn, input: text });
         self.follow_submitted(submitted, source, turn, started, &mut || Ok(()), emit)
     }
 
@@ -703,10 +699,13 @@ impl<S: LocalRuntime> SessionHost for InteractiveHost<S> {
     }
 
     fn next_turn(&self) -> u64 {
+        // This is a prompt hint. The receipt assigns the actual number.
         let turns = self
-            .turns(&self.session)
-            .map(|turns| turns.len())
-            .unwrap_or(0);
+            .backend
+            .session_index()
+            .ok()
+            .and_then(|entries| entries.into_iter().find(|entry| entry.id == self.session))
+            .map_or(0, |entry| entry.turns);
         u64::try_from(turns).unwrap_or(u64::MAX).saturating_add(1)
     }
 

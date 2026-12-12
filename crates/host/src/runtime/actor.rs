@@ -140,6 +140,8 @@ pub(super) struct ServedProject {
 #[derive(Default)]
 pub(super) struct JournalIndex {
     pub(super) cursor: u64,
+    // Reading children can advance the index without checking for joins.
+    pub(super) joins_checked_through: u64,
     pub(super) children: BTreeMap<String, crate::runtime_services::Delegation>,
     pub(super) results: BTreeMap<String, Value>,
     pub(super) joined: BTreeSet<String>,
@@ -147,38 +149,39 @@ pub(super) struct JournalIndex {
 
 impl JournalIndex {
     pub(super) fn refresh(&mut self, dispatch: &Dispatch) -> Result<(), RuntimeError> {
-        let events = dispatch.list_events(&EventFilter {
-            after_cursor: Some(self.cursor),
-            ..EventFilter::default()
-        })?;
-        for event in events {
-            if let Some(cursor) = event.cursor {
-                self.cursor = self.cursor.max(cursor);
-            }
-            match event.event_type.as_str() {
-                ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED => {
-                    if let Some(child) = crate::runtime_services::delegation_of(&event)? {
-                        self.children
-                            .entry(child.session_id.clone())
-                            .or_insert(child);
-                    }
-                }
-                crate::event_types::JOB_RESULT => {
-                    if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str)
-                    {
-                        self.results
-                            .insert(queue.to_owned(), Value::Object(event.payload));
-                    }
-                }
-                crate::event_types::JOB_JOINED => {
-                    if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str)
-                    {
-                        self.joined.insert(queue.to_owned());
-                    }
-                }
-                _ => {}
+        let end = dispatch.journal_cursor()?;
+        if self.cursor == end {
+            return Ok(());
+        }
+        // Each stream has its own ordering rule. Read the same cursor range
+        // for all three and advance only once all reads have succeeded.
+        let events = |kind: &str| {
+            dispatch.list_events(&EventFilter {
+                event_type: Some(kind.to_owned()),
+                after_cursor: Some(self.cursor),
+                before_cursor: end.checked_add(1),
+                ..EventFilter::default()
+            })
+        };
+        for event in events(ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED)? {
+            if let Some(child) = crate::runtime_services::delegation_of(&event)? {
+                self.children
+                    .entry(child.session_id.clone())
+                    .or_insert(child);
             }
         }
+        for event in events(crate::event_types::JOB_RESULT)? {
+            if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str) {
+                self.results
+                    .insert(queue.to_owned(), Value::Object(event.payload));
+            }
+        }
+        for event in events(crate::event_types::JOB_JOINED)? {
+            if let Some(queue) = event.payload.get("queue_item_id").and_then(Value::as_str) {
+                self.joined.insert(queue.to_owned());
+            }
+        }
+        self.cursor = end;
         Ok(())
     }
 }

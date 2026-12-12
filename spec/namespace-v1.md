@@ -136,6 +136,17 @@ The usage meter line appended to a tool result ends with `| mail N` when the
 running turn has `N` pending messages, and with `| mail 50+` when it has more
 than `pending` lists. A mailbox is never read further than that.
 
+### Observing another frontend
+
+At the trusted root, the optional `journal/observation` control accepts one
+JSON line `{"session":ID,"frontend":ID,"after":CURSOR,"through":CURSOR}`.
+For a page from `journal/query` it returns one JSON record with `numbers`
+(input event ID to one-based queue position), `own_runs` (the requesting
+frontend's run IDs on this page, including retries), and `next_turn` (one
+plus the entire session's queue length). The page excludes `after` and
+includes `through`. Reading the control leaves the client's cursor unchanged.
+Clients may use the individual queue and attempt files on older servers.
+
 ## 8. Conformance
 
 `vectors/namespace/tree.json` lists every path a fresh runtime serves at both

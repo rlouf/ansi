@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use ansi_dispatch::Dispatch;
-use ansi_journal::{Event, EventFilter};
+use ansi_journal::Event;
 use serde_json::{Map, Value};
 
 use crate::RuntimeError;
@@ -16,11 +16,11 @@ use crate::event_types::{ANSI_EVENT_PREFIX, JOB_JOINED, RUNTIME_EVENT_PREFIX};
 
 const USER_MESSAGE_EVENT: &str = ansi_dispatch::event_types::SESSION_MESSAGE_REQUESTED;
 pub use ansi_session::timeline::{FORK_EVENT, SHELL_COMMAND_EVENT};
-/// Walks a session's committed events in cursor order, recursively expanding
+/// Walks non-runtime events in cursor order, recursively expanding
 /// [`FORK_EVENT`] boundaries into ancestor sessions with cycle protection.
 ///
 /// When `before` is `Some(cursor)`, only events strictly before `cursor` are
-/// visited; when `None`, all committed events on the session are visited.
+/// visited. Without a cutoff the walk includes the latest committed history.
 ///
 /// # Errors
 ///
@@ -45,12 +45,7 @@ fn walk_session_history_inner(
     if !visited.insert(session_id.to_owned()) {
         return Ok(());
     }
-    let events = dispatch.list_events(&EventFilter {
-        session_id: Some(session_id.to_owned()),
-        before_cursor: before,
-        ..EventFilter::default()
-    })?;
-    for event in events {
+    for event in dispatch.list_session_history(session_id, before)? {
         if event.event_type == FORK_EVENT {
             let parent = event
                 .payload
@@ -78,19 +73,26 @@ fn walk_session_history_inner(
     Ok(())
 }
 
-/// Returns the normalized timeline of every event on a session before `before`.
+pub(crate) struct SessionHistory {
+    pub(crate) timeline: Vec<Map<String, Value>>,
+    pub(crate) context_state: ansi_agent::ContextState,
+}
+
+/// Folds the timeline and context edits over the same fork boundaries and cursor cutoff.
 ///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] when the journal cannot be read.
-pub(crate) fn session_timeline(
+pub(crate) fn session_history(
     dispatch: &Dispatch,
     session_id: &str,
     before: Option<u64>,
-) -> Result<Vec<Map<String, Value>>, RuntimeError> {
+) -> Result<SessionHistory, RuntimeError> {
+    let mut context_state = ansi_agent::ContextState::default();
     let mut timeline = Vec::new();
     let mut joins = Vec::new();
     walk_session_history(dispatch, session_id, before, &mut |event| {
+        crate::context_state::apply_context_event(&mut context_state, &event);
         if event.event_type == JOB_JOINED {
             if let Some(entry) = timeline_entry(&event) {
                 joins.push(entry);
@@ -105,7 +107,10 @@ pub(crate) fn session_timeline(
         }
     })?;
     timeline.append(&mut joins);
-    Ok(timeline)
+    Ok(SessionHistory {
+        timeline,
+        context_state,
+    })
 }
 
 /// Returns the message a direct user turn carries, or none for other ingress.

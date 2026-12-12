@@ -32,10 +32,14 @@ actor -> command batch -> completion and refresh -> Workers
   works on delegation edges. [Cancellation](../../crates/host/src/runtime/session_control/cancel.rs)
   applies the chosen scope. Replay supplies historical cutoffs. The graph
   code needs no connection, clock or database.
-* [The session projection](../../crates/session/src/delegation.rs) owns the
-  status vocabulary. The [join coordinator](../../crates/host/src/runtime/session_control/results.rs)
-  observes only the latest child turn. SQLite transactions and queue
-  fencing belong to [dispatch](../../crates/dispatch/src/sqlite).
+* [Delegation](../../crates/session/src/delegation.rs) describes the child
+  and its limits. [Dispatch](../../crates/dispatch/src/sqlite/sessions.rs)
+  reports session activity across all turns, claims and waits.
+* [The summary](../../crates/session/src/summary.rs) combines the latest
+  turn's queue outcome, run events and any active wait for display. A
+  completed turn can leave its session waiting. A failed wait lookup must
+  surface an error. The [join coordinator](../../crates/host/src/runtime/session_control/results.rs)
+  checks the latest child turn and its wait before delivering a result.
 * [The actor](actor.md) owns command order, maintenance and scheduling.
   [The server](../../crates/host/src/server) manages connections, read-only
   views and transport errors. Keep protocol encoding at those edges.

@@ -222,7 +222,7 @@ pub(super) fn tree_outstanding(
             count += 1;
         }
         for turn in crate::Projection::new(dispatch).turns(&child.session_id)? {
-            if ansi_session::delegation::SessionStatus::from(turn.status()).active() {
+            if ansi_session::summary::SessionStatus::from(turn.status()).active() {
                 count += 1;
             }
         }

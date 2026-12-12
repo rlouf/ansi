@@ -32,6 +32,18 @@ const TOOL_PROTOCOL: &str = "Tool protocol:\n\n- Tools are native function tools
 /// Bounds the historical timeline considered for each model call.
 pub const TIMELINE_TAIL_LIMIT: usize = 50;
 
+/// Apply the same history limit before the runner copies input and when
+/// projecting a caller-supplied prompt. Current-turn events stay separate.
+pub(crate) fn timeline_tail(
+    timeline: &[Map<String, Value>],
+    limit: Option<usize>,
+) -> &[Map<String, Value>] {
+    let start = timeline
+        .len()
+        .saturating_sub(limit.unwrap_or(TIMELINE_TAIL_LIMIT));
+    &timeline[start..]
+}
+
 /// Supplies every pure input to one prompt projection.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PromptInput {
@@ -262,9 +274,7 @@ pub fn build_prompt(
         });
     }
     components.extend(content_components.clone());
-    let tail_limit = timeline_tail_limit.unwrap_or(TIMELINE_TAIL_LIMIT);
-    let tail_start = timeline.len().saturating_sub(tail_limit);
-    let timeline = from_message_boundary(&timeline[tail_start..]);
+    let timeline = from_message_boundary(timeline_tail(timeline, *timeline_tail_limit));
     components.extend(project_timeline(&timeline, true)?);
     let mut objective_sections = vec![
         objective.clone(),

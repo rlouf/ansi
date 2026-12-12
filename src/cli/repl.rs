@@ -72,7 +72,6 @@ pub fn run_interactive(
                         Some(&mut input),
                     )?
                 };
-                session.set_next_turn(backend.next_turn());
                 if let Ok(InterpreterOutcome::SessionChanged(_name)) = &action.action {
                     session.set_context(backend.session_display_name());
                 }

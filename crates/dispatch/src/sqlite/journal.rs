@@ -93,6 +93,15 @@ impl Dispatch {
         Ok(outcome)
     }
 
+    /// Returns the newest journal cursor, or zero for an empty journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the cursor cannot be read.
+    pub fn journal_cursor(&self) -> Result<u64, DispatchError> {
+        journal_head_cursor(&self.connection)
+    }
+
     /// Returns the final retained entry address, or `None` for an empty journal.
     ///
     /// # Errors
@@ -141,6 +150,36 @@ impl Dispatch {
             }
         }
         Ok(events)
+    }
+
+    /// Lists the non-runtime events in one session before an exclusive
+    /// cursor, in journal order. Timeline and context projections never
+    /// consume runtime lifecycle facts, so omit them before decoding JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a selected entry is malformed.
+    pub fn list_session_history(
+        &self,
+        session_id: &str,
+        before: Option<u64>,
+    ) -> Result<Vec<Event>, DispatchError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal_entries
+             WHERE session_id = ?1 AND cursor <= ?2 AND event_type NOT GLOB ?3
+             ORDER BY cursor"
+        );
+        let through = before
+            .and_then(|cursor| i64::try_from(cursor.saturating_sub(1)).ok())
+            .unwrap_or(i64::MAX);
+        let runtime = format!("{}*", ansi_protocol::event_types::RUNTIME_EVENT_PREFIX);
+        let read = |error| database_error("read session history", error);
+        let mut stmt = self.connection.prepare(&sql).map_err(read)?;
+        let rows = stmt
+            .query_map(params![session_id, through, runtime], StoredEntry::from_row)
+            .map_err(read)?;
+        rows.map(|row| Ok(row.map_err(read)?.into_entry()?.event))
+            .collect()
     }
 
     /// Returns cursor-ordered direct causal children.
@@ -451,6 +490,21 @@ pub(super) fn entry_by_field(
     stored.map(StoredEntry::into_entry).transpose()
 }
 
+/// The position of the newest journal entry, or zero for an empty journal.
+pub(super) fn journal_head_cursor(connection: &Connection) -> Result<u64, DispatchError> {
+    let head: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(cursor), 0) FROM journal_entries",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|database| database_error("read journal head", database))?;
+    u64::try_from(head).map_err(|_error| DispatchError::CorruptJournal {
+        cursor: None,
+        field: "cursor",
+    })
+}
+
 fn last_entry_anchor(connection: &Connection) -> Result<Option<(u64, Hash)>, DispatchError> {
     let stored = connection
         .query_row(
@@ -705,7 +759,7 @@ impl StoredEntry {
     }
 }
 
-fn decode_cursor(cursor: i64) -> Result<u64, DispatchError> {
+pub(super) fn decode_cursor(cursor: i64) -> Result<u64, DispatchError> {
     if cursor <= 0 {
         return Err(DispatchError::CorruptJournal {
             cursor: None,

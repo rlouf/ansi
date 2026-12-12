@@ -33,6 +33,157 @@ use crate::identity::{SessionId, queue_item_id};
 use crate::state::{AttemptStatus, QueueItemStatus};
 
 impl Dispatch {
+    /// Reads the queue positions and run ownership for one journal page.
+    /// The two counts use the session order index. Only page inputs and the
+    /// starts of runs represented on the page need their payloads read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal or queue cannot be read.
+    pub fn observation_context(
+        &self,
+        window: &ansi_protocol::ObservationWindow,
+    ) -> Result<ansi_protocol::ObservationContext, DispatchError> {
+        let read = |e| database_error("read observation context", e);
+        let db = self.connection.unchecked_transaction().map_err(read)?;
+        let after = i64::try_from(window.after).unwrap_or(i64::MAX);
+        let through = i64::try_from(window.through).unwrap_or(i64::MAX);
+        let (next_turn, offset): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) + 1 FROM queue_items WHERE session_id = ?1),
+                        (SELECT count(*) FROM queue_items WHERE session_id = ?1 AND input_cursor <= ?2)",
+                rusqlite::params![window.session, after],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(read)?;
+        let next_turn = u64::try_from(next_turn)
+            .map_err(|_| corrupt_projection("queue_items", "turn count"))?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| corrupt_projection("queue_items", "turn offset"))?;
+        let range = rusqlite::params![window.session, after, through];
+        let mut inputs = db
+            .prepare(
+                "SELECT event_id FROM queue_items
+                 WHERE session_id = ?1 AND input_cursor > ?2 AND input_cursor <= ?3
+                 ORDER BY input_cursor, queue_item_id",
+            )
+            .map_err(read)?;
+        let mut numbers = BTreeMap::new();
+        for (index, id) in inputs
+            .query_map(range, |row| row.get(0))
+            .map_err(read)?
+            .enumerate()
+        {
+            numbers.insert(id.map_err(read)?, offset + index + 1);
+        }
+
+        // A retry can have a different run ID. Follow its start back to
+        // the queued input even when both were delivered on earlier pages.
+        let mut owners = db
+            .prepare(
+                "WITH runs AS (
+                    SELECT DISTINCT run_id FROM journal_entries
+                    WHERE session_id = ?1 AND cursor > ?2 AND cursor <= ?3 AND run_id IS NOT NULL
+                 )
+                 SELECT DISTINCT r.run_id FROM runs r
+                 JOIN journal_entries start ON start.run_id = r.run_id
+                 JOIN journal_entries input ON input.event_id = CASE WHEN start.event_type = ?4
+                     THEN json_extract(CAST(start.payload_bytes AS TEXT), '$.event_id')
+                     ELSE start.event_id END
+                 WHERE EXISTS (SELECT 1 FROM queue_items q
+                               WHERE q.session_id = ?1 AND q.input_cursor = input.cursor
+                                 AND q.event_id = input.event_id)
+                   AND (start.event_type = ?4
+                        OR json_extract(CAST(input.payload_bytes AS TEXT), '$.run_id') = r.run_id)
+                   AND json_extract(CAST(input.payload_bytes AS TEXT), '$.context.frontend_id') = ?5",
+            )
+            .map_err(read)?;
+        let own_runs = owners
+            .query_map(
+                rusqlite::params![
+                    window.session,
+                    after,
+                    through,
+                    crate::event_types::ATTEMPT_STARTED,
+                    window.frontend
+                ],
+                |row| row.get(0),
+            )
+            .map_err(read)?
+            .collect::<Result<_, _>>()
+            .map_err(read)?;
+        Ok(ansi_protocol::ObservationContext {
+            next_turn,
+            numbers,
+            own_runs,
+        })
+    }
+
+    /// Return the first input, turn count and latest activity of each
+    /// session with turns, in ID order. Names and workspaces are resolved
+    /// separately. Renaming a session must not affect resume order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable projection or malformed input.
+    pub fn list_session_previews(
+        &self,
+    ) -> Result<Vec<ansi_protocol::SessionIndexEntry>, DispatchError> {
+        // Match the tie-break in load_session_queue_items. Look up only the
+        // first event payload and latest activity through the existing indexes.
+        let mut stmt = self
+            .connection
+            .prepare(
+                "WITH counts AS (
+                 SELECT session_id, count(*) AS turns FROM queue_items
+                 WHERE session_id IS NOT NULL GROUP BY session_id
+             )
+             SELECT c.session_id, q.target_agent, q.project_revision, c.turns,
+                    j.cursor, j.payload_bytes,
+                    COALESCE((SELECT max(cursor) FROM journal_entries
+                              WHERE session_id=c.session_id AND event_type != ?1), 0)
+             FROM counts c
+             JOIN queue_items q ON q.queue_item_id = (
+                 SELECT queue_item_id FROM queue_items WHERE session_id=c.session_id
+                 ORDER BY input_cursor, queue_item_id LIMIT 1
+             )
+             JOIN journal_entries j ON j.event_id=q.event_id
+             ORDER BY c.session_id",
+            )
+            .map_err(|e| database_error("prepare session previews", e))?;
+        let read = |e| database_error("read session preview", e);
+        let mut rows = stmt
+            .query([ansi_protocol::event_types::SESSION_NAMED])
+            .map_err(read)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(read)? {
+            let cursor = super::journal::decode_cursor(row.get(4).map_err(read)?)?;
+            let bytes: Vec<u8> = row.get(5).map_err(read)?;
+            let payload: Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|_| DispatchError::CorruptJournal {
+                    cursor: Some(cursor),
+                    field: "payload_bytes",
+                })?;
+            let preview = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            entries.push(ansi_protocol::SessionIndexEntry {
+                id: row.get(0).map_err(read)?,
+                name: None,
+                workspace: None,
+                agent: row.get(1).map_err(read)?,
+                revision_id: row.get(2).map_err(read)?,
+                turns: usize::try_from(row.get::<_, i64>(3).map_err(read)?)
+                    .map_err(|_| corrupt_projection("queue_items", "turn count"))?,
+                latest_cursor: u64::try_from(row.get::<_, i64>(6).map_err(read)?)
+                    .map_err(|_| corrupt_projection("journal_entries", "cursor"))?,
+                preview: Some(preview.to_owned()),
+            });
+        }
+        Ok(entries)
+    }
+
     /// Derives the current activity of every durable session.
     ///
     /// Status priority is running, queued, waiting, then idle. Sessions are

@@ -22,7 +22,8 @@ tests/verification/tla/check.sh            # TLC, about 3 minutes (--quick, --de
 python3 tests/verification/fnmatch_reference.py   # glob matching against CPython
 ```
 
-The exhaustive tests run with `cargo test --workspace` like any other.
+CI runs the glob comparison separately so local Rust tests stay fast.
+The other exhaustive tests run with `cargo test --workspace`.
 
 ## Runtime regression schedules
 
@@ -86,7 +87,7 @@ so they hold for every conforming `powf`.
 
 | Test | Domain | Property |
 |---|---|---|
-| `dispatch/src/routing/tests.rs` | every pattern of ≤5 characters over `ac-![]*?` against every candidate of ≤3 over `abc-]`: 5.8M pairs | the glob matcher equals a transcription of CPython's `fnmatch._translate`; `fnmatch_reference.py` checks both against CPython itself, 0 mismatches |
+| `tests/verification/fnmatch_reference.py` | every pattern of ≤5 characters over `ac-![]*?` against every candidate of ≤3 over `abc-]`: 5.8M pairs | the production Rust matcher agrees with CPython’s `fnmatch.fnmatchcase` on all 5,842,044 pairs |
 | `dispatch/src/state/tests.rs` | every queue status, attempt status, failure code | stored spellings round-trip and are distinct |
 | `journal/tests/exhaustive.rs` | every history of ≤4 appends over 3 ids × 3 idempotency keys: 7,381 histories, real BLAKE3 | `MemoryJournal` output verifies against its head with cursors `1..=n` and no repeated id or key; every swap, repeat, or drop of an entry is caught |
 | `ninep/src/filesystem/tree/tests.rs` | every tree of two actors, an alias, a host mount, and ≤2 directories placed anywhere under any shadowing name | one step from any node inside an actor stays inside it, so by induction no walk of any length reaches another actor, the root, or a host mount |

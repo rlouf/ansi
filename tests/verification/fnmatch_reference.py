@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
 """Checks event-pattern matching against CPython's fnmatch.fnmatchcase.
 
-`crates/dispatch/src/routing/tests.rs` proves the Rust matcher equals a
-transcription of CPython's `fnmatch._translate` on a bounded domain. This
-script closes the loop: it compiles that transcription and the matcher
-from their sources into a scratch binary, prints both truth tables for the
-same domain, and compares them with CPython. Any mismatch is printed.
+Compiles the production matcher once and compares every cell in its
+bounded truth table directly with CPython.
 
 Usage: python3 tests/verification/fnmatch_reference.py
 """
 
 import fnmatch
+import json
 import pathlib
 import subprocess
 import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-TESTS = ROOT / "crates/dispatch/src/routing/tests.rs"
-ROUTING = ROOT / "crates/dispatch/src/routing.rs"
+GLOB = ROOT / "crates/dispatch/src/routing/glob.rs"
 
 PATTERN_ALPHABET = "ac-![]*?"
 CANDIDATE_ALPHABET = "abc-]"
@@ -33,15 +30,10 @@ def every_text(alphabet, length):
 
 
 def main():
-    tests = TESTS.read_text()
-    routing = ROUTING.read_text()
-    reference = tests[tests.index("enum Token") : tests.index("/// Every string of at most")]
-    matcher = routing[routing.index("fn shell_glob_matches") : routing.index("#[cfg(test)]")]
     program = f"""
-use std::collections::HashMap;
 use std::io::{{BufRead, Write}};
-{reference}
-{matcher}
+#[path = {json.dumps(str(GLOB), ensure_ascii=False)}]
+mod glob;
 fn main() {{
     let input = std::io::stdin();
     let mut output = std::io::BufWriter::new(std::io::stdout());
@@ -49,16 +41,9 @@ fn main() {{
     let count: usize = lines.next().unwrap().parse().unwrap();
     let candidates: Vec<String> = (0..count).map(|_| lines.next().unwrap()).collect();
     for pattern in lines {{
-        let tokens = translate(&pattern.chars().collect::<Vec<_>>());
         let mut row = String::new();
         for candidate in &candidates {{
-            let reference = reference_matches(&tokens, &candidate.chars().collect::<Vec<_>>());
-            let actual = shell_glob_matches(&pattern, candidate);
-            row.push(match (reference, actual) {{
-                (true, true) => '1',
-                (false, false) => '0',
-                _ => 'x',
-            }});
+            row.push(if glob::shell_glob_matches(&pattern, candidate) {{ '1' }} else {{ '0' }});
         }}
         writeln!(output, "{{row}}").unwrap();
     }}
@@ -71,7 +56,7 @@ fn main() {{
         binary = pathlib.Path(scratch) / "fnmatch_check"
         source.write_text(program)
         subprocess.run(
-            ["rustc", "--edition", "2024", "-O", "-A", "dead_code", "-o", binary, source],
+            ["rustc", "--edition", "2024", "-O", "-o", binary, source],
             check=True,
         )
         stdin = "\n".join([str(len(candidates)), *candidates, *patterns]) + "\n"

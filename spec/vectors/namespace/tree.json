@@ -26,6 +26,10 @@
       "directory"
     ],
     [
+      "journal/observation",
+      "control"
+    ],
+    [
       "journal/publish",
       "control"
     ],

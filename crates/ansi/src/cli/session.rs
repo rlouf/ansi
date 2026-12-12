@@ -168,7 +168,7 @@ pub(super) fn run_session(mut args: CliSessionArgs, shared: SharedArgs) -> Resul
     }
     let prompt =
         prompt.ok_or_else(|| usage_error("provide a quoted prompt or run ansi in a terminal"))?;
-    let exit_code = run_one_shot(&mut backend, &mut output, prompt)?;
+    let exit_code = run_one_shot(&mut backend, &mut output, prompt, next_turn)?;
     output.finish()?;
     if received.load(Ordering::SeqCst) != 0 {
         return Ok(interruption_exit_code(&received));
@@ -359,8 +359,8 @@ fn run_one_shot(
     backend: &mut dyn SessionHost,
     output: &mut CliOutput,
     prompt: String,
+    turn: u64,
 ) -> Result<u8, CliError> {
-    let turn = backend.next_turn();
     let action = submit_interpreter_request(
         backend,
         InterpreterRequest::Text(prompt),

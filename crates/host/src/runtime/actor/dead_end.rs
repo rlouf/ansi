@@ -38,8 +38,8 @@ pub(super) fn dead_end(
         .list_session_queue_items(&target_id)?
         .into_iter()
         .find(|item| {
-            ansi_session::delegation::SessionStatus::from(item.status())
-                == ansi_session::delegation::SessionStatus::Queued
+            ansi_session::summary::SessionStatus::from(item.status())
+                == ansi_session::summary::SessionStatus::Queued
         })
     else {
         return Ok(None);

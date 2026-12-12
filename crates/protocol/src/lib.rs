@@ -301,6 +301,30 @@ pub struct AgentProgress {
     pub observation: Observation,
 }
 
+/// A frontend's page of journal events in one session, excluding after and including through.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ObservationWindow {
+    /// The exact session ID.
+    pub session: String,
+    /// The client whose own runs will be suppressed.
+    pub frontend: String,
+    /// Last acknowledged cursor.
+    pub after: u64,
+    /// Last cursor delivered on this page.
+    pub through: u64,
+}
+
+/// Turn numbers and ownership needed to render one observed page.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ObservationContext {
+    /// One beyond the number of queued inputs in the whole session.
+    pub next_turn: u64,
+    /// One-based queue positions keyed by input event ID.
+    pub numbers: std::collections::BTreeMap<String, usize>,
+    /// Requested and attempted run IDs belonging to the observing frontend.
+    pub own_runs: std::collections::BTreeSet<String>,
+}
+
 /// One session as the index lists it.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionIndexEntry {

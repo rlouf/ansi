@@ -413,6 +413,76 @@ fn result_counts(runtime: &Runtime) -> (usize, usize) {
 }
 
 #[test]
+fn an_unreadable_wait_cannot_make_a_parked_session_look_complete() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let turn = script.submit("solo");
+    script.park(turn, None);
+    script.runtime.shutdown().unwrap();
+    let db = Dispatch::open_read_only(&script.db).unwrap();
+    let summary = || crate::runtime_services::session_status(&db, "solo", None);
+    assert_eq!(summary().unwrap()["status"], "waiting");
+    rusqlite::Connection::open(&script.db)
+        .unwrap()
+        .execute_batch("ALTER TABLE waits RENAME TO unavailable_waits")
+        .unwrap();
+    assert!(summary().is_err());
+}
+
+#[test]
+fn summary_picks_the_latest_result_for_its_own_turn() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let first = script.submit("solo");
+    let previous = first.item.clone();
+    script.finish(first, vec![]);
+    let second = script.submit("solo");
+    let current = second.item.clone();
+    script.finish(second, vec![]);
+    script
+        .runtime
+        .mutate(move |db| {
+            for (item, text) in [
+                (&current, "draft"),
+                (&current, "final"),
+                (&previous, "late"),
+            ] {
+                append_child_fact(
+                    db,
+                    "result",
+                    "solo",
+                    "solo",
+                    json!({"queue_item_id":item.as_str(),"summary":text}),
+                    None,
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+    let status = script.control(json!({"action":"show","id":"solo"}));
+    assert_eq!(status["result"]["summary"], "final");
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_failed_child_result_is_retried_without_new_journal_entries() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let root = script.submit("parent");
+    let child = script.delegate("parent");
+    script.finish(root, vec![]);
+    let conn = rusqlite::Connection::open(&script.db).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_result BEFORE INSERT ON journal_entries WHEN NEW.event_type='ansi.job.result' BEGIN SELECT RAISE(FAIL,'interrupt result'); END;").unwrap();
+    script.finish(child, vec![]);
+    assert_eq!(result_counts(&script.runtime), (0, 0));
+    // Repair storage without appending an event or restarting the actor.
+    conn.execute_batch("DROP TRIGGER reject_result").unwrap();
+    script.clock.advance(&script.runtime, 1_000);
+    assert_eq!(result_counts(&script.runtime), (1, 1));
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
 fn the_latest_child_turn_joins_once_after_a_failed_join_and_reopen() {
     let dir = TempDir::new().unwrap();
     let mut script = Script::open(dir.path());

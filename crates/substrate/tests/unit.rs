@@ -121,7 +121,7 @@ fn canonical_json_rejects_integer_below_i64() {
 
 #[test]
 fn object_content_address_rejects_float_outside_binary64() {
-    let data = serde_json::from_str("{\"value\":1e400}").unwrap();
+    let data = serde_json::from_str("{\"value\":1e+400}").unwrap();
     let object = Object {
         kind: "example.number".to_owned(),
         schema: "ansi.example.v1".to_owned(),
@@ -131,7 +131,7 @@ fn object_content_address_rejects_float_outside_binary64() {
     assert_eq!(
         object.content_address(),
         Err(ansi_substrate::CanonicalJsonError::FloatOutOfRange(
-            "1e400".to_owned()
+            "1e+400".to_owned()
         ))
     );
 }
