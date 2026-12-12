@@ -8,6 +8,10 @@ use super::{
 
 use crate::session_request::{Admission, Message, SessionEnvelope, SessionRequest};
 
+mod reply;
+use ansi_session::delegation::session_summary;
+use reply::Queued;
+pub(super) use reply::{Rejection, Reply};
 mod admit;
 use admit::*;
 mod cancel;
@@ -63,12 +67,8 @@ fn resolve_session_id(
         .map(|id| (id.as_str(), names.get(id).map(String::as_str)));
     match crate::select_session(candidates, selector) {
         crate::Selection::Unique(id) => Ok(id.parse()?),
-        crate::Selection::Ambiguous => Err(RuntimeError::new(format!(
-            "ambiguous session ID {selector:?}; use a longer prefix"
-        ))),
-        crate::Selection::None => Err(RuntimeError::new(format!(
-            "unknown session ID {selector:?}"
-        ))),
+        crate::Selection::Ambiguous => Err(Rejection::Ambiguous(selector.to_owned()).into()),
+        crate::Selection::None => Err(Rejection::Unknown(selector.to_owned()).into()),
     }
 }
 
@@ -87,26 +87,25 @@ pub(super) fn session_read(
     dispatch: &Dispatch,
     children: &[crate::runtime_services::Delegation],
     request: &SessionRequest,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     match request {
         SessionRequest::List => {
             let mut result = Vec::new();
             for session in dispatch.list_sessions()? {
                 let id = session.session_id().as_str();
-                result.push(crate::runtime_services::session_status(
+                result.push(session_summary(
                     dispatch,
                     id,
                     children.iter().find(|child| child.session_id == id),
                 )?);
             }
-            Ok(serde_json::json!({ "sessions": result }))
+            Ok(Reply::List { sessions: result })
         }
         SessionRequest::Show { id } => {
             let resolved = resolve_session_id(dispatch, Selector::Existing(id))?;
             let id = resolved.as_str();
             let delegation = children.iter().find(|child| child.session_id == id);
-            crate::runtime_services::session_status(dispatch, id, delegation)
-                .map_err(RuntimeError::from)
+            Reply::status(dispatch, id, delegation)
         }
         _write => Err(RuntimeError::new("this session action changes state")),
     }
@@ -116,7 +115,7 @@ pub(super) fn session_control(
     dispatch: &mut Dispatch,
     state: &mut ActorState,
     envelope: SessionEnvelope,
-) -> Result<Value, RuntimeError> {
+) -> Result<Reply, RuntimeError> {
     let children = state.children(dispatch)?;
     if envelope.request.is_read() {
         return session_read(dispatch, &children, &envelope.request);
@@ -130,7 +129,7 @@ pub(super) fn session_control(
     match request {
         SessionRequest::Admit(admission) => {
             if state.stopping.is_some() {
-                return Err(RuntimeError::new("the runtime is stopping"));
+                return Err(Rejection::Stopping.into());
             }
             let origin = caller.admission(&admission.parent)?;
             admit_child(dispatch, state, &admission, origin, &children)
@@ -154,8 +153,7 @@ pub(super) fn session_control(
                 scope,
                 reason.as_deref(),
             )?;
-            crate::runtime_services::session_status(dispatch, id, delegation)
-                .map_err(RuntimeError::from)
+            Reply::status(dispatch, id, delegation)
         }
         request @ (SessionRequest::Show { .. } | SessionRequest::List) => {
             session_read(dispatch, &children, &request)
@@ -166,9 +164,10 @@ pub(super) fn session_control(
         | SessionRequest::Command { .. }
             if is_guest =>
         {
-            Err(RuntimeError::new(
+            Err(Rejection::Forbidden(
                 "a fact about a session is stated by its frontend, not by an agent",
-            ))
+            )
+            .into())
         }
         SessionRequest::Name { id, name } => name_session(dispatch, &id, name.as_deref()),
         SessionRequest::Fork { id, turn } => fork_session(dispatch, &id, turn),
@@ -194,7 +193,7 @@ pub(super) fn session_control(
             let delegation = children.iter().find(|child| child.session_id == id);
             {
                 if state.stopping.is_some() {
-                    return Err(RuntimeError::new("the runtime is stopping"));
+                    return Err(Rejection::Stopping.into());
                 }
                 caller.send(delegation.map(|d| d.parent_session.as_str()))?;
                 let turns = crate::Projection::new(dispatch).turns(id)?;
@@ -224,22 +223,23 @@ pub(super) fn session_control(
                                     != event.payload.get("context").and_then(Value::as_object)
                             })
                         {
-                            return Err(RuntimeError::new(
+                            return Err(Rejection::Conflict(
                                 "submission key already names a different request",
-                            ));
+                            )
+                            .into());
                         }
                         let run_id = event.run_id.as_deref().ok_or_else(|| {
                             RuntimeError::new("the retained request has no run id")
                         })?;
-                        let mut status =
-                            crate::runtime_services::session_status(dispatch, id, delegation)?;
-                        status["queued"] = serde_json::json!({
-                            "turn": index + 1,
-                            "event_id": turn.event_id(),
-                            "queue_item_id": turn.id().as_str(),
-                            "run_id": run_id,
+                        return Ok(Reply::Sent {
+                            session: Box::new(session_summary(dispatch, id, delegation)?),
+                            queued: Queued {
+                                turn: index + 1,
+                                event_id: turn.event_id().to_owned(),
+                                queue_item_id: turn.id().as_str().to_owned(),
+                                run_id: run_id.to_owned(),
+                            },
                         });
-                        return Ok(status);
                     }
                 }
                 if let Some(delegation) = delegation
@@ -349,14 +349,15 @@ pub(super) fn session_control(
                     ),
                 )?;
                 let run_id = queued.run_id().as_str();
-                let mut status = crate::runtime_services::session_status(dispatch, id, delegation)?;
-                status["queued"] = serde_json::json!({
-                    "turn": turn_number,
-                    "event_id": queued.event_id(),
-                    "queue_item_id": queued.queue_item_id().as_str(),
-                    "run_id": run_id,
-                });
-                Ok(status)
+                Ok(Reply::Sent {
+                    session: Box::new(session_summary(dispatch, id, delegation)?),
+                    queued: Queued {
+                        turn: turn_number,
+                        event_id: queued.event_id().to_owned(),
+                        queue_item_id: queued.queue_item_id().as_str().to_owned(),
+                        run_id: run_id.to_owned(),
+                    },
+                })
             }
         }
     }

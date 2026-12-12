@@ -106,7 +106,7 @@ pub(crate) fn answer_parsed_read(
     request: &crate::SessionRequest,
 ) -> Result<Value, RuntimeError> {
     let children = crate::runtime_services::delegations(dispatch)?;
-    session_read(dispatch, &children, request)
+    session_read(dispatch, &children, request)?.encode()
 }
 
 /// Reports a native runtime failure: what went wrong, and the lower-level
@@ -163,6 +163,7 @@ macro_rules! runtime_error_from {
 }
 
 runtime_error_from!(
+    session_control::Rejection,
     ansi_dispatch::DispatchError,
     ansi_dispatch::RetryPolicyError,
     ansi_dispatch::RuntimeIdParseError,
@@ -517,7 +518,8 @@ impl Runtime {
                 .map_err(|_error| RuntimeError::new("the runtime actor is not running"))?;
             receiver
                 .recv()
-                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))?
+                .map_err(|_error| RuntimeError::new("the runtime actor stopped during a request"))??
+                .encode()
         });
         crate::agents::Directories::new(self.readers(), control, self.streams())
     }
@@ -766,7 +768,8 @@ impl Runtime {
         &self,
         envelope: crate::SessionEnvelope,
     ) -> Result<Value, RuntimeError> {
-        self.request(|reply| RuntimeCommand::SessionControl { envelope, reply })
+        self.request(|reply| RuntimeCommand::SessionControl { envelope, reply })?
+            .encode()
     }
 
     /// Returns durable queue and timer state.

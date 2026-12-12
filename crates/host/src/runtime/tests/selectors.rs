@@ -27,6 +27,11 @@ fn public_child_selectors_prefer_exact_ids_and_reject_ambiguous_or_missing() {
         .unwrap();
     assert_eq!(shown["id"], id);
     assert_eq!(shown["status"], "queued");
+    assert_eq!(shown["context"]["session_id"], id);
+    assert_eq!(shown.get("answer"), Some(&Value::Null));
+    for field in ["waiting_on", "queued", "result"] {
+        assert!(shown.get(field).is_none());
+    }
 
     let before = runtime
         .query(|dispatch| dispatch.list_events(&EventFilter::default()))
@@ -47,6 +52,10 @@ fn public_child_selectors_prefer_exact_ids_and_reject_ambiguous_or_missing() {
                 )
                 .unwrap_err();
             assert!(error.to_string().contains(diagnostic), "{action}: {error}");
+            use std::error::Error;
+            let nested = error.context("test adapter");
+            let cause = nested.source().unwrap().source().unwrap();
+            assert!(cause.is::<session_control::Rejection>());
         }
     }
     let after = runtime

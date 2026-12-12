@@ -35,7 +35,7 @@ pub(super) enum RuntimeCommand {
     },
     SessionControl {
         envelope: crate::SessionEnvelope,
-        reply: mpsc::Sender<Result<Value, RuntimeError>>,
+        reply: mpsc::Sender<Result<session_control::Reply, RuntimeError>>,
     },
     ServeProject {
         reply: mpsc::Sender<Result<(), RuntimeError>>,

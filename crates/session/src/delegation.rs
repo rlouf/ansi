@@ -190,12 +190,73 @@ pub fn waiting_on(wait: &ansi_dispatch::SessionActiveWait) -> String {
     }
 }
 
+/// The latest turn as observed by status readers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+    Interrupted,
+    Waiting,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Details {
+    Delegated(std::sync::Arc<Delegation>),
+    Direct {
+        session_id: String,
+        workspace: Workspace,
+        objective: String,
+        agent: String,
+        parent_session: (),
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct Workspace {
+    directory: Option<Value>,
+    cwd: Option<Value>,
+}
+
+/// The namespace repeats child context at the top level and in `context`.
+/// A direct session still has explicit null fields for context and parent.
+#[derive(Debug, Serialize)]
+pub struct SessionSummary {
+    id: String,
+    #[serde(flatten)]
+    details: Details,
+    context: Option<std::sync::Arc<Delegation>>,
+    pub status: SessionStatus,
+    queue_item_id: String,
+    run_id: Option<String>,
+    answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_on: Option<String>,
+    trace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Map<String, Value>>,
+}
+
 /// Computes the JSON status summary for one session (delegated or interactive).
 pub fn session_status(
     dispatch: &Dispatch,
     session: &str,
     delegation: Option<&Delegation>,
 ) -> Result<Value, DispatchError> {
+    let summary = session_summary(dispatch, session, delegation)?;
+    Ok(serde_json::to_value(summary).expect("session summary fields serialize"))
+}
+
+/// Project a session before the wire adapter encodes it.
+pub fn session_summary(
+    dispatch: &Dispatch,
+    session: &str,
+    delegation: Option<&Delegation>,
+) -> Result<SessionSummary, DispatchError> {
     let projection = crate::projection::Projection::new(dispatch);
     let turns = projection.turns(session)?;
     let Some(turn) = turns.last() else {
@@ -204,16 +265,16 @@ pub fn session_status(
             field: "job.turn",
         });
     };
-    let status = match turn.status() {
+    let mut status = match turn.status() {
         ansi_dispatch::QueueItemStatus::Pending
         | ansi_dispatch::QueueItemStatus::Available
-        | ansi_dispatch::QueueItemStatus::RetryScheduled => "queued",
-        ansi_dispatch::QueueItemStatus::Claimed => "running",
-        ansi_dispatch::QueueItemStatus::Completed => "completed",
-        ansi_dispatch::QueueItemStatus::Cancelled => "cancelled",
+        | ansi_dispatch::QueueItemStatus::RetryScheduled => SessionStatus::Queued,
+        ansi_dispatch::QueueItemStatus::Claimed => SessionStatus::Running,
+        ansi_dispatch::QueueItemStatus::Completed => SessionStatus::Completed,
+        ansi_dispatch::QueueItemStatus::Cancelled => SessionStatus::Cancelled,
         ansi_dispatch::QueueItemStatus::Failed
         | ansi_dispatch::QueueItemStatus::DeadLettered
-        | ansi_dispatch::QueueItemStatus::Unhandled => "failed",
+        | ansi_dispatch::QueueItemStatus::Unhandled => SessionStatus::Failed,
     };
     let event = dispatch
         .get_event(turn.event_id())?
@@ -222,62 +283,69 @@ pub fn session_status(
             field: "job.request",
         })?;
     let run = projection.turn_run(turn)?.or(event.run_id.clone());
-    let mut result = match delegation {
-        Some(delegation) => serde_json::to_value(delegation).expect("delegation fields serialize"),
+    let context = delegation.cloned().map(std::sync::Arc::new);
+    let details = match &context {
+        Some(child) => Details::Delegated(child.clone()),
         None => {
             let cwd = event
                 .payload
                 .get("context")
-                .and_then(|context| context.get("cwd"))
+                .and_then(|c| c.get("cwd"))
                 .cloned();
-            serde_json::json!({
-                "workspace": {"directory": cwd, "cwd": cwd},
-                "objective": projection.turn_input(turn)?,
-                "agent": turn.target_agent(),
-                "parent_session": null,
-            })
+            Details::Direct {
+                session_id: session.to_owned(),
+                workspace: Workspace {
+                    directory: cwd.clone(),
+                    cwd,
+                },
+                objective: projection.turn_input(turn)?,
+                agent: turn.target_agent().to_owned(),
+                parent_session: (),
+            }
         }
     };
-    result["id"] = Value::String(session.to_owned());
-    result["session_id"] = Value::String(session.to_owned());
-    result["context"] = match delegation {
-        Some(delegation) => serde_json::to_value(delegation).expect("delegation fields serialize"),
-        None => Value::Null,
-    };
-    result["status"] = Value::String(status.to_owned());
-    result["queue_item_id"] = Value::String(turn.id().as_str().to_owned());
-    result["run_id"] = run.clone().map(Value::String).unwrap_or(Value::Null);
-    result["answer"] = Value::Null;
-    if let Some(run) = run {
-        let events = projection.run_events(&run)?;
+    let mut answer = None;
+    if let Some(run) = &run {
+        let events = projection.run_events(run)?;
         if events
             .iter()
             .any(|event| event.event_type == crate::event_types::JOB_INTERRUPTED)
         {
-            result["status"] = Value::String("interrupted".to_owned());
+            status = SessionStatus::Interrupted;
         }
-        if let Ok(Some(answer)) = crate::projection::completed_answer(&events) {
-            result["answer"] = Value::String(answer.to_owned());
-        }
+        answer = crate::projection::completed_answer(&events)
+            .ok()
+            .flatten()
+            .map(str::to_owned);
     }
-    // A session whose latest turn is over and that still holds a wait is
-    // parked, not finished: the summary says so, and what it waits on.
-    let at_work = matches!(result["status"].as_str(), Some("queued" | "running"));
-    if !at_work
+    let mut waiting = None;
+    if !matches!(status, SessionStatus::Queued | SessionStatus::Running)
         && let Ok(id) = session.parse::<ansi_dispatch::SessionId>()
         && let Ok(catalog) = dispatch.session_status(&id)
         && let Some(wait) = catalog.active_wait()
     {
-        result["status"] = Value::String("waiting".to_owned());
-        result["waiting_on"] = Value::String(waiting_on(wait));
+        status = SessionStatus::Waiting;
+        waiting = Some(waiting_on(wait));
     }
-    result["trace"] = Value::String(format!("ansi show {session} --json"));
+    let queue_item_id = turn.id().as_str();
+    let mut result = None;
     for event in projection.session_events(session)? {
         if event.event_type == crate::event_types::JOB_RESULT
-            && event.payload.get("queue_item_id") == result.get("queue_item_id")
+            && event.payload.get("queue_item_id").and_then(Value::as_str) == Some(queue_item_id)
         {
-            result["result"] = Value::Object(event.payload);
+            result = Some(event.payload);
         }
     }
-    Ok(result)
+    Ok(SessionSummary {
+        id: session.to_owned(),
+        context,
+        details,
+        status,
+        queue_item_id: queue_item_id.to_owned(),
+        run_id: run,
+        answer,
+        waiting_on: waiting,
+        trace: format!("ansi show {session} --json"),
+        result,
+    })
 }

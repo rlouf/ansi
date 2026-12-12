@@ -1,7 +1,7 @@
 //! Check caller authority against the resolved target, never a prefix.
 //! Socket callers cannot supply origin fields. The namespace supplies them
 //! from its connection before sending an envelope.
-use super::{AdmissionOrigin, RuntimeError};
+use super::{AdmissionOrigin, Rejection, RuntimeError};
 use ansi_dispatch::{RunId, SessionId};
 
 pub(super) enum Caller {
@@ -16,16 +16,17 @@ impl Caller {
             (None, None) => Ok(Self::Frontend),
             (Some("namespace"), None) => Ok(Self::Namespace),
             (Some("guest"), Some(id)) => Ok(Self::Guest(id.parse()?)),
-            _ => Err(RuntimeError::new("invalid session caller")),
+            _ => Err(Rejection::Forbidden("invalid session caller").into()),
         }
     }
 
     pub(super) fn admission(&self, parent: &str) -> Result<AdmissionOrigin, RuntimeError> {
         match self {
             Self::Frontend => Ok(AdmissionOrigin::Shell),
-            Self::Guest(id) if id.as_str() != parent => Err(RuntimeError::new(
+            Self::Guest(id) if id.as_str() != parent => Err(Rejection::Forbidden(
                 "an agent can spawn children only under its own session",
-            )),
+            )
+            .into()),
             _ => Ok(AdmissionOrigin::Namespace),
         }
     }
@@ -39,9 +40,10 @@ impl Caller {
             && id != target
             && Some(id.as_str()) != parent
         {
-            return Err(RuntimeError::new(
+            return Err(Rejection::Forbidden(
                 "an agent can cancel only itself or its direct children",
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -50,9 +52,10 @@ impl Caller {
         if let Self::Guest(id) = self
             && Some(id.as_str()) != parent
         {
-            return Err(RuntimeError::new(
+            return Err(Rejection::Forbidden(
                 "an agent can send follow-ups only to its direct children",
-            ));
+            )
+            .into());
         }
         Ok(())
     }

@@ -51,8 +51,8 @@ pub(super) fn admit_child(
     admission: &Admission,
     origin: AdmissionOrigin,
     children: &[crate::runtime_services::Delegation],
-) -> Result<Value, RuntimeError> {
-    use crate::runtime_services::{Delegation, delegated_session_status};
+) -> Result<Reply, RuntimeError> {
+    use crate::runtime_services::Delegation;
     use ansi_dispatch::{RunId, SessionId, SessionMessageIdentities, SessionMessageRequest};
     let parent = required(Some(&admission.parent), "parent")?;
     let objective = admission.objective.as_str();
@@ -66,9 +66,10 @@ pub(super) fn admit_child(
     for child in children {
         if child.parent_session == parent && child.key == key {
             if child.objective != objective {
-                return Err(RuntimeError::new(
+                return Err(Rejection::Conflict(
                     "the admission key already names a different objective",
-                ));
+                )
+                .into());
             }
             let first = crate::Projection::new(dispatch)
                 .turns(&child.session_id)?
@@ -79,11 +80,12 @@ pub(super) fn admit_child(
                 .get_event(first.event_id())?
                 .ok_or_else(|| RuntimeError::new("the admitted child's request is missing"))?;
             if admission.input.as_ref() != event.payload.get("input").and_then(Value::as_object) {
-                return Err(RuntimeError::new(
+                return Err(Rejection::Conflict(
                     "the admission key already names different structured input",
-                ));
+                )
+                .into());
             }
-            return delegated_session_status(dispatch, child).map_err(RuntimeError::from);
+            return Reply::status(dispatch, &child.session_id, Some(child));
         }
     }
     let revision_id = admission.revision_id.as_str();
@@ -222,7 +224,7 @@ pub(super) fn admit_child(
             runtime_identity(now),
         ),
     )?;
-    delegated_session_status(dispatch, &child).map_err(RuntimeError::from)
+    Reply::status(dispatch, &child.session_id, Some(&child))
 }
 
 pub(super) fn tree_outstanding(
