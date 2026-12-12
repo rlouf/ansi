@@ -510,7 +510,15 @@ mod tests {
 
         let mut command = root_command();
         let long_help = command.render_long_help().to_string();
-        for heading in [
+        for expected in [
+            "--resume [<SESSION>]",
+            "--continue",
+            "--ephemeral",
+            "--max-steps",
+            "--agent <SLUG>",
+            "--model <PROFILE>",
+            "--instructions <PATH>",
+            "--jsonl",
             "Sessions & Interactive:",
             "Background & Delegation:",
             "Workspace & Plugins:",
@@ -522,8 +530,8 @@ mod tests {
             "Examples:\n  ansi\n",
         ] {
             assert!(
-                long_help.contains(heading),
-                "missing {heading}\n{long_help}"
+                long_help.contains(expected),
+                "missing {expected}\n{long_help}"
             );
         }
         assert!(
@@ -539,15 +547,22 @@ mod tests {
         }
 
         assert!(!long_help.contains("  9p "), "{long_help}");
+    }
 
-        let short_help = command.render_help().to_string();
+    #[test]
+    fn short_and_subcommand_help_keep_their_own_scope() {
+        let help = |args: &[&str]| {
+            let error = root_command().try_get_matches_from(args).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+            error.to_string()
+        };
+        let short_help = help(&["ansi", "-h"]);
         assert!(!short_help.contains("Examples:"), "{short_help}");
-
-        let completions_help = command
-            .find_subcommand_mut("completions")
-            .expect("completions subcommand")
-            .render_long_help()
-            .to_string();
+        assert!(!short_help.contains("  9p "), "{short_help}");
+        let ninep = help(&["ansi", "9p", "--help"]);
+        assert!(ninep.contains("follow"), "{ninep}");
+        let completions_help = help(&["ansi", "completions", "--help"]);
+        assert!(completions_help.contains("source <(ansi completions bash)"));
         assert!(
             !completions_help.contains("--workspace"),
             "{completions_help}"
@@ -557,17 +572,42 @@ mod tests {
             "{completions_help}"
         );
 
-        let runtime_help = command
-            .find_subcommand_mut("runtime")
-            .expect("runtime subcommand")
-            .render_long_help()
-            .to_string();
-        for name in ["serve", "status", "stop", "restart", "queue", "journal"] {
+        let runtime_help = help(&["ansi", "runtime", "--help"]);
+        for name in [
+            "serve", "status", "stop", "reload", "restart", "queue", "journal",
+        ] {
             assert!(
                 runtime_help.contains(name),
                 "runtime subcommand `{name}` missing from runtime help:\n{runtime_help}"
             );
         }
         assert!(!runtime_help.contains("--workspace"), "{runtime_help}");
+    }
+
+    #[test]
+    fn spawn_accepts_only_its_three_root_overrides() {
+        use crate::cli::{reject_non_spawn_run_options, reject_run_options};
+
+        for (flag, value, allowed) in [
+            ("--agent", "writer", true),
+            ("--model", "local", true),
+            ("--name", "reviewer", true),
+            ("--max-steps", "3", false),
+        ] {
+            let parse = |command, arg| {
+                root_command()
+                    .try_get_matches_from(["ansi", flag, value, command, arg])
+                    .unwrap()
+            };
+            let error = reject_run_options(&parse("completions", "bash")).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{flag}");
+            assert!(error.to_string().contains("session options"), "{flag}");
+            let spawn = parse("spawn", "review");
+            assert_eq!(
+                reject_non_spawn_run_options(&spawn).is_ok(),
+                allowed,
+                "{flag}"
+            );
+        }
     }
 }
