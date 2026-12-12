@@ -61,7 +61,7 @@ fn completed_with(controls: Vec<ansi_dispatch::AttemptControl>) -> AgentExecutio
 }
 
 /// How many standing watches `session` holds.
-fn watches(runtime: &Runtime, session: &str) -> usize {
+pub(super) fn watches(runtime: &Runtime, session: &str) -> usize {
     let session: ansi_dispatch::SessionId = session.parse().unwrap();
     runtime
         .mutate(move |dispatch| dispatch.list_watches(&session))

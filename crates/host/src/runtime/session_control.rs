@@ -2,8 +2,8 @@
 
 use super::{
     ActorState, BTreeMap, BTreeSet, Dispatch, DraftEvent, Event, EventFilter, InvocationContext,
-    Map, Path, QueueItemId, RuntimeError, Value, current_time_ms, format_timestamp, next_event_id,
-    next_uuid, runtime_identity,
+    Map, Path, RuntimeError, Value, current_time_ms, format_timestamp, next_event_id, next_uuid,
+    runtime_identity,
 };
 
 use crate::session_request::{Admission, Message, SessionEnvelope, SessionRequest};
@@ -11,7 +11,6 @@ use crate::session_request::{Admission, Message, SessionEnvelope, SessionRequest
 mod admit;
 use admit::*;
 mod cancel;
-pub(super) use cancel::cancel_turn_tree;
 use cancel::*;
 mod facts;
 use facts::*;
@@ -147,57 +146,16 @@ pub(super) fn session_control(
             let delegation = children.iter().find(|child| child.session_id == id);
             caller.cancel(&resolved, delegation.map(|d| d.parent_session.as_str()))?;
             let scope = Scope::from_wire(run.as_deref(), cascade)?;
-            if let Scope::Run(run_id) = scope {
-                let reason = reason.as_deref().unwrap_or("explicit run cancellation");
-                let now = current_time_ms()?;
-                let outcome = dispatch.cancel_run(
-                    &run_id,
-                    Some(id),
-                    Some(reason),
-                    ansi_dispatch::CancellationIdentities::new(
-                        runtime_identity(now),
-                        runtime_identity(now),
-                    ),
-                )?;
-                if !matches!(
-                    outcome.status(),
-                    ansi_dispatch::CancellationStatus::AlreadyTerminal
-                        | ansi_dispatch::CancellationStatus::Unknown
-                ) && let Some(item) = outcome.queue_item_id()
-                {
-                    cancel_turn_tree(dispatch, state, item)?;
-                }
-                return crate::runtime_services::session_status(
-                    dispatch,
-                    id,
-                    children.iter().find(|child| child.session_id == id),
-                )
-                .map_err(RuntimeError::from);
-            }
-            let sessions = BTreeSet::from([id.to_owned()]);
-            let sessions = if matches!(scope, Scope::Subtree) {
-                cancel_child_turns(
-                    dispatch,
-                    &children,
-                    sessions,
-                    "explicit subtree cancellation",
-                )?
-            } else {
-                cancel_child_turns(dispatch, &[], sessions, "explicit session cancellation")?
-            };
-            for active in state.active_agents.values() {
-                if sessions.contains(&active.session) {
-                    let _cancelled = active
-                        .cancellation
-                        .cancel(ansi_agent::AbortReason::Cancelled);
-                }
-            }
-            crate::runtime_services::session_status(
+            cancel(
                 dispatch,
-                id,
-                children.iter().find(|child| child.session_id == id),
-            )
-            .map_err(RuntimeError::from)
+                state,
+                &children,
+                &resolved,
+                scope,
+                reason.as_deref(),
+            )?;
+            crate::runtime_services::session_status(dispatch, id, delegation)
+                .map_err(RuntimeError::from)
         }
         request @ (SessionRequest::Show { .. } | SessionRequest::List) => {
             session_read(dispatch, &children, &request)

@@ -162,6 +162,7 @@ pub(super) fn recover_session_cancellations(
     events: &[Event],
 ) -> Result<(), RuntimeError> {
     let tree = Tree::new(delegations);
+    let mut plan = CancellationPlan::default();
     for event in events {
         if event.event_type != crate::event_types::JOB_CANCELLED
             && event.event_type != crate::event_types::JOB_RUN_CANCELLED
@@ -181,38 +182,18 @@ pub(super) fn recover_session_cancellations(
             };
             tree.spawned_by(run)
         };
-        let sessions = if event
+        let cascade = event
             .payload
             .get("tree")
             .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            tree.expand(roots)
-        } else {
-            roots
-        };
-        for session in sessions {
-            let turns = crate::Projection::new(dispatch).turns(&session)?;
-            for turn in turns {
-                let request = dispatch.get_event(turn.event_id())?;
-                if request.is_none_or(|request| request.cursor.is_none_or(|cursor| cursor > cutoff))
-                {
-                    continue;
-                }
-                let now = current_time_ms()?;
-                dispatch.cancel_queue_item(
-                    turn.id(),
-                    Some(&session),
-                    Some("session cancellation recovery"),
-                    ansi_dispatch::CancellationIdentities::new(
-                        runtime_identity(now),
-                        runtime_identity(now),
-                    ),
-                )?;
-            }
-        }
+            .unwrap_or(true);
+        plan.include(
+            if cascade { tree.expand(roots) } else { roots },
+            cascade,
+            cutoff,
+        );
     }
-    Ok(())
+    plan.apply(dispatch, "session cancellation recovery")
 }
 
 /// Closes what the lost runtime left without a result in every session:

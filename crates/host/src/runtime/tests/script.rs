@@ -295,3 +295,41 @@ fn stalled_script_names_the_blocked_claim() {
     script.drain();
     script.runtime.shutdown().unwrap();
 }
+
+#[test]
+fn recover_listener_cleanup_without_cancelling_a_later_watch() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    let root = script.submit("parent");
+    let child = script.delegate("parent");
+    script.park(child, None);
+    script.park(root, None);
+    let conn = rusqlite::Connection::open(&script.db).unwrap();
+    conn.execute_batch("CREATE TRIGGER stop_cleanup BEFORE INSERT ON journal_entries WHEN NEW.event_type='runtime.watch.removed' BEGIN SELECT RAISE(FAIL,'interrupt removal'); END;").unwrap();
+    let err = script
+        .runtime
+        .session_control(
+            json!({"action":"cancel","id":"parent","cascade":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("interrupt removal"), "{err}");
+    conn.execute_batch("DROP TRIGGER stop_cleanup").unwrap();
+    script.runtime.shutdown().unwrap();
+    let mut script = Script::start(temp.path(), script.clock);
+    script.drain();
+    assert_eq!(script.runtime.status().unwrap().active_waits, 0);
+    assert_eq!(super::parking::watches(&script.runtime, "parent"), 0);
+    let later = script.submit("parent");
+    script.park(later, None);
+    script.control(json!({"action":"cancel","id":"parent"}));
+    script.runtime.shutdown().unwrap();
+    for _ in 0..2 {
+        let runtime = Script::start(temp.path(), script.clock.clone()).runtime;
+        assert_eq!(runtime.status().unwrap().active_waits, 1);
+        assert_eq!(super::parking::watches(&runtime, "parent"), 1);
+        runtime.shutdown().unwrap();
+    }
+}
