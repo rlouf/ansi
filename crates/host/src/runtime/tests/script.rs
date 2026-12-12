@@ -194,3 +194,104 @@ fn scripted_cancel_before_delivery() {
     assert_eq!(script.runtime.status().unwrap().active_waits, 0);
     script.runtime.shutdown().unwrap();
 }
+
+/// Fail one SQLite write on a disposable database, then lose the process
+/// without running any Rust destructors. The parent sees only committed WAL.
+#[test]
+fn abrupt_exit_at_cancellation_boundary() {
+    const CASE: &str = "ANSI_TEST_CANCEL_BOUNDARY";
+    const LOST: i32 = 86;
+    if let Some(point) = std::env::var_os(CASE) {
+        let root = std::env::current_dir().unwrap();
+        let db = root.join("ansi.sqlite");
+        let runtime =
+            Runtime::start_without_agents_for_test(&db, project(&root.join("repo"))).unwrap();
+        runtime
+            .session_control(
+                json!({"action":"send","id":"solo","agent":"worker","text":"queued"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let trigger = match point.to_str().unwrap() {
+            "before" => "ansi.job.cancelled",
+            "after" => "runtime.queue_item.cancel_requested",
+            _ => panic!("unknown fault point"),
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(&format!("CREATE TRIGGER stop_here BEFORE INSERT ON journal_entries WHEN NEW.event_type='{trigger}' BEGIN SELECT RAISE(FAIL,'injected boundary'); END;")).unwrap();
+        let error = runtime
+            .session_control(
+                json!({"action":"cancel","id":"solo","cascade":true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("injected boundary"), "{error}");
+        std::process::exit(LOST);
+    }
+    for point in ["before", "after"] {
+        let dir = TempDir::new().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::script::abrupt_exit_at_cancellation_boundary",
+                "--nocapture",
+            ])
+            .current_dir(dir.path())
+            .env(CASE, point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(LOST), "{point}");
+        let db = dir.path().join("ansi.sqlite");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TRIGGER stop_here")
+            .unwrap();
+        let mut count = None;
+        for _ in 0..2 {
+            let runtime =
+                Runtime::start_without_agents_for_test(&db, project(&dir.path().join("repo")))
+                    .unwrap();
+            let (outcome, events) = runtime
+                .query(|db| {
+                    let turns = crate::Projection::new(db).turns("solo").unwrap();
+                    (
+                        turns[0].status(),
+                        db.list_events(&EventFilter::default()).unwrap().len(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                outcome == QueueItemStatus::Cancelled,
+                point == "after",
+                "{point}"
+            );
+            assert_eq!(
+                events,
+                *count.get_or_insert(events),
+                "repeat recovery at {point}"
+            );
+            runtime.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn stalled_script_names_the_blocked_claim() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    let turn = script.submit("stalled");
+    let error = std::panic::catch_unwind(AssertUnwindSafe(|| script.drain())).unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("claim stalled")
+    );
+    script.finish(turn, vec![]);
+    script.drain();
+    script.runtime.shutdown().unwrap();
+}
