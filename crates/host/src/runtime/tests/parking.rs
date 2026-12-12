@@ -527,3 +527,84 @@ fn a_parked_child_whose_parent_was_lost_stops_waiting_and_is_interrupted() {
     assert!(interrupted.contains(&parent), "{interrupted:?}");
     assert!(interrupted.contains(&child), "{interrupted:?}");
 }
+
+/// Only the unrelated family's presence varies. Both roots have zero children.
+#[test]
+fn childless_cancel_scope_and_rebuild() {
+    for unrelated in [false, true] {
+        for cascade in [false, true] {
+            let (temporary, runtime, request) = child_runtime();
+            if unrelated {
+                runtime
+                    .session_control(request.as_object().unwrap().clone())
+                    .unwrap();
+            }
+            runtime
+                .session_control(
+                    serde_json::json!({
+                        "action":"send","agent":"worker","id":"solo","text":"park"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap();
+            runtime.shutdown().unwrap();
+            let db = temporary.path().join("ansi.sqlite");
+            let (report, _reports) = mpsc::channel();
+            let runtime = Runtime::start_with_test_agent_runner(
+                &db,
+                project(&temporary.path().join("repository")),
+                agents(
+                    Arc::new(OnceLock::new()),
+                    report,
+                    true,
+                    Arc::new(AtomicBool::new(true)),
+                ),
+            )
+            .unwrap();
+            wait_until("sessions never parked", || {
+                runtime.status().unwrap().active_waits == 1 + usize::from(unrelated)
+            });
+            assert_eq!(watches(&runtime, "solo"), 1);
+            // Characterization at 4d72211. Tree cleanup depends on the global
+            // delegation list even though solo has no children in either case.
+            let cleaned = cascade && unrelated;
+            for _ in 0..2 {
+                runtime
+                    .session_control(
+                        serde_json::json!({
+                            "action":"cancel","id":"solo","cascade":cascade
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .unwrap();
+                assert_eq!(watches(&runtime, "solo"), usize::from(!cleaned));
+            }
+            runtime.shutdown().unwrap();
+            let mut store = Dispatch::open(&db).unwrap();
+            store.rebuild_projections().unwrap();
+            let waiting = store.waiting_sessions().unwrap();
+            assert_eq!(waiting.contains("solo"), !cleaned);
+            assert_eq!(
+                waiting.len(),
+                usize::from(unrelated) + usize::from(!cleaned)
+            );
+            assert_eq!(
+                store.list_watches(&"solo".parse().unwrap()).unwrap().len(),
+                usize::from(!cleaned)
+            );
+            let facts = store
+                .list_events(&EventFilter {
+                    session_id: Some("solo".to_owned()),
+                    event_type: Some(crate::event_types::JOB_CANCELLED.to_owned()),
+                    ..EventFilter::default()
+                })
+                .unwrap();
+            assert_eq!(facts.len(), 2);
+            assert!(facts.iter().all(|fact| fact.payload["tree"] == cleaned));
+        }
+    }
+}
