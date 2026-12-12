@@ -24,6 +24,36 @@ python3 tests/verification/fnmatch_reference.py   # glob matching against CPytho
 
 The exhaustive tests run with `cargo test --workspace` like any other.
 
+## Runtime regression schedules
+
+Run `scripts/dev scenarios` to repeat the twelve cases in
+[bounded.rs](../../crates/host/src/runtime/tests/script/bounded.rs). CI
+prints the selected order, test name and elapsed time. Each case starts
+a fresh SQLite database with one actor, at most one child and a test clock.
+Real threads run under explicit release gates. A watchdog detects a
+stalled test. It never decides when an event should occur.
+
+| Cases | Orders | Invariant |
+| --- | --- | --- |
+| 4 | Session tree or named run, before or after child finish | One eligible result and join. Repeated run cancellation spares a later worker and wait through two reopens |
+| 2 | Arrival before or after the wait commits | One continuation even after the timer passes |
+| 2 | Heartbeat just before expiry or exactly at expiry | Only the current claim can win. Reopen finds one attempt |
+| 2 | Shutdown with a failed save or after repair | Retry saves once. An undurable completion is reported |
+| 2 | Retry an outstanding key or reattach after completion | One durable receipt and queue item |
+
+To isolate a failure, run `scripts/dev runtime tests::script::bounded::NAME`
+using the printed test name. The cancellation cases exposed a replay bug
+in the two-step sequence of parking a new turn and retrying an older run
+cancellation. The test records the command trace for that failure.
+
+Run `scripts/dev runtime` for the larger suite including a real subprocess
+exit and faulted SQLite writes. Run `scripts/dev protocol` for disconnect
+and reattachment over a socket. The separate graph test enumerates all
+512 three-node directed graphs and eight starting sets, checking selection
+against a fixed point. Only that graph domain is exhaustive. The actor
+cases sample orders and do not prove all thread interleavings, power-loss
+durability or exactly-once effects outside the database.
+
 ## Kani proofs
 
 Harnesses live beside the code they prove in `proofs.rs` modules compiled
