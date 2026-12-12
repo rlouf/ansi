@@ -85,12 +85,15 @@ impl CancellationPlan {
 
 pub(super) fn cancel_child_turns(
     dispatch: &mut Dispatch,
-    children: &[Delegation],
+    descendants: Option<&Tree<'_>>,
     roots: BTreeSet<String>,
     reason: &str,
 ) -> Result<BTreeSet<String>, RuntimeError> {
-    let tree = !children.is_empty();
-    let sessions = Tree::new(children).expand(roots.clone());
+    let tree = descendants.is_some();
+    let sessions = match descendants {
+        Some(index) => index.expand(roots.clone()),
+        None => roots.clone(),
+    };
     // Write roots first so the first durable tree fact covers every descendant
     // even if the actor stops before any of the per-child appends.
     for session in roots.iter().chain(sessions.difference(&roots)) {
@@ -151,27 +154,28 @@ pub(super) fn cancel(
                 serde_json::json!({"run":run}),
                 Some(format!("job-run-cancel:{run}")),
             )?;
+            let index = Tree::new(children);
             (
-                Tree::new(children).spawned_by(&run),
-                children,
+                index.spawned_by(&run),
+                Some(index),
                 "explicit subtree cancellation",
                 Some(run),
             )
         }
         Scope::Session => (
             BTreeSet::from([session.to_owned()]),
-            &[][..],
+            None,
             "explicit session cancellation",
             None,
         ),
         Scope::Subtree => (
             BTreeSet::from([session.to_owned()]),
-            children,
+            Some(Tree::new(children)),
             "explicit subtree cancellation",
             None,
         ),
     };
-    let sessions = cancel_child_turns(dispatch, descendants, roots, why)?;
+    let sessions = cancel_child_turns(dispatch, descendants.as_ref(), roots, why)?;
     for active in state.active_agents.values() {
         if sessions.contains(&active.session) || run.as_ref() == Some(&active.run) {
             let _cancelled = active

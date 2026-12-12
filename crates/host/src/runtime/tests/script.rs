@@ -333,3 +333,23 @@ fn recover_listener_cleanup_without_cancelling_a_later_watch() {
         runtime.shutdown().unwrap();
     }
 }
+
+#[test]
+fn childless_cascade_prevents_late_delivery_after_restart() {
+    for cascade in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let mut script = Script::open(temp.path());
+        let root = script.submit("solo");
+        script.park(root, None);
+        script.control(json!({"action":"cancel","id":"solo","cascade":cascade}));
+        script.runtime.shutdown().unwrap();
+        let mut script = Script::start(temp.path(), script.clock);
+        script.runtime.ingest(super::parking::approval()).unwrap();
+        if !cascade {
+            let turn = script.claim("solo");
+            script.finish(turn, vec![]);
+        }
+        script.drain();
+        script.runtime.shutdown().unwrap();
+    }
+}

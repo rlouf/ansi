@@ -110,7 +110,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
     if !orphaned.is_empty() {
         cancel_child_turns(
             dispatch,
-            &children,
+            Some(&Tree::new(&children)),
             orphaned,
             "parent interrupted by runtime loss; the child was never joined",
         )?;

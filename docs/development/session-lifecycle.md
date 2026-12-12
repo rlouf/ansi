@@ -21,11 +21,17 @@ cancel itself or a direct child. A denied command changes no durable state.
 | Unknown or already terminal run in an existing session | None | Unchanged | Return current status. No additional run cancellation. |
 | Parent lost during restart | Outstanding orphaned child work and its tree | Remove orphaned waits and watches | Record interruption for parked children and close abandoned work. Do not execute it again. |
 
-At baseline 4d72211, cascade on a childless root behaves like a plain cancel
-when the entire store has no delegations. Adding an unrelated family changes
-the recorded flag and cleanup. This contradicts the cascade row above.
+A cascade includes its own root even in a workspace without any children.
+This corrects a prior dependency on the presence of unrelated delegations.
+Old records retain their original scope. A plain cancel still keeps the
+session's wait and watches.
 
 ## Durability and retry
+
+The host writes the root cancellation fact before cleaning up its tree.
+Replay folds overlapping facts into separate journal boundaries for turns
+and listeners. A later plain cancellation extends only the turn boundary.
+A watch's creation cursor stays fixed when its delivery cursor advances.
 
 Dispatch records intent and closes queued work in one transaction. Claimed
 work remains cancelling until the worker or recovery finalizes it. The host

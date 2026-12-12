@@ -567,9 +567,7 @@ fn childless_cancel_scope_and_rebuild() {
                 runtime.status().unwrap().active_waits == 1 + usize::from(unrelated)
             });
             assert_eq!(watches(&runtime, "solo"), 1);
-            // Characterization at 4d72211. Tree cleanup depends on the global
-            // delegation list even though solo has no children in either case.
-            let cleaned = cascade && unrelated;
+            let cleaned = cascade;
             for _ in 0..2 {
                 runtime
                     .session_control(
