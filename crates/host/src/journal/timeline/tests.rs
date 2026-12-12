@@ -287,3 +287,76 @@ fn fork_walk_visits_each_session_once_even_in_a_cycle() {
     assert_eq!(messages.len(), 5);
     assert_eq!(messages[..4], ["root", "too late", "answer", "joined"]);
 }
+
+#[test]
+fn active_snapshots_isolate_retries_workers_forks_and_restarts() {
+    let db = history_fixture();
+    let mut active = ActiveHistories::default();
+    let mut read = |end| {
+        let snapshot = active.snapshot(&db, "child", end).unwrap();
+        assert_eq!(*snapshot, session_history(&db, "child", end).unwrap());
+        snapshot
+    };
+    drop(read(Some(4)));
+    let worker = read(Some(6)); // A fork in the delta needs the parent walk.
+    drop(read(Some(5)));
+    drop(read(None));
+    drop(read(Some(10)));
+    assert!(std::sync::Arc::ptr_eq(&worker, &read(Some(6))));
+    drop(worker);
+    for end in 7..=14 {
+        drop(read(Some(end)));
+    }
+    let old = read(Some(14));
+    active.invalidate();
+    let other = Dispatch::open_in_memory().unwrap();
+    assert!(
+        active
+            .snapshot(&other, "child", Some(14))
+            .unwrap()
+            .timeline
+            .is_empty()
+    );
+    assert_eq!(
+        *old,
+        *ActiveHistories::default()
+            .snapshot(&db, "child", Some(14))
+            .unwrap()
+    );
+}
+
+#[test]
+fn only_successful_reads_and_committed_events_advance_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let mut db = Dispatch::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut active = ActiveHistories::default();
+    let append = |db: &mut Dispatch, id: &str| {
+        let mut fact = event(id, USER_MESSAGE_EVENT, json!({"message":id}), 0);
+        fact.cursor = None;
+        db.append_trusted_event(fact)
+    };
+    append(&mut db, "first").unwrap();
+    drop(active.snapshot(&db, "session-1", Some(2)).unwrap());
+    conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON journal_entries BEGIN SELECT RAISE(FAIL,'refuse'); END;").unwrap();
+    assert!(append(&mut db, "lost").is_err());
+    conn.execute_batch("DROP TRIGGER refuse").unwrap();
+    append(&mut db, "second").unwrap();
+    append(&mut db, "third").unwrap();
+    let read = |active: &mut ActiveHistories, end| active.snapshot(&db, "session-1", Some(end));
+    // Fail on the last row after one successful decode. Repair it and poison
+    // the old prefix to prove the retry only reads the requested interval.
+    conn.execute_batch(
+        "BEGIN; UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=3; COMMIT;",
+    )
+    .unwrap();
+    assert!(read(&mut active, 4).is_err());
+    assert_eq!(read(&mut active, 2).unwrap().timeline.len(), 1);
+    conn.execute_batch(r#"UPDATE journal_entries SET payload_bytes=CAST('{"message":"third"}' AS BLOB) WHERE cursor=3; UPDATE journal_entries SET payload_bytes=x'ff' WHERE cursor=1;"#).unwrap();
+    let resumed = read(&mut active, 4).unwrap();
+    assert_eq!(resumed.timeline.len(), 3);
+    assert_eq!(resumed.timeline[1]["content"], "second");
+    assert_eq!(resumed.timeline[2]["content"], "third");
+    assert!(read(&mut ActiveHistories::default(), 4).is_err());
+}

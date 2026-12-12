@@ -137,7 +137,7 @@ pub(super) fn agent_invocation(
     prompt: &TurnPrompt,
 ) -> Result<ansi_agent::AgentInvocation, AgentExecutionError> {
     let objective = prompt.objective.clone();
-    let mut timeline = task.timeline.clone();
+    let mut timeline = task.history.timeline.clone();
     let context = match &prompt.trigger {
         Some(trigger) => {
             timeline.push(trigger.clone());

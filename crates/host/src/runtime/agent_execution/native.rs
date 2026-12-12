@@ -80,7 +80,11 @@ impl SessionRunner for NativeRunner {
             turn_id: task.event.turn_id.clone(),
         };
         turn.environment
-            .begin_context(&task.session_id, task.context_state.clone(), context_meta)
+            .begin_context(
+                &task.session_id,
+                task.history.context_state.clone(),
+                context_meta,
+            )
             .map_err(|error| {
                 execution_failed(format!("cannot initialize /context namespace: {error}"))
             })?;

@@ -119,8 +119,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
         invocation: InvocationContext::Standalone {
             cwd: root.to_path_buf(),
         },
-        timeline: Vec::new(),
-        context_state: ansi_agent::ContextState::default(),
+        history: Default::default(),
         agent,
         agent_assets: Default::default(),
         event: Event {

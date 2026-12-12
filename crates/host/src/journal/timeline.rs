@@ -5,6 +5,9 @@
 //! those events again as its prior timeline, which is what makes a session a
 //! conversation rather than a series of unrelated runs.
 
+mod active;
+pub(crate) use active::ActiveHistories;
+
 use std::collections::BTreeSet;
 
 use ansi_dispatch::Dispatch;
@@ -79,16 +82,23 @@ pub(crate) struct SessionHistory {
     pub(crate) context_state: ansi_agent::ContextState,
     // Visible at the end of a snapshot, but still waiting for a direct message.
     pending_joins: usize,
+    // Count each allocation once, when an event enters the projection.
+    heap_bytes: usize,
 }
 
 impl SessionHistory {
     fn apply(&mut self, event: Event) {
+        if event.event_type.starts_with("ansi.context.") {
+            // Charge the whole edit, even if a later edit undoes it.
+            self.heap_bytes += active::map_bytes(&event.payload);
+        }
         crate::context_state::apply_context_event(&mut self.context_state, &event);
         if event.event_type == USER_MESSAGE_EVENT {
             self.pending_joins = 0;
         }
         let joined = event.event_type == JOB_JOINED;
         if let Some(entry) = timeline_entry(event) {
+            self.heap_bytes += active::map_bytes(&entry);
             if joined {
                 self.pending_joins += 1;
                 self.timeline.push(entry);
