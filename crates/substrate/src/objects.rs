@@ -105,9 +105,25 @@ impl Object {
     /// Returns [`CanonicalJsonError`] when an identity-bearing number falls
     /// outside the canonical integer or finite binary64 range.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, CanonicalJsonError> {
-        let value = serde_json::to_value(self)
-            .expect("serializing an Object into a JSON value cannot fail");
-        canonical_json(&value)
+        // The envelope has four fixed keys in canonical order. Write the
+        // borrowed payload directly instead of copying it into another Value.
+        let Self {
+            data,
+            kind,
+            links,
+            schema,
+        } = self;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(br#"{"data":"#);
+        write_map(data, &mut bytes)?;
+        bytes.extend_from_slice(br#","kind":"#);
+        write_string(kind, &mut bytes);
+        bytes.extend_from_slice(br#","links":"#);
+        serde_json::to_writer(&mut bytes, links).expect("writing strings to a Vec cannot fail");
+        bytes.extend_from_slice(br#","schema":"#);
+        write_string(schema, &mut bytes);
+        bytes.push(b'}');
+        Ok(bytes)
     }
 
     /// Returns the object's current content address.
@@ -281,33 +297,29 @@ fn write_value(value: &Value, output: &mut Vec<u8>) -> Result<(), CanonicalJsonE
             }
             output.push(b']');
         }
-        Value::Object(values) => {
-            output.push(b'{');
-            let mut keys = Vec::with_capacity(values.len());
-            for key in values.keys() {
-                keys.push(key);
-            }
-            keys.sort();
-            let mut first = true;
-            for key in keys {
-                if !first {
-                    output.push(b',');
-                }
-                first = false;
-                write_string(key, output);
-                output.push(b':');
-                let value = &values[key];
-                write_value(value, output)?;
-            }
-            output.push(b'}');
-        }
+        Value::Object(values) => write_map(values, output)?,
     }
     Ok(())
 }
 
+fn write_map(values: &Map<String, Value>, output: &mut Vec<u8>) -> Result<(), CanonicalJsonError> {
+    output.push(b'{');
+    let mut fields: Vec<_> = values.iter().collect();
+    fields.sort_unstable_by_key(|(key, _)| *key);
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index != 0 {
+            output.push(b',');
+        }
+        write_string(key, output);
+        output.push(b':');
+        write_value(value, output)?;
+    }
+    output.push(b'}');
+    Ok(())
+}
+
 fn write_string(text: &str, output: &mut Vec<u8>) {
-    let text = serde_json::to_string(text).expect("serializing a JSON string cannot fail");
-    output.extend_from_slice(text.as_bytes());
+    serde_json::to_writer(output, text).expect("writing a string to a Vec cannot fail");
 }
 
 fn python_number(number: &Number) -> Result<String, CanonicalJsonError> {

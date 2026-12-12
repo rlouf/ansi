@@ -154,3 +154,18 @@ fn programmatic_floats_match_python_spelling() {
         );
     }
 }
+
+#[test]
+fn object_envelope_matches_the_generic_canonical_encoder() {
+    let object = Object {
+        kind: "example.\"quoted\"".into(),
+        schema: "v1\n".into(),
+        data: fields(json!({"z": [null, 1e-5, {"二": "λ", "a": true}], "a": -0.0})),
+        links: vec!["a\\b".into(), "c\nd".into()],
+    };
+    let value = serde_json::to_value(&object).unwrap();
+    assert_eq!(
+        object.canonical_bytes().unwrap(),
+        ansi_substrate::canonical_json(&value).unwrap()
+    );
+}
