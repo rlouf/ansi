@@ -1,6 +1,6 @@
 //! Reads bounded journal batches independently of frontend rendering.
 
-use crate::journal_read::JournalRead;
+use crate::journal_read::{JournalRead, ObservationContext, ObservationWindow};
 use crate::projection::{Projection, recorded_output};
 use ansi_interpreter::RecordedOutput;
 use ansi_journal::{Event, EventFilter};
@@ -101,43 +101,23 @@ impl Subscription {
         if events.is_empty() {
             return Ok(None);
         }
-        let turns = Projection::new(dispatch)
-            .turns(session)
-            .map_err(io::Error::other)?;
-        let next_turn = turns.len() as u64 + 1;
-        let mut own_queues = BTreeSet::new();
-        let mut own_runs = BTreeSet::new();
-        let mut numbers = BTreeMap::new();
-        for (index, item) in turns.iter().enumerate() {
-            numbers.insert(item.event_id().to_owned(), index + 1);
-            let event = dispatch
-                .get_event(item.event_id())
-                .map_err(io::Error::other)?;
-            if let Some(event) = event
-                && event
-                    .payload
-                    .get("context")
-                    .and_then(|context| context.get("frontend_id"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(frontend)
-            {
-                own_queues.insert(item.id().clone());
-                if let Some(run) = event
-                    .payload
-                    .get("run_id")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    own_runs.insert(run.to_owned());
-                }
-            }
-        }
-        for attempt in dispatch.list_attempts().map_err(io::Error::other)? {
-            if own_queues.contains(attempt.queue_item_id())
-                && let Some(run) = attempt.run_id()
-            {
-                own_runs.insert(run.as_str().to_owned());
-            }
-        }
+        let window = ObservationWindow {
+            session: session.to_owned(),
+            frontend: frontend.to_owned(),
+            after,
+            through: next,
+        };
+        let ObservationContext {
+            numbers,
+            next_turn,
+            own_runs,
+        } = match dispatch
+            .observation_context(&window)
+            .map_err(io::Error::other)?
+        {
+            Some(context) => context,
+            None => individual_reads(dispatch, session, frontend)?,
+        };
         let mut items = Vec::new();
         for event in events {
             if event
@@ -198,6 +178,56 @@ impl Subscription {
         cursor.next_turn = batch.next_turn;
         Ok(())
     }
+}
+
+// Compatibility with a runtime that only exposes individual queue files.
+fn individual_reads(
+    dispatch: &dyn JournalRead,
+    session: &str,
+    frontend: &str,
+) -> io::Result<ObservationContext> {
+    let turns = Projection::new(dispatch)
+        .turns(session)
+        .map_err(io::Error::other)?;
+    let next_turn = turns.len() as u64 + 1;
+    let mut own_queues = BTreeSet::new();
+    let mut own_runs = BTreeSet::new();
+    let mut numbers = BTreeMap::new();
+    for (index, item) in turns.iter().enumerate() {
+        numbers.insert(item.event_id().to_owned(), index + 1);
+        let event = dispatch
+            .get_event(item.event_id())
+            .map_err(io::Error::other)?;
+        if let Some(event) = event
+            && event
+                .payload
+                .get("context")
+                .and_then(|context| context.get("frontend_id"))
+                .and_then(serde_json::Value::as_str)
+                == Some(frontend)
+        {
+            own_queues.insert(item.id().clone());
+            if let Some(run) = event
+                .payload
+                .get("run_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                own_runs.insert(run.to_owned());
+            }
+        }
+    }
+    for attempt in dispatch.list_attempts().map_err(io::Error::other)? {
+        if own_queues.contains(attempt.queue_item_id())
+            && let Some(run) = attempt.run_id()
+        {
+            own_runs.insert(run.as_str().to_owned());
+        }
+    }
+    Ok(ObservationContext {
+        numbers,
+        next_turn,
+        own_runs,
+    })
 }
 
 #[cfg(test)]

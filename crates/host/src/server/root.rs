@@ -7,12 +7,10 @@
 //! not about one session lives here. Each thing is a file: one event at
 //! `journal/events/ID`, one object at `journal/objects/ID`, one queue item
 //! at `journal/queue/ID/` with its attempts beside it, one session at
-//! `sessions/ID/` in the shape `/agents/self` has. A filtered read of events
-//! is the one question a directory cannot answer, so `journal/query` takes
-//! the filter as a line and answers with the events, the way Plan 9's
-//! connection server answers a query. These are files for the host's own
-//! clients; a private connection, a guest's, cannot walk to them, and the
-//! namespace enforces that, not this module.
+//! `sessions/ID/` in the shape `/agents/self` has. Journal controls answer filtered
+//! reads and resolve turn metadata for a page of events. The namespace
+//! restricts these files to the host's own clients. A guest cannot walk
+//! to them over its private connection.
 
 use std::io;
 use std::sync::Arc;
@@ -66,6 +64,10 @@ pub(crate) fn entries(
                 (
                     "publish".to_owned(),
                     Entry::Control(Arc::new(Publish(Arc::clone(state)))),
+                ),
+                (
+                    "observation".to_owned(),
+                    Entry::Control(Arc::new(Observation(Arc::clone(state)))),
                 ),
                 (
                     "query".to_owned(),
@@ -246,6 +248,18 @@ impl Control for Publish {
             .publish_fact(record(line_bytes)?)
             .map_err(io::Error::other)?;
         Ok(line(&result))
+    }
+}
+
+struct Observation(Arc<ApplicationState>);
+
+impl Control for Observation {
+    fn write(&self, line_bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let window = serde_json::from_slice(line_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        lines([read(&self.0, move |dispatch| {
+            dispatch.observation_context(&window)
+        })?])
     }
 }
 

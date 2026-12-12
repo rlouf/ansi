@@ -33,6 +33,92 @@ use crate::identity::{SessionId, queue_item_id};
 use crate::state::{AttemptStatus, QueueItemStatus};
 
 impl Dispatch {
+    /// Reads the queue positions and run ownership for one journal page.
+    /// The two counts use the session order index. Only page inputs and the
+    /// starts of runs represented on the page need their payloads read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal or queue cannot be read.
+    pub fn observation_context(
+        &self,
+        window: &ansi_protocol::ObservationWindow,
+    ) -> Result<ansi_protocol::ObservationContext, DispatchError> {
+        let read = |e| database_error("read observation context", e);
+        let db = self.connection.unchecked_transaction().map_err(read)?;
+        let after = i64::try_from(window.after).unwrap_or(i64::MAX);
+        let through = i64::try_from(window.through).unwrap_or(i64::MAX);
+        let (next_turn, offset): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) + 1 FROM queue_items WHERE session_id = ?1),
+                        (SELECT count(*) FROM queue_items WHERE session_id = ?1 AND input_cursor <= ?2)",
+                rusqlite::params![window.session, after],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(read)?;
+        let next_turn = u64::try_from(next_turn)
+            .map_err(|_| corrupt_projection("queue_items", "turn count"))?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| corrupt_projection("queue_items", "turn offset"))?;
+        let range = rusqlite::params![window.session, after, through];
+        let mut inputs = db
+            .prepare(
+                "SELECT event_id FROM queue_items
+                 WHERE session_id = ?1 AND input_cursor > ?2 AND input_cursor <= ?3
+                 ORDER BY input_cursor, queue_item_id",
+            )
+            .map_err(read)?;
+        let mut numbers = BTreeMap::new();
+        for (index, id) in inputs
+            .query_map(range, |row| row.get(0))
+            .map_err(read)?
+            .enumerate()
+        {
+            numbers.insert(id.map_err(read)?, offset + index + 1);
+        }
+
+        // A retry can have a different run ID. Follow its start back to
+        // the queued input even when both were delivered on earlier pages.
+        let mut owners = db
+            .prepare(
+                "WITH runs AS (
+                    SELECT DISTINCT run_id FROM journal_entries
+                    WHERE session_id = ?1 AND cursor > ?2 AND cursor <= ?3 AND run_id IS NOT NULL
+                 )
+                 SELECT DISTINCT r.run_id FROM runs r
+                 JOIN journal_entries start ON start.run_id = r.run_id
+                 JOIN journal_entries input ON input.event_id = CASE WHEN start.event_type = ?4
+                     THEN json_extract(CAST(start.payload_bytes AS TEXT), '$.event_id')
+                     ELSE start.event_id END
+                 WHERE EXISTS (SELECT 1 FROM queue_items q
+                               WHERE q.session_id = ?1 AND q.input_cursor = input.cursor
+                                 AND q.event_id = input.event_id)
+                   AND (start.event_type = ?4
+                        OR json_extract(CAST(input.payload_bytes AS TEXT), '$.run_id') = r.run_id)
+                   AND json_extract(CAST(input.payload_bytes AS TEXT), '$.context.frontend_id') = ?5",
+            )
+            .map_err(read)?;
+        let own_runs = owners
+            .query_map(
+                rusqlite::params![
+                    window.session,
+                    after,
+                    through,
+                    crate::event_types::ATTEMPT_STARTED,
+                    window.frontend
+                ],
+                |row| row.get(0),
+            )
+            .map_err(read)?
+            .collect::<Result<_, _>>()
+            .map_err(read)?;
+        Ok(ansi_protocol::ObservationContext {
+            next_turn,
+            numbers,
+            own_runs,
+        })
+    }
+
     /// Return the first input, turn count and latest activity of each
     /// session with turns, in ID order. Names and workspaces are resolved
     /// separately. Renaming a session must not affect resume order.

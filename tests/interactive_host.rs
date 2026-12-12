@@ -1468,6 +1468,16 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     let observer = rejoined
         .observer_journal()
         .expect("an observer journal over the socket");
+    let batch = ansi::host::observation::Subscription::default()
+        .read(&*observer, &session, rejoined.frontend_id())
+        .unwrap()
+        .unwrap();
+    // The reply to this frontend's own "again" must not reappear on replay.
+    assert!(matches!(batch.items.as_slice(), [
+        ansi::host::observation::Item::Message { turn: 1, text },
+        ansi::host::observation::Item::Output(_)
+    ] if text == "hello"));
+    assert_eq!(batch.next_turn, 3);
     let sessions = observer.list_sessions().expect("sessions over the socket");
     assert!(
         sessions

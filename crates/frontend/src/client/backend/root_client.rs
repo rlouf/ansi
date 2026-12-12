@@ -4,9 +4,8 @@
 //! One event is `journal/events/ID`, one object `journal/objects/ID`, one
 //! queue item `journal/queue/ID/item.json` with its `attempts` beside it, one
 //! session `sessions/ID/session.json` with its `turns/N/item.json`; the
-//! collections are directories to list. A filtered read of events is the
-//! one query a directory cannot answer, and it is what `journal/query`
-//! answers: a filter written as a line, the matching events read back.
+//! collections are directories to list. Journal controls answer filtered
+//! event reads and supply turn metadata for a page of events.
 
 use std::path::Path;
 
@@ -18,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::BackendError;
-use crate::journal_read::JournalRead;
+use crate::journal_read::{JournalRead, ObservationContext, ObservationWindow};
 use crate::session_index::SessionIndexEntry;
 
 /// A connection attached at the namespace's root, where the runtime's
@@ -163,6 +162,21 @@ impl JournalRead for RootClient {
             .call_raw("journal/query", &filter)
             .map_err(|error| transport("journal/query", error))?;
         self.records(&reply, "journal/query")
+    }
+
+    fn observation_context(
+        &self,
+        window: &ObservationWindow,
+    ) -> Result<Option<ObservationContext>, DispatchError> {
+        let path = "journal/observation";
+        let request = serde_json::to_value(window).map_err(|error| transport(path, error))?;
+        match self.0.call(path, &request) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| transport(path, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(transport(path, error)),
+        }
     }
 
     fn get_event(&self, event_id: &str) -> Result<Option<Event>, DispatchError> {
