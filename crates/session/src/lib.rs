@@ -9,9 +9,9 @@ pub mod prompt_graph;
 pub mod session_facts;
 pub mod session_index;
 pub mod session_request;
+pub mod summary;
 pub mod timeline;
 pub use ansi_protocol::AgentProgress;
-pub use delegation::waiting_on;
 pub use journal_read::JournalRead;
 pub use projection::Projection;
 pub use prompt_graph::{
@@ -21,6 +21,7 @@ pub use prompt_graph::{
 pub use session_facts::{ShellCommandRecord, validate_session_name};
 pub use session_index::{Selection, SessionIndexEntry, select_session, session_index};
 pub use session_request::{SessionEnvelope, SessionRequest};
+pub use summary::waiting_on;
 /// Reports durable work that the runtime can observe.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct RuntimeStatus {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ansi_dispatch::QueueItem;
 use ansi_ninep::{Reader, Stream, Wake};
-use ansi_session::delegation::SessionStatus;
+use ansi_session::summary::SessionStatus;
 use serde_json::json;
 use tokio::sync::broadcast;
 

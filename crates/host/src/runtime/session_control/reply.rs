@@ -1,7 +1,7 @@
 //! Only adapters encode the session protocol. The actor can inspect an
 //! outcome or rejection without parsing text or indexing a JSON object.
 use super::*;
-use ansi_session::delegation::SessionSummary;
+use ansi_session::summary::SessionSummary;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]

@@ -413,6 +413,23 @@ fn result_counts(runtime: &Runtime) -> (usize, usize) {
 }
 
 #[test]
+fn an_unreadable_wait_cannot_make_a_parked_session_look_complete() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let turn = script.submit("solo");
+    script.park(turn, None);
+    script.runtime.shutdown().unwrap();
+    let db = Dispatch::open_read_only(&script.db).unwrap();
+    let summary = || crate::runtime_services::session_status(&db, "solo", None);
+    assert_eq!(summary().unwrap()["status"], "waiting");
+    rusqlite::Connection::open(&script.db)
+        .unwrap()
+        .execute_batch("ALTER TABLE waits RENAME TO unavailable_waits")
+        .unwrap();
+    assert!(summary().is_err());
+}
+
+#[test]
 fn summary_picks_the_latest_result_for_its_own_turn() {
     let dir = TempDir::new().unwrap();
     let mut script = Script::open(dir.path());

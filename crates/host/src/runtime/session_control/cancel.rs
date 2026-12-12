@@ -64,7 +64,7 @@ impl CancellationPlan {
             }
             for turn in crate::Projection::new(dispatch).turns(session)? {
                 if turn.input_cursor() > boundary.turns
-                    || !ansi_session::delegation::SessionStatus::from(turn.status()).active()
+                    || !ansi_session::summary::SessionStatus::from(turn.status()).active()
                 {
                     continue;
                 }

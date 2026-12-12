@@ -1,7 +1,7 @@
 //! Joining finished children into their parents: the result fact, the
 //! join fact, and the brief a child receives about completed parent turns.
 use super::*;
-use ansi_session::delegation::SessionStatus;
+use ansi_session::summary::SessionStatus;
 
 pub(in crate::runtime) fn record_child_results(
     dispatch: &mut Dispatch,

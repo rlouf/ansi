@@ -9,7 +9,7 @@ use super::{
 use crate::session_request::{Admission, Message, SessionEnvelope, SessionRequest};
 
 mod reply;
-use ansi_session::delegation::session_summary;
+use ansi_session::summary::session_summary;
 use reply::Queued;
 pub(super) use reply::{Rejection, Reply};
 mod admit;

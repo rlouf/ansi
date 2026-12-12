@@ -77,7 +77,7 @@ pub(in crate::runtime) fn recover_interrupted_children(
         parked.contains(session)
             || items.iter().any(|item| {
                 item.session_id().map(|id| id.as_str()) == Some(session.as_str())
-                    && ansi_session::delegation::SessionStatus::from(item.status()).active()
+                    && ansi_session::summary::SessionStatus::from(item.status()).active()
             })
     });
     for session in orphaned.iter().filter(|session| parked.contains(*session)) {

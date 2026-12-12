@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ansi_dispatch::QueueItem;
 use ansi_ninep::{Control, Entry, Listing, View};
-use ansi_session::delegation::SessionStatus;
+use ansi_session::summary::SessionStatus;
 use serde_json::{Map, Value, json};
 
 use super::streams::{Answer, Events, Progress, SessionResult, turn_item};
