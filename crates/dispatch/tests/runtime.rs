@@ -5678,7 +5678,7 @@ fn numbered_turns_match_queue_order_and_idempotency_lookups() {
         )
         .with_idempotency_key(format!("request-{n}"));
         let identity =
-            |suffix: &str| RuntimeEventIdentity::new(&format!("evt-{n}-{suffix}"), 100).unwrap();
+            |suffix: &str| RuntimeEventIdentity::new(format!("evt-{n}-{suffix}"), 100).unwrap();
         dispatch
             .submit_session_message(
                 &request,
