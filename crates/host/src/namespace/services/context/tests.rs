@@ -117,6 +117,24 @@ fn context_is_private_read_only_and_stable_for_each_open() {
         "peer session must never read another session's trace object"
     );
 
+    // A native worker now receives only the selected tail. Re-publishing
+    // through that route must preserve the entire inspection file byte for byte.
+    namespace
+        .begin_context(
+            "own",
+            ContextState::default(),
+            ContextRunMeta {
+                history: Some(invocation.timeline.iter().map(HistoryEvent::from).collect()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    invocation.timeline.drain(..5);
+    namespace
+        .publish_context("own", &prompt, &invocation)
+        .unwrap();
+    assert_eq!(client.read("context/current.json").unwrap(), first);
+
     invocation.run_id = Some("run-2".to_owned());
     namespace
         .publish_context("own", &prompt, &invocation)

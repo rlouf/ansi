@@ -70,6 +70,9 @@ pub(crate) struct ContextBackend {
 pub(crate) struct ContextRunMeta {
     pub(crate) run_id: Option<String>,
     pub(crate) turn_id: Option<String>,
+    // Native invocations carry just the model window. Keep the two fields
+    // exposed by current.json once per run, without retaining its payloads.
+    pub(crate) history: Option<Arc<[HistoryEvent]>>,
 }
 
 /// Holds the session-local `/context/` state shared by `help`, `current.json`,
@@ -101,7 +104,7 @@ pub(super) struct ContextInner {
 pub(super) struct PreparedSnapshot {
     identity: Value,
     model_input: ModelInput,
-    history: Vec<HistoryEvent>,
+    history: Arc<[HistoryEvent]>,
     tail_limit: usize,
     selected_start: usize,
     transform: Value,
@@ -113,10 +116,19 @@ pub(super) struct PreparedSnapshot {
 
 // Retain only the fields exposed by current.json. The excluded prefix
 // refers to the same events and is serialized only if the file is read.
-#[derive(serde::Serialize)]
-struct HistoryEvent {
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct HistoryEvent {
     id: Option<Value>,
     r#type: Option<Value>,
+}
+
+impl From<&serde_json::Map<String, Value>> for HistoryEvent {
+    fn from(event: &serde_json::Map<String, Value>) -> Self {
+        Self {
+            id: event.get("id").cloned(),
+            r#type: event.get("type").cloned(),
+        }
+    }
 }
 
 impl ContextView {
@@ -204,26 +216,9 @@ impl ContextView {
         prompt: &PromptBuild,
         invocation: &AgentInvocation,
     ) -> io::Result<()> {
-        let history = invocation
-            .timeline
-            .iter()
-            .map(|event| HistoryEvent {
-                id: event.get("id").cloned(),
-                r#type: event.get("type").cloned(),
-            })
-            .collect();
         let tail_limit = invocation
             .timeline_tail_limit
             .unwrap_or(TIMELINE_TAIL_LIMIT);
-        let mut start = invocation.timeline.len().saturating_sub(tail_limit);
-        while start < invocation.timeline.len()
-            && invocation.timeline[start]
-                .get("type")
-                .and_then(Value::as_str)
-                == Some("tool_result")
-        {
-            start += 1;
-        }
         let identity = json!({
             "status": "prepared",
             "session_id": invocation.session_id,
@@ -241,6 +236,17 @@ impl ContextView {
         }
         if invocation.turn_id.is_some() {
             inner.meta.turn_id = invocation.turn_id.clone();
+        }
+        let history = inner
+            .meta
+            .history
+            .clone()
+            .unwrap_or_else(|| invocation.timeline.iter().map(HistoryEvent::from).collect());
+        let mut start = history.len().saturating_sub(tail_limit);
+        while start < history.len()
+            && history[start].r#type.as_ref().and_then(Value::as_str) == Some("tool_result")
+        {
+            start += 1;
         }
         let cache_in_memory = inner.backend.is_none();
         for addressed in &prompt.objects {
@@ -825,7 +831,7 @@ fn render_documents(
     current["components"] = Value::Array(rendered_components);
     current["compactions"] = Value::Array(compactions);
     current["history"] = json!({
-        "input_events": history,
+        "input_events": history.as_ref(),
         "tail_limit": tail_limit,
         "selected_start_index": *selected_start,
         "excluded_prefix_events": &history[..*selected_start],

@@ -14,7 +14,10 @@ use crate::model::{
     AbortReason, AbortSignal, AgentObserver, Clock, ModelGateway, ModelRequest, NormalizedUsage,
     Observation,
 };
-use crate::prompt::{ContextState, ContextStateProvider, PromptBuild, PromptInput, build_prompt};
+use crate::prompt::{
+    ContextState, ContextStateProvider, PromptBuild, PromptComponent, PromptInput, PromptTransform,
+    build_prompt_from_timeline,
+};
 use crate::result::{AgentRunResult, RunStopReason, StepName};
 use crate::trace::{PromptTrace, TraceBatch};
 
@@ -277,14 +280,15 @@ impl<'a> AgentRunner<'a> {
             Some(provider) => provider.context_state()?,
             None => ContextState::default(),
         };
-        let prompt = build_prompt(
+        // Save the original selection only if the resulting components have
+        // not been compacted, trimmed or dropped. Later steps always reapply
+        // the latest overlay and rebuild the live part of the prompt.
+        let capture = invocation.prompt_transform == PromptTransform::None
+            && context_state.compactions.is_empty();
+        let prompt = build_prompt_from_timeline(
             &PromptInput {
                 objective: invocation.objective.clone(),
-                timeline: crate::prompt::timeline_tail(
-                    &invocation.timeline,
-                    invocation.timeline_tail_limit,
-                )
-                .to_vec(),
+                timeline: Vec::new(),
                 system: invocation.system_prompt.clone(),
                 allowed_capabilities: capabilities.allowed_ids.clone(),
                 context: invocation.context.clone(),
@@ -303,10 +307,12 @@ impl<'a> AgentRunner<'a> {
                 force_output_schema: state.output_schema_rejections > 0,
             },
             &invocation.environment,
+            &invocation.timeline,
+            state.history.take(),
         )?;
         self.observer.context_prepared(&prompt, invocation)?;
         let PromptBuild {
-            components: _components,
+            mut components,
             model_input,
             request_payload: _request_payload,
             prompt_object_id,
@@ -314,6 +320,10 @@ impl<'a> AgentRunner<'a> {
             objects,
             derivations,
         } = prompt;
+        if capture {
+            components.retain(|component| component.historical);
+            state.history = Some(components);
+        }
         let delta = result.trace.merge_delta(TraceBatch {
             objects,
             derivations,
@@ -651,6 +661,7 @@ impl AbortSignal for RunAbort<'_> {
 
 #[derive(Default)]
 struct RunState {
+    history: Option<Vec<PromptComponent>>,
     pending_tool_calls: Vec<Value>,
     pending_model_telemetry: Map<String, Value>,
     pending_tool_parent_id: Option<String>,

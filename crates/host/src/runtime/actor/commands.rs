@@ -191,6 +191,8 @@ pub(super) fn handle_command(
             query(dispatch);
         }
         RuntimeCommand::Mutate { mutation } => {
+            // An unrestricted mutation can even replace the Dispatch connection.
+            state.histories.invalidate();
             mutation(dispatch);
             batch.changed();
         }

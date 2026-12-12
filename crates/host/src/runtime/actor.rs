@@ -118,6 +118,8 @@ pub(super) struct ActorState {
     pub(super) plugins: Arc<LazyPluginService>,
     /// Child facts folded from the journal once, then advanced by cursor.
     pub(super) index: std::cell::RefCell<JournalIndex>,
+    // Independent of the child index, which may have read past a queued input.
+    histories: timeline::ActiveHistories,
     pub(super) stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
 }
 
@@ -370,6 +372,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         mail: ansi_dispatch::MailScan::default(),
         lanes,
         index: std::cell::RefCell::default(),
+        histories: timeline::ActiveHistories::default(),
         stopping: None,
         plugins,
     };
