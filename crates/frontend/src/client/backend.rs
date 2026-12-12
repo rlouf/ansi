@@ -420,6 +420,20 @@ impl Backend {
         context: &crate::InvocationContext,
         frontend: &str,
     ) -> Result<SubmittedTurn, BackendError> {
+        self.submit_numbered_turn(message, agent, session, revision_id, context, frontend)
+            .map(|(_, submitted)| submitted)
+    }
+
+    // Only the runtime can assign the turn number when two clients submit together.
+    pub(super) fn submit_numbered_turn(
+        &self,
+        message: &str,
+        agent: &ansi_manifest::AgentSpec,
+        session: &str,
+        revision_id: &str,
+        context: &crate::InvocationContext,
+        frontend: &str,
+    ) -> Result<(u64, SubmittedTurn), BackendError> {
         if !context.cwd().is_absolute() {
             return Err(BackendError::new(
                 "invocation cwd must be absolute".to_owned(),
@@ -456,10 +470,17 @@ impl Backend {
             .get("run_id")
             .and_then(Value::as_str)
             .ok_or_else(|| BackendError::new("the session returned no run id".to_owned()))?;
-        Ok(SubmittedTurn {
-            queue_item_id: parse_id(queue_item_id)?,
-            run_id: run_id.to_owned(),
-        })
+        let turn = queued["turn"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| BackendError::new("the session returned no turn number".to_owned()))?;
+        Ok((
+            turn,
+            SubmittedTurn {
+                queue_item_id: parse_id(queue_item_id)?,
+                run_id: run_id.to_owned(),
+            },
+        ))
     }
 
     /// Asks the runtime to stop one turn.

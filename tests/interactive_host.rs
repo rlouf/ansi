@@ -1458,6 +1458,10 @@ fn an_attached_frontend_reads_the_session_through_the_socket_alone() {
     assert_eq!(rejoined.next_turn(), 2);
     let second = text(&mut rejoined, "again");
     assert_eq!(assistant_text(&second), "Rejoined.");
+    assert!(matches!(
+        second.first(),
+        Some(InterpreterEvent::TurnStarted { turn: 2, .. })
+    ));
     assert_eq!(rejoined.next_turn(), 3);
 
     // Its background observer opens a second connection rather than the store.
