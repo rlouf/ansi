@@ -33,6 +33,71 @@ use crate::identity::{SessionId, queue_item_id};
 use crate::state::{AttemptStatus, QueueItemStatus};
 
 impl Dispatch {
+    /// Return the first input, turn count and latest activity of each
+    /// session with turns, in ID order. Names and workspaces are resolved
+    /// separately. Renaming a session must not affect resume order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable projection or malformed input.
+    pub fn list_session_previews(
+        &self,
+    ) -> Result<Vec<ansi_protocol::SessionIndexEntry>, DispatchError> {
+        // Match the tie-break in load_session_queue_items. Look up only the
+        // first event payload and latest activity through the existing indexes.
+        let mut stmt = self
+            .connection
+            .prepare(
+                "WITH counts AS (
+                 SELECT session_id, count(*) AS turns FROM queue_items
+                 WHERE session_id IS NOT NULL GROUP BY session_id
+             )
+             SELECT c.session_id, q.target_agent, q.project_revision, c.turns,
+                    j.cursor, j.payload_bytes,
+                    COALESCE((SELECT max(cursor) FROM journal_entries
+                              WHERE session_id=c.session_id AND event_type != ?1), 0)
+             FROM counts c
+             JOIN queue_items q ON q.queue_item_id = (
+                 SELECT queue_item_id FROM queue_items WHERE session_id=c.session_id
+                 ORDER BY input_cursor, queue_item_id LIMIT 1
+             )
+             JOIN journal_entries j ON j.event_id=q.event_id
+             ORDER BY c.session_id",
+            )
+            .map_err(|e| database_error("prepare session previews", e))?;
+        let read = |e| database_error("read session preview", e);
+        let mut rows = stmt
+            .query([ansi_protocol::event_types::SESSION_NAMED])
+            .map_err(read)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(read)? {
+            let cursor = super::journal::decode_cursor(row.get(4).map_err(read)?)?;
+            let bytes: Vec<u8> = row.get(5).map_err(read)?;
+            let payload: Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|_| DispatchError::CorruptJournal {
+                    cursor: Some(cursor),
+                    field: "payload_bytes",
+                })?;
+            let preview = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            entries.push(ansi_protocol::SessionIndexEntry {
+                id: row.get(0).map_err(read)?,
+                name: None,
+                workspace: None,
+                agent: row.get(1).map_err(read)?,
+                revision_id: row.get(2).map_err(read)?,
+                turns: usize::try_from(row.get::<_, i64>(3).map_err(read)?)
+                    .map_err(|_| corrupt_projection("queue_items", "turn count"))?,
+                latest_cursor: u64::try_from(row.get::<_, i64>(6).map_err(read)?)
+                    .map_err(|_| corrupt_projection("journal_entries", "cursor"))?,
+                preview: Some(preview.to_owned()),
+            });
+        }
+        Ok(entries)
+    }
+
     /// Derives the current activity of every durable session.
     ///
     /// Status priority is running, queued, waiting, then idle. Sessions are

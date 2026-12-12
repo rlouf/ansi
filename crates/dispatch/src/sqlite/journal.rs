@@ -705,7 +705,7 @@ impl StoredEntry {
     }
 }
 
-fn decode_cursor(cursor: i64) -> Result<u64, DispatchError> {
+pub(super) fn decode_cursor(cursor: i64) -> Result<u64, DispatchError> {
     if cursor <= 0 {
         return Err(DispatchError::CorruptJournal {
             cursor: None,

@@ -26,6 +26,13 @@ pub trait JournalRead {
         attempts.sort_by_key(Attempt::attempt_number);
         Ok(attempts)
     }
+    /// Optional batch read for the picker. Rows cover sessions with turns,
+    /// ordered by ID. The caller supplies names and workspace paths.
+    fn session_previews(
+        &self,
+    ) -> Result<Option<Vec<ansi_protocol::SessionIndexEntry>>, DispatchError> {
+        Ok(None)
+    }
     /// Lists session projections.
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError>;
     /// Returns one session projection.
@@ -71,6 +78,12 @@ impl JournalRead for Dispatch {
 
     fn attempts_for(&self, id: &QueueItemId) -> Result<Vec<Attempt>, DispatchError> {
         Dispatch::list_attempts_for_queue_item(self, id)
+    }
+
+    fn session_previews(
+        &self,
+    ) -> Result<Option<Vec<ansi_protocol::SessionIndexEntry>>, DispatchError> {
+        self.list_session_previews().map(Some)
     }
 
     fn list_sessions(&self) -> Result<Vec<Session>, DispatchError> {
