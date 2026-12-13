@@ -30,7 +30,10 @@ Global flags accepted before subcommands:
 | `ansi ls [--all] [--children SESSION]` | List sessions (most recent first). A session parked on a wait shows `waiting on` and what it waits for |
 | `ansi show [SESSION] [--turn N \| --last]` | Replay a session or a specific turn. A session with pending mail lists it after the replay |
 | `ansi show output [SESSION] [--turn N \| --last]` | Show captured shell output for a turn |
-| `ansi show request [SESSION] [--turn N \| --last]` | Show the exact prompt and tools sent to the model |
+| `ansi show request [SESSION] [--turn N \| --last]` | Show the last model request sent in a turn, including the prompt and tools |
+| `ansi show prompts [SESSION] [--turn N]` | Inspect the prompt components across model calls in a turn |
+| `ansi show diff [SESSION] --steps A B` | Compare prompt component hashes at two model steps in a turn, numbered from 1 |
+| `ansi show diff [SESSION] --instructions FILE` | Recompile a recorded prompt with different instructions offline |
 | `ansi rename SESSION NAME` | Assign or update a session's name |
 | `ansi history [--session SESSION]` | Inspect recorded command history |
 
@@ -78,6 +81,11 @@ Global flags accepted before subcommands:
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
+| `ansi --connect ENDPOINT status` | Inspect a provisioned runtime over a Unix socket or trusted TCP connection. See [remote commands](remote-runtime.md#cli-and-acp) |
+| `ansi 9p ls [PATH]` | List the runtime's [9P namespace](../spec/namespace-v1.md) |
+| `ansi 9p read PATH` | Read a file such as `version` or `status` from the trusted root |
+| `ansi 9p --session ID read PATH` | Read a file on a session attachment, such as `sessions/self/status` |
+| `ansi 9p follow --after CURSOR journal/stream` | Stream journal entries after a durable cursor |
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
 

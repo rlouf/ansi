@@ -1,0 +1,247 @@
+:root {
+  --mono: "Berkeley Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --muted: #606060;
+  --rule: #d9d9d9;
+  --cursor: #e35a26;
+}
+
+* { box-sizing: border-box }
+body {
+  margin: auto;
+  padding: 30px 4vw 56px;
+  max-width: 1220px;
+  color: #000;
+  background: #fff;
+  font: 19px/1.55 "PP Neue Montreal", Arial, sans-serif;
+}
+header, header nav {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+header {
+  border-bottom: 1px solid;
+  padding-bottom: 17px;
+}
+header nav { margin-left: auto }
+header img { display: block }
+header, .meta, .home h2, #contents h2 {
+  font: 14px/1.5 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .045em;
+}
+a { color: inherit; text-decoration: none }
+a:hover, article :is(p, li, td) a, main > p a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+:focus-visible { outline: 2px solid #b04318; outline-offset: 2px }
+main { margin-top: 48px }
+h1, h2, h3, h4 {
+  margin: 0 0 22px;
+  letter-spacing: -.043em;
+  line-height: 1.06;
+}
+h1 { font-size: clamp(42px, 6vw, 72px); letter-spacing: -.05em }
+p { margin: 0 0 20px; text-wrap: pretty }
+.lead { font-size: 24px; line-height: 1.42; letter-spacing: -.012em }
+article { min-width: 0; overflow-wrap: anywhere }
+h3, h4 {
+  font-size: 26px;
+  margin: 32px 0 12px;
+  letter-spacing: -.025em;
+  line-height: 1.15;
+}
+blockquote {
+  margin: 30px 0;
+  padding-left: 18px;
+  border-left: 2px solid;
+  font-size: .94em;
+}
+code { font: .84em/1.45 var(--mono); letter-spacing: 0 }
+pre {
+  margin: 20px 0;
+  padding: clamp(14px, 3vw, 24px);
+  background: black;
+  color: #e0def4;
+  font: 15px/1.6 var(--mono);
+  tab-size: 2;
+  overflow-x: auto;
+}
+pre code { font: inherit }
+pre :is(.c, .c1, .ch, .cm) { color: #a7a3bc }
+pre :is(.k, .kn, .kd, .kc, .nb, .nt, .gp) { color: #9ccfd8 }
+pre :is(.na, .nf, .nn, .nc) { color: #ebbcba }
+pre :is(.nv, .vi, .vc, .o, .ow) { color: #c4a7e7 }
+pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
+
+/* Documentation directory */
+.home main { max-width: 860px; margin: 56px auto 0 }
+.home .lead { max-width: 54ch; line-height: 1.45 }
+.start {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 26px;
+  align-items: center;
+  padding: 8px 0 42px;
+  font: 16px/1.45 var(--mono);
+}
+.start a:first-child { padding: 13px 20px; background: black; color: white }
+.home section {
+  border-top: 1px solid;
+  padding: 24px 0;
+  display: grid;
+  grid-template-columns: 30% 1fr;
+}
+.home h2 { color: var(--muted); line-height: 2 }
+.home ul { margin: 0; list-style: none; padding: 0 }
+.home li + li { margin-top: 12px }
+.home li a { font-weight: 600 }
+.home li a[href^="https:"]::after { content: " ↗"; font: 15px var(--mono) }
+.home li span { display: block; font-size: 16px; color: var(--muted) }
+
+/* Continuous reading and print edition */
+.book { max-width: 800px; padding-inline: clamp(18px, 5vw, 48px); line-height: 1.58 }
+.book h1 { font-size: clamp(42px, 7vw, 72px) }
+#contents { display: grid; grid-template-columns: 32% 1fr; margin: 40px 0 }
+#contents :is(h2, ol) { margin: 0; padding-block: 20px; border-top: 1px solid }
+#contents h2 { line-height: 2 }
+#contents ol { list-style: decimal-leading-zero; padding-left: 32px; font-size: 18px }
+#contents li { padding-left: 6px; margin-bottom: 5px }
+#contents li::marker, figcaption, footer { font: 13px/1.5 var(--mono); color: var(--muted) }
+.book article { padding-top: 48px }
+.meta { color: var(--muted); font-size: 13px }
+.book article h2 { margin: 12px 0 24px; font-size: clamp(36px, 5vw, 52px) }
+.book article h2 + p { font-size: 1.14em; line-height: 1.42 }
+figure { margin: 28px 0 }
+.book pre { white-space: pre-wrap; font-size: clamp(13px, 2vw, 16px); margin: 0 }
+figcaption { margin-top: 8px }
+footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 20px;
+  border-top: 1px solid;
+  padding: 14px 0;
+  color: inherit;
+}
+footer a:first-child { white-space: nowrap }
+footer a:last-child { text-align: right }
+
+/* Reference index and fine-grained search targets */
+.reference main {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  column-gap: 6%;
+  align-items: start;
+  margin-top: 40px;
+}
+#index {
+  position: sticky;
+  top: 20px;
+  max-height: calc(100dvh - 40px);
+  display: flex;
+  flex-direction: column;
+  font-size: 16px;
+}
+#index nav { overflow-y: auto }
+#index nav a {
+  display: block;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+#index nav a:focus-visible { outline-offset: -2px }
+#status, small { display: block; color: var(--muted); font: 12px/1.5 var(--mono) }
+#status:not(:empty) { padding: 0 0 10px }
+#search {
+  flex: none;
+  padding: 12px;
+  margin-bottom: 12px;
+  font: 14px var(--mono);
+  border: 1px solid;
+  border-radius: 0;
+  background: white;
+  color: black;
+}
+.reference h1 { font-size: clamp(38px, 4vw, 54px) }
+.reference h2 { font-size: 36px; border-top: 1px solid; padding-top: 24px; margin: 56px 0 18px }
+.reference section:first-of-type h2 { margin-top: 30px }
+.reference h4 { font-size: 22px }
+.reference [id] { scroll-margin-top: 18px }
+.reference :is(h2, h3, h4) a:hover::after,
+.reference :is(h2, h3, h4):target a::after { content: " #"; color: var(--cursor) }
+.reference tr:target { background: #fff2eb; box-shadow: -3px 0 var(--cursor) }
+.reference hr { border: none; border-top: 1px solid var(--rule); margin: 24px 0 }
+.reference ul, .reference ol { padding-left: 1.4em }
+table { border-collapse: collapse; width: 100%; font-size: 16px; line-height: 1.45; margin: 24px 0 }
+td, th {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 12px 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+th { border-bottom-color: black }
+tr:target td:first-child { padding-left: 6px }
+.index-link { display: none }
+
+@media screen and (max-width: 900px) {
+  .reference main { display: block; margin-top: 24px }
+  #index { position: static; max-height: 45dvh; margin-bottom: 32px }
+  #search { font-size: 16px }
+  .index-link {
+    display: block;
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    background: white;
+    padding: 8px 12px;
+    font: 14px var(--mono);
+    border: 1px solid;
+    box-shadow: 3px 3px #939393;
+  }
+  .reference pre { font-size: 14px }
+  table { display: block; overflow-x: auto }
+  td { min-width: 9em }
+}
+@media (max-width: 640px) {
+  body { padding: 18px 18px 48px; font-size: 17px }
+  header, header nav { font-size: 11px; gap: 10px }
+  header img { width: 63px; height: 21px }
+  main, .home main { margin-top: 30px }
+  .lead { font-size: 21px }
+  .start { padding-bottom: 28px }
+  .start a { padding-block: 8px }
+  .home section, #contents { display: block }
+  .home h2 { margin-bottom: 12px }
+  #contents ol { border-top: none; padding-top: 0; font-size: 17px }
+  .reference h2 { font-size: 30px }
+}
+@media print {
+  header, footer, #index, .start { display: none }
+  body, .book { max-width: none; padding: 0; font-size: 11pt; line-height: 1.4 }
+  main, .reference main, #contents { margin: 0 }
+  .reference main { display: block }
+  #contents :is(h2, ol) { padding-block: 5pt; font-size: 10pt }
+  #contents li { margin: 0 }
+  .book article { break-before: page; padding: 0 }
+  .book article h2 { font-size: 26pt; margin: 4pt 0 10pt }
+  .book article h2 + p, .lead { font-size: 12pt }
+  article p { margin-bottom: 9pt }
+  h3, h4 { font-size: 15pt; margin-top: 12pt }
+  h2, h3, h4, .meta { break-after: avoid }
+  tr, figure, blockquote { break-inside: avoid }
+  figure, blockquote { margin-block: 9pt }
+  table { font-size: 10pt }
+  pre, .book pre {
+    white-space: pre-wrap;
+    background: white;
+    color: black;
+    font-size: 9pt;
+    line-height: 1.25;
+    border: 1px solid;
+    padding: 8pt;
+    overflow: visible;
+  }
+  pre span { color: inherit !important }
+}

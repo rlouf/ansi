@@ -1,6 +1,8 @@
 # ansi Documentation
 
-Welcome to **ansi** — a sandboxed terminal coding agent and durable session runtime.
+Read [The ansi Book](book.md) from start to finish, or visit the
+[documentation site](https://rlouf.github.io/ansi/) to
+[search the reference](https://rlouf.github.io/ansi/reference/).
 
 ## Start here
 
@@ -10,6 +12,8 @@ Welcome to **ansi** — a sandboxed terminal coding agent and durable session ru
 
 ## Guides
 
+- **[Python SDK](../sdk/python/README.md)** — Submit work from an application and reconnect to a particular turn.
+- **[Remote runtime](remote-runtime.md)** — Connect a CLI or editor to a provisioned workspace.
 - **[Everyday Workflows](sessions-and-workflows.md)** — Interactive REPL, Unix pipelines, background sessions, live steering, shell handoff, session inspection, and editor integration (Zed, Toad, JetBrains, Neovim).
 - **[Models & Workspace Environment](models-and-environment.md)** — Connecting model providers (`ansi init`), managing profiles, and customizing the project VM (`ansi.toml`).
 - **[Plugins & External Tools (MCP)](plugins.md)** — Connecting HTTP and local stdio MCP servers with host-side credentials and per-agent permissions.
@@ -23,3 +27,4 @@ If you want to understand how ansi is built under the hood or contribute to the 
 - **[Architecture](../ARCHITECTURE.md)** — Follows a single prompt through every crate, socket, and thread.
 - **[Specifications](../spec/README.md)** — Normative contracts for the journal, content addressing, and session namespace.
 - **[Linux VM Setup](../crates/shell/LINUX.md)** — QEMU/KVM prerequisites on Linux.
+- **[Documentation site](site/README.md)** — Build, preview and test the GitHub Pages site.
