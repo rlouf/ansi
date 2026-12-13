@@ -1,7 +1,10 @@
 //! Selects filesystem operations from installed manifests and session grants.
 
 use super::*;
-use crate::services::{Operation, mcp::McpTool};
+use crate::services::{
+    Operation,
+    mcp::{McpTool, Policy},
+};
 use ansi_plugin::{Decision, ErrorCode, Permission, PluginError, PluginManifest, decide};
 
 /// Names one authorized operation in a session's tool namespace.
@@ -228,6 +231,15 @@ async fn discover_one_plugin(
         .connection_for_plugin(manifest, plugin_dir, workspace, trusted)
         .await?;
     let client = connection.client.protocol_client();
+    // ConnectionPlan rejects workspace hooks before connecting, including
+    // when the transport itself is HTTP or the connection is cached.
+    let policy = manifest.hooks.as_ref().map(|hooks| {
+        Arc::new(Policy {
+            plugin: manifest.name.to_string(),
+            directory: plugin_dir.to_owned(),
+            hooks: hooks.clone(),
+        })
+    });
 
     let (mut tools, mut from_cache) = match connection.list_tools(false).await {
         Ok(result) => result,
@@ -247,7 +259,7 @@ async fn discover_one_plugin(
                 continue;
             };
             let operation =
-                McpTool::shared(tool, Arc::clone(&client), handle.clone(), Arc::new(()));
+                McpTool::shared(tool, Arc::clone(&client), handle.clone(), policy.clone());
             mounted.push(MountedTool {
                 server: manifest.name.to_string(),
                 server_description: Some(manifest.description.clone()),

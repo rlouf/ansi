@@ -26,10 +26,16 @@
 //!
 //! This exposes `/tools/example/TOOL` and `/.actions/example/TOOL` in the actor
 //! view. Schema validation runs once at [`super::ActionBroker`] admission.
-//! Tool errors retain the complete MCP result with failed status. Explicit
-//! cancellation stops local execution without promising remote cancellation;
+//! Installed plugins may veto dispatch or withhold the result before journaling.
+//! Admitted tool errors retain the complete MCP result with failed status.
+//! Explicit cancellation stops local execution without promising remote cancellation;
 //! retries of that invocation recover its retained outcome instead of replaying.
 //! Dropping a filesystem read alone does not cancel execution.
+
+mod hooks;
+
+use hooks::Call;
+pub(crate) use hooks::Policy;
 
 use super::{Context, Operation, Outcome, failure, poison};
 use crate::mcp::client::{Caller, McpClient, Tool};
@@ -44,7 +50,8 @@ pub struct McpTool {
     tool: Tool,
     client: Arc<McpClient>,
     runtime: tokio::runtime::Handle,
-    _owner: Arc<dyn Send + Sync>,
+    policy: Option<Arc<Policy>>,
+    _owner: Option<Arc<tokio::runtime::Runtime>>,
 }
 
 impl McpTool {
@@ -73,7 +80,8 @@ impl McpTool {
                 tool,
                 client: Arc::clone(&client),
                 runtime: runtime.handle().clone(),
-                _owner: runtime.clone(),
+                policy: None,
+                _owner: Some(runtime.clone()),
             });
         }
         Ok(operations)
@@ -83,13 +91,14 @@ impl McpTool {
         tool: Tool,
         client: Arc<McpClient>,
         runtime: tokio::runtime::Handle,
-        owner: Arc<dyn Send + Sync>,
+        policy: Option<Arc<Policy>>,
     ) -> Self {
         Self {
             tool,
             client,
             runtime,
-            _owner: owner,
+            policy,
+            _owner: None,
         }
     }
 
@@ -153,20 +162,61 @@ impl McpTool {
             tokio::select! {
                 biased;
                 () = cancelled => Ok(Outcome::Cancelled(failure("cancelled", "Local execution stopped; remote completion is not confirmed. This invocation will not be replayed."))),
-                result = self.client.call_tool_as(&self.tool.name, &input, caller) => {
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(error) => return Ok(Outcome::Failed(failure(error.code.name(), &error.message))),
-                    };
-                    let failed = result.is_error == Some(true);
-                    let result = serde_json::to_value(result)?;
-                    if failed {
-                        Ok(Outcome::Failed(result))
-                    } else {
-                        Ok(Outcome::Succeeded(result))
-                    }
-                }
+                outcome = self.invoke(input, caller) => outcome,
             }
         })
+    }
+
+    async fn invoke(&self, mut input: Value, caller: Option<&Caller>) -> io::Result<Outcome> {
+        // Match McpClient::call_tool_as. Only the host can supply caller metadata.
+        if let Some(args) = input.as_object_mut() {
+            args.remove("_meta");
+        }
+        let call = Call {
+            tool: &self.tool.name,
+            arguments: &input,
+            caller,
+        };
+        let context = if let Some(policy) = &self.policy {
+            match policy.check(&call, &Value::Null, None).await {
+                Ok(context) => context,
+                Err(denial) => return Ok(denial),
+            }
+        } else {
+            Value::Null
+        };
+        let result = match self
+            .client
+            .call_tool_as(call.tool, call.arguments, caller)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // Transport failures have no MCP result to inspect. Do not
+                // release remote diagnostics past an after-call policy.
+                let message = if self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| p.hooks.after_call.is_some())
+                {
+                    "MCP request failed before a result was available."
+                } else {
+                    &error.message
+                };
+                return Ok(Outcome::Failed(failure(error.code.name(), message)));
+            }
+        };
+        let failed = result.is_error == Some(true);
+        let result = serde_json::to_value(result)?;
+        if let Some(policy) = &self.policy
+            && let Err(denial) = policy.check(&call, &context, Some(&result)).await
+        {
+            return Ok(denial);
+        }
+        if failed {
+            Ok(Outcome::Failed(result))
+        } else {
+            Ok(Outcome::Succeeded(result))
+        }
     }
 }

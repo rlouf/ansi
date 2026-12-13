@@ -553,6 +553,7 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
         auth: Some(auth_spec),
         headers: static_headers,
         tools,
+        hooks: None,
         webhook: None,
         listener: None,
     };

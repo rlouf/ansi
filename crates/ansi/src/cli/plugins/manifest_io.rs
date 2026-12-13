@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ansi_plugin::{
-    AuthSpec, ListenerSpec, McpSpec, OAuthProvider, Permission, PluginManifest, PluginName,
-    StdioCwd, WebhookSpec, WebhookVerify, parse_manifest,
+    AuthSpec, CallHooks, ListenerSpec, McpSpec, OAuthProvider, Permission, PluginManifest,
+    PluginName, StdioCwd, WebhookSpec, WebhookVerify, parse_manifest,
 };
 
 use super::super::{CliError, session_backend_error, usage_error};
@@ -23,6 +23,7 @@ pub(super) struct ManifestDraft {
     pub(super) auth: Option<AuthSpec>,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) tools: BTreeMap<String, Permission>,
+    pub(super) hooks: Option<CallHooks>,
     pub(super) webhook: Option<WebhookSpec>,
     pub(super) listener: Option<ListenerSpec>,
 }
@@ -37,6 +38,7 @@ impl From<&PluginManifest> for ManifestDraft {
             auth: manifest.auth.clone(),
             headers: manifest.headers.clone(),
             tools: manifest.tools.clone(),
+            hooks: manifest.hooks.clone(),
             webhook: manifest.webhook.clone(),
             listener: manifest.listener.clone(),
         }
@@ -155,6 +157,20 @@ pub(super) fn render_manifest_yaml(manifest: &ManifestDraft) -> String {
         out.push_str("tools:\n");
         for (tool, permission) in &manifest.tools {
             let _ = writeln!(out, "  {}: {}", yaml_scalar(tool), permission.name());
+        }
+    }
+
+    if let Some(hooks) = &manifest.hooks {
+        out.push_str("hooks:\n");
+        for (key, values) in [
+            ("before-call", hooks.before_call.as_ref()),
+            ("after-call", hooks.after_call.as_ref()),
+            ("env", Some(&hooks.env)),
+        ] {
+            if let Some(values) = values.filter(|items| !items.is_empty()) {
+                let items: Vec<_> = values.iter().map(|s| yaml_quoted(s)).collect();
+                let _ = writeln!(out, "  {key}: [{}]", items.join(", "));
+            }
         }
     }
 
@@ -399,6 +415,11 @@ mod tests {
                 }),
                 headers: BTreeMap::new(),
                 tools: tools.clone(),
+                hooks: Some(CallHooks {
+                    before_call: Some(vec!["check".into(), "argument with spaces".into()]),
+                    after_call: Some(vec!["./finish".into()]),
+                    env: vec!["TENANT".into()],
+                }),
                 webhook: None,
                 listener: None,
             },
@@ -423,6 +444,7 @@ mod tests {
                 }),
                 headers: headers.clone(),
                 tools: tools.clone(),
+                hooks: None,
                 webhook: None,
                 listener: None,
             },
@@ -439,6 +461,7 @@ mod tests {
                 }),
                 headers,
                 tools: tools.clone(),
+                hooks: None,
                 webhook: Some(WebhookSpec {
                     verify: WebhookVerify::HmacSha256 {
                         header: "x-hub-signature-256".to_owned(),
@@ -462,6 +485,7 @@ mod tests {
                 auth: None,
                 headers: BTreeMap::new(),
                 tools: BTreeMap::new(),
+                hooks: None,
                 webhook: None,
                 listener: Some(ListenerSpec {
                     command: vec!["node".to_owned(), "proxy.js".to_owned()],
@@ -486,6 +510,7 @@ mod tests {
                 auth: Some(AuthSpec::None),
                 headers: BTreeMap::new(),
                 tools,
+                hooks: None,
                 webhook: None,
                 listener: None,
             },
@@ -502,6 +527,7 @@ mod tests {
             assert_eq!(parsed.auth, draft.auth);
             assert_eq!(parsed.headers, draft.headers);
             assert_eq!(parsed.tools, draft.tools);
+            assert_eq!(parsed.hooks, draft.hooks);
             assert_eq!(parsed.webhook, draft.webhook);
             assert_eq!(parsed.listener, draft.listener);
         }

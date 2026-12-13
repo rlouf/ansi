@@ -98,6 +98,7 @@ pub(super) fn list(format: OutputFormat) -> Result<u8, CliError> {
             "default_account": default,
             "token_configured": matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header)).then_some(token_configured),
             "token_env": token_env,
+            "hooks": plugin.manifest.hooks,
             "webhook": plugin.manifest.webhook.as_ref().map(|w| serde_json::json!({
                 "path": format!("/hooks/{}", plugin.manifest.name),
                 "event": w.event,
@@ -352,6 +353,7 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
             "accounts": accounts,
             "default_account": default,
             "token_configured": matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header)).then_some(token_stored || token_env.is_some()),
+            "hooks": manifest.hooks,
             "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
                 "path": format!("/hooks/{}", manifest.name),
                 "event": w.event,
@@ -438,6 +440,19 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
                     .collect();
                 writeln!(stdout, "accounts  {}", rendered.join(", "))?;
             }
+        }
+    }
+    if let Some(hooks) = &manifest.hooks {
+        for (phase, command) in [
+            ("before-call", &hooks.before_call),
+            ("after-call", &hooks.after_call),
+        ] {
+            if let Some(command) = command {
+                writeln!(stdout, "hooks     {phase} {command:?}")?;
+            }
+        }
+        if !hooks.env.is_empty() {
+            writeln!(stdout, "hooks     env {}", hooks.env.join(", "))?;
         }
     }
     if let Some(webhook) = &manifest.webhook {

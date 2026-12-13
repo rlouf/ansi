@@ -458,3 +458,38 @@ tools:
         );
     }
 }
+
+#[test]
+fn call_hooks_accept_argv_and_executable_names_only_on_mcp_plugins() {
+    let base = "name: example\nversion: 1\ndescription: Check.\n";
+    let mcp = format!("{base}mcp: https://example.test/mcp\ntools: {{find: read}}\n");
+    let with_hooks = format!(
+        "{mcp}hooks:\n  before-call: ./authorize\n  after-call: [check, 'a b']\n  env: [TEAM]\n"
+    );
+    let hooks = parse_manifest(with_hooks.as_bytes())
+        .unwrap()
+        .hooks
+        .unwrap();
+    assert_eq!(hooks.before_call.unwrap(), ["./authorize"]);
+    assert_eq!(hooks.after_call.unwrap(), ["check", "a b"]);
+    assert_eq!(hooks.env, ["TEAM"]);
+    for bad in [
+        "{}",
+        "{before-call: []}",
+        "{after-call: ['  ']}",
+        "{before-call: test, env: ['X=oops']}",
+        "{before: test}",
+    ] {
+        assert!(
+            parse_manifest(format!("{mcp}hooks: {bad}\n").as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        parse_manifest(
+            format!("{base}listener: {{command: [listen]}}\nhooks: {{before-call: check}}\n")
+                .as_bytes()
+        )
+        .is_err()
+    );
+}
