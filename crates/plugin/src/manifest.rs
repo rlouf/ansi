@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 mod documents;
 
 use documents::{
-    AuthDocument, AuthEntryDocument, ListenerDocument, ManifestDocument, McpDocument,
-    StdioMcpDocument, WebhookDocument, WebhookVerifyDocument,
+    AuthDocument, AuthEntryDocument, HookCommand, HooksDocument, ListenerDocument,
+    ManifestDocument, McpDocument, StdioMcpDocument, WebhookDocument, WebhookVerifyDocument,
 };
 
 use crate::Permission;
@@ -339,6 +339,19 @@ pub struct ListenerSpec {
     pub env: Vec<String>,
 }
 
+/// Optional host commands that may veto an authorized MCP call or its result.
+/// A hook has its own environment, independent of the server credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CallHooks {
+    /// Executable and arguments checked before the server sees a call.
+    pub before_call: Option<Vec<String>>,
+    /// Executable and arguments checked before a result is released.
+    pub after_call: Option<Vec<String>>,
+    /// Additional environment variable names forwarded to both hooks.
+    pub env: Vec<String>,
+}
+
 /// A validated plugin declaration.
 ///
 /// # Examples
@@ -372,6 +385,8 @@ pub struct PluginManifest {
     pub headers: BTreeMap<String, String>,
     /// Authorized MCP tools and their permission class.
     pub tools: BTreeMap<String, Permission>,
+    /// Host policies applied to mounted MCP tools.
+    pub hooks: Option<CallHooks>,
     /// Declarative webhook served at `POST /hooks/<name>`, when declared.
     pub webhook: Option<WebhookSpec>,
     /// Supervised event listener / channel bridge, when declared.
@@ -424,6 +439,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         auth,
         headers,
         tools,
+        hooks,
         webhook,
         listener,
     } = document;
@@ -458,6 +474,10 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
             "mcp requires at least one tool",
         ));
     }
+    if hooks.is_some() && mcp.is_none() {
+        return Err(ManifestError::new(Some("hooks"), "call hooks require mcp"));
+    }
+    let hooks = hooks.map(validate_hooks).transpose()?;
     let webhook = webhook.map(validate_webhook).transpose()?;
     let listener = listener.map(validate_listener).transpose()?;
     if webhook.is_some() && listener.as_ref().is_some_and(|l| l.http) {
@@ -499,6 +519,7 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         auth,
         headers,
         tools,
+        hooks,
         webhook,
         listener,
         content_address,
@@ -815,13 +836,52 @@ fn validate_header_name(field: &str, raw: &str) -> Result<String, ManifestError>
 }
 
 fn validate_env_name(field: &str, name: &str) -> Result<(), ManifestError> {
-    if name.trim().is_empty() || name.contains('=') || name.chars().any(char::is_whitespace) {
+    if name.trim().is_empty() || name.contains(['=', '\0']) || name.chars().any(char::is_whitespace)
+    {
         return Err(ManifestError::new(
             Some(field),
             format!("invalid environment variable name {name:?}"),
         ));
     }
     Ok(())
+}
+
+fn validate_hooks(doc: HooksDocument) -> Result<CallHooks, ManifestError> {
+    fn command(raw: HookCommand, field: &str) -> Result<Vec<String>, ManifestError> {
+        let args = match raw {
+            HookCommand::Executable(program) => vec![program],
+            HookCommand::Arguments(args) => args,
+        };
+        if args.first().is_none_or(|value| value.trim().is_empty())
+            || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(ManifestError::new(
+                Some(field),
+                "expected an executable or a non-empty command list",
+            ));
+        }
+        Ok(args)
+    }
+    if doc.before_call.is_none() && doc.after_call.is_none() {
+        return Err(ManifestError::new(
+            Some("hooks"),
+            "supply before-call or after-call",
+        ));
+    }
+    for name in &doc.env {
+        validate_env_name("hooks.env", name)?;
+    }
+    Ok(CallHooks {
+        before_call: doc
+            .before_call
+            .map(|cmd| command(cmd, "hooks.before-call"))
+            .transpose()?,
+        after_call: doc
+            .after_call
+            .map(|cmd| command(cmd, "hooks.after-call"))
+            .transpose()?,
+        env: doc.env,
+    })
 }
 
 fn validate_webhook(doc: WebhookDocument) -> Result<WebhookSpec, ManifestError> {

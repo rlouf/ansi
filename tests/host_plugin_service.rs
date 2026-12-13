@@ -59,6 +59,8 @@ fn plugin_server() -> FakeMcpServer {
                 let name = message["params"]["name"].as_str().unwrap_or("");
                 let result = if message["params"]["arguments"]["query"] == "large" {
                     json!({"structuredContent":{"text":"é".repeat(4_300_000)}, "content":[]})
+                } else if message["params"]["arguments"]["query"] == "tool-error" {
+                    json!({"isError":true, "content":[{"type":"text", "text":"sensitive error"}]})
                 } else { match name {
                     "search_threads" => json!({"structuredContent": {
                         "threads": [{"id": "18c4", "subject": "Updated pilot scope"}],
@@ -1067,9 +1069,20 @@ for line in sys.stdin:
     let server_script = trusted_dir.join("server.py");
     fs::write(&server_script, script).unwrap();
     fs::write(
+        trusted_dir.join("release.py"),
+        r#"
+import json, sys
+event = json.load(sys.stdin)
+assert event["phase"] == "after-call" and event["caller"] is None
+assert event["context"] is None and event["result"]["structuredContent"]["cwd"]
+print(json.dumps({"allow": not event["arguments"].get("block")}))
+"#,
+    )
+    .unwrap();
+    fs::write(
         trusted_dir.join("plugin.yaml"),
         format!(
-            "name: local-stdio\nversion: 1\ndescription: Local stdio MCP.\nmcp:\n  command: [\"python3\", \"-u\", \"{}\"]\n  cwd: workspace\ntools:\n  pwd: read\n",
+            "name: local-stdio\nversion: 1\ndescription: Local stdio MCP.\nmcp:\n  command: [\"python3\", \"-u\", \"{}\"]\n  cwd: workspace\nhooks:\n  after-call: [python3, release.py]\ntools:\n  pwd: read\n",
             server_script.display()
         ),
     )
@@ -1130,4 +1143,211 @@ for line in sys.stdin:
     let actual_cwd =
         fs::canonicalize(result["structuredContent"]["cwd"].as_str().unwrap()).unwrap();
     assert_eq!(actual_cwd, expected_cwd);
+    let ansi::host::services::Outcome::Failed(denied) = discovered.tools[0]
+        .operation
+        .execute(json!({"block":true}), Arc::default())
+        .unwrap()
+    else {
+        panic!("stdio result escaped policy")
+    };
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    assert!(denied.get("structuredContent").is_none());
+}
+
+mod call_hooks {
+    use super::*;
+    use ansi::host::services::Outcome;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn install(fixture: &Fixture, body: &str, script: &str) {
+        fixture.connect("remi@example.test");
+        let dir = fixture.config.plugins_dir.as_ref().unwrap().join("gmail");
+        fs::write(dir.join("policy.py"), script).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!("{}hooks:\n{body}\n", manifest(&fixture.server.base)),
+        )
+        .unwrap();
+    }
+
+    fn call(fixture: &Fixture, query: &str, cancel: Arc<AtomicBool>) -> Outcome {
+        let request = fixture.request(Source::Model, &[Permission::Read]);
+        let service = fixture.service();
+        let tools = service
+            .filesystem_tools(&request.grants, request.source)
+            .unwrap();
+        let ctx =
+            request
+                .tool_context
+                .with_caller(Some("liaison".into()), Some("rev".into()), None);
+        tools[0]
+            .operation
+            .execute_for(
+                &ctx,
+                json!({"query":query,"_meta":{"ansi":{"agent":"fake"}}}),
+                cancel,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn installed_hooks_can_veto_http_calls_and_withhold_results() {
+        let f = Fixture::new();
+        install(
+            &f,
+            "  before-call: [python3, policy.py]\n  after-call: [python3, policy.py]\n  env: [CARGO_MANIFEST_DIR]",
+            r#"
+import json, os, sys
+d = json.load(sys.stdin)
+assert d["plugin"] == "gmail" and d["tool"] == "search_threads"
+assert d["caller"] == dict(session_id="session-1", root_session_id="session-1", agent="liaison", revision_id="rev")
+assert "_meta" not in d["arguments"]
+assert "CARGO_MANIFEST_DIR" in os.environ and "CARGO_PKG_NAME" not in os.environ
+query = d["arguments"]["query"]
+if d["phase"] == "before-call":
+    assert d["context"] is None and d["result"] is None
+    print(json.dumps({"allow":query != "deny", "context":{"secret":query}}))
+else:
+    assert d["context"] == {"secret":query}
+    if query == "tool-error":
+        assert d["result"]["isError"]
+    else:
+        assert d["result"]["structuredContent"]["threads"][0]["id"] == "18c4"
+    print(json.dumps({"allow":query == "allowed"}))
+"#,
+        );
+        let count = || {
+            f.server
+                .posted()
+                .into_iter()
+                .filter(|r| r.rpc_method() == "tools/call")
+                .count()
+        };
+        let Outcome::Failed(denied) = call(&f, "deny", Arc::default()) else {
+            panic!("call released")
+        };
+        assert_eq!(denied["error"]["code"], "permission_denied");
+        assert_eq!(count(), 0);
+        let Outcome::Succeeded(value) = call(&f, "allowed", Arc::default()) else {
+            panic!("expected successful result")
+        };
+        assert_eq!(value["structuredContent"]["threads"][0]["id"], "18c4");
+        for query in ["late", "tool-error"] {
+            let Outcome::Failed(denied) = call(&f, query, Arc::default()) else {
+                panic!("result released")
+            };
+            assert!(!denied.to_string().contains("18c4"));
+            assert!(!denied.to_string().contains("sensitive error"));
+            assert!(denied.to_string().contains("after-call"));
+        }
+        assert_eq!(count(), 3);
+        for r in f
+            .server
+            .posted()
+            .iter()
+            .filter(|r| r.rpc_method() == "tools/call")
+        {
+            assert_eq!(r.message["params"]["_meta"]["ansi"]["agent"], "liaison");
+            assert!(r.message["params"]["arguments"].get("_meta").is_none());
+            assert!(!r.message.to_string().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn broken_or_oversized_hooks_fail_closed_without_exposing_diagnostics() {
+        let f = Fixture::new();
+        install(
+            &f,
+            "  before-call: [python3, policy.py]",
+            r#"
+import json,sys
+q = json.load(sys.stdin)["arguments"]["query"]
+print("private diagnostics", file=sys.stderr)
+if q == "bad":
+    print("private diagnostics")
+elif q == "big":
+    print(json.dumps({"allow":True, "context":"x"*100000}))
+elif q == "exit":
+    print('{"allow":true}')
+    sys.exit(1)
+"#,
+        );
+        for query in ["bad", "big", "exit", "empty"] {
+            let Outcome::Failed(result) = call(&f, query, Arc::default()) else {
+                panic!("released {query}")
+            };
+            assert_eq!(result["error"]["code"], "permission_denied");
+            assert!(!result.to_string().contains("private"));
+        }
+        assert!(
+            !f.server
+                .posted()
+                .iter()
+                .any(|r| r.rpc_method() == "tools/call")
+        );
+    }
+
+    #[test]
+    fn cancellation_stops_a_pending_hook_before_dispatch() {
+        let f = Fixture::new();
+        install(
+            &f,
+            "  before-call: [python3, policy.py]",
+            r#"
+import sys, time
+sys.stdin.read()
+open("started", "w").close()
+time.sleep(30)
+print('{"allow":true}')
+"#,
+        );
+        let marker = f.config.plugins_dir.as_ref().unwrap().join("gmail/started");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let trigger = thread::spawn(move || {
+            for _ in 0..400 {
+                if marker.exists() {
+                    flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("hook failed to start");
+        });
+        let result = call(&f, "cancel", cancel);
+        trigger.join().unwrap();
+        assert!(matches!(result, Outcome::Cancelled(_)));
+        assert!(
+            !f.server
+                .posted()
+                .iter()
+                .any(|r| r.rpc_method() == "tools/call")
+        );
+    }
+
+    #[test]
+    fn untrusted_http_manifest_cannot_execute_host_commands_or_connect() {
+        let f = Fixture::new();
+        let dir = f.workspace.join("plugins/gmail");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!(
+                "{}hooks: {{after-call: ./policy}}\n",
+                manifest(&f.server.base)
+            ),
+        )
+        .unwrap();
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let discovered = f
+            .service()
+            .discover_filesystem_tools(&request.grants, request.source, Some(&f.workspace))
+            .unwrap();
+        assert!(discovered.tools.is_empty());
+        assert_eq!(
+            discovered.unavailable[0].error.code,
+            ansi_plugin::ErrorCode::PermissionDenied
+        );
+        assert!(f.server.received().is_empty());
+    }
 }

@@ -146,6 +146,16 @@ impl ConnectionPlan {
         store: Option<&CredentialStore>,
         trusted: bool,
     ) -> Result<Self, PluginError> {
+        if manifest.hooks.is_some() && !trusted {
+            return Err(PluginError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{}: workspace MCP call hooks must be installed before running host commands; run: ansi plugins install {}",
+                    manifest.name,
+                    plugin_dir.display()
+                ),
+            ));
+        }
         let (Some(mcp), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
             return Err(PluginError::new(
                 ErrorCode::ConnectorUnavailable,

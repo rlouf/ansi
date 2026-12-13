@@ -40,5 +40,8 @@ A plugin may declare any non-empty combination of `mcp` + `tools`, `webhook`
 (supervised background bridge process; set `http: true` to reverse-proxy
 `/hooks/<name>/*` instead of using declarative `webhook`).
 
+Installed MCP plugins can declare [call hooks](../../docs/plugins.md#mcp-call-hooks)
+to check a request before dispatch or withhold its result before journaling.
+
 The crate performs no I/O. Connections, credentials, caller identity, invocation
 IDs, cancellation, journaling, and content storage belong to the host.

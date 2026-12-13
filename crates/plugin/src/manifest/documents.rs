@@ -21,8 +21,25 @@ pub(super) struct ManifestDocument {
     pub(super) headers: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) tools: BTreeMap<String, Permission>,
+    pub(super) hooks: Option<HooksDocument>,
     pub(super) webhook: Option<WebhookDocument>,
     pub(super) listener: Option<ListenerDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(super) struct HooksDocument {
+    pub(super) before_call: Option<HookCommand>,
+    pub(super) after_call: Option<HookCommand>,
+    #[serde(default)]
+    pub(super) env: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum HookCommand {
+    Executable(String),
+    Arguments(Vec<String>),
 }
 
 #[derive(Deserialize)]

@@ -144,6 +144,62 @@ HTTP servers also receive the same values as headers, so a proxy can read them w
 
 The host sets these values. The model cannot set or change them: a `_meta` member in a tool's arguments is dropped before the call is sent, and an `Ansi-*` header configured on a plugin's connection is replaced on calls and removed from every other request. A server or a guard in front of one can therefore scope a policy, an approval or a budget to a session, an agent or a delegation tree.
 
+## MCP call hooks
+
+An installed plugin can check a mounted tool call on the host while using an
+unmodified HTTP or stdio server. For example, check whether a session still
+owns a request, then check again when a slow read finishes. Add either or both
+hooks alongside `mcp` and `tools` in `plugin.yaml`.
+
+```yaml
+hooks:
+  before-call: [check-request, authorize]
+  after-call: [check-request, release]
+  env: [REQUEST_DB]
+```
+
+Review the command before running `ansi plugins install ./plugins/example`.
+Hooks run as the host user. A workspace manifest alone cannot enable them.
+Install the executable separately on the runtime's `PATH` or in the installed
+plugin directory. The installer copies only the manifest and optional help.
+Use a single executable name or an argument list. ansi starts the program
+directly in the installed plugin directory, with `PATH`, `HOME` and the named
+host variables that are set. The server's `mcp.env` list is independent.
+
+Read **one JSON object** from stdin through EOF. The host supplies the same
+caller fields described above, or `null` for a call without a session. The
+arguments exclude the reserved `_meta` field.
+
+```json
+{
+  "phase": "before-call",
+  "plugin": "example",
+  "tool": "search",
+  "arguments": {"query": "release notes"},
+  "caller": {"session_id": "s1", "root_session_id": "s1", "agent": "liaison", "revision_id": "b3f0"},
+  "context": null,
+  "result": null
+}
+```
+
+Write `{"allow":true}` or `{"allow":false}` to stdout and exit successfully.
+The before hook may include a private JSON value, for example
+`{"allow":true,"context":{"request":"r7"}}`. Only the matching after hook
+receives it. The server, agent and journal never see this context.
+
+* `before-call` runs after normal permission and schema checks. A veto
+  prevents dispatch. Hooks cannot grant access or rewrite a call.
+* `after-call` receives the same call with the phase changed, the saved
+  `context` (default `null`) and the MCP `result`, including tool errors.
+  A veto withholds the result from both the agent and the journal.
+  **The remote action may already have completed.** Check writes before dispatch.
+* Missing executables, unsuccessful exits, invalid decisions, output over
+  16 KiB or a timeout of five seconds per hook produce `permission_denied`.
+  Hook diagnostics stay private. Local cancellation also stops a pending hook.
+* Hooks apply to mounted tool invocations. Discovery and connection checks
+  run independently. A transport failure has no result to check, so ansi
+  skips the after hook and suppresses remote diagnostics when one is configured.
+
 ## Web search
 
 When using a `codex-responses` model profile, ansi automatically mounts `/tools/web/search` inside the VM (routed through your host credentials), so agents can search the web without giving the VM general internet access.
