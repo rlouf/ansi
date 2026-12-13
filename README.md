@@ -8,6 +8,8 @@
 
 **A place for agents to live.**
 
+[Documentation](https://rlouf.github.io/ansi/) · [The ansi Book](https://rlouf.github.io/ansi/book/) · [Searchable reference](https://rlouf.github.io/ansi/reference/)
+
 ansi is an open-source agent runtime. It provides the environment in which
 agents execute: an isolated Linux
 workspace, authenticated access to external services, durable sessions,
@@ -193,6 +195,10 @@ ansi run claude                   # or run Claude Code inside ansi's sandboxed V
 **Coming from Claude Code, Codex CLI, or Cursor?** Read **[Coming from Other Harnesses](docs/coming-from-other-harnesses.md)** to see how concepts map over and how to use your existing harness inside ansi.
 
 ## Documentation
+
+Follow a release bug from the terminal to an automated code review in
+[The ansi Book](docs/book.md), or [search the reference](https://rlouf.github.io/ansi/reference/)
+for a command, configuration field or filesystem path.
 
 | Guide | What you'll learn |
 |---|---|

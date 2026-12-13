@@ -190,10 +190,10 @@ control call.
 
 ## Scope of this draft
 
-Native TCP listening and the Python SDK are the first slice. Remote CLI/ACP
-and PTY attachment, agent/workspace provisioning, authentication, browser
-transport and multi-tenancy are follow-up work. The native CLI's local
-behavior and the 9P namespace remain canonical.
+The [remote CLI and ACP clients](../../docs/remote-runtime.md#cli-and-acp)
+use the same 9P namespace. PTY attachment remains local. The runtime
+operator provisions the workspace and agents. TCP has no built-in
+authentication, browser transport or multi-tenant access control.
 
 Run the SDK's mock-wire tests from this directory:
 
