@@ -48,17 +48,32 @@ The first case catches the bug we saw. The second catches the fix we nearly made
 
 #### Install ansi
 
-On Apple Silicon Macs you’ll need `vfkit`. On Linux you’ll need QEMU and access to `/dev/kvm` as a regular user. See [Linux setup](../crates/shell/LINUX.md) or the [experimental Windows installer](../README.md#windows-via-wsl2-experimental) for platform details.
+On an Apple Silicon Mac, Homebrew installs ansi and `vfkit` together.
+
+```sh
+brew install rlouf/tap/ansi
+```
+
+*Installing ansi on an Apple Silicon Mac*
+
+On Linux you’ll need QEMU and access to `/dev/kvm` as a regular user. Follow [Linux setup](../crates/shell/LINUX.md), then run the installer below. On Windows, use the [experimental WSL2 installer](../README.md#windows-via-wsl2-experimental).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rlouf/ansi/main/install.sh | sh
+```
+
+*Installing the Linux release*
+
+Follow any PATH instructions the installer prints. Now check that you can run ansi and see which models it finds.
+
+```sh
 ansi --version
 ansi models
 ```
 
-*Installing the release and looking for a model*
+*Checking the version and looking for a model*
 
-Follow any PATH instructions the installer prints. If `ansi models` can’t find a provider, run `ansi init` and pick one. Run `ansi doctor` to check the workspace and `ansi models doctor` to make a live connection. Model calls can incur charges. The first session also downloads the VM boot files and prepares a Linux image.
+If `ansi models` can’t find a provider, run `ansi init` and pick one. Run `ansi doctor` to check the workspace and `ansi models doctor` to make a live connection. Model calls can incur charges. The first session also downloads the VM boot files and prepares a Linux image.
 
 Now give the failing output to ansi. Keep the two files open so you can check what happens.
 

@@ -6,16 +6,28 @@ It takes about 10 minutes.
 
 ## 1. Install ansi
 
+### macOS on Apple Silicon
+
+Install ansi with [Homebrew](https://brew.sh/). The [ansi formula](https://github.com/rlouf/homebrew-tap) verifies the release checksum and installs `vfkit` and completions for Bash, Zsh and Fish.
+
+```sh
+brew install rlouf/tap/ansi
+ansi --version
+```
+
+If you’re switching from the shell installer, use `type -a ansi` to check that `$(brew --prefix)/bin/ansi` comes before `~/.local/bin/ansi` on your `PATH`.
+
+To upgrade later, finish active work, run `brew update` and `brew upgrade rlouf/tap/ansi`, then run `ansi runtime restart`. To remove all installed versions, run `ansi runtime stop` followed by `brew uninstall --force rlouf/tap/ansi`. Your configuration and session history stay in place.
+
+### Linux and the shell installer
+
+On Linux (`x86_64` or `aarch64`), [set up QEMU and KVM](../crates/shell/LINUX.md). The shell installer also works on Apple Silicon Macs with `vfkit`.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rlouf/ansi/main/install.sh | sh
 ```
 
-The installer verifies the release checksum, installs `ansi` to `~/.local/bin` (no `sudo` required), and adds PATH + completions if you use `zsh`. For `bash`, `fish`, or other shells, it prints the one-line setup command.
-
-**Platform requirements:**
-- **macOS (Apple Silicon):** Uses `vfkit` (auto-detected from Homebrew or `PATH`, or installed via `brew install vfkit`).
-- **Linux (`x86_64` and `aarch64`):** Uses QEMU with KVM (`/dev/kvm`). See [Linux VM setup](../crates/shell/LINUX.md) for the one-line `apt` command.
-- **Build from source instead:** Run `./install.sh --source` from a checkout (requires Rust 1.91+).
+The installer checks the release checksum and installs ansi to `~/.local/bin` without `sudo`. It sets up `PATH` and completions for Zsh and prints setup instructions for other shells. To build from source, run `./install.sh --source` from a checkout with Rust 1.91+.
 
 On your first run, `ansi` automatically downloads a small (~15 MB) Linux micro-VM boot bundle and caches a clean development rootfs. Subsequent sessions start fast and reuse that cache.
 

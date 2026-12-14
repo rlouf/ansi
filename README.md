@@ -128,11 +128,19 @@ For the protocol and design invariants, see **[ARCHITECTURE.md](ARCHITECTURE.md)
 
 ### 1. Install
 
+On **macOS with Apple Silicon**, install ansi from the [Homebrew tap](https://github.com/rlouf/homebrew-tap). Homebrew also installs `vfkit` and shell completions.
+
+```sh
+brew install rlouf/tap/ansi
+```
+
+On **Linux** (`x86_64` or `aarch64`), set up [QEMU and KVM](crates/shell/LINUX.md), then run the release installer.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rlouf/ansi/main/install.sh | sh
 ```
 
-Release binaries support **Apple Silicon macOS** (uses `vfkit`) and **Linux `x86_64` and `aarch64`** (uses QEMU/KVM; see [Linux VM setup](crates/shell/LINUX.md)). No Rust toolchain is required. To build from a checkout instead (Rust 1.91+), run `./install.sh --source`.
+The installer also works on Apple Silicon Macs. Check the installed version with `ansi --version`. Both methods use prebuilt binaries. To build from a checkout, run `./install.sh --source` with Rust 1.91+.
 
 #### Windows via WSL2 (experimental)
 
