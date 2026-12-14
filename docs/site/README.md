@@ -14,7 +14,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory target/pages
 ```
 
 The build writes `target/pages/ansi/`. Only that directory is published.
-Navigation links are relative. Each public HTML page gets an absolute
+Navigation links are relative. Each indexable HTML page gets an absolute
 canonical URL under `https://rlouf.github.io/ansi/`. The build writes the
 same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 
@@ -24,21 +24,26 @@ same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 - Edit [book.md](../book.md) for the book. Use `##` for a part, `###` for a
   chapter and `####` for a heading within a chapter. Follow a fenced listing
   with a paragraph in italics for its caption. The build numbers listings and
-  chapters and generates both the continuous edition and individual pages.
-  Chapter headings determine the page URLs and the continuous book’s anchors.
+  chapters. The chapter heading determines its public URL and fragment.
+  Preserve published slugs when editing the book.
 - Edit the original Markdown guides for the reference. The `GUIDES` mapping
-  in [build.py](build.py) sets the order, sidebar labels and link prefixes.
-  The build translates links between included documents to local anchors.
-  Other repository links go to GitHub.
+  in [build.py](build.py) sets the order, sidebar labels, descriptions and
+  stable URL keys. Keep the key when moving a source file. Links between
+  guides point to their standalone pages. Other repository links go to GitHub.
 - The SVGs come from [docs/logo](../logo/README.md). Layout, syntax colors,
   mobile and print styles live in [style.css](style.css).
 
-## Sharing a chapter
+## Reading and sharing
 
-Use **Chapter link** beside a chapter heading to share its own page, such
-as `/ansi/book/close-the-terminal/`. The continuous book keeps its original
-`/ansi/book/#close-the-terminal` links for reading and printing. Social
-crawlers only receive the part before `#`, so those links show the book cover.
+The [book index](http://localhost:8765/ansi/book/) opens each chapter on its
+own page. An old bookmark like `/ansi/book/#close-the-terminal` opens the
+chapter, or highlights its link in the contents when JavaScript is disabled.
+**Read or print the whole book** opens `/ansi/book/print.html`. This copy
+uses in-page links and stays out of the sitemap.
+
+The [searchable reference](http://localhost:8765/ansi/reference/) keeps its
+original heading and table row anchors. **Guide link** opens a single topic
+with its own outline. Use the chapter or guide URL for a social preview.
 
 The build renders [card.html](card.html) with the ansi wordmark and writes
 a 1200 × 630 `card.png` next to each `index.html`. The HTML includes Open
@@ -46,6 +51,19 @@ Graph and X card tags with absolute image URLs. To preview a card locally,
 open [an example PNG](http://localhost:8765/ansi/book/close-the-terminal/card.png).
 Edit [chapters.toml](chapters.toml) to customize the text that accompanies a
 chapter preview. New chapters use their opening paragraph by default.
+
+## Markdown for agents
+
+Each standalone page has a **Markdown** link and an alternate link in its
+HTML head. For example, `/ansi/reference/plugins/` has a Markdown version
+at `/ansi/reference/plugins.md`. The same convention applies to chapters.
+Links in the Markdown are absolute so a saved copy still points to the
+published documentation and repository.
+
+Edit the task links in [llms.txt](llms.txt). The builder fills in `{site}`
+and generates `{guides}` from the reference entries. The full export at
+`/ansi/llms-full.txt` contains the complete book followed by each guide once.
+Only the canonical HTML pages belong in the sitemap.
 
 ## Running the checks
 
@@ -59,9 +77,10 @@ python docs/site/test_site.py
 The checks cover the project URL prefix, internal links and fragments,
 chapter navigation, Python syntax, mobile and desktop widths, command and
 field searches, and browsing without JavaScript. They verify the social
-metadata, PNG dimensions and distinct cards, then compare the sitemap and
-canonical links with the expected public routes. Chapter routes are discovered
-automatically. When adding a top-level page, include it in the build and
+metadata, PNG dimensions and distinct cards, check the Markdown links and
+code fences, and compare the sitemap and canonical links with the expected
+routes. Chapter and guide routes are discovered automatically.
+When adding a top-level page, include it in the build and
 update `ROUTES` in [check_indexing.py](check_indexing.py).
 Leave out fragment links, duplicate exports and preview URLs.
 

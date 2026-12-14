@@ -19,7 +19,7 @@ for (const guide of document.querySelectorAll("article section")) {
       for (const row of node.tBodies[0].rows) {
         entry(row, clean(row.cells[0]), topic, Array.from(row.cells).slice(1).map(clean).join(" "));
       }
-    } else {
+    } else if (!node.matches("nav")) {
       section.body += " " + clean(node);
     }
   }

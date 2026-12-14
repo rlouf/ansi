@@ -22,7 +22,9 @@ class Page(HTMLParser):
         super().__init__()
         self.canonicals = []
         self.directives = []
-        self.articles = []
+        self.chapters = []
+        self.guides = []
+        self.markdown = []
         self.paragraphs = []
         self.in_paragraph = False
         self.in_head = False
@@ -34,10 +36,17 @@ class Page(HTMLParser):
         if tag == "link" and "canonical" in attrs.get("rel", "").lower().split():
             assert self.in_head, "canonical link outside <head>"
             self.canonicals.append(attrs.get("href"))
+        if tag == "link" and attrs.get("rel") == "alternate" and attrs.get("type") == "text/markdown":
+            assert self.in_head, "Markdown link outside <head>"
+            self.markdown.append(attrs.get("href"))
         if tag == "meta" and attrs.get("name", "").lower() in ROBOTS_NAMES:
             self.directives.append(attrs.get("content", ""))
+        if tag == "a" and "chapter-link" in attrs.get("class", "").split():
+            self.chapters.append(attrs["id"])
         if tag == "article" and "id" in attrs:
-            self.articles.append(attrs["id"])
+            self.chapters.append(attrs["id"])
+        if tag in ("article", "section") and "data-guide" in attrs:
+            self.guides.append(attrs["data-guide"])
         if tag == "p":
             self.in_paragraph = True
 
@@ -95,13 +104,15 @@ def check_indexing(base, agent="ansi-site-test", rules=None):
         return page
 
     pages = {path: check_page(path) for path in ROUTES}
-    chapters = pages["book/"].articles
-    assert chapters and len(chapters) == len(set(chapters)), chapters
-    for slug in chapters:
-        assert re.fullmatch(r"[a-z0-9_-]+", slug), slug
-        path = f"book/{slug}/"
-        pages[path] = check_page(path)
-        assert pages[path].articles == [slug], path
+    collections = {"book/": pages["book/"].chapters, "reference/": pages["reference/"].guides}
+    for collection, keys in collections.items():
+        assert keys and len(keys) == len(set(keys)), (collection, keys)
+        for key in keys:
+            assert re.fullmatch(r"[a-z0-9_-]+", key), key
+            path = f"{collection}{key}/"
+            page = pages[path] = check_page(path)
+            assert (page.chapters if collection == "book/" else page.guides) == [key], path
+            assert page.markdown == [f"{PUBLIC}{collection}{key}.md"], (path, page.markdown)
 
     _, body = get("sitemap.xml")
     root = ET.fromstring(body)

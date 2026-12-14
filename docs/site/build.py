@@ -26,21 +26,32 @@ REPO = "https://github.com/rlouf/ansi"
 BOOK = ROOT / "docs/book.md"
 DESCRIPTIONS = tomllib.loads((HERE / "chapters.toml").read_text(encoding="utf-8"))
 
-# The short keys are public fragments. Keep them stable when a guide moves.
+# The short keys are public paths and fragments. Keep them stable when a guide moves.
 GUIDES = {
-    "cli": ("Command line", "docs/cli-reference.md"),
-    "sessions": ("Sessions and shells", "docs/sessions-and-workflows.md"),
-    "models": ("Models and ansi.toml", "docs/models-and-environment.md"),
-    "agents": ("Agents, skills and events", "docs/agents-and-automation.md"),
-    "plugins": ("Plugins and MCP", "docs/plugins.md"),
-    "sdk": ("Python SDK", "sdk/python/README.md"),
-    "remote": ("Remote runtime and ACP", "docs/remote-runtime.md"),
-    "namespace": ("9P namespace", "spec/namespace-v1.md"),
-    "quickstart": ("Quickstart", "docs/quickstart.md"),
-    "concepts": ("How ansi works", "docs/how-ansi-thinks.md"),
-    "harnesses": ("Other harnesses", "docs/coming-from-other-harnesses.md"),
+    "cli": ("Command line", "docs/cli-reference.md",
+            "Look up commands, flags, shortcuts and environment variables."),
+    "sessions": ("Sessions and shells", "docs/sessions-and-workflows.md",
+                 "Start a background session, reconnect and take over the shell."),
+    "models": ("Models and ansi.toml", "docs/models-and-environment.md",
+               "Choose a model, configure the VM and protect workspace files."),
+    "agents": ("Agents, skills and events", "docs/agents-and-automation.md",
+               "Define agents, teach skills and automate work with events and schedules."),
+    "plugins": ("Plugins and MCP", "docs/plugins.md",
+                "Connect a service or MCP server and grant tools to an agent."),
+    "sdk": ("Python SDK", "sdk/python/README.md",
+            "Submit a turn from Python and collect the result from another process."),
+    "remote": ("Remote runtime and ACP", "docs/remote-runtime.md",
+               "Connect a client or editor to a runtime over an SSH tunnel."),
+    "namespace": ("9P namespace", "spec/namespace-v1.md",
+                  "Inspect sessions, read event streams and invoke tools over 9P."),
+    "quickstart": ("Quickstart", "docs/quickstart.md",
+                   "Install ansi, connect a model and run your first session."),
+    "concepts": ("How ansi works", "docs/how-ansi-thinks.md",
+                 "Explore the runtime, the Linux workspace and the host’s role."),
+    "harnesses": ("Other harnesses", "docs/coming-from-other-harnesses.md",
+                  "Bring workflows from Claude Code, Codex or Cursor to ansi."),
 }
-KEYS = {ROOT / path: key for key, (_, path) in GUIDES.items()}
+KEYS = {ROOT / path: key for key, (_, path, _) in GUIDES.items()}
 
 
 @dataclass
@@ -50,12 +61,17 @@ class Page:
     description: str
     body: str
     card_title: str
+    markdown: str = ""
     chapter_number: str = ""
     chapter_label: str = ""
 
     @property
     def section(self):
         return self.route.partition("/")[0] or "home"
+
+    @property
+    def markdown_path(self):
+        return self.route.rstrip("/") + ".md"
 
 
 def code(source, language, _attrs):
@@ -89,41 +105,95 @@ def permalink(node, anchor):
     node[:] = [link]
 
 
+def destination(path, href):
+    url = urlsplit(href)
+    if url.scheme or url.netloc:
+        return href
+    target = (path.parent / url.path).resolve() if url.path else path
+    suffix = f"#{url.fragment}" if url.fragment else ""
+    if target in KEYS:
+        key = KEYS[target]
+        section = f"#{key}-{url.fragment}" if url.fragment else ""
+        return f"{SITE}reference/{key}/{section}"
+    if target == BOOK:
+        return SITE + "book/" + suffix
+    if not target.exists():
+        raise ValueError(f"{path}: missing link target {target}")
+    kind = "tree" if target.is_dir() else "blob"
+    return f"{REPO}/{kind}/main/{target.relative_to(ROOT)}{suffix}"
+
+
 def read(path):
-    doc = ET.fromstring("<main>" + MD.render(path.read_text(encoding="utf-8")) + "</main>")
-    for link in doc.iter("a"):
-        url = urlsplit(link.get("href"))
-        if url.scheme or url.netloc:
+    """Keep Markdown portable and HTML navigable under the local Pages prefix."""
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines(keepends=True)
+    tokens = MD.parse(source)
+    for block in tokens:
+        if block.type != "inline":
             continue
-        target = (path.parent / url.path).resolve() if url.path else path
-        suffix = f"#{url.fragment}" if url.fragment else ""
-        if target in KEYS:
-            section = "-" + url.fragment if url.fragment else ""
-            href = f"../reference/#{KEYS[target]}{section}"
-        elif target == BOOK:
-            href = "../book/" + suffix
-        else:
-            if not target.exists():
-                raise ValueError(f"{path}: missing link target {target}")
-            kind = "tree" if target.is_dir() else "blob"
-            href = f"{REPO}/{kind}/main/{target.relative_to(ROOT)}{suffix}"
-        link.set("href", href)
-    return doc
+        for link in block.children:
+            if link.type != "link_open":
+                continue
+            href = link.attrGet("href")
+            public = destination(path, href)
+            if public.startswith(SITE):
+                link.attrSet("href", "../" + public.removeprefix(SITE))
+            else:
+                link.attrSet("href", public)
+            # Only edit links in their original prose block. Leave examples,
+            # table escapes and fenced code in the author's own Markdown.
+            if public != href:
+                start, end = block.map
+                for i in range(start, end):
+                    lines[i] = lines[i].replace(f"]({href})", f"]({public})")
+    rendered = MD.renderer.render(tokens, MD.options, {})
+    return ET.fromstring("<main>" + rendered + "</main>"), "".join(lines)
 
 
-def chapter_page(chapters, index):
-    # A fragment never reaches a social crawler. Give the same article its own
-    # address and navigation without changing the continuous edition.
-    article = deepcopy(chapters[index])
+def chapter_sources(source):
+    # Split on real headings, even when a fenced example contains "###".
+    lines = source.splitlines(keepends=True)
+    start = None
+    for token in MD.parse(source):
+        if token.type != "heading_open" or token.level:
+            continue
+        line = token.map[0]
+        if token.tag in ("h2", "h3"):
+            if start is not None:
+                yield "".join(lines[start:line]).rstrip() + "\n"
+            start = line if token.tag == "h3" else None
+        if token.tag in ("h3", "h4"):
+            lines[line] = lines[line][2:]
+    if start is not None:
+        yield "".join(lines[start:]).rstrip() + "\n"
+
+
+def nested_copy(node):
+    """A standalone chapter or guide is one directory deeper than its collection."""
+    copy = deepcopy(node)
+    for link in copy.iter("a"):
+        href = link.get("href")
+        if href.startswith("../"):
+            link.set("href", "../" + href)
+    return copy
+
+
+def chapter_page(chapters, index, markdown):
+    article = nested_copy(chapters[index])
+    anchor = article.get("id")
+    meta = article.find("div")
+    label = text(meta)
+    ET.SubElement(meta, "a", href=f"../{anchor}.md").text = "Markdown ↗"
+    # A downloaded chapter may start halfway through the book's example.
+    # Give the reader a way back to its context and a URL to cite.
+    heading_line, body = markdown.split("\n", 1)
+    origin = f"[The ansi Book]({SITE}book/) · [{label}]({SITE}book/{anchor}/)"
+    markdown = f"{heading_line}\n\n{origin}\n{body}"
     heading = article.find("h2")
     title = text(heading)
     heading.tag = "h1"
     for subheading in article.findall("h3"):
         subheading.tag = "h2"
-    for link in article.iter("a"):
-        href = link.get("href")
-        if href.startswith("../"):
-            link.set("href", "../" + href)
     footer = ET.SubElement(article, "footer")
     if index:
         previous = chapters[index - 1].get("id")
@@ -137,7 +207,6 @@ def chapter_page(chapters, index):
     else:
         ET.SubElement(footer, "a", href="../../reference/").text = "Search the reference →"
 
-    anchor = article.get("id")
     description = DESCRIPTIONS.get(anchor) or shorten(text(article.find("p")), width=180, placeholder="…")
     return Page(
         route=f"book/{anchor}/",
@@ -145,13 +214,13 @@ def chapter_page(chapters, index):
         description=description,
         body=html(article),
         card_title=title,
+        markdown=markdown,
         chapter_number=f"{index + 1:02}",
-        chapter_label=text(article.find("div")),
+        chapter_label=label,
     )
 
 
-def book():
-    doc = read(BOOK)
+def book(doc, source):
     doc[1].set("class", "lead")
     toc = ET.Element("nav", id="contents", attrib={"aria-label": "Book contents"})
     introduction, chapters = [], []
@@ -190,7 +259,10 @@ def book():
             if node.tag == "h4":
                 node.tag = "h3"
             article.append(node)
-    pages = [chapter_page(chapters, i) for i in range(len(chapters))]
+    pages = [
+        chapter_page(chapters, i, md)
+        for i, md in zip(range(len(chapters)), chapter_sources(source), strict=True)
+    ]
     for i, article in enumerate(chapters):
         link = ET.SubElement(article.find("div"), "a", href=f"./{article.get('id')}/")
         link.set("aria-label", f"Chapter link for {pages[i].card_title}")
@@ -203,23 +275,68 @@ def book():
             link.text = text(following.find("h2")) + " →"
         else:
             ET.SubElement(footer, "a", href="../reference/").text = "Search the reference →"
-    combined = "\n".join(introduction + [html(toc)] + [html(chapter) for chapter in chapters])
-    return combined, pages
+    continuous = "\n".join(introduction + [html(toc)] + [html(chapter) for chapter in chapters])
+    # On the book landing page the chapter URLs are the primary navigation.
+    # Keep each old fragment on its link for bookmarks and script-free readers.
+    for link, chapter in zip(toc.iter("a"), chapters, strict=True):
+        key = chapter.get("id")
+        link.set("id", key)
+        link.set("class", "chapter-link")
+        link.set("href", f"./{key}/")
+    start = f"""<nav class="start" aria-label="Read the book">
+      <a href="./{chapters[0].get('id')}/">Start reading →</a>
+      <a href="./print.html">Read or print the whole book</a>
+    </nav>"""
+    index = "\n".join([*introduction, start, html(toc), '<script defer src="../book.js"></script>'])
+    return index, continuous, pages
+
+
+def guide_page(key, title, description, section, source):
+    doc = nested_copy(section)
+    doc.tag = "article"
+    outline = ET.Element("nav", {"aria-label": "On this page"})
+    for node in doc:
+        if node.tag in ("h2", "h3", "h4"):
+            node.tag = "h" + str(int(node.tag[1]) - 1)
+            if node.tag == "h2":
+                ET.SubElement(outline, "a", href="#" + node.get("id")).text = text(node)
+    nav = ET.Element("nav", {"class": "meta", "aria-label": "Guide"})
+    ET.SubElement(nav, "a", href="../").text = "← Search reference"
+    ET.SubElement(nav, "a", href=f"../{key}.md").text = "Markdown ↗"
+    doc.insert(0, nav)
+    compact = ET.Element("details", {"class": "outline"})
+    ET.SubElement(compact, "summary").text = "On this page"
+    compact.append(outline)
+    doc.insert(2, compact)
+    return Page(
+        route=f"reference/{key}/",
+        title=f"{title} — ansi reference",
+        description=description,
+        body=f"""
+    <aside id="index">
+      <div class="meta">On this page</div>
+      {html(outline)}
+    </aside>
+    {html(doc)}""",
+        card_title=title,
+        markdown=source,
+    )
 
 
 def reference():
-    topics, guides = [], []
+    topics, guides, pages = [], [], []
     counts = {}
 
     def unique(anchor):
         counts[anchor] = counts.get(anchor, 0) + 1
         return anchor if counts[anchor] == 1 else f"{anchor}-{counts[anchor] - 1}"
 
-    for key, (title, path) in GUIDES.items():
+    for key, (title, path, description) in GUIDES.items():
         topics.append(f'<a href="#{key}">{escape(title)}</a>')
-        doc = read(ROOT / path)
+        doc, source = read(ROOT / path)
         doc.tag = "section"
         doc.set("data-topic", title)
+        doc.set("data-guide", key)
         for node in doc:
             if node.tag in ("h1", "h2", "h3"):
                 anchor = unique(key if node.tag == "h1" else key + "-" + slug(text(node)))
@@ -228,8 +345,13 @@ def reference():
             elif node.tag == "table":
                 for row in node.findall("tbody/tr"):
                     row.set("id", unique(anchor + "-" + slug(text(row[0]))))
+        pages.append(guide_page(key, title, description, doc, source))
+        nav = ET.Element("nav", {"class": "meta", "aria-label": title})
+        ET.SubElement(nav, "a", href=f"./{key}/").text = "Guide link ↗"
+        ET.SubElement(nav, "a", href=f"./{key}.md").text = "Markdown ↗"
+        doc.insert(1, nav)
         guides.append(html(doc))
-    return f"""
+    combined = f"""
     <aside id="index" aria-label="Reference index">
       <input hidden type="search" id="search" aria-label="Search the reference"
              placeholder="Search the reference" autocomplete="off" aria-controls="results">
@@ -243,6 +365,7 @@ def reference():
     </article>
     <a class="index-link" href="#index">↑ Index</a>
     <script defer src="../search.js"></script>"""
+    return combined, pages
 
 
 def render_cards(pages):
@@ -267,32 +390,44 @@ def render_cards(pages):
         browser.close()
 
 
-def write_page(page):
+def write_page(page, *, print_edition=False):
     name = page.section
     base = "../" * page.route.count("/") or "./"
     canonical = SITE + page.route
     directory = OUT / page.route
     directory.mkdir(parents=True, exist_ok=True)
     label = "" if name == "home" else f" / {name}"
-    if name == "book":
-        contents = "../#contents" if page.chapter_number else "#contents"
-        nav = f'<a href="{base}reference/">Reference</a><a href="{contents}">Contents ↓</a>'
+    if print_edition:
+        nav = '<a href="./">Book index</a><a href="#contents">Contents ↓</a>'
+    elif name == "book":
+        nav = f'<a href="{base}reference/">Reference</a>'
+        nav += ('<a href="../#contents">Contents ↑</a>' if page.chapter_number
+                else '<a href="#contents">Contents ↓</a>')
     else:
-        nav = '<a href="../book/">Book</a>' if name == "reference" else ""
+        nav = f'<a href="{base}book/">Book</a>' if name == "reference" else ""
         nav += f'<a href="{REPO}">GitHub ↗</a>'
+    classes = name
+    alternate = ""
+    if page.markdown:
+        classes += " chapter" if page.chapter_number else " guide"
+        alternate = f'\n  <link rel="alternate" type="text/markdown" href="{SITE}{page.markdown_path}">'
+        (OUT / page.markdown_path).write_text(page.markdown, encoding="utf-8")
     title = escape(page.title)
     description = escape(page.description)
     alt = escape(f"The ansi Book, {page.chapter_label}. {page.card_title}") if page.chapter_number else title
-    (directory / "index.html").write_text(f"""<!doctype html>
+    filename = "print.html" if print_edition else "index.html"
+    indexing = ('<meta name="robots" content="noindex,follow">' if print_edition
+                else f'<link rel="canonical" href="{canonical}">')
+    (directory / filename).write_text(f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <meta name="description" content="{description}">
-  <link rel="canonical" href="{canonical}">
+  {indexing}{alternate}
   <meta property="og:site_name" content="ansi">
-  <meta property="og:type" content="{'article' if page.chapter_number else 'website'}">
+  <meta property="og:type" content="{'article' if page.markdown else 'website'}">
   <meta property="og:url" content="{canonical}">
   <meta property="og:title" content="{title}">
   <meta property="og:description" content="{description}">
@@ -309,7 +444,7 @@ def write_page(page):
   <link rel="icon" href="{base}ansi-symbol-black.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{base}style.css">
 </head>
-<body class="{name}{' chapter' if page.chapter_number else ''}">
+<body class="{classes}">
   <header>
     <a href="{base}" aria-label="ansi documentation"><img src="{base}ansi-wordmark-black.svg"
        width="84" height="28" alt="ansi"></a>{label}
@@ -324,26 +459,44 @@ def write_page(page):
     return canonical
 
 
+def write_indexes(book_text, guides):
+    overview = (HERE / "llms.txt").read_text(encoding="utf-8").replace("{site}", SITE)
+    links = "\n".join(
+        f"- [{page.card_title}]({SITE}{page.markdown_path}) — {page.description}"
+        for page in guides
+    )
+    (OUT / "llms.txt").write_text(overview.replace("{guides}", links), encoding="utf-8")
+    documents = [book_text, *(page.markdown for page in guides)]
+    full = "\n\n---\n\n".join(doc.strip() for doc in documents)
+    (OUT / "llms-full.txt").write_text(full + "\n", encoding="utf-8")
+
+
 if __name__ == "__main__":
     # Only the canonical HTML pages rendered in this build belong in the sitemap.
-    combined, chapters = book()
+    doc, book_text = read(BOOK)
+    index, continuous, chapters = book(doc, book_text)
+    searchable, guides = reference()
     pages = [
         Page("", "ansi documentation", "Run AI agents in isolated Linux workspaces.",
              (HERE / "home.html").read_text(encoding="utf-8"), "Documentation"),
         Page("book/", "The ansi Book", "From a failing test to automated code review.",
-             combined, "The ansi Book"),
+             index, "The ansi Book"),
         Page("reference/", "ansi reference", "Commands, agent configuration and the Python SDK.",
-             reference(), "Reference"),
+             searchable, "Reference"),
         *chapters,
+        *guides,
     ]
     sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
     for page in pages:
         canonical = write_page(page)
         ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = canonical
+    write_page(Page("book/", "The ansi Book — Print edition", "Read or print the complete ansi Book.",
+                    continuous, "The ansi Book"), print_edition=True)
+    write_indexes(book_text, guides)
     render_cards(pages)
     ET.indent(sitemap)
     ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
-    for asset in ("style.css", "search.js"):
+    for asset in ("style.css", "book.js", "search.js"):
         copyfile(HERE / asset, OUT / asset)
     for asset in ("ansi-wordmark-black.svg", "ansi-symbol-black.svg"):
         copyfile(ROOT / "docs/logo" / asset, OUT / asset)
