@@ -1,5 +1,8 @@
 [package]
 name = "ansi-cli"
+description = "ansi is an open-source runtime for AI agents."
+repository = "https://github.com/rlouf/ansi"
+documentation = "https://rlouf.github.io/ansi/"
 default-run = "ansi"
 version.workspace = true
 edition.workspace = true

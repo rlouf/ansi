@@ -4,6 +4,7 @@ from base64 import b64encode
 from copy import deepcopy
 from dataclasses import dataclass
 from html import escape
+import json
 from pathlib import Path
 import re
 from shutil import copyfile, which
@@ -414,6 +415,33 @@ def reference():
     return combined, pages
 
 
+def homepage():
+    template = (HERE / "home.html").read_text(encoding="utf-8")
+    home = ET.fromstring(f"<main>{template}</main>")
+    return Page(
+        route="",
+        title="ansi — Open-source runtime for AI agents",
+        description=text(home.find("p[@class='lead']")),
+        body=template.replace("{tasks}", task_links("./")),
+        card_title=text(home.find("h1")),
+    )
+
+
+def source_metadata(description):
+    data = {
+        "@context": "https://schema.org",
+        "@type": "SoftwareSourceCode",
+        "name": "ansi",
+        "description": description,
+        "url": SITE,
+        "codeRepository": REPO,
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "programmingLanguage": "Rust",
+    }
+    payload = json.dumps(data).replace("<", "\\u003c")
+    return f'\n  <script type="application/ld+json">{payload}</script>'
+
+
 def render_cards(pages):
     # Embed the local wordmark so rendering never fetches a network asset.
     logo = b64encode((ROOT / "docs/logo/ansi-wordmark-black.svg").read_bytes()).decode()
@@ -475,7 +503,7 @@ def write_page(page, *, print_edition=False):
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <meta name="description" content="{description}">
-  {indexing}{alternate}
+  {indexing}{alternate}{source_metadata(page.description) if name == "home" else ""}
   <meta property="og:site_name" content="ansi">
   <meta property="og:type" content="{'article' if page.markdown else 'website'}">
   <meta property="og:url" content="{canonical}">
@@ -516,9 +544,9 @@ def markdown_links(pages):
     )
 
 
-def write_indexes(book_text, guides, tasks):
+def write_indexes(description, book_text, guides, tasks):
     overview = (HERE / "llms.txt").read_text(encoding="utf-8").format(
-        site=SITE, guides=markdown_links(guides), tasks=markdown_links(tasks),
+        description=description, site=SITE, guides=markdown_links(guides), tasks=markdown_links(tasks),
     )
     (OUT / "llms.txt").write_text(overview, encoding="utf-8")
     documents = [book_text, *(page.markdown for page in guides + tasks)]
@@ -532,14 +560,13 @@ if __name__ == "__main__":
     index, continuous, chapters = book(doc, book_text)
     searchable, guides = reference()
     tasks = list(task_pages())
-    home = (HERE / "home.html").read_text(encoding="utf-8")
+    home = homepage()
     directory = f"""<h1>ansi guides</h1>
     <p class="lead">Pick a task to try in your workspace. Each guide includes commands,
       the result to look for and what to check if it doesn’t work.</p>
     {task_links("../")}"""
     pages = [
-        Page("", "ansi documentation", "Run AI agents in isolated Linux workspaces.",
-             home.replace("{tasks}", task_links("./")), "Documentation"),
+        home,
         Page("book/", "The ansi Book", "From a failing test to automated code review.",
              index, "The ansi Book"),
         Page("reference/", "ansi reference", "Commands, agent configuration and the Python SDK.",
@@ -556,7 +583,7 @@ if __name__ == "__main__":
         ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = canonical
     write_page(Page("book/", "The ansi Book — Print edition", "Read or print the complete ansi Book.",
                     continuous, "The ansi Book"), print_edition=True)
-    write_indexes(book_text, guides, tasks)
+    write_indexes(home.description, book_text, guides, tasks)
     render_cards(pages)
     ET.indent(sitemap)
     ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
