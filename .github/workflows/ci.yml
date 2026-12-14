@@ -94,6 +94,8 @@ jobs:
         run: python3 -m unittest discover -s tests
       - name: Test VM setup and retry behavior
         run: python3 tests/vm_setup.py
+      - name: Test host provisioning helpers
+        run: python3 tools/host-setup/test_setup.py
       - name: Test installation of runtime and frontend binaries
         run: python3 tests/install_script.py
       - name: Run doctests
