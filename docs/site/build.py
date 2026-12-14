@@ -48,8 +48,10 @@ GUIDES = {
                    "Install ansi, connect a model and run your first session."),
     "concepts": ("How ansi works", "docs/how-ansi-thinks.md",
                  "Explore the runtime, the Linux workspace and the host’s role."),
-    "harnesses": ("Other harnesses", "docs/coming-from-other-harnesses.md",
-                  "Bring workflows from Claude Code, Codex or Cursor to ansi."),
+    "compare": ("How does ansi differ from other tools?", "docs/compare.md",
+                "See what the ansi runtime adds to Claude Code and Codex CLI, and how it works with agent SDKs."),
+    "harnesses": ("Codex CLI and Claude Code", "docs/coming-from-other-harnesses.md",
+                  "Run your coding CLI inside ansi or connect an editor through ACP."),
 }
 KEYS = {ROOT / path: key for key, (_, path, _) in GUIDES.items()}
 

@@ -22,7 +22,7 @@ MD = MarkdownIt("commonmark").enable("table")
 def check_published_routes(routes):
     # Keep a record of published URLs independent of the generated index and sitemap.
     guides = ("cli", "sessions", "models", "agents", "plugins", "sdk", "remote",
-              "namespace", "quickstart", "concepts", "harnesses")
+              "namespace", "quickstart", "concepts", "compare", "harnesses")
     chapters = tomllib.loads(Path(__file__).with_name("chapters.toml").read_text(encoding="utf-8"))
     for collection, keys in (("reference", guides), ("book", chapters)):
         for key in keys:
@@ -185,6 +185,20 @@ def check_chapter(page, base):
 
 
 def check_guide(page, base):
+    page.set_viewport_size({"width": 320, "height": 800})
+    page.goto(base)
+    page.get_by_role("link", name="How does ansi differ from other tools?").click()
+    expect(page).to_have_url(base + "reference/compare/")
+    expect(page.locator("article > p").first).to_be_in_viewport(ratio=1)
+    page.get_by_role("link", name="ansi run claude or ansi run codex").click()
+    expect(page.locator("h3:target")).to_contain_text("Run Claude Code or Codex")
+    page.go_back()
+    page.get_by_role("link", name="ansi Python SDK").click()
+    expect(page.locator("h2:target")).to_contain_text("Run an agent")
+    page.go_back()
+    page.get_by_role("link", name="wait for an event or a child agent’s result").click()
+    expect(page.locator("h3:target")).to_contain_text("Event-driven agent choreography")
+
     page.goto(base + "reference/")
     expect(page.locator("#search")).to_be_hidden()
     page.locator('#topics a[href="#agents"]').click()
@@ -215,9 +229,18 @@ def check_search(page, base, width):
         ("session.events", "Python SDK"),
         ("read_only", "sandbox"),
         ("/mailbox/watch", "mailbox/watch"),
+        ("Codex CLI", "Claude Code and Codex CLI"),
+        ("Claude Code", "Claude Code and Codex CLI"),
+        ("Codex SDK", "Agent SDKs"),
+        ("Claude Agent SDK", "Agent SDKs"),
+        ("OpenHands SDK", "Agent SDKs"),
+        ("ansi Python SDK", "ansi Python SDK (experimental)"),
     ]:
         field.fill(query)
         expect(first).to_contain_text(answer)
+    field.fill("LangGraph")
+    field.press("Enter")
+    expect(page.locator('[data-guide="compare"] h3:target')).to_have_text("LangGraph")
     field.fill("missing-test-xyz")
     expect(page.get_by_role("status")).to_contain_text("No results")
     field.press("Escape")

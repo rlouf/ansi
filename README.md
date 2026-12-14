@@ -221,6 +221,7 @@ for a command, configuration field or filesystem path.
 | **[Remote runtime & Python SDK](docs/remote-runtime.md)** | Connect applications to a local or remote runtime; run, observe and resume sessions from Python |
 | **[Quickstart Tour](docs/quickstart.md)** | Guided 10-minute walkthrough from install to interactive chat, pipes, background work, shell handoff, and replay |
 | **[How ansi Works](docs/how-ansi-thinks.md)** | High-level overview of VM isolation, durable sessions, Bash + `/tools`, context management, and why each benefits you |
+| **[How does ansi differ from other tools?](docs/compare.md)** | See what the runtime adds to Claude Code, Codex CLI and agent SDKs |
 | **[Coming from Other Harnesses](docs/coming-from-other-harnesses.md)** | Concept mapping from Claude Code, Codex CLI, and Cursor — plus running `ansi run claude` / `ansi run codex` inside the VM |
 | **[Everyday Workflows](docs/sessions-and-workflows.md)** | REPL slash commands, Unix pipes, background sessions, steering, shell attach, history replay, and editor clients (`ansi acp`) |
 | **[Models & Workspace Environment](docs/models-and-environment.md)** | Model profiles (`ansi init`, `ansi models`), OCI VM images, packages, and compute tuning (`ansi.toml`) |

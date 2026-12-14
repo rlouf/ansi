@@ -6,6 +6,7 @@ Read [The ansi Book](book.md) from start to finish, or visit the
 
 ## Start here
 
+- **[How does ansi differ from other tools?](compare.md)** — See what the runtime adds to Claude Code, Codex CLI and agent SDKs.
 - **[Quickstart Tour](quickstart.md)** — Go from install to your first interactive session, Unix pipeline, background task, and live shell handoff in 10 minutes.
 - **[How ansi Works](how-ansi-thinks.md)** — A high-level overview of the core ideas (VM isolation, durable sessions, one tool, files as interfaces) and how each one benefits you.
 - **[Coming from Other Harnesses](coming-from-other-harnesses.md)** — Moving from Claude Code, Codex CLI, Cursor, or another agent? See how concepts map over — or run Claude Code and Codex *inside* ansi's sandbox right away.
