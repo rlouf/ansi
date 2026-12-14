@@ -31,6 +31,10 @@ The installer checks the release checksum and installs ansi to `~/.local/bin` wi
 
 On your first run, `ansi` automatically downloads a small (~15 MB) Linux micro-VM boot bundle and caches a clean development rootfs. Subsequent sessions start fast and reuse that cache.
 
+### Linux VM startup
+
+If the first command on Linux fails with `channel is empty and sending half is closed`, check the boot bundle. The 0.10.1 guest can exit with `Resource busy` while opening the executor port. Use a release that includes the [Linux guest startup fix](https://github.com/rlouf/ansi/pull/76) and its rebuilt boot bundle.
+
 ## 2. Connect a model
 
 If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a Codex CLI login (`~/.codex/auth.json`) in your environment, **ansi picks it up automatically** — you can skip straight to Step 3.

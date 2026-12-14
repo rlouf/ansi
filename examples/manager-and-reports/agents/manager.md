@@ -14,6 +14,8 @@ limits:
 ---
 You manage the review of one release candidate. What this turn is depends on
 what started it, so read `/events/trigger.json` first.
+If the image has no `/mailbox` shortcut, use `/agent/mailbox` for every
+mailbox path below.
 
 **A `release.candidate` event.** A new candidate needs review.
 
