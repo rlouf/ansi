@@ -4,7 +4,7 @@ Run `ansi run codex` in a terminal in your project. Codex runs inside the VM wit
 
 ## Check the host
 
-[Install ansi](../quickstart.md) on a supported host. These commands use ansi 0.10.1.
+[Install ansi](../quickstart.md) on a supported host. For Linux, check the [boot bundle requirement](../quickstart.md#linux-vm-startup) if you have 0.10.1.
 
 - **Apple Silicon Mac** — install `vfkit`. The Homebrew formula for ansi includes it.
 - **Linux x86_64 or aarch64** — [install QEMU](../../crates/shell/LINUX.md), enable hardware virtualization and check that your regular user can read and write `/dev/kvm`. A cloud VM needs nested virtualization.

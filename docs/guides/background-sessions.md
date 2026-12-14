@@ -4,7 +4,7 @@ Use `ansi spawn --name` to give the work to the runtime. You can close the termi
 
 ## Start a background session
 
-With [ansi and a model configured](../quickstart.md), try this in a fresh directory. These commands use ansi 0.10.1.
+With [ansi and a model configured](../quickstart.md), try this in a fresh directory. On Linux, check [VM startup](../quickstart.md#linux-vm-startup) if the first Bash command fails.
 
 ```sh
 mkdir build-check

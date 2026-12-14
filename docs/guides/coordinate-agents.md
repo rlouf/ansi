@@ -39,7 +39,9 @@ ansi events emit release.objection \
 ansi show "$manager"
 ```
 
-`routes=0` is expected for an objection. The watch keeps it as mail, and only the children satisfy this wait. Look for `mail (1 pending)`. On resumption the manager reads `/mailbox/pending` and acknowledges the message after considering it. If the reports finish quickly, you may miss the pending state. Emit a fresh candidate and wait for its watch before sending another objection.
+`routes=0` is expected for an objection. The watch keeps it as mail, and only the children satisfy this wait. Look for `mail (1 pending)`. On resumption the manager reads `/mailbox/pending` and acknowledges the message after considering it. Older images expose the mailbox at `/agent/mailbox`.
+
+If the reports finish quickly, you may miss the pending state. Emit a fresh candidate and wait for its watch before sending another objection.
 
 ## Trace the outcome
 
