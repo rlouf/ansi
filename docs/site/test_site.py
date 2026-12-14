@@ -9,13 +9,15 @@ from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+from check_indexing import ROUTES, check_indexing
+
 PAGES = Path(__file__).resolve().parents[2] / "target/pages"
 
 
 def check_links(page, base):
     destinations = {}
     links = set()
-    for path in ("", "book/", "reference/"):
+    for path in ROUTES:
         url = base + path
         assert page.goto(url).ok
         expect(page.locator("h1")).to_have_count(1)
@@ -89,6 +91,7 @@ def check_search(page, base, width):
 
 
 def run(browser, base):
+    check_indexing(base)
     errors = []
     page = browser.new_page()
     page.on("pageerror", lambda exc: errors.append(str(exc)))

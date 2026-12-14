@@ -1,4 +1,4 @@
-"""Build the three static Pages routes from the repository's Markdown."""
+"""Build the static Pages routes and their sitemap from the repository's Markdown."""
 
 from html import escape
 from pathlib import Path
@@ -15,6 +15,7 @@ from pygments.lexers import get_lexer_by_name
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OUT = ROOT / "target/pages/ansi"
+SITE = "https://rlouf.github.io/ansi/"
 REPO = "https://github.com/rlouf/ansi"
 BOOK = ROOT / "docs/book.md"
 
@@ -180,7 +181,9 @@ def reference():
 def page(name, title, description, body):
     home = name == "home"
     base = "./" if home else "../"
-    directory = OUT if home else OUT / name
+    route = "" if home else f"{name}/"
+    canonical = SITE + route
+    directory = OUT / route
     directory.mkdir(parents=True, exist_ok=True)
     label = "" if home else f" / {name}"
     nav = {
@@ -197,6 +200,7 @@ def page(name, title, description, body):
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <meta name="description" content="{description}">
+  <link rel="canonical" href="{canonical}">
   <link rel="icon" href="{base}ansi-symbol-black.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{base}style.css">
 </head>
@@ -212,15 +216,25 @@ def page(name, title, description, body):
 </body>
 </html>
 """, encoding="utf-8")
+    return canonical
 
 
 if __name__ == "__main__":
-    page("home", "ansi documentation", "Learn to run, inspect and automate agents with ansi.",
-         (HERE / "home.html").read_text(encoding="utf-8"))
-    page("book", "The ansi Book", "Follow a failing test from the terminal to an automated review.",
-         book())
-    page("reference", "ansi reference", "Search ansi commands, configuration, SDK and 9P paths.",
-         reference())
+    # Only the canonical HTML pages rendered in this build belong in the sitemap.
+    pages = [
+        ("home", "ansi documentation", "Learn to run, inspect and automate agents with ansi.",
+         (HERE / "home.html").read_text(encoding="utf-8")),
+        ("book", "The ansi Book", "Follow a failing test from the terminal to an automated review.",
+         book()),
+        ("reference", "ansi reference", "Search ansi commands, configuration, SDK and 9P paths.",
+         reference()),
+    ]
+    sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
+    for args in pages:
+        canonical = page(*args)
+        ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = canonical
+    ET.indent(sitemap)
+    ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
     for asset in ("style.css", "search.js"):
         copyfile(HERE / asset, OUT / asset)
     for asset in ("ansi-wordmark-black.svg", "ansi-symbol-black.svg"):
