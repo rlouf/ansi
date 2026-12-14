@@ -174,10 +174,10 @@ jobs:
       - name: Start the tap workflow
         if: steps.published.outputs.stable == 'true'
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.TAP_REPOSITORY_TOKEN }}
         run: |
           if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::Set HOMEBREW_TAP_TOKEN in rlouf/ansi with Actions write access to rlouf/homebrew-tap."
+            echo "::error::Set TAP_REPOSITORY_TOKEN in rlouf/ansi with Actions write access to rlouf/homebrew-tap."
             exit 1
           fi
           gh workflow run update.yml --repo rlouf/homebrew-tap --ref main
