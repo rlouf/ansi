@@ -1,0 +1,25 @@
+# ansi
+
+> ansi is an open-source runtime for AI agents. It keeps sessions running in Linux workspaces while clients disconnect. The terminal, Python SDK and editors can reconnect to the same runtime.
+
+Start with the [installation guide]({site}reference/quickstart.md). The [repository](https://github.com/rlouf/ansi) includes the experimental Python client in `sdk/python`.
+
+## Work through a task
+
+- [Leave an agent running and reconnect from another terminal]({site}book/close-the-terminal.md)
+- [Take over a running agent’s shell]({site}book/borrow-the-shell.md)
+- [Create a code reviewer in a new project]({site}book/give-the-reviewer-a-name.md)
+- [Teach a skill and grant read-only access to a plugin]({site}book/teach-a-skill-and-grant-a-tool.md)
+- [Trigger a review from a pull request event]({site}book/turn-a-pull-request-into-a-review.md)
+- [Submit a turn in Python and collect it from another process]({site}book/leave-a-receipt-for-another-process.md)
+
+## Reference
+
+{guides}
+
+## Optional
+
+- [The ansi Book with all chapters]({site}book/)
+- [Search the reference]({site}reference/)
+- [Complete book and reference in Markdown]({site}llms-full.txt)
+- [Install the ansi skill for coding agents](https://github.com/rlouf/ansi/blob/main/skills/README.md)

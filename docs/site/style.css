@@ -103,11 +103,13 @@ pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
 /* Book, individual chapters and print edition */
 .book { max-width: 800px; padding-inline: clamp(18px, 5vw, 48px); line-height: 1.58 }
 .book h1 { font-size: clamp(42px, 7vw, 72px) }
+.book .start { padding-bottom: 0 }
 #contents { display: grid; grid-template-columns: 32% 1fr; margin: 40px 0 }
 #contents :is(h2, ol) { margin: 0; padding-block: 20px; border-top: 1px solid }
 #contents h2 { line-height: 2 }
 #contents ol { list-style: decimal-leading-zero; padding-left: 32px; font-size: 18px }
 #contents li { padding-left: 6px; margin-bottom: 5px }
+#contents a:target { background: #fff2eb; outline: 2px solid var(--cursor) }
 #contents li::marker, figcaption, footer { font: 13px/1.5 var(--mono); color: var(--muted) }
 .book:not(.chapter) article { padding-top: 48px }
 .meta {
@@ -153,13 +155,17 @@ footer a:last-child { text-align: right }
   font-size: 16px;
 }
 #index nav { overflow-y: auto }
-#index nav a {
+#index nav a, .outline a {
   display: block;
   padding: 8px 4px;
   border-bottom: 1px solid var(--rule);
   overflow-wrap: anywhere;
 }
 #index nav a:focus-visible { outline-offset: -2px }
+.reference nav.meta { margin-bottom: 20px }
+.reference section nav.meta { justify-content: flex-start }
+.guide #index .meta { margin-bottom: 12px }
+.outline { display: none }
 #status, small { display: block; color: var(--muted); font: 12px/1.5 var(--mono) }
 #status:not(:empty) { padding: 0 0 10px }
 #search {
@@ -196,6 +202,9 @@ tr:target td:first-child { padding-left: 6px }
 @media screen and (max-width: 900px) {
   .reference main { display: block; margin-top: 24px }
   #index { position: static; max-height: 45dvh; margin-bottom: 32px }
+  .guide #index { display: none }
+  .outline { display: block; margin-bottom: 24px; font-size: 16px }
+  .outline summary { cursor: pointer; font: 13px/1.5 var(--mono); text-transform: uppercase }
   #search { font-size: 16px }
   .index-link {
     display: block;
@@ -226,7 +235,7 @@ tr:target td:first-child { padding-left: 6px }
   .reference h2 { font-size: 30px }
 }
 @media print {
-  header, footer, #index, .start, .meta a { display: none }
+  header, footer, #index, .start, .meta a, .reference nav.meta { display: none }
   body, .book { max-width: none; padding: 0; font-size: 11pt; line-height: 1.4 }
   main, .reference main, #contents { margin: 0 }
   .reference main { display: block }
