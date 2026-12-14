@@ -3,6 +3,7 @@
 from ast import PyCF_ALLOW_TOP_LEVEL_AWAIT
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import re
 from shutil import which
@@ -136,6 +137,23 @@ def check_links(page, base, routes):
             continue
         assert url.path in destinations, link
         assert not url.fragment or unquote(url.fragment) in destinations[url.path], link
+
+
+def check_home(page, base):
+    page.goto(base)
+    description = page.locator("main .lead").inner_text()
+    expect(page.locator('meta[name="description"]')).to_have_attribute("content", description)
+    data = json.loads(page.locator('head script[type="application/ld+json"]').text_content())
+    assert data["@context"] == "https://schema.org" and data["@type"] == "SoftwareSourceCode"
+    assert data["name"] == "ansi" and data["description"] == description
+    assert data["url"] == PUBLIC and data["codeRepository"] == "https://github.com/rlouf/ansi"
+    assert data["license"] == "https://www.apache.org/licenses/LICENSE-2.0"
+    assert f"> {description}" in page.request.get(base + "llms.txt").text().splitlines()
+
+    filename = "google943dee6d165470c1.html"
+    response = page.request.get(base + filename)
+    assert response.status == 200 and response.url == base + filename
+    assert response.text() == f"google-site-verification: {filename}"
 
 
 def check_book(page, base):
@@ -293,6 +311,7 @@ def run(browser, base):
         check_search(page, base, width)
     assert not errors, errors
     page = browser.new_page(java_script_enabled=False)
+    check_home(page, base)
     check_chapter(page, base)
     check_guide(page, base)
     check_tasks(page, base)

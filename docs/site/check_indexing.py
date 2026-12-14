@@ -121,7 +121,8 @@ def check_indexing(base, agent="ansi-site-test", rules=None):
             assert (page.chapters if collection == "book/" else page.guides) == [key], path
             assert page.markdown == [f"{PUBLIC}{collection}{key}.md"], (path, page.markdown)
 
-    _, body = get("sitemap.xml")
+    headers, body = get("sitemap.xml")
+    assert headers.get_content_type() in ("application/xml", "text/xml"), headers.get("Content-Type")
     root = ET.fromstring(body)
     assert root.tag == NS + "urlset", root.tag
     locations = []

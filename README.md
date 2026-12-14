@@ -6,20 +6,15 @@
   </picture>
 </h1>
 
-**A place for agents to live.**
+### A place for agents to live.
+
+**ansi is an open-source runtime for AI agents. Run agents locally or on a server, automate tasks and coordinate multiple agents from your terminal, editor or Python application.**
 
 [Documentation](https://rlouf.github.io/ansi/) · [The ansi Book](https://rlouf.github.io/ansi/book/) · [Task guides](https://rlouf.github.io/ansi/guides/) · [Searchable reference](https://rlouf.github.io/ansi/reference/)
 
-ansi is an open-source agent runtime. It provides the environment in which
-agents execute: an isolated Linux
-workspace, authenticated access to external services, durable sessions,
-scheduling, and communication between agents. Applications connect to the
-runtime instead of implementing this infrastructure themselves.
-
-An agent can run in the background, survive its client disconnecting, and be
-resumed, inspected, steered, or forked from another client. Run ansi on your
-laptop or on a server and interact with it through the terminal, an editor,
-the Python SDK, or its native protocol.
+Start an agent in the background and close your terminal. The agent keeps
+working in its isolated workspace. Reconnect from another client to inspect,
+steer or fork the same session.
 
 ansi includes a terminal coding agent, but the runtime is not tied to coding,
 a particular model, or a particular harness. You can run Claude Code and

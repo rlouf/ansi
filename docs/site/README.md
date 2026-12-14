@@ -20,7 +20,9 @@ same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 
 ## Editing the site
 
-- Edit [home.html](home.html) for the documentation directory.
+- Edit [home.html](home.html) for the documentation directory. The builder
+  uses its heading and lead paragraph for the social card. The same lead
+  supplies the page description, software metadata and `llms.txt` summary.
 - Edit the [task guides](../guides/) and the `TASKS` mapping in [build.py](build.py).
   The filename determines the stable URL. Start with a question as the sole
   `#` heading, answer it directly and use `##` for the steps. The short titles
@@ -71,8 +73,8 @@ at `/ansi/reference/plugins.md`. The same convention applies to chapters.
 Links in the Markdown are absolute so a saved copy still points to the
 published documentation and repository.
 
-Edit the chapter links in [llms.txt](llms.txt). The builder fills in `{site}`,
-`{tasks}` and the reference entries in `{guides}`. The full export at
+Edit the chapter links in [llms.txt](llms.txt). The builder fills in `{description}`,
+`{site}`, `{tasks}` and the reference entries in `{guides}`. The full export at
 `/ansi/llms-full.txt` contains the complete book followed by each guide once.
 Only the canonical HTML pages belong in the sitemap.
 
@@ -116,6 +118,9 @@ The host's [robots.txt](https://rlouf.github.io/robots.txt) governs all
 project paths. A 404 there means no rules were published. A file under
 `/ansi/` cannot change those rules. Keep search access separate from
 training preferences.
+
+Keep the [Google verification file](google943dee6d165470c1.html) at the site
+root after verification. The build copies it unchanged outside the sitemap.
 
 Once the live check passes, submit [sitemap.xml](https://rlouf.github.io/ansi/sitemap.xml)
 in [Google Search Console](https://search.google.com/search-console) and

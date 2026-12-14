@@ -77,6 +77,7 @@ pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
 
 /* Documentation directory */
 .home main { max-width: 860px; margin: 56px auto 0 }
+.home h1 { text-wrap: balance }
 .home .lead { max-width: 54ch; line-height: 1.45 }
 .start {
   display: flex;
