@@ -1,9 +1,40 @@
 # ansi Python SDK (experimental)
 
-Run a workspace's existing agent definitions using the same 9P namespace as
-the native frontend. The runtime owns the workspace, model configuration,
-plugin credentials, execution and journal. The SDK has no dependencies at
-runtime and requires Python 3.10+.
+Run agents and reconnect to sessions on an existing [ansi runtime](https://rlouf.github.io/ansi/).
+The `ansi-runtime` distribution provides the Python client. Install the
+[CLI and runtime](https://rlouf.github.io/ansi/reference/quickstart/) separately
+on the machine that hosts the workspace. Model and plugin credentials stay there.
+
+## Install
+
+Use Python 3.10 or later. From the root of the
+[ansi repository](https://github.com/rlouf/ansi), create a fresh environment.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ./sdk/python
+python -c "from ansi import Runtime"
+```
+
+The client has no runtime dependencies. Its version is independent of the
+server's. The client checks for `ansi-namespace-v1` when you connect.
+The package tests use ansi 0.10.1.
+
+### If Python cannot import Runtime
+
+The SDK and the unrelated [ansi terminal library](https://pypi.org/project/ansi/)
+both install `ansi/__init__.py`. Check which distributions are installed and
+where Python finds `ansi`.
+
+```sh
+python -m pip show ansi-runtime ansi
+python -c "import ansi; print(ansi.__file__)"
+```
+
+If you see the terminal library, install the SDK in a fresh environment.
+Uninstalling either package from a shared environment can remove the other's
+files. A local `ansi.py` or `ansi/` directory can also hide the SDK.
 
 ## Start a server
 
@@ -40,17 +71,11 @@ There is no authentication or encryption.** Do not expose it to untrusted
 clients. Binding a non-loopback address explicitly is only for isolated
 trusted networks.
 
-## Install
-
-From the repository root:
-
-```sh
-python -m pip install ./sdk/python
-```
-
 ## Connect
 
 ```python
+from ansi import Runtime
+
 Runtime.connect("localhost:5640")
 Runtime.connect("tcp://server:5640")
 Runtime.connect("unix:///absolute/path/to/runtime.sock")
@@ -190,12 +215,12 @@ control call.
 
 ## Scope of this draft
 
-The [remote CLI and ACP clients](../../docs/remote-runtime.md#cli-and-acp)
+The [remote CLI and ACP clients](https://rlouf.github.io/ansi/reference/remote/#remote-cli-and-acp)
 use the same 9P namespace. PTY attachment remains local. The runtime
 operator provisions the workspace and agents. TCP has no built-in
 authentication, browser transport or multi-tenant access control.
 
-Run the SDK's mock-wire tests from this directory:
+Run the SDK's wire tests from `sdk/python` in the repository.
 
 ```sh
 python -m unittest discover -s tests

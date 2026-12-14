@@ -15,3 +15,6 @@
 /target-*
 
 __pycache__/
+/sdk/python/*.egg-info/
+/sdk/python/build/
+/sdk/python/dist/

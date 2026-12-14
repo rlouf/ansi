@@ -1,15 +1,22 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ansi-runtime"
 version = "0.1.0"
-description = "Async Python client for the ansi agent runtime"
+description = "Async Python client for an existing ansi agent runtime"
 requires-python = ">=3.10"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = []
+
+[project.urls]
+Homepage = "https://rlouf.github.io/ansi/"
+Documentation = "https://rlouf.github.io/ansi/reference/sdk/"
+Source = "https://github.com/rlouf/ansi/tree/main/sdk/python"
+Issues = "https://github.com/rlouf/ansi/issues"
 
 [tool.setuptools]
 packages = ["ansi"]

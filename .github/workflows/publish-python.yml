@@ -1,0 +1,119 @@
+name: Python package
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/publish-python.yml
+      - LICENSE
+      - sdk/python/**
+      - scripts/check-python-package
+      - spec/vectors/namespace/sessions.json
+      - tests/python_package.py
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact SDK version in sdk/python/pyproject.toml
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check release version
+        id: package
+        env:
+          REQUESTED: ${{ inputs.version }}
+        shell: python
+        run: |
+          import os
+          import tomllib
+          with open("sdk/python/pyproject.toml", "rb") as metadata:
+              version = tomllib.load(metadata)["project"]["version"]
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["REQUESTED"] != version:
+              raise SystemExit(f"Expected SDK version {version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+      - name: Build the wheel from the source distribution
+        run: |
+          python -m pip install build twine
+          python -m build sdk/python
+          python -m twine check --strict sdk/python/dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-package
+          path: sdk/python/dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-package
+          path: sdk/python/dist/
+      - name: Install both distributions and connect to a local runtime
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: scripts/check-python-package "$VERSION"
+
+  publish:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'rlouf/ansi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ansi-runtime/
+    permissions:
+      id-token: write
+    concurrency: publish-python
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-package
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  verify:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-package
+          path: sdk/python/dist/
+      - name: Verify the public files and test fresh installs from PyPI
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: scripts/check-python-package "$VERSION" --pypi

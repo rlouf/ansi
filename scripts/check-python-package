@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Run from the checkout root after building both distributions into sdk/python/dist/.
+set -euo pipefail
+version=${1:?Usage: scripts/check-python-package VERSION [--pypi]}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Keep the client compatibility check independent of the current Rust checkout.
+if [[ -z ${ANSI_TEST_CLI:-} ]]; then
+  archive=ansi-0.10.1-x86_64-unknown-linux-gnu.tar.gz
+  curl -fsSL --retry 3 "https://github.com/rlouf/ansi/releases/download/v0.10.1/$archive" -o "$work/ansi.tar.gz"
+  echo "98155488434caa2e21f8f838e6527be68531742da605ab6201799d382a3d0871  $work/ansi.tar.gz" | sha256sum -c -
+  tar -xzf "$work/ansi.tar.gz" -C "$work" ansi ansi-runtime
+  ANSI_TEST_CLI="$work/ansi"
+fi
+
+for file in "sdk/python/dist/ansi_runtime-$version-py3-none-any.whl" "sdk/python/dist/ansi_runtime-$version.tar.gz"; do
+  python -m venv --clear "$work/venv"
+  py="$work/venv/bin/python"
+  if [[ ${2:-} == --pypi ]]; then
+    # Ask pip for each format by name. Check its digest before installing it.
+    format=--only-binary=ansi-runtime
+    if [[ $file == *.tar.gz ]]; then format=--no-binary=ansi-runtime; fi
+    digest=$(sha256sum "$file" | cut -d' ' -f1)
+    echo "ansi-runtime==$version --hash=sha256:$digest" > "$work/requirements.txt"
+    for attempt in {1..6}; do
+      "$py" -I -m pip install --index-url https://pypi.org/simple --no-cache-dir --no-deps \
+        --require-hashes "$format" -r "$work/requirements.txt" && break
+      if [[ $attempt == 6 ]]; then exit 1; fi
+      sleep 10
+    done
+  else
+    "$py" -I -m pip install --no-deps "$file"
+  fi
+  "$py" -I -m pip check
+  "$py" -I -m unittest discover -s sdk/python/tests
+  "$py" -I tests/python_package.py "$ANSI_TEST_CLI" "$version"
+done

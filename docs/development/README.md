@@ -109,3 +109,36 @@ and write access. The tap uses its own workflow token to commit the formula.
 If the trigger fails, retry just **Trigger Homebrew update**. If the tap
 fails, fix the cause and run **Update ansi** on `main` in the tap. Both
 paths reuse the published release assets.
+
+## Python SDK releases
+
+The [Python package workflow](../../.github/workflows/publish-python.yml)
+publishes `ansi-runtime` independently of the Rust binaries. PyPI must trust
+the GitHub owner `rlouf`, repository `ansi`, workflow `publish-python.yml` and
+environment `pypi`. For the first release, register a
+[pending publisher](https://pypi.org/manage/account/publishing/) for
+`ansi-runtime`. Restrict the GitHub environment to the `main` branch.
+Only the publish job requests a short-lived token.
+
+1. Choose an unused version in [pyproject.toml](../../sdk/python/pyproject.toml).
+   Check the [SDK README](../../sdk/python/README.md), which PyPI displays.
+   The pull request builds both distributions and tests each against a local
+   runtime on Python 3.10 and 3.14.
+2. After merge, run **Python package** on `main` with that exact version.
+   For example, use `gh workflow run publish-python.yml --ref main -f version=0.1.0`
+   for the first release. The publish job uploads the tested files.
+3. Wait for **verify** before recommending the install command. It fetches
+   both formats from PyPI, checks their hashes and repeats the tests in
+   fresh environments. If verification fails after upload, retry that job.
+   A changed distribution needs a new version.
+
+To repeat the package tests from the repository root, install `build` and
+`twine` in a virtual environment and run the following commands. The check
+downloads a checksum-pinned Linux x86-64 release. Set `ANSI_TEST_CLI` to an
+existing `ansi` binary to test another runtime or platform.
+
+```sh
+python -m build sdk/python
+python -m twine check --strict sdk/python/dist/*
+scripts/check-python-package 0.1.0
+```

@@ -1,0 +1,2 @@
+# The wire tests need protocol vectors from the repository checkout.
+prune tests
