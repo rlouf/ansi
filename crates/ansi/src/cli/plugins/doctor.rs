@@ -37,7 +37,7 @@ pub(super) fn run_doctor(args: DoctorArgs) -> Result<u8, CliError> {
             println!("{}", json!({"ok": true, "plugins": []}));
         } else {
             println!(
-                "no plugins installed; try: ansi plugins add <URL> or ansi plugins install linear"
+                "no plugins installed; try: ansi plugins add <URL> or ansi plugins install <PATH>"
             );
         }
         return Ok(0);

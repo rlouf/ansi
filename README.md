@@ -224,7 +224,7 @@ for a command, configuration field or filesystem path.
 | **[Coming from Other Harnesses](docs/coming-from-other-harnesses.md)** | Concept mapping from Claude Code, Codex CLI, and Cursor — plus running `ansi run claude` / `ansi run codex` inside the VM |
 | **[Everyday Workflows](docs/sessions-and-workflows.md)** | REPL slash commands, Unix pipes, background sessions, steering, shell attach, history replay, and editor clients (`ansi acp`) |
 | **[Models & Workspace Environment](docs/models-and-environment.md)** | Model profiles (`ansi init`, `ansi models`), OCI VM images, packages, and compute tuning (`ansi.toml`) |
-| **[Plugins & External Tools (MCP)](docs/plugins.md)** | Zero-YAML setup for HTTP & stdio MCP servers, bundled plugins, host-side credentials, and per-agent permissions |
+| **[Plugins & External Tools (MCP)](docs/plugins.md)** | Zero-YAML setup for HTTP & stdio MCP servers, local plugin manifests, host-side credentials, and per-agent permissions |
 | **[Custom Agents, Skills & Automation](docs/agents-and-automation.md)** | Authoring `agents/*.md`, `skills/*/SKILL.md`, hooks, cron schedules, event routing, and `ansi runtime serve` |
 | **[Worked Examples](examples/README.md)** | Copy-ready starter workspaces for Rust projects with hooks, event-driven PR triage + webhooks, and Plan 9 agent mounts |
 | **[CLI Quick Reference](docs/cli-reference.md)** | Compact cheat sheet of all commands, REPL shortcuts, and environment variables |

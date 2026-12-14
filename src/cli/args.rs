@@ -214,8 +214,8 @@ pub enum Command {
     NineP(NinePArgs),
     #[command(
         about = "Add, configure, inspect, and check external-service plugins",
-        long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Add any HTTP or stdio MCP server interactively without writing YAML, install bundled plugins, connect credentials once, inspect tools and permissions, or run live health checks; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
-        after_long_help = "Examples:\n  ansi plugins add https://mcp.example.com/mcp\n  ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres\n  ansi plugins install linear\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins show linear --all\n  ansi plugins configure linear\n  ansi plugins doctor\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins default gmail you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
+        long_about = "Plugins package an MCP endpoint, tool permissions, declarative webhooks (POST /hooks/<name>), or supervised background listeners. Add any HTTP or stdio MCP server interactively without writing YAML, install local manifests, connect credentials once, inspect tools and permissions, or run live health checks; agents discover and invoke authorized MCP tools directly under /tools/<plugin>/.",
+        after_long_help = "Examples:\n  ansi plugins add linear https://mcp.linear.app/mcp --read-only\n  ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres\n  ansi plugins install ./plugins/my-api\n  ansi plugins list\n  ansi plugins show linear\n  ansi plugins show linear --all\n  ansi plugins configure linear\n  ansi plugins doctor\n  ansi plugins connect linear\n  ansi plugins connect my-api --token \"$API_TOKEN\"\n  ansi plugins default linear you@example.com\n  ansi plugins disconnect linear\n  ansi plugins remove linear"
     )]
     Plugins(super::plugins::PluginsArgs),
 }

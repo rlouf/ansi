@@ -161,7 +161,7 @@ pub(super) fn list(format: OutputFormat) -> Result<u8, CliError> {
     if entries.is_empty() {
         writeln!(
             stdout,
-            "no plugins installed; try: ansi plugins add <URL> or ansi plugins install linear"
+            "no plugins installed; try: ansi plugins add <URL> or ansi plugins install <PATH>"
         )?;
         return Ok(0);
     }

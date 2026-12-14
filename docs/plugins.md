@@ -45,18 +45,18 @@ The stdio server runs on the host (where `DATABASE_URL` lives), while the agent 
 
 > **Project vs global plugins:** By default, plugins install globally under `~/.ansi/plugins/`. Pass `--project` to write an HTTP plugin under `./plugins/<name>` so your team shares the definition in git. *(For security, project-scoped stdio plugins require an explicit `ansi plugins install ./plugins/<name>` before executing commands on your host.)*
 
-## Bundled plugins
+## Installing a local manifest
 
-ansi ships with four ready-to-install plugins: `linear`, `granola`, `gmail`, and `drive`.
+ansi ships without default plugins. If you already have a plugin definition, pass the directory containing `plugin.yaml` or the path to a YAML manifest.
 
 ```sh
-ansi plugins install linear
+ansi plugins install ./plugins/my-api
+ansi plugins install ./my-api.yaml --no-connect
 ```
 
-Installing a bundled plugin copies its manifest and opens the browser to connect your account. Pass `--no-connect` if you want to connect later.
+ansi copies the manifest to `~/.ansi/plugins/<name>/` and connects the plugin if needed. Use `--no-connect` to defer that step until you run `ansi plugins connect <name>`.
 
-- **Linear** and **Granola** register directly with their own OAuth servers.
-- **Gmail** and **Drive** share a Google credential. Until a maintained OAuth registration ships, supply your own Google OAuth client via `ANSI_GOOGLE_CLIENT_ID` and `ANSI_GOOGLE_CLIENT_SECRET` (or `~/.ansi/oauth/google.json` with `client_id` and `client_secret`).
+For manifests that use `auth.provider: google`, supply your Google OAuth client via `ANSI_GOOGLE_CLIENT_ID` and `ANSI_GOOGLE_CLIENT_SECRET` or `~/.ansi/oauth/google.json` with `client_id` and `client_secret`.
 
 ## Managing tools, accounts & health
 
@@ -83,16 +83,18 @@ ansi plugins doctor linear
 ### Manage credentials and multiple accounts
 
 ```sh
-ansi plugins connect gmail
-ansi plugins connect gmail --account work@example.com --default
+ansi plugins connect linear
+ansi plugins connect linear --account work@example.com --default
 ansi plugins connect my-api --token "$API_TOKEN"
 printf '%s' "$API_TOKEN" | ansi plugins connect my-api --token-stdin
 
-ansi plugins accounts gmail
-ansi plugins default gmail work@example.com
+ansi plugins accounts linear
+ansi plugins default linear work@example.com
 ansi plugins disconnect linear
 ansi plugins remove linear
 ```
+
+Removing a plugin keeps its OAuth accounts connected. To disconnect an account after removal, use the provider key printed by `ansi plugins remove`.
 
 ## Granting plugins to custom agents
 
@@ -101,10 +103,9 @@ The built-in interactive agent can use any ready installed plugin. Declared agen
 ```yaml
 ---
 name: Triage
-description: Summarizes incoming Linear issues and unread emails.
+description: Summarizes incoming Linear issues.
 plugins:
   linear: [read]
-  gmail: [read]
 ---
 Check new issues and draft a daily summary.
 ```

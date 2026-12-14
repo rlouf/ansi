@@ -31,8 +31,8 @@ pub enum PluginsCommand {
     )]
     Doctor(DoctorArgs),
     #[command(
-        about = "Install a bundled plugin or one from a directory, then connect it",
-        after_long_help = "Examples:\n  ansi plugins install gmail\n  ansi plugins install ./plugins/gmail --no-connect"
+        about = "Install a plugin from a local directory or YAML file, then connect it",
+        after_long_help = "Examples:\n  ansi plugins install ./plugins/my-api\n  ansi plugins install ./my-api.yaml --no-connect"
     )]
     Install(InstallArgs),
     #[command(about = "Remove an installed plugin")]
@@ -305,10 +305,10 @@ pub struct PluginNameArgs {
 #[derive(Debug, Args)]
 pub struct InstallArgs {
     #[arg(
-        value_name = "PLUGIN",
-        help = "A bundled plugin name, a directory holding plugin.yaml, or a manifest YAML file"
+        value_name = "PATH",
+        help = "A directory containing plugin.yaml or a YAML manifest file"
     )]
-    pub source: String,
+    pub source: std::path::PathBuf,
     #[arg(long, help = "Install without opening the browser to connect")]
     pub no_connect: bool,
 }

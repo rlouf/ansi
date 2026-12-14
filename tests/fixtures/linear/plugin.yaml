@@ -1,0 +1,8 @@
+name: linear
+version: 1
+description: Test issue tracker.
+mcp: https://issues.example.test/mcp
+auth:
+  scopes: [read]
+tools:
+  list_issues: read

@@ -61,7 +61,7 @@ Global flags accepted before subcommands:
 | `ansi agents` | List declared workspace agents |
 | `ansi agents graph [--dot]` | Render the agent ↔ event choreography graph |
 | `ansi plugins add <URL \| NAME -- CMD>` | Add an HTTP or stdio MCP server interactively (zero YAML) |
-| `ansi plugins install <NAME \| PATH>` | Install a bundled (`linear`, `gmail`, `drive`, `granola`) or local plugin |
+| `ansi plugins install <PATH> [--no-connect]` | Install a local YAML manifest or a directory containing `plugin.yaml` |
 | `ansi plugins list` | List installed plugins and auth readiness |
 | `ansi plugins show PLUGIN [--all]` | Inspect a plugin's tools, permissions, and accounts |
 | `ansi plugins configure PLUGIN` | Enable/disable tools or adjust `read`/`write` permissions |

@@ -15,26 +15,6 @@ mod picker;
 use super::{CliError, OutputFormat};
 pub(super) use inventory::{offline_plugin_checks, ready_mcp_plugins};
 
-/// The plugins that ship with ansi.
-pub(super) const BUNDLED: &[(&str, &str)] = &[
-    (
-        "drive",
-        include_str!("../../../../plugins/drive/plugin.yaml"),
-    ),
-    (
-        "gmail",
-        include_str!("../../../../plugins/gmail/plugin.yaml"),
-    ),
-    (
-        "granola",
-        include_str!("../../../../plugins/granola/plugin.yaml"),
-    ),
-    (
-        "linear",
-        include_str!("../../../../plugins/linear/plugin.yaml"),
-    ),
-];
-
 pub(super) use ansi_cli::cli::plugins::*;
 pub(super) fn run_plugins(args: PluginsArgs) -> Result<u8, CliError> {
     match args.command {

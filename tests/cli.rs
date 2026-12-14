@@ -3305,13 +3305,13 @@ fn plugins_cli_supports_default_account_remove_disconnect_and_workspace_plugins(
             .unwrap()
     };
 
-    // Install bundled linear without connecting, then pre-populate two accounts in the credential store.
-    let install = run_cli(&["plugins", "install", "linear", "--no-connect"]);
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/linear");
+    let install = run_cli(&["plugins", "install", source, "--no-connect"]);
     assert!(install.status.success(), "{}", stderr_of(&install));
     let store = ansi::host::plugins::CredentialStore::new(home.path().join(".ansi/credentials"));
     let key = ansi::host::plugins::ProviderKey::of(
         ansi_plugin::OAuthProvider::Mcp,
-        "https://mcp.linear.app/mcp",
+        "https://issues.example.test/mcp",
     );
     for account in ["alice@example.test", "bob@example.test"] {
         store
@@ -3320,7 +3320,7 @@ fn plugins_cli_supports_default_account_remove_disconnect_and_workspace_plugins(
                 &ansi::host::plugins::StoredCredential {
                     account: account.to_owned(),
                     provider: ansi_plugin::OAuthProvider::Mcp,
-                    server: "https://mcp.linear.app/mcp".to_owned(),
+                    server: "https://issues.example.test/mcp".to_owned(),
                     registration: ansi::host::plugins::Registration {
                         client_id: "dyn".to_owned(),
                         client_secret: None,
@@ -3350,25 +3350,30 @@ fn plugins_cli_supports_default_account_remove_disconnect_and_workspace_plugins(
     assert!(remove.status.success(), "{}", stderr_of(&remove));
     let remove_out = stdout_of(&remove);
     assert!(
-        remove_out.contains("ansi plugins disconnect mcp.linear.app"),
+        remove_out.contains("ansi plugins disconnect issues.example.test"),
         "{remove_out}"
     );
 
-    // Disconnect works both by raw provider key and by removed bundled plugin name.
+    // Once the manifest is gone, only the provider key identifies the accounts.
+    let by_name = run_cli(&[
+        "plugins",
+        "disconnect",
+        "linear",
+        "--account",
+        "bob@example.test",
+    ]);
+    assert!(!by_name.status.success());
+    assert!(stderr_of(&by_name).contains("neither an installed plugin nor a connected provider"));
     let disc_key = run_cli(&[
         "plugins",
         "disconnect",
-        "mcp.linear.app",
+        "issues.example.test",
         "--account",
         "bob@example.test",
     ]);
     assert!(disc_key.status.success(), "{}", stderr_of(&disc_key));
-    let disc_bundled = run_cli(&["plugins", "disconnect", "linear"]);
-    assert!(
-        disc_bundled.status.success(),
-        "{}",
-        stderr_of(&disc_bundled)
-    );
+    let last = run_cli(&["plugins", "disconnect", "issues.example.test"]);
+    assert!(last.status.success(), "{}", stderr_of(&last));
     assert!(store.accounts(&key).unwrap().is_empty());
 
     // Workspace plugins under <workspace>/plugins/<name> are discovered and protected from `remove`.
