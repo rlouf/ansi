@@ -19,7 +19,7 @@ use super::picker::{
     ToolPreset, apply_preset, build_picker_items, is_interactive_tty, read_secret_prompt,
     run_tool_picker,
 };
-use super::{AddArgs, AddAuthMode, BUNDLED};
+use super::{AddArgs, AddAuthMode};
 use ansi_frontend::plugins::{
     CredentialStore, ProviderKey, StoredCredential, authorize, discover, open_in_browser,
 };
@@ -119,16 +119,9 @@ fn parse_add_target(args: &AddArgs) -> Result<TargetMode, CliError> {
             explicit_name: None,
             url: first.clone(),
         }),
-        (Some(first), None) => {
-            if BUNDLED.iter().any(|(name, _)| *name == first) {
-                return Err(usage_error(format!(
-                    "{first} is a bundled plugin; run: ansi plugins install {first}"
-                )));
-            }
-            Err(usage_error(format!(
-                "expected an HTTPS/loopback URL or `-- <command>` after {first:?}\n  Example: ansi plugins add {first} https://mcp.example.com/mcp\n  Example: ansi plugins add {first} -- npx -y @modelcontextprotocol/server-example"
-            )))
-        }
+        (Some(first), None) => Err(usage_error(format!(
+            "expected an HTTPS/loopback URL or `-- <command>` after {first:?}\n  Example: ansi plugins add {first} https://mcp.example.com/mcp\n  Example: ansi plugins add {first} -- npx -y @modelcontextprotocol/server-example"
+        ))),
         (None, _) => Err(usage_error(
             "specify an MCP URL or `-- <command>`\n  Example: ansi plugins add https://mcp.linear.app/mcp\n  Example: ansi plugins add postgres --env DATABASE_URL -- npx -y @modelcontextprotocol/server-postgres",
         )),

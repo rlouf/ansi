@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use ansi_plugin::{AuthSpec, Permission, PluginName, WebhookVerify};
 
 use super::super::{CliError, session_backend_error, usage_error};
-use super::BUNDLED;
 use ansi_frontend::plugins::{
     CredentialStore, InstalledPlugin, InvalidPlugin, PluginInventory, ProviderKey,
     discover_plugin_inventory, plugins_dir, read_plugin, store::MANIFEST_FILE,
@@ -55,9 +54,6 @@ fn plugin_scope_dir(dir: &Path, project_dir: Option<&Path>) -> &'static str {
 }
 
 pub(super) fn invalid_plugin_fix_hint(invalid: &InvalidPlugin, scope: &str) -> String {
-    if BUNDLED.iter().any(|(name, _)| *name == invalid.name) {
-        return format!("ansi plugins install {}", invalid.name);
-    }
     if scope == "project" {
         return format!(
             "fix or remove {}",
@@ -91,7 +87,7 @@ pub(super) fn lookup_plugin_or_invalid(
     let path = directory()?.join(validated.as_str());
     if !path.join(MANIFEST_FILE).is_file() {
         return Err(usage_error(format!(
-            "{validated} is not installed; run: ansi plugins install {validated}"
+            "{validated} is not installed; run: ansi plugins install <PATH>"
         )));
     }
     Ok(match read_plugin(&path) {
@@ -120,7 +116,7 @@ pub(super) fn installed(name: &str) -> Result<InstalledPlugin, CliError> {
     let path = directory()?.join(name.as_str());
     if !path.join(MANIFEST_FILE).is_file() {
         return Err(usage_error(format!(
-            "{name} is not installed; run: ansi plugins install {name}"
+            "{name} is not installed; run: ansi plugins install <PATH>"
         )));
     }
     read_plugin(&path).map_err(session_backend_error)
@@ -139,14 +135,6 @@ pub(super) fn resolve_provider_key(
                 plugin.manifest.name
             ))),
         };
-    }
-    for (bundled_name, manifest_source) in BUNDLED {
-        if *bundled_name == name
-            && let Ok(manifest) = ansi_plugin::parse_manifest(manifest_source.as_bytes())
-            && let Some(key) = key_of(&manifest)
-        {
-            return Ok((key, (*bundled_name).to_owned()));
-        }
     }
     if let Some(candidate) = ProviderKey::parse(name) {
         let providers = store.providers().map_err(session_backend_error)?;

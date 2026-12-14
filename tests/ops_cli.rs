@@ -384,10 +384,10 @@ fn cli_doctor_reports_workspace_health() {
         "not frontmatter\n",
     )
     .unwrap();
-    fs::create_dir_all(env.home.path().join(".ansi/plugins/gmail")).unwrap();
+    fs::create_dir_all(env.home.path().join(".ansi/plugins/linear")).unwrap();
     fs::write(
-        env.home.path().join(".ansi/plugins/gmail/plugin.yaml"),
-        include_str!("../plugins/gmail/plugin.yaml"),
+        env.home.path().join(".ansi/plugins/linear/plugin.yaml"),
+        include_str!("fixtures/linear/plugin.yaml"),
     )
     .unwrap();
     let warn_out = env.cmd().args(["doctor", "--json"]).output().unwrap();
@@ -400,7 +400,7 @@ fn cli_doctor_reports_workspace_health() {
         .unwrap();
     assert_eq!(warn_plugins["status"], "warn");
     assert!(
-        warn_plugins["detail"].as_str().unwrap().contains("gmail"),
+        warn_plugins["detail"].as_str().unwrap().contains("linear"),
         "{warn_plugins}"
     );
     let warn_skills = warn_checks

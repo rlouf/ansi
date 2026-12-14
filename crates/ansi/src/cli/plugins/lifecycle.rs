@@ -10,7 +10,7 @@ use super::auth::connect;
 use super::inventory::{
     available_plugin_inventory, credentials, directory, key_of, static_token_env_set, workspace_dir,
 };
-use super::{BUNDLED, cache, picker};
+use super::{cache, picker};
 use ansi_frontend::plugins::{
     read_plugin,
     store::{HELP_FILE, MANIFEST_FILE},
@@ -24,7 +24,7 @@ pub(super) enum AfterInstall {
     Stop,
 }
 
-pub(super) fn install(source: &str, then: AfterInstall) -> Result<u8, CliError> {
+pub(super) fn install(source: &Path, then: AfterInstall) -> Result<u8, CliError> {
     let target = PluginSource::resolve(source)?.write_into(&directory()?)?;
     let plugin = read_plugin(&target).map_err(session_backend_error)?;
     let name = plugin.manifest.name.as_str().to_owned();
@@ -96,16 +96,17 @@ struct PluginSource {
 }
 
 impl PluginSource {
-    /// A directory holding a manifest, a single YAML manifest file, or the name of a bundled plugin.
-    fn resolve(source: &str) -> Result<Self, CliError> {
-        let path = Path::new(source);
+    fn resolve(path: &Path) -> Result<Self, CliError> {
         if path.join(MANIFEST_FILE).is_file() {
             return Self::from_directory(path);
         }
         if path.is_file() {
             return Self::from_file(path);
         }
-        Self::bundled(source)
+        Err(usage_error(format!(
+            "{}: expected a manifest file or a directory containing {MANIFEST_FILE}",
+            path.display()
+        )))
     }
 
     fn from_file(path: &Path) -> Result<Self, CliError> {
@@ -138,24 +139,6 @@ impl PluginSource {
             manifest,
             help,
         })
-    }
-
-    fn bundled(name: &str) -> Result<Self, CliError> {
-        let mut names = Vec::new();
-        for (bundled_name, manifest) in BUNDLED {
-            if *bundled_name == name {
-                return Ok(Self {
-                    name: (*bundled_name).to_owned(),
-                    manifest: (*manifest).to_owned(),
-                    help: None,
-                });
-            }
-            names.push(*bundled_name);
-        }
-        Err(usage_error(format!(
-            "{name} is neither a directory with {MANIFEST_FILE} nor a bundled plugin ({})",
-            names.join(", ")
-        )))
     }
 
     /// Writes the files under `root` and returns the plugin's directory.
@@ -223,9 +206,7 @@ pub(super) fn remove(name: &str) -> Result<u8, CliError> {
                 )));
             }
         }
-        return Err(usage_error(format!(
-            "{validated} is not installed; run: ansi plugins install {validated}"
-        )));
+        return Err(usage_error(format!("{validated} is not installed")));
     }
     let parsed = read_plugin(&global_path).ok();
     fs::remove_dir_all(&global_path)?;

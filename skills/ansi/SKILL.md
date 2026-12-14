@@ -72,9 +72,9 @@ Identify the service, the specific operation and which agent needs it.
 Run `ansi plugins list` and inspect existing definitions with
 `ansi plugins show NAME`. Choose the simplest fit.
 
-- **Bundled service.** For Linear, run `ansi plugins install linear --no-connect`
-  if missing, then have the user complete `ansi plugins connect linear` privately.
-  Other bundled names are `gmail`, `drive` and `granola`.
+- **Existing manifest.** Review the local YAML file and run
+  `ansi plugins install PATH --no-connect`. If authentication is required,
+  have the user complete `ansi plugins connect NAME` privately.
 - **Existing MCP server.** Run `ansi plugins add NAME URL --read-only` with
   the trusted HTTP endpoint. Add `--project` for a shared definition in
   `plugins/NAME/plugin.yaml`. For a local server, use

@@ -337,7 +337,7 @@ Skills put detailed instructions within reach of the agent. With no `skills` lis
 
 Imagine the checklist now says to look up the issue that changed the release policy. Our declared reviewer starts without plugin grants. The checklist by itself gives it no access to the tracker.
 
-If you use Linear, you can optionally run `ansi plugins install linear` on the host, connect your account, and inspect the tool classifications with `ansi plugins show linear`. Add the following to the reviewer’s header only if you want it to have that access.
+If you use Linear, run `ansi plugins add linear https://mcp.linear.app/mcp --read-only` on the host and connect your account. Inspect the tool classifications with `ansi plugins show linear`. Add the following to the reviewer’s header only if you want it to have that access.
 
 ```yaml
 plugins:

@@ -625,13 +625,40 @@ fn plugins_add_stdio_and_top_level_ansi_doctor_reports_plugin_readiness() {
 }
 
 #[test]
+fn plugins_install_requires_a_local_path() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    for name in ["drive", "gmail", "granola", "linear"] {
+        let install = ansi_cmd(&home, &workspace)
+            .args(["plugins", "install", name, "--no-connect"])
+            .output()
+            .unwrap();
+        assert!(!install.status.success(), "{name}");
+        let err = stderr_of(&install);
+        assert!(
+            err.contains("expected a manifest file or a directory"),
+            "{err}"
+        );
+    }
+    let add = ansi_cmd(&home, &workspace)
+        .args(["plugins", "add", "linear"])
+        .output()
+        .unwrap();
+    assert!(!add.status.success());
+    assert!(stderr_of(&add).contains("expected an HTTPS/loopback URL"));
+}
+
+#[test]
 fn plugins_list_reports_oauth_states_and_untrusted_workspace_stdio_and_remove_clears_cache() {
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
 
-    // Install bundled linear (OAuth2, requires `read` scope).
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/linear/plugin.yaml"
+    );
     let install = ansi_cmd(&home, &workspace)
-        .args(["plugins", "install", "linear", "--no-connect"])
+        .args(["plugins", "install", source, "--no-connect"])
         .output()
         .unwrap();
     assert!(install.status.success(), "{}", stderr_of(&install));
@@ -660,7 +687,7 @@ fn plugins_list_reports_oauth_states_and_untrusted_workspace_stdio_and_remove_cl
     let store = ansi::host::plugins::CredentialStore::new(home.path().join(".ansi/credentials"));
     let key = ansi::host::plugins::ProviderKey::of(
         ansi_plugin::OAuthProvider::Mcp,
-        "https://mcp.linear.app/mcp",
+        "https://issues.example.test/mcp",
     );
     let write_acct = |account: &str, scopes: &[&str]| {
         store
@@ -669,7 +696,7 @@ fn plugins_list_reports_oauth_states_and_untrusted_workspace_stdio_and_remove_cl
                 &ansi::host::plugins::StoredCredential {
                     account: account.to_owned(),
                     provider: ansi_plugin::OAuthProvider::Mcp,
-                    server: "https://mcp.linear.app/mcp".to_owned(),
+                    server: "https://issues.example.test/mcp".to_owned(),
                     registration: ansi::host::plugins::Registration {
                         client_id: "dyn".to_owned(),
                         client_secret: None,
@@ -783,13 +810,17 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
         .unwrap();
     assert!(add.status.success(), "{}", stderr_of(&add));
 
-    // 2. Plant an outdated bundled `linear` manifest with removed `skill:` field
+    // 2. Plant an outdated `linear` manifest with removed `skill:` field
     //    and a broken custom plugin manifest.
     let stale_linear = home.path().join(".ansi/plugins/linear");
+    let fix = format!(
+        "fix {} or run: ansi plugins remove linear",
+        stale_linear.join("plugin.yaml").display()
+    );
     fs::create_dir_all(&stale_linear).unwrap();
     fs::write(
         stale_linear.join("plugin.yaml"),
-        "name: linear\nversion: 1\ndescription: Old Linear.\nskill: SKILL.md\nmcp: https://mcp.linear.app/mcp\ntools:\n  list_issues: read\n",
+        "name: linear\nversion: 1\ndescription: Old Linear.\nskill: SKILL.md\nmcp: https://issues.example.test/mcp\ntools:\n  list_issues: read\n",
     )
     .unwrap();
     let broken_custom = home.path().join(".ansi/plugins/broken-custom");
@@ -810,7 +841,7 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
     assert!(
         list_text.contains("linear")
             && list_text.contains("invalid manifest")
-            && list_text.contains("ansi plugins install linear"),
+            && list_text.contains(&fix),
         "{list_text}"
     );
     assert!(
@@ -830,7 +861,7 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
     let linear_row = entries.iter().find(|e| e["name"] == "linear").unwrap();
     assert_eq!(linear_row["auth_status"], "invalid_manifest");
     assert_eq!(linear_row["auth_ok"], false);
-    assert_eq!(linear_row["fix"], "ansi plugins install linear");
+    assert_eq!(linear_row["fix"], fix);
 
     // 4. `ansi plugins doctor` checks valid plugins live AND reports invalid ones inline.
     let doctor = ansi_cmd(&home, &workspace)
@@ -849,7 +880,7 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
     let linear_doc = reports.iter().find(|r| r["name"] == "linear").unwrap();
     assert_eq!(linear_doc["status"], "error");
     assert_eq!(linear_doc["auth_status"], "invalid_manifest");
-    assert_eq!(linear_doc["fix"], "ansi plugins install linear");
+    assert_eq!(linear_doc["fix"], fix);
 
     // Targeted `ansi plugins doctor linear --json` also emits structured JSON.
     let one_doc = ansi_cmd(&home, &workspace)
@@ -859,7 +890,7 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
     assert!(!one_doc.status.success());
     let one_json: Value = serde_json::from_str(&stdout_of(&one_doc)).unwrap();
     assert_eq!(one_json["ok"], false);
-    assert_eq!(one_json["plugins"][0]["fix"], "ansi plugins install linear");
+    assert_eq!(one_json["plugins"][0]["fix"], fix);
 
     // 5. Top-level `ansi doctor --json` surfaces the invalid manifests as an error.
     let top_doc = ansi_cmd(&home, &workspace)
@@ -881,10 +912,7 @@ fn plugins_list_doctor_and_remove_handle_invalid_manifests_inline() {
         .unwrap();
     assert_eq!(plugins_check["status"], "error", "{plugins_check}");
     assert!(
-        plugins_check["detail"]
-            .as_str()
-            .unwrap()
-            .contains("ansi plugins install linear"),
+        plugins_check["detail"].as_str().unwrap().contains(&fix),
         "{plugins_check}"
     );
 

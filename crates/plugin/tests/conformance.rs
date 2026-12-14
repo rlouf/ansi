@@ -16,6 +16,7 @@ tools:
   create_item: write
 "#;
     let manifest = parse_manifest(source).unwrap();
+    assert_eq!(manifest.version, MANIFEST_VERSION);
     assert_eq!(manifest.mcp_url(), Some("https://example.test/mcp"));
     assert_eq!(
         manifest.auth.as_ref(),
@@ -51,22 +52,6 @@ tools:
     );
     assert!(catalogue.get("search").is_some());
     assert_eq!(catalogue.names(), vec!["search"]);
-}
-
-#[test]
-fn bundled_plugins_use_version_1_manifests() {
-    for bytes in [
-        include_bytes!("../../../plugins/gmail/plugin.yaml").as_slice(),
-        include_bytes!("../../../plugins/drive/plugin.yaml"),
-        include_bytes!("../../../plugins/linear/plugin.yaml"),
-        include_bytes!("../../../plugins/granola/plugin.yaml"),
-    ] {
-        let manifest = parse_manifest(bytes).unwrap();
-        assert_eq!(manifest.version, MANIFEST_VERSION);
-        assert_eq!(manifest.version, 1);
-        assert!(manifest.mcp.is_some());
-        assert!(!manifest.tools.is_empty());
-    }
 }
 
 const GMAIL: &str = r#"
