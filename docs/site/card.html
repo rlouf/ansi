@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ansi social card</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; padding: 64px 68px; color: black; background: white; font-family: Arial, sans-serif }
+  header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 32px; border-bottom: 2px solid }
+  header, .meta { font: 24px "Liberation Mono", monospace; letter-spacing: .04em; text-transform: uppercase }
+  main { height: 426px; display: flex; justify-content: space-between; align-items: center }
+  article { width: 620px }
+  h1 { margin: 0; letter-spacing: -.055em; line-height: 1.01; text-wrap: balance }
+  p { margin: 30px 0 0; font-size: 34px; letter-spacing: -.023em; line-height: 1.25; max-width: 580px; text-wrap: balance }
+  .meta { margin-top: 40px; font-size: 23px }
+  svg { width: 392px; overflow: visible }
+  svg:not([data-cover="home"]) .prompt,
+  svg:not([data-cover="book"]) .bookmark,
+  svg:not([data-cover="reference"]) .search { display: none }
+</style>
+<header><img width="168" height="56" alt="ansi" src="../logo/ansi-wordmark-black.svg"><span></span></header>
+<main>
+  <article><h1></h1><p></p></article>
+  <svg viewBox="0 0 400 380" xmlns="http://www.w3.org/2000/svg">
+    <g stroke="black" stroke-width="4" stroke-linejoin="round">
+      <path d="M7 137 177 44 394 166V235L224 332 7 211Z"/>
+      <path d="M227 258 387 168V225L227 315Z" fill="white"/>
+      <path d="m244 269 140-79 M252 287l54-30 M314 250l72-41" stroke-width="2" fill="none"/>
+      <path d="M8 135 178 40 395 161 225 257Z" fill="#e35a26"/>
+      <path d="M28 124l217 122" stroke-width="3"/>
+      <path d="M8 135v71l217 121v-70Z"/>
+      <path d="M39 162v44m11-38v44m101 11v44m11-38v44m11-38v44m10-38v44" stroke="white" stroke-width="4"/>
+    </g>
+    <g transform="matrix(.85 -.48 .775 .432 8 135)">
+      <path class="prompt" d="m49 94 48 46-48 46m62 0h62" fill="none" stroke="black" stroke-width="17"/>
+      <path class="bookmark" d="M66 74h88v132l-44-35-44 35z"/>
+      <g class="search" stroke="black" stroke-width="16" fill="none">
+        <circle cx="95" cy="122" r="44"/>
+        <path d="m126 153 46 46"/>
+      </g>
+      <text x="109" y="185" text-anchor="middle" font-family="Arial,sans-serif" font-weight="bold" font-size="134" letter-spacing="-8"></text>
+      <path d="M45 24h130M45 254h130" fill="none" stroke="black" stroke-width="4"/>
+    </g>
+  </svg>
+</main>
+<script>
+  function render({title, subtitle, number, kind}) {
+    document.querySelector("header span").textContent = number ? "The ansi Book" : "rlouf.github.io/ansi"
+    document.querySelector("svg").dataset.cover = kind
+    document.querySelector("svg text").textContent = number
+    const heading = document.querySelector("h1")
+    const caption = document.querySelector("p")
+    heading.textContent = title
+    caption.textContent = subtitle
+    caption.className = number ? "meta" : ""
+    const article = document.querySelector("article")
+    for (let size = 100; size >= 52; size--) {
+      heading.style.fontSize = size + "px"
+      if (article.scrollWidth <= article.clientWidth && heading.offsetHeight <= 265 && article.offsetHeight <= 360) return
+    }
+    throw Error("Card text doesn't fit: " + title)
+  }
+</script>
+</html>

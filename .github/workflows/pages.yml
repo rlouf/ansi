@@ -29,10 +29,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install documentation tools
-        run: python -m pip install -r docs/site/requirements.txt playwright==1.62.0
+        run: python -m pip install -r docs/site/requirements.txt
       - name: Build the static site
         run: python docs/site/build.py
-      - name: Test links, layout and search under /ansi/
+      - name: Test links, layout, social cards and search under /ansi/
         run: python docs/site/test_site.py
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

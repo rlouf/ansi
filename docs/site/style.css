@@ -46,7 +46,7 @@ h1 { font-size: clamp(42px, 6vw, 72px); letter-spacing: -.05em }
 p { margin: 0 0 20px; text-wrap: pretty }
 .lead { font-size: 24px; line-height: 1.42; letter-spacing: -.012em }
 article { min-width: 0; overflow-wrap: anywhere }
-h3, h4 {
+h3, h4, .chapter article h2 {
   font-size: 26px;
   margin: 32px 0 12px;
   letter-spacing: -.025em;
@@ -100,7 +100,7 @@ pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
 .home li a[href^="https:"]::after { content: " ↗"; font: 15px var(--mono) }
 .home li span { display: block; font-size: 16px; color: var(--muted) }
 
-/* Continuous reading and print edition */
+/* Book, individual chapters and print edition */
 .book { max-width: 800px; padding-inline: clamp(18px, 5vw, 48px); line-height: 1.58 }
 .book h1 { font-size: clamp(42px, 7vw, 72px) }
 #contents { display: grid; grid-template-columns: 32% 1fr; margin: 40px 0 }
@@ -109,10 +109,18 @@ pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
 #contents ol { list-style: decimal-leading-zero; padding-left: 32px; font-size: 18px }
 #contents li { padding-left: 6px; margin-bottom: 5px }
 #contents li::marker, figcaption, footer { font: 13px/1.5 var(--mono); color: var(--muted) }
-.book article { padding-top: 48px }
-.meta { color: var(--muted); font-size: 13px }
-.book article h2 { margin: 12px 0 24px; font-size: clamp(36px, 5vw, 52px) }
-.book article h2 + p { font-size: 1.14em; line-height: 1.42 }
+.book:not(.chapter) article { padding-top: 48px }
+.meta {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.meta a { text-decoration: underline; text-underline-offset: 3px }
+.book .chapter-title { margin: 12px 0 24px; font-size: clamp(36px, 5vw, 52px) }
+.book .chapter-title + p { font-size: 1.14em; line-height: 1.42 }
 figure { margin: 28px 0 }
 .book pre { white-space: pre-wrap; font-size: clamp(13px, 2vw, 16px); margin: 0 }
 figcaption { margin-top: 8px }
@@ -218,18 +226,18 @@ tr:target td:first-child { padding-left: 6px }
   .reference h2 { font-size: 30px }
 }
 @media print {
-  header, footer, #index, .start { display: none }
+  header, footer, #index, .start, .meta a { display: none }
   body, .book { max-width: none; padding: 0; font-size: 11pt; line-height: 1.4 }
   main, .reference main, #contents { margin: 0 }
   .reference main { display: block }
   #contents :is(h2, ol) { padding-block: 5pt; font-size: 10pt }
   #contents li { margin: 0 }
-  .book article { break-before: page; padding: 0 }
-  .book article h2 { font-size: 26pt; margin: 4pt 0 10pt }
-  .book article h2 + p, .lead { font-size: 12pt }
+  .book:not(.chapter) article { break-before: page; padding: 0 }
+  .book .chapter-title { font-size: 26pt; margin: 4pt 0 10pt }
+  .book .chapter-title + p, .lead { font-size: 12pt }
   article p { margin-bottom: 9pt }
-  h3, h4 { font-size: 15pt; margin-top: 12pt }
-  h2, h3, h4, .meta { break-after: avoid }
+  h3, h4, .chapter article h2 { font-size: 15pt; margin-top: 12pt }
+  h1, h2, h3, h4, .meta { break-after: avoid }
   tr, figure, blockquote { break-inside: avoid }
   figure, blockquote { margin-block: 9pt }
   table { font-size: 10pt }
