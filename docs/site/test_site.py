@@ -155,6 +155,11 @@ def check_home(page, base):
     assert response.status == 200 and response.url == base + filename
     assert response.text() == f"google-site-verification: {filename}"
 
+    bing = Path(__file__).with_name("BingSiteAuth.xml")
+    response = page.request.get(base + bing.name)
+    assert response.status == 200 and response.url == base + bing.name
+    assert response.body() == bing.read_bytes()
+
 
 def check_book(page, base):
     page.goto(base)

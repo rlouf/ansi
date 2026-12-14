@@ -587,7 +587,7 @@ if __name__ == "__main__":
     render_cards(pages)
     ET.indent(sitemap)
     ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
-    for asset in ("style.css", "book.js", "search.js", "google943dee6d165470c1.html"):
+    for asset in ("style.css", "book.js", "search.js", "google943dee6d165470c1.html", "BingSiteAuth.xml"):
         copyfile(HERE / asset, OUT / asset)
     for asset in ("ansi-wordmark-black.svg", "ansi-symbol-black.svg"):
         copyfile(ROOT / "docs/logo" / asset, OUT / asset)
