@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ansi-runtime"
-version = "0.1.0"
-description = "Async Python client for an existing ansi agent runtime"
+version = "0.1.1"
+description = "ansi is an open-source runtime for AI agents. This package provides its async Python client."
 requires-python = ">=3.10"
 readme = "README.md"
 license = "Apache-2.0"
