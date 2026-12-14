@@ -22,6 +22,7 @@ class Page(HTMLParser):
         super().__init__()
         self.canonicals = []
         self.directives = []
+        self.articles = []
         self.paragraphs = []
         self.in_paragraph = False
         self.in_head = False
@@ -35,6 +36,8 @@ class Page(HTMLParser):
             self.canonicals.append(attrs.get("href"))
         if tag == "meta" and attrs.get("name", "").lower() in ROBOTS_NAMES:
             self.directives.append(attrs.get("content", ""))
+        if tag == "article" and "id" in attrs:
+            self.articles.append(attrs["id"])
         if tag == "p":
             self.in_paragraph = True
 
@@ -56,7 +59,7 @@ def fetch(url, agent):
         return response.headers, response.read()
 
 
-def check_robots(agent):
+def read_robots(agent):
     # The origin's robots.txt governs all GitHub Pages projects on this host.
     url = urljoin(PUBLIC, "/robots.txt")
     try:
@@ -68,15 +71,19 @@ def check_robots(agent):
         raise
     rules = RobotFileParser()
     rules.parse(body.decode("utf-8-sig").splitlines())
-    for path in (*ROUTES, "sitemap.xml"):
-        assert rules.can_fetch(agent, PUBLIC + path), (agent, "blocked by robots.txt", path)
+    return rules
 
 
-def check_indexing(base, agent="ansi-site-test"):
+def check_indexing(base, agent="ansi-site-test", rules=None):
+    def get(path):
+        if rules:
+            assert rules.can_fetch(agent, PUBLIC + path), (agent, "blocked by robots.txt", path)
+        return fetch(base + path, agent)
+
     # Compare against the public routes even when serving a local preview.
-    for path in ROUTES:
+    def check_page(path):
         url = base + path
-        headers, body = fetch(url, agent)
+        headers, body = get(path)
         assert headers.get_content_type() == "text/html", url
         page = Page()
         page.feed(body.decode("utf-8"))
@@ -85,8 +92,18 @@ def check_indexing(base, agent="ansi-site-test"):
         assert page.canonicals == [PUBLIC + path], (url, page.canonicals)
         for directive in page.directives + headers.get_all("X-Robots-Tag", []):
             assert not re.search(r"\b(noindex|none)\b", directive, re.I), (url, directive)
+        return page
 
-    _, body = fetch(base + "sitemap.xml", agent)
+    pages = {path: check_page(path) for path in ROUTES}
+    chapters = pages["book/"].articles
+    assert chapters and len(chapters) == len(set(chapters)), chapters
+    for slug in chapters:
+        assert re.fullmatch(r"[a-z0-9_-]+", slug), slug
+        path = f"book/{slug}/"
+        pages[path] = check_page(path)
+        assert pages[path].articles == [slug], path
+
+    _, body = get("sitemap.xml")
     root = ET.fromstring(body)
     assert root.tag == NS + "urlset", root.tag
     locations = []
@@ -94,11 +111,11 @@ def check_indexing(base, agent="ansi-site-test"):
         locs = entry.findall(NS + "loc")
         assert entry.tag == NS + "url" and len(locs) == 1 and locs[0].text, ET.tostring(entry)
         locations.append(locs[0].text)
-    assert sorted(locations) == sorted(PUBLIC + path for path in ROUTES), locations
+    assert sorted(locations) == sorted(PUBLIC + path for path in pages), locations
     print(f"{agent}: checked {len(locations)} canonical pages and sitemap.xml at {base}")
+    return list(pages)
 
 
 if __name__ == "__main__":
     for crawler in CRAWLERS:
-        check_robots(crawler)
-        check_indexing(PUBLIC, crawler)
+        check_indexing(PUBLIC, crawler, read_robots(crawler))
