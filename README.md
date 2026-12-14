@@ -201,7 +201,7 @@ ansi run claude                   # or run Claude Code inside ansi's sandboxed V
 **New to ansi?** Follow the 10-minute **[Quickstart Tour](docs/quickstart.md)**.
 
 **Using Codex or Claude Code?** [Install the optional ansi skill](skills/README.md)
-to help your coding agent configure ansi, start background work and recover sessions in another project.
+to set up a project from scratch, build a plugin or run a background review.
 
 **Coming from Claude Code, Codex CLI, or Cursor?** Read **[Coming from Other Harnesses](docs/coming-from-other-harnesses.md)** to see how concepts map over and how to use your existing harness inside ansi.
 

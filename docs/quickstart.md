@@ -183,7 +183,7 @@ You can inspect any past session by name, ID, or short ID prefix (`ansi show tes
 Now that you've seen the core loop, pick where you want to go next:
 
 - **Understand the design & benefits:** Read [How ansi Works](how-ansi-thinks.md).
-- **Use ansi from Codex or Claude Code.** [Install the optional ansi skill](../skills/README.md) in a project to help your coding agent launch and recover ansi sessions.
+- **Build with Codex or Claude Code.** [Install the optional ansi skill](../skills/README.md) to create a project, write your first agent and give it a custom tool.
 - **Coming from Claude Code, Codex, or Cursor?** Read [Coming from Other Harnesses](coming-from-other-harnesses.md) — including how to run `ansi run claude` or `ansi run codex` inside ansi's sandboxed VM.
 - **Connect external services (Linear, Gmail, Postgres, any MCP server):** Read [Plugins & External Tools](plugins.md).
 - **Customize your project's VM & toolchain (`ansi.toml`):** Run `ansi init --project` and see [Models & Workspace Environment](models-and-environment.md).
