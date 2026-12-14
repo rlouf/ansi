@@ -8,7 +8,7 @@
 
 **A place for agents to live.**
 
-[Documentation](https://rlouf.github.io/ansi/) · [The ansi Book](https://rlouf.github.io/ansi/book/) · [Searchable reference](https://rlouf.github.io/ansi/reference/)
+[Documentation](https://rlouf.github.io/ansi/) · [The ansi Book](https://rlouf.github.io/ansi/book/) · [Task guides](https://rlouf.github.io/ansi/guides/) · [Searchable reference](https://rlouf.github.io/ansi/reference/)
 
 ansi is an open-source agent runtime. It provides the environment in which
 agents execute: an isolated Linux

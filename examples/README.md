@@ -10,8 +10,13 @@ this directory is validated in CI against ansi's own parsers.
 | **[pr-triage-automation](pr-triage-automation/)** | Event-driven multi-agent choreography (`subscribes:` + `where:` filters), schema-validated structured `output:` auto-publishing, named `locks:`, optional `[http]` ingress, and a declarative HMAC-SHA256 webhook plugin |
 | **[coach-and-mounts](coach-and-mounts/)** | Plan 9 declarative agent mounts (`/agents/<slug>/`), weekly cron `schedules:`, directory-backed `bin/` helpers, and private agent skills |
 | **[manager-and-reports](manager-and-reports/)** | A manager that fans out to three child sessions and parks on `/events/wait --all '[{"children": "all"}]'`, a standing watch (`/mailbox/watch`) that keeps what arrives in the meantime, and `jobs:` limits |
+| **[python-client](python-client/)** | [Recover a turn in a second process](../docs/guides/python-reconnect.md) or [connect an application backend](../docs/guides/python-backend.md) using the Python SDK. |
 
 ## Trying an example
+
+Follow a guide to [schedule the coach](../docs/guides/schedule-an-agent.md)
+or [trace a manager and its children](../docs/guides/coordinate-agents.md)
+using local events.
 
 Run `ansi doctor` inside any example directory to inspect its configuration,
 agents, skills, and hooks without starting a turn:

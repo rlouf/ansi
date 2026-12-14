@@ -11,7 +11,17 @@ Read [The ansi Book](book.md) from start to finish, or visit the
 - **[How ansi Works](how-ansi-thinks.md)** — A high-level overview of the core ideas (VM isolation, durable sessions, one tool, files as interfaces) and how each one benefits you.
 - **[Coming from Other Harnesses](coming-from-other-harnesses.md)** — Moving from Claude Code, Codex CLI, Cursor, or another agent? See how concepts map over — or run Claude Code and Codex *inside* ansi's sandbox right away.
 
-## Guides
+## Task guides
+
+- [Run an agent in the background](guides/background-sessions.md)
+- [Run Codex CLI in a Linux microVM](guides/sandbox-codex.md)
+- [Grant read-only access to MCP tools](guides/read-only-mcp.md)
+- [Recover a specific turn from Python](guides/python-reconnect.md)
+- [Call an agent from a Python backend](guides/python-backend.md)
+- [Run an agent on a schedule](guides/schedule-an-agent.md)
+- [Coordinate agents with a local event](guides/coordinate-agents.md)
+
+## Reference
 
 - **[Python SDK](../sdk/python/README.md)** — Submit work from an application and reconnect to a particular turn.
 - **[Remote runtime](remote-runtime.md)** — Connect a CLI or editor to a provisioned workspace.

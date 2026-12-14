@@ -4,7 +4,7 @@ const entries = [];
 const clean = node => node.textContent.trim().replace(/\s+/g, " ");
 
 function entry(node, title, context, body = "") {
-  const item = { id: node.id, title, context, body };
+  const item = { href: node.getAttribute("href") || "#" + node.id, title, context, body };
   entries.push(item);
   return item;
 }
@@ -23,6 +23,11 @@ for (const guide of document.querySelectorAll("article section")) {
       section.body += " " + clean(node);
     }
   }
+}
+
+for (const item of document.querySelectorAll("[data-task]")) {
+  const link = item.querySelector("a");
+  entry(link, clean(link), "Task guides", clean(item.querySelector("span")));
 }
 
 const input = document.getElementById("search");
@@ -59,7 +64,7 @@ function search() {
     : "No results. Try a command, setting or path.";
   for (const { item, rank } of hits.sort((a, b) => a.rank - b.rank)) {
     const link = document.createElement("a");
-    link.href = "#" + item.id;
+    link.href = item.href;
     link.textContent = item.title;
     const detail = document.createElement("small");
     detail.textContent = item.context;

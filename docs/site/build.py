@@ -54,6 +54,23 @@ GUIDES = {
                   "Run your coding CLI inside ansi or connect an editor through ACP."),
 }
 KEYS = {ROOT / path: key for key, (_, path, _) in GUIDES.items()}
+TASKS = {
+    "background-sessions": ("Run an agent in the background",
+                            "Disconnect, steer a named session, borrow its shell and collect the answer."),
+    "sandbox-codex": ("Run Codex CLI in a Linux microVM",
+                      "Check which files the sandbox can edit and how Codex reaches its model."),
+    "read-only-mcp": ("Grant read-only access to MCP tools",
+                      "Connect a service on the host and check which tools one agent can use."),
+    "python-reconnect": ("Recover a specific turn from Python",
+                         "Save a receipt, retry a lost reply and collect the original answer after a follow-up."),
+    "python-backend": ("Call an agent from a Python backend",
+                       "Connect over a Unix socket or SSH tunnel, track progress and cancel on timeout."),
+    "schedule-an-agent": ("Run an agent on a schedule",
+                          "Test a weekly cron job, set its timezone and find the result."),
+    "coordinate-agents": ("Coordinate agents with a local event",
+                          "Follow a manager, three child sessions, a mailbox watch and a deadline."),
+}
+TASK_DIR = ROOT / "docs/guides"
 
 
 @dataclass
@@ -117,7 +134,11 @@ def destination(path, href):
         key = KEYS[target]
         section = f"#{key}-{url.fragment}" if url.fragment else ""
         return f"{SITE}reference/{key}/{section}"
+    if target.parent == TASK_DIR and target.stem in TASKS and target.suffix == ".md":
+        return f"{SITE}guides/{target.stem}/{suffix}"
     if target == BOOK:
+        if url.fragment in DESCRIPTIONS:
+            return f"{SITE}book/{url.fragment}/"
         return SITE + "book/" + suffix
     if not target.exists():
         raise ValueError(f"{path}: missing link target {target}")
@@ -293,17 +314,18 @@ def book(doc, source):
     return index, continuous, pages
 
 
-def guide_page(key, title, description, section, source):
+def guide_page(key, title, description, section, source, collection="reference"):
     doc = nested_copy(section)
     doc.tag = "article"
     outline = ET.Element("nav", {"aria-label": "On this page"})
     for node in doc:
-        if node.tag in ("h2", "h3", "h4"):
+        if collection == "reference" and node.tag in ("h2", "h3", "h4"):
             node.tag = "h" + str(int(node.tag[1]) - 1)
-            if node.tag == "h2":
-                ET.SubElement(outline, "a", href="#" + node.get("id")).text = text(node)
+        if node.tag == "h2":
+            ET.SubElement(outline, "a", href="#" + node.get("id")).text = text(node)
     nav = ET.Element("nav", {"class": "meta", "aria-label": "Guide"})
-    ET.SubElement(nav, "a", href="../").text = "← Search reference"
+    back = "← Search reference" if collection == "reference" else "← All guides"
+    ET.SubElement(nav, "a", href="../").text = back
     ET.SubElement(nav, "a", href=f"../{key}.md").text = "Markdown ↗"
     doc.insert(0, nav)
     compact = ET.Element("details", {"class": "outline"})
@@ -311,8 +333,8 @@ def guide_page(key, title, description, section, source):
     compact.append(outline)
     doc.insert(2, compact)
     return Page(
-        route=f"reference/{key}/",
-        title=f"{title} — ansi reference",
+        route=f"{collection}/{key}/",
+        title=f"{title} — ansi {collection}",
         description=description,
         body=f"""
     <aside id="index">
@@ -323,6 +345,24 @@ def guide_page(key, title, description, section, source):
         card_title=title,
         markdown=source,
     )
+
+
+def task_pages():
+    for key, (title, description) in TASKS.items():
+        doc, source = read(TASK_DIR / f"{key}.md")
+        doc.set("data-guide", key)
+        for heading in doc.findall("h2"):
+            permalink(heading, slug(text(heading)))
+        yield guide_page(key, title, description, doc, source, "guides")
+
+
+def task_links(base):
+    listing = ET.Element("ul", {"class": "tasks"})
+    for key, (title, description) in TASKS.items():
+        item = ET.SubElement(listing, "li", {"data-task": key})
+        ET.SubElement(item, "a", href=f"{base}guides/{key}/").text = title
+        ET.SubElement(item, "span").text = description
+    return html(listing)
 
 
 def reference():
@@ -358,12 +398,16 @@ def reference():
       <input hidden type="search" id="search" aria-label="Search the reference"
              placeholder="Search the reference" autocomplete="off" aria-controls="results">
       <div role="status" id="status"></div>
-      <nav id="topics" aria-label="Topics">{''.join(topics)}</nav>
+      <nav id="topics" aria-label="Topics">{''.join(topics)}<a href="#guides">Task guides</a></nav>
       <nav id="results" aria-label="Search results" hidden></nav>
     </aside>
     <article>
       <h1>ansi reference</h1>
       {''.join(guides)}
+      <nav aria-label="Task guides">
+        <h2 id="guides">Task guides</h2>
+        {task_links("../")}
+      </nav>
     </article>
     <a class="index-link" href="#index">↑ Index</a>
     <script defer src="../search.js"></script>"""
@@ -405,10 +449,14 @@ def write_page(page, *, print_edition=False):
         nav = f'<a href="{base}reference/">Reference</a>'
         nav += ('<a href="../#contents">Contents ↑</a>' if page.chapter_number
                 else '<a href="#contents">Contents ↓</a>')
+    elif name == "guides":
+        nav = f'<a href="{base}book/">Book</a><a href="{base}reference/">Reference</a>'
     else:
         nav = f'<a href="{base}book/">Book</a>' if name == "reference" else ""
         nav += f'<a href="{REPO}">GitHub ↗</a>'
     classes = name
+    if name == "guides":
+        classes += " reference" if page.markdown else " home"
     alternate = ""
     if page.markdown:
         classes += " chapter" if page.chapter_number else " guide"
@@ -461,14 +509,19 @@ def write_page(page, *, print_edition=False):
     return canonical
 
 
-def write_indexes(book_text, guides):
-    overview = (HERE / "llms.txt").read_text(encoding="utf-8").replace("{site}", SITE)
-    links = "\n".join(
+def markdown_links(pages):
+    return "\n".join(
         f"- [{page.card_title}]({SITE}{page.markdown_path}) — {page.description}"
-        for page in guides
+        for page in pages
     )
-    (OUT / "llms.txt").write_text(overview.replace("{guides}", links), encoding="utf-8")
-    documents = [book_text, *(page.markdown for page in guides)]
+
+
+def write_indexes(book_text, guides, tasks):
+    overview = (HERE / "llms.txt").read_text(encoding="utf-8").format(
+        site=SITE, guides=markdown_links(guides), tasks=markdown_links(tasks),
+    )
+    (OUT / "llms.txt").write_text(overview, encoding="utf-8")
+    documents = [book_text, *(page.markdown for page in guides + tasks)]
     full = "\n\n---\n\n".join(doc.strip() for doc in documents)
     (OUT / "llms-full.txt").write_text(full + "\n", encoding="utf-8")
 
@@ -478,15 +531,24 @@ if __name__ == "__main__":
     doc, book_text = read(BOOK)
     index, continuous, chapters = book(doc, book_text)
     searchable, guides = reference()
+    tasks = list(task_pages())
+    home = (HERE / "home.html").read_text(encoding="utf-8")
+    directory = f"""<h1>ansi guides</h1>
+    <p class="lead">Pick a task to try in your workspace. Each guide includes commands,
+      the result to look for and what to check if it doesn’t work.</p>
+    {task_links("../")}"""
     pages = [
         Page("", "ansi documentation", "Run AI agents in isolated Linux workspaces.",
-             (HERE / "home.html").read_text(encoding="utf-8"), "Documentation"),
+             home.replace("{tasks}", task_links("./")), "Documentation"),
         Page("book/", "The ansi Book", "From a failing test to automated code review.",
              index, "The ansi Book"),
         Page("reference/", "ansi reference", "Commands, agent configuration and the Python SDK.",
              searchable, "Reference"),
+        Page("guides/", "ansi guides", "Step-by-step examples for sessions, tools and automation.",
+             directory, "Task guides"),
         *chapters,
         *guides,
+        *tasks,
     ]
     sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
     for page in pages:
@@ -494,7 +556,7 @@ if __name__ == "__main__":
         ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = canonical
     write_page(Page("book/", "The ansi Book — Print edition", "Read or print the complete ansi Book.",
                     continuous, "The ansi Book"), print_edition=True)
-    write_indexes(book_text, guides)
+    write_indexes(book_text, guides, tasks)
     render_cards(pages)
     ET.indent(sitemap)
     ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)

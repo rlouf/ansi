@@ -9,7 +9,7 @@ from urllib.robotparser import RobotFileParser
 from xml.etree import ElementTree as ET
 
 PUBLIC = "https://rlouf.github.io/ansi/"
-ROUTES = ("", "book/", "reference/")
+ROUTES = ("", "book/", "reference/", "guides/")
 CRAWLERS = ("Googlebot", "Bingbot", "OAI-SearchBot", "Claude-SearchBot")
 ROBOTS_NAMES = {"robots"} | {agent.lower() for agent in CRAWLERS}
 NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
@@ -24,6 +24,7 @@ class Page(HTMLParser):
         self.directives = []
         self.chapters = []
         self.guides = []
+        self.tasks = []
         self.markdown = []
         self.paragraphs = []
         self.in_paragraph = False
@@ -47,6 +48,8 @@ class Page(HTMLParser):
             self.chapters.append(attrs["id"])
         if tag in ("article", "section") and "data-guide" in attrs:
             self.guides.append(attrs["data-guide"])
+        if tag == "li" and "data-task" in attrs:
+            self.tasks.append(attrs["data-task"])
         if tag == "p":
             self.in_paragraph = True
 
@@ -104,7 +107,11 @@ def check_indexing(base, agent="ansi-site-test", rules=None):
         return page
 
     pages = {path: check_page(path) for path in ROUTES}
-    collections = {"book/": pages["book/"].chapters, "reference/": pages["reference/"].guides}
+    collections = {
+        "book/": pages["book/"].chapters,
+        "reference/": pages["reference/"].guides,
+        "guides/": pages["guides/"].tasks,
+    }
     for collection, keys in collections.items():
         assert keys and len(keys) == len(set(keys)), (collection, keys)
         for key in keys:

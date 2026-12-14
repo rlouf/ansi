@@ -6,6 +6,10 @@ Start with the [runtime installation guide]({site}reference/quickstart.md). To c
 
 ## Work through a task
 
+{tasks}
+
+## Selected book chapters
+
 - [Leave an agent running and reconnect from another terminal]({site}book/close-the-terminal.md)
 - [Take over a running agent’s shell]({site}book/borrow-the-shell.md)
 - [Create a code reviewer in a new project]({site}book/give-the-reviewer-a-name.md)
@@ -21,5 +25,5 @@ Start with the [runtime installation guide]({site}reference/quickstart.md). To c
 
 - [The ansi Book with all chapters]({site}book/)
 - [Search the reference]({site}reference/)
-- [Complete book and reference in Markdown]({site}llms-full.txt)
+- [Complete book, guides and reference in Markdown]({site}llms-full.txt)
 - [Install the ansi skill for coding agents](https://github.com/rlouf/ansi/blob/main/skills/README.md)
