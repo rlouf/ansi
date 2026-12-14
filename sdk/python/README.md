@@ -1,8 +1,12 @@
 # ansi Python SDK (experimental)
 
-Run agents and reconnect to sessions on an existing [ansi runtime](https://rlouf.github.io/ansi/).
-The [`ansi-runtime` package on PyPI](https://pypi.org/project/ansi-runtime/)
-provides the Python client. Install the
+### A place for agents to live.
+
+**ansi is an open-source runtime for AI agents. Run agents locally or on a server, automate tasks and coordinate multiple agents from your terminal, editor or Python application.**
+
+Use the [`ansi-runtime` Python client](https://pypi.org/project/ansi-runtime/)
+to start agents and reconnect to sessions on an existing
+[ansi runtime](https://rlouf.github.io/ansi/). Install the
 [CLI and runtime](https://rlouf.github.io/ansi/reference/quickstart/) separately
 on the machine that hosts the workspace. Model and plugin credentials stay there.
 
