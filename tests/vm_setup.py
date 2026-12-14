@@ -10,6 +10,25 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "crates/frontend/src/vm_setup.sh"
+BOOT = Path(__file__).resolve().parents[1] / "scripts/build_microvm_boot.sh"
+
+
+class GuestTests(unittest.TestCase):
+    def test_linux_executor_shares_one_full_duplex_port(self):
+        # A virtio port rejects a second open. A regular file lets us check
+        # the same redirection by observing the shared read/write offset.
+        launch = next(line.strip() for line in BOOT.read_text().splitlines()
+                      if line.strip().startswith("EXECUTOR=") and "--guest-stdio" in line)
+        with tempfile.TemporaryDirectory() as directory:
+            port = Path(directory) / "port"
+            port.write_text("ping\n")
+            executor = Path(directory) / "executor"
+            executor.write_text('#!/bin/sh\nread -r request && echo "reply $request"\n')
+            executor.chmod(0o700)
+            launch = launch.replace("/dev/virtio-ports/ansi-executor", "port")
+            launch = launch.replace("/run/agent-runtime/executor", "./executor")
+            subprocess.run(["sh", "-ec", launch + '\nsh -c "$EXECUTOR"'], cwd=directory, check=True)
+            self.assertEqual(port.read_text(), "ping\nreply ping\n")
 
 
 class SetupTests(unittest.TestCase):
@@ -103,9 +122,13 @@ fi
         )
 
     def test_downloads_once_and_reuses_cache(self):
+        old = self.cache / "microvm-v5"
+        old.mkdir()
+        (old / "vmlinuz").write_text("old")
+        (old / "initramfs.cpio.gz").write_text("old")
         first = self.run_setup()
         self.assertEqual(first.returncode, 0, first.stderr)
-        bundle = self.cache / "microvm-v5"
+        bundle = self.cache / "microvm-v6"
         self.assertEqual((bundle / "vmlinuz").read_text(), "kernel")
         self.assertEqual((bundle / "initramfs.cpio.gz").read_text(), "initrd")
         self.assertEqual((self.root / "log").read_text(), "download\ndownload\n")
@@ -140,12 +163,12 @@ fi
         )
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertNotIn("brew-should-not-run", valid.stderr)
-        self.assertEqual((self.cache / "microvm-v5/vmlinuz").read_text(), "kernel")
+        self.assertEqual((self.cache / "microvm-v6/vmlinuz").read_text(), "kernel")
 
     def test_bad_checksum_never_publishes(self):
         result = self.run_setup(FIXTURE_CHECKSUM="0" * 64)
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.cache / "microvm-v5/vmlinuz").exists())
+        self.assertFalse((self.cache / "microvm-v6/vmlinuz").exists())
         self.assertEqual(list(self.cache.glob("setup.*")), [])
 
     def test_missing_explicit_kernel_or_initrd_fails_without_download(self):
