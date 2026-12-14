@@ -1,14 +1,16 @@
 ---
 name: ansi
-description: Use for the ansi agent runtime (rlouf/ansi). Set up an ansi project from scratch, configure agents and models, build custom ansi plugins, connect MCP servers and grant read-only tools. Also covers installing and troubleshooting ansi and running background turns with ansi spawn, ansi ls and ansi wait. Skip ANSI colors, escape sequences and terminal formatting.
+description: Use for the ansi agent runtime (rlouf/ansi). Set up an ansi project from scratch, configure agents and models, build custom ansi plugins, connect MCP servers and grant read-only tools. Also covers installing and troubleshooting ansi, connecting from Python with ansi-runtime and running background turns with ansi spawn, ansi ls and ansi wait. Skip ANSI colors, escape sequences and terminal formatting.
 ---
 
 # Build a project with ansi
 
 For usage questions, explain the steps without changing files or starting turns.
-For hands-on work, use the host terminal in the user's chosen project. Check
-`pwd`, `git status --short` in a Git checkout, and `command -v ansi`. Check
-`ansi --version` and the relevant `--help`. See **Host setup** below if needed.
+For a Python client connecting to an existing runtime, see **Connect from Python**.
+For host setup and project work, open a terminal in the user's chosen
+project. Check `pwd`, `git status --short` in a Git checkout, and
+`command -v ansi`. Check `ansi --version` and the relevant `--help`.
+See **Host setup** below if needed.
 
 For a new project, make one agent useful before adding integrations. For
 a plugin request, go straight to **Create a plugin** and reuse the existing
@@ -189,6 +191,15 @@ ansi wait "$sid"
 Detaching leaves the session running. Cancellation does not undo edits or
 external writes. If a submission loses its connection, inspect `ansi ls`,
 `ansi runtime queue` and `ansi show "$sid"` before retrying to avoid duplicate work.
+
+## Connect from Python
+
+Use Python 3.10+ and a clean virtual environment. Install the
+[Python SDK](https://rlouf.github.io/ansi/reference/sdk/) with
+`python -m pip install ansi-runtime` and use `from ansi import Runtime`.
+Install the runtime separately on the workspace host. If the import fails,
+check `python -m pip show ansi-runtime ansi`. The unrelated `ansi` terminal
+library shares the import name. Keep the two packages in separate environments.
 
 ## Host setup
 

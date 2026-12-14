@@ -2,7 +2,7 @@
 
 > ansi is an open-source runtime for AI agents. It keeps sessions running in Linux workspaces while clients disconnect. The terminal, Python SDK and editors can reconnect to the same runtime.
 
-Start with the [installation guide]({site}reference/quickstart.md). The [repository](https://github.com/rlouf/ansi) includes the experimental Python client in `sdk/python`.
+Start with the [runtime installation guide]({site}reference/quickstart.md). To connect to an existing runtime from Python 3.10+, install the [Python SDK]({site}reference/sdk.md) with `python -m pip install ansi-runtime` and use `from ansi import Runtime`.
 
 ## Work through a task
 

@@ -547,16 +547,16 @@ Imagine a button in a release dashboard that says “Review this build”. The w
 
 A session ID almost does the job. But somebody could send a follow-up before the page asks for its answer. We need the turn number as well.
 
-Install the [Python SDK](../sdk/python/README.md) in a Python 3.10 or newer environment. It’s experimental and lives in the ansi repository. If you already have a checkout, use its `sdk/python` directory.
+In `build-desk`, create a virtual environment with Python 3.10 or later. The [Python SDK](../sdk/python/README.md) goes by `ansi-runtime` on PyPI. In Python, you’ll import it as `ansi`.
 
 ```sh
-git clone https://github.com/rlouf/ansi.git
-python3 -m pip install ./ansi/sdk/python
+python3 -m venv .venv
+.venv/bin/python -m pip install ansi-runtime
 ```
 
-*Installing the SDK from outside build-desk*
+*Installing the Python client in build-desk*
 
-Return to `build-desk`. Check that `ansi runtime status` shows the right workspace and lists `reviewer`. The next program uses the local Unix socket shown by this command. No network listener is necessary.
+Check that `ansi runtime status` shows the right workspace and lists `reviewer`. The next program uses the local Unix socket shown by this command. No network listener is necessary.
 
 Save the program as `review.py`.
 
@@ -592,12 +592,12 @@ asyncio.run(main())
 
 *One program with separate submit and collect modes*
 
-Run it twice. The first process exits as soon as the runtime accepts the request. You can close the terminal between the two invocations.
+Run it twice. The first process exits as soon as the runtime accepts the request. You can close the terminal and open another in `build-desk` to collect the result.
 
 ```sh
-python3 review.py > receipt.json
+.venv/bin/python review.py > receipt.json
 cat receipt.json
-python3 review.py receipt.json
+.venv/bin/python review.py receipt.json
 ```
 
 *Collecting a particular turn after the sender has gone away*
