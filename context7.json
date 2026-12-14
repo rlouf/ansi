@@ -1,0 +1,24 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "ansi — AI agent runtime",
+  "description": "ansi is an open-source runtime for AI agents in isolated Linux workspaces. Start a background session from the command line, reconnect to the agent’s shell or collect a turn from Python. Project files define agents, skills, schedules and per-agent grants for plugins and MCP tools.",
+  "folders": [
+    "docs",
+    "sdk/python",
+    "examples",
+    "crates/shell",
+    "spec"
+  ],
+  "excludeFolders": [
+    "docs/development",
+    "docs/logo",
+    "docs/site",
+    "examples/*/agents",
+    "examples/*/skills",
+    "sdk/python/tests",
+    "spec/vectors"
+  ],
+  "excludeFiles": [
+    "namespace-v0.md"
+  ]
+}

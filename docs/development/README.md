@@ -88,6 +88,12 @@ claim trace in the issue. Run `cargo test --workspace --doc --locked`
 separately. Live provider and real VM exercises require the additional
 configuration described in the [README](../../README.md).
 
+## Documentation discovery
+
+After changing a public command, API or example, follow the
+[Context7 guide](context7.md) to refresh the library and verify what
+coding agents retrieve.
+
 ## Homebrew releases
 
 After publishing the assets for a stable `vX.Y.Z` release, the
