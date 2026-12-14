@@ -65,6 +65,14 @@ open [an example PNG](http://localhost:8765/ansi/book/close-the-terminal/card.pn
 Edit [chapters.toml](chapters.toml) to customize the text that accompanies a
 chapter preview. New chapters use their opening paragraph by default.
 
+### GitHub repository preview
+
+The [repository card](https://rlouf.github.io/ansi/github-social-preview.png)
+uses the homepage heading and first sentence at 1280 × 640. Download the PNG,
+open [repository settings](https://github.com/rlouf/ansi/settings) and choose
+**Social preview → Edit → Upload an image**. GitHub stores its own copy.
+Upload the PNG again when the design or wording changes.
+
 ## Markdown for agents
 
 Each standalone page has a **Markdown** link and an alternate link in its
