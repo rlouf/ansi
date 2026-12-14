@@ -119,8 +119,9 @@ project paths. A 404 there means no rules were published. A file under
 `/ansi/` cannot change those rules. Keep search access separate from
 training preferences.
 
-Keep the [Google verification file](google943dee6d165470c1.html) at the site
-root after verification. The build copies it unchanged outside the sitemap.
+Keep the [Google](google943dee6d165470c1.html) and [Bing](BingSiteAuth.xml)
+verification files at the site root after verification. The build copies
+both files unchanged and leaves them out of the sitemap.
 
 Once the live check passes, submit [sitemap.xml](https://rlouf.github.io/ansi/sitemap.xml)
 in [Google Search Console](https://search.google.com/search-console) and
