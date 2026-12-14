@@ -1,10 +1,10 @@
 # Coming from Other Harnesses
 
-If you already use **Claude Code**, **Codex CLI**, **Cursor**, **Aider**, **OpenCode**, or another coding agent, this guide shows how your existing habits map to **ansi** — and why you don't even have to give up your current harness to get ansi's benefits.
+You can keep using **Claude Code** or **Codex CLI** inside ansi’s Linux VM.
+For a comparison of runtimes, coding harnesses and SDKs, see
+[How does ansi differ from other tools?](compare.md).
 
 ## You don't have to switch overnight
-
-ansi is both a standalone coding agent **and** a sandboxed runtime that can host other CLI harnesses inside its Linux micro-VM.
 
 ### Run Claude Code or Codex *inside* ansi
 
@@ -19,13 +19,17 @@ You can also pass flags straight through to the underlying harness:
 ansi run claude -- --model claude-sonnet-4-6
 ```
 
-**What you gain immediately — without changing how you prompt:**
-- **Real VM isolation with zero permission prompts.** Both harnesses launch safely without nagging you to approve every command, because they run inside the Linux micro-VM with only `/workspace` mounted and zero general internet access.
-- **API keys stay on your host.** ansi proxies model API requests from the host; your `ANTHROPIC_API_KEY` or OpenAI/Codex credentials never enter the VM.
-- **Unified `/tools` and `/skills`.** Any MCP plugin you install with `ansi plugins add` and any skill under `skills/` or `~/.ansi/skills/` is automatically available inside the VM to Claude Code, Codex, and ansi's native agent alike.
-- **Reproducible project VMs.** Define your team's OCI image, packages, and runners once in `ansi.toml` (`ansi init --project`) so every teammate and every harness runs in the same environment.
+With `ansi run`, the VM provides the execution boundary. ansi starts the
+CLI with its usual approval prompts disabled. The host proxies model
+requests. Inside the VM the harness sees the mounted project, tools and
+skills. Edits under `/workspace` affect your checkout, so keep credentials
+out of the project directory.
 
-You can even pin an authored project agent in `agents/*.md` to use `runner: claude` or `runner: codex` so scheduled or event-driven jobs run on that harness too. See [Custom Agents, Skills & Automation](agents-and-automation.md).
+To include both CLIs in your [project image](models-and-environment.md#example-ansitoml),
+set `runners = ["codex", "claude"]` under `[vm]` in `ansi.toml`.
+To choose the harness for [a declared agent](agents-and-automation.md#useful-agent-frontmatter-options),
+set `runner: codex` or `runner: claude` in its Markdown frontmatter.
+Your [Python client](../sdk/python/README.md#run-an-agent) can then call that agent by name.
 
 ### Keep your editor (Zed, Toad, JetBrains, Neovim)
 
@@ -35,7 +39,7 @@ If you prefer an editor UI over a terminal REPL, `ansi acp` speaks the [Agent Cl
 
 | What you know from other harnesses | In ansi | Why it's designed this way |
 |---|---|---|
-| Approval prompts / `--dangerously-skip-permissions` / `--full-auto` | **VM sandbox boundary** (automatic, no flag) | Safety comes from where commands run (no home dir, no SSH keys, no general internet), not from clicking "Allow" 40 times. |
+| Shell permissions and approval prompts | **Linux VM** and [workspace write rules](models-and-environment.md#what-a-session-cannot-write-sandbox) | The shell can edit the mounted project except for paths configured as read-only. |
 | `CLAUDE.md` / `.cursorrules` / `AGENTS.md` | **`/workspace/AGENTS.md`**, project `agents/*.md`, or global **`~/.ansi/agents/default.md`** | Agents check `/workspace/AGENTS.md` when present. For deeper customization, `ansi new agent default --global` replaces the default interactive agent (bypass anytime with `ansi --raw`). |
 | Built-in `Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash` tools | **One tool: persistent Bash** | Fewer tool schemas in every prompt, standard Unix commands you can read and reproduce, and shared shell state you can attach to directly. |
 | MCP JSON config files (`mcp.json`, `.mcp.json`) | **`ansi plugins add <url>`** or **`ansi plugins add <name> -- <cmd>`** | Interactive zero-YAML setup. Tools mount as executables under `/tools/<plugin>/<tool>` instead of stuffing schemas into every prompt, and OAuth/API tokens stay on the host. |

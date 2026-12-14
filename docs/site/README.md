@@ -33,6 +33,13 @@ same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 - The SVGs come from [docs/logo](../logo/README.md). Layout, syntax colors,
   mobile and print styles live in [style.css](style.css).
 
+### Reviewing the comparison
+
+When a tool changes how it runs code, stores state or handles credentials,
+check [the comparison](../compare.md) against upstream documentation.
+Verify examples that combine the tool with ansi. Update the date at the
+end after reviewing all the sources.
+
 ## Reading and sharing
 
 The [book index](http://localhost:8765/ansi/book/) opens each chapter on its
