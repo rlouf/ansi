@@ -224,6 +224,7 @@ def check_search(page, base, width):
     first = page.locator("#results a").first
     for query, answer in [
         ("brew install rlouf/tap/ansi", "macOS on Apple Silicon"),
+        ("pip install ansi-runtime", "Python SDK"),
         ("--steer", "ansi send --steer"),
         ("ansi_vm_cpus", "ANSI_VM_CPUS"),
         ("session.events", "Python SDK"),

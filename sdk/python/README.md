@@ -1,19 +1,20 @@
 # ansi Python SDK (experimental)
 
 Run agents and reconnect to sessions on an existing [ansi runtime](https://rlouf.github.io/ansi/).
-The `ansi-runtime` distribution provides the Python client. Install the
+The [`ansi-runtime` package on PyPI](https://pypi.org/project/ansi-runtime/)
+provides the Python client. Install the
 [CLI and runtime](https://rlouf.github.io/ansi/reference/quickstart/) separately
 on the machine that hosts the workspace. Model and plugin credentials stay there.
 
 ## Install
 
-Use Python 3.10 or later. From the root of the
-[ansi repository](https://github.com/rlouf/ansi), create a fresh environment.
+Use Python 3.10 or later. Install `ansi-runtime` in a fresh environment
+and check that you can import `Runtime` from `ansi`.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install ./sdk/python
+python -m pip install ansi-runtime
 python -c "from ansi import Runtime"
 ```
 
@@ -32,7 +33,9 @@ python -m pip show ansi-runtime ansi
 python -c "import ansi; print(ansi.__file__)"
 ```
 
-If you see the terminal library, install the SDK in a fresh environment.
+Expect `pip show` to find only `ansi-runtime`. A warning that the package
+`ansi` is missing is normal. If you see the terminal library, install the
+SDK in a fresh environment.
 Uninstalling either package from a shared environment can remove the other's
 files. A local `ansi.py` or `ansi/` directory can also hide the SDK.
 

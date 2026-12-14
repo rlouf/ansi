@@ -41,8 +41,9 @@ Run a configured workspace's agents on a server:
 ansi runtime serve --listen 127.0.0.1:5640
 ```
 
-Connect from Python (install with `python -m pip install ./sdk/python`
-from this checkout):
+In your application's Python 3.10+ environment, install the
+[Python client](https://pypi.org/project/ansi-runtime/) with
+`python -m pip install ansi-runtime`. Import it as `ansi`.
 
 ```python
 import asyncio
