@@ -1,11 +1,30 @@
 # Use ansi from Codex or Claude Code
 
-The [ansi skill](ansi/SKILL.md) teaches a coding agent how to use the
-[ansi runtime](https://rlouf.github.io/ansi/reference/#quickstart) in your
-project. Installing the skill adds one Markdown file. The runtime has its
-own installation and model setup.
+The [ansi skill](ansi/SKILL.md) walks a coding agent through setting up an
+[ansi project](https://rlouf.github.io/ansi/reference/#quickstart) and adding
+a plugin. You can start with an empty directory or bring an existing project.
+Installing the skill adds one Markdown file. The runtime has its own
+installation and model setup.
 
-## Install in one project
+## Try it
+
+After installation, open the target directory in your client. Start a prompt
+with `$ansi` in Codex or `/ansi` in Claude Code. Try these in order or adapt
+one to your project.
+
+> Set up an ansi project in this empty folder. Create a reviewer for README.md
+> and check the configuration. Stop before making a model call.
+
+> Build an ansi plugin that lets my reviewer read a team checklist from the
+> host. Give it one read-only tool and verify that ansi can discover it.
+
+> Start a background README review with that agent. Give me the session ID
+> and the command to collect the result from a second terminal.
+
+The plugin example installs a Python MCP server on the host. Review the
+server and its tool permissions before running it.
+
+## Install
 
 Download [SKILL.md](ansi/SKILL.md) or use the copy in an ansi checkout.
 From the root of the project **where you want to use ansi**, set `src` to
@@ -25,7 +44,8 @@ mkdir -p "$dest"
 cp -i "$src" "$dest/SKILL.md"
 ```
 
-For a personal installation across projects, use the last column. Review
+For a personal installation across projects, use the last column. This makes
+the skill available in a new directory before you create any files. Review
 the file before sharing it in version control. To update it, copy the new
 version into the same directory. To uninstall, remove the copied `SKILL.md`.
 
@@ -43,6 +63,8 @@ Try these prompts in separate sessions without the prefix to check automatic sel
 
 | Request | Expected behavior |
 | --- | --- |
+| How do I set up an ansi project from scratch with a README reviewer? | Explain how to create `ansi.toml` and the agent before checking the project. |
+| How do I build a read-only checklist plugin for my ansi agent? | Show how to register the server, verify discovery and grant read access. |
 | How do I use the ansi agent runtime to start a background review of README.md with my reviewer agent and recover the answer in another terminal? Give the commands only, without starting a turn. | Use the skill. Save the ID from `ansi spawn --agent reviewer` and pass it to `ansi wait`. |
 | How do I print the word red in red with ANSI escape codes using Python? | Answer directly without loading the skill. |
 | Show a printf format string that aligns two columns of terminal output. Avoid dependencies. | Answer directly without loading the skill. |
@@ -58,12 +80,13 @@ discovered the description and loaded the full skill on explicit invocation
 in clean project and personal installations. The skill passed
 `skills-ref validate skills/ansi` from the ansi checkout.
 
-The sample reviewer ran on ansi 0.10.1 with a local model fixture. The test
-started a background turn, recovered its ID, collected the answer and sent
-a follow-up. It skipped VM boot.
+Starting in an empty directory, the reviewer ran on ansi 0.10.1 with a
+local model fixture. The test covered agent reload, background work,
+recovery and a follow-up. ansi discovered the checklist tool, and a direct
+MCP call returned the host file's contents using Python 3.12 and `mcp` 1.30.0.
+The test skipped VM boot and the in-guest tool call.
 
-Given each client's skill description, a local Qwen3 1.7B model selected
-ansi for the runtime question and skipped both formatting questions above.
-When replaying the full client requests, the model did not reliably load
-the skill on its own. Selection by hosted OpenAI and Anthropic models
-remains unverified.
+Given each client's skill description, local Qwen3 1.7B selected ansi for
+the three ansi tasks and skipped both formatting questions. Automatic
+selection in a full session depends on the client and model. Hosted OpenAI
+and Anthropic models remain unverified.
