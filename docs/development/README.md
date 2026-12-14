@@ -87,3 +87,19 @@ name with `cargo test -p ansi-host --lib NAME -- --nocapture`. Keep the
 claim trace in the issue. Run `cargo test --workspace --doc --locked`
 separately. Live provider and real VM exercises require the additional
 configuration described in the [README](../../README.md).
+
+## Homebrew releases
+
+After publishing the assets for a stable `vX.Y.Z` release, the
+[Release workflow](../../.github/workflows/release.yml) starts
+[Update ansi](https://github.com/rlouf/homebrew-tap/actions/workflows/update.yml)
+in the tap. The tap verifies the latest release, tests the upgrade on Apple
+Silicon and publishes the formula.
+
+Store a fine-grained GitHub token as the `HOMEBREW_TAP_TOKEN` Actions secret
+in `rlouf/ansi`. Select only `rlouf/homebrew-tap` and grant **Actions** read
+and write access. The tap uses its own workflow token to commit the formula.
+
+If the trigger fails, retry just **Trigger Homebrew update**. If the tap
+fails, fix the cause and run **Update ansi** on `main` in the tap. Both
+paths reuse the published release assets.
