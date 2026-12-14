@@ -54,11 +54,16 @@ Codex or Claude Code to operate ansi from the host.
 ## Verification
 
 On Linux x86-64, Codex CLI 0.172.0-alpha.2 and Claude Code 2.1.346 each
-discovered the description in a fresh project and loaded the full skill
-on explicit invocation. The skill passed `skills-ref validate skills/ansi`
-from the ansi checkout.
+discovered the description and loaded the full skill on explicit invocation
+in clean project and personal installations. The skill passed
+`skills-ref validate skills/ansi` from the ansi checkout.
 
 The sample reviewer ran on ansi 0.10.1 with a local model fixture. The test
 started a background turn, recovered its ID, collected the answer and sent
-a follow-up. It skipped VM boot. The prompt checks used a local model.
-Selection by hosted OpenAI and Anthropic models remains unverified.
+a follow-up. It skipped VM boot.
+
+Given each client's skill description, a local Qwen3 1.7B model selected
+ansi for the runtime question and skipped both formatting questions above.
+When replaying the full client requests, the model did not reliably load
+the skill on its own. Selection by hosted OpenAI and Anthropic models
+remains unverified.

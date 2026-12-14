@@ -75,19 +75,15 @@ the guest has no direct internet access.
 
 ## Start a turn or reconnect
 
-For a foreground review run `ansi --agent reviewer 'Review the changes'`.
-For background work, save the ID printed by `spawn` and give it to the user.
-Only wait if the user wants the result now.
+Use `ansi spawn` to start a background turn. Give the user the session ID
+it prints. To collect the answer later, use the same workspace and account
+in another terminal. Only wait if the user wants the result now.
 
 ```sh
-sid=$(ansi spawn --agent reviewer 'Review README.md for stale instructions')
-printf '%s\n' "$sid"
-```
+# First terminal
+ansi spawn --agent reviewer 'Review README.md for stale instructions'
 
-In another terminal, return to the same workspace and account. Use `ansi ls`
-to recover the ID if needed. Set `sid` to that ID, then collect the answer.
-
-```sh
+# In another terminal, find the printed ID and replace the placeholder
 ansi ls
 sid='session-REPLACE_WITH_ID'
 ansi wait "$sid"
