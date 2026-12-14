@@ -461,6 +461,16 @@ def render_cards(pages):
                 "number": page.chapter_number,
             })
             canvas.screenshot(path=OUT / page.route / "card.png")
+        # GitHub uses a separately uploaded 2:1 image for the repository.
+        home = next(page for page in pages if not page.route)
+        canvas.set_viewport_size({"width": 1280, "height": 640})
+        canvas.evaluate("render", {
+            "kind": "home",
+            "repository": REPO.removeprefix("https://"),
+            "title": home.card_title,
+            "subtitle": home.description.split(".", 1)[0] + ".",
+        })
+        canvas.screenshot(path=OUT / "github-social-preview.png")
         browser.close()
 
 

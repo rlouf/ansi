@@ -150,6 +150,12 @@ def check_home(page, base):
     assert data["license"] == "https://www.apache.org/licenses/LICENSE-2.0"
     assert f"> {description}" in page.request.get(base + "llms.txt").text().splitlines()
 
+    preview = page.request.get(base + "github-social-preview.png")
+    assert preview.ok and preview.headers["content-type"] == "image/png"
+    data = preview.body()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack(">II", data[16:24]) == (1280, 640)
+    assert len(data) < 1_000_000
+
     filename = "google943dee6d165470c1.html"
     response = page.request.get(base + filename)
     assert response.status == 200 and response.url == base + filename
