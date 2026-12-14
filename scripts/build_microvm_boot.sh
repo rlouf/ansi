@@ -421,7 +421,7 @@ EOF
 127.0.0.1 localhost agent
 ::1 localhost agent
 EOF
-    for name in help now context self skills tools events agents sessions; do
+    for name in help now context self skills tools events agents sessions mailbox; do
         ln -sfn "agent/$name" "/mnt/oci/$name"
     done
     cp /run/agent-oci/env /mnt/oci/.ansi-oci-env
@@ -466,7 +466,8 @@ else
         chown "${AGENT_UID}:${AGENT_UID}" /dev/virtio-ports/ansi-llm
     fi
     ADAPTER="/usr/bin/socat UNIX-LISTEN:/run/agent-9p/9p.sock FILE:/dev/virtio-ports/ansi-9p"
-    EXECUTOR="/run/agent-runtime/executor --guest-stdio < /dev/virtio-ports/ansi-executor > /dev/virtio-ports/ansi-executor"
+    # A virtio port accepts one open. Share that full-duplex descriptor with stdout.
+    EXECUTOR="/run/agent-runtime/executor --guest-stdio 0<> /dev/virtio-ports/ansi-executor 1>&0"
 fi
 
 oci_dev=""

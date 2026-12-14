@@ -185,11 +185,8 @@ fn prepare_oci_rootfs(
         .strip_prefix("sha256:")
         .unwrap_or(&prepared.digest);
     let has_customizations = !packages.is_empty() || setup.is_some();
-    let cache_key = if has_customizations {
-        oci_build_cache_key(digest_hex, packages, setup)
-    } else {
-        digest_hex.to_owned()
-    };
+    // Guest init installs namespace links even in images without packages or setup.
+    let cache_key = oci_build_cache_key(digest_hex, packages, setup);
 
     let images_dir = cache.join("oci/images");
     fs::create_dir_all(&images_dir)?;
@@ -225,7 +222,7 @@ fn prepare_oci_rootfs(
 
 fn oci_build_cache_key(digest_hex: &str, packages: &[String], setup: Option<&str>) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ansi-oci-rootfs-v2\0");
+    hasher.update(b"ansi-oci-rootfs-v3\0");
     hasher.update(digest_hex.as_bytes());
     hasher.update(b"\0packages\0");
     for pkg in packages {
