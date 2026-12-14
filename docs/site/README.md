@@ -12,8 +12,9 @@ python -m http.server 8765 --bind 127.0.0.1 --directory target/pages
 ```
 
 The build writes `target/pages/ansi/`. Only that directory is published.
-All local links are relative. The pages need no server-side code, API keys
-or runtime. Search runs in the browser over the rendered text.
+Navigation links are relative. Each public HTML page gets an absolute
+canonical URL under `https://rlouf.github.io/ansi/`. The build writes the
+same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 
 ## Editing the site
 
@@ -42,7 +43,10 @@ python docs/site/test_site.py
 
 The checks cover the project URL prefix, internal links and fragments,
 chapter navigation, Python syntax, mobile and desktop widths, command and
-field searches, and browsing without JavaScript.
+field searches, and browsing without JavaScript. They also compare the
+sitemap and canonical links with the expected public routes. When adding a
+page, include it in the build and update `ROUTES` in [check_indexing.py](check_indexing.py).
+Leave out fragment links, duplicate exports and preview URLs.
 
 ## Publishing
 
@@ -53,3 +57,23 @@ documentation changes on pull requests. A successful build on `main` deploys
 to [rlouf.github.io/ansi/](https://rlouf.github.io/ansi/). To publish again
 without changing a file, run **Actions → Documentation → Run workflow** on
 `main`. Only the deployment job has permission to write Pages.
+
+## Check the live site
+
+After Pages deploys, run `python3 docs/site/check_indexing.py` from the
+repository root. It requests the HTML and sitemap with Googlebot, Bingbot,
+OAI-SearchBot and Claude-SearchBot user agents. This checks public access
+from your network. Only the search providers can confirm indexing.
+
+The host's [robots.txt](https://rlouf.github.io/robots.txt) governs all
+project paths. A 404 there means no rules were published. A file under
+`/ansi/` cannot change those rules. Keep search access separate from
+training preferences.
+
+Once the live check passes, submit [sitemap.xml](https://rlouf.github.io/ansi/sitemap.xml)
+in [Google Search Console](https://search.google.com/search-console) and
+[Bing Webmaster Tools](https://www.bing.com/webmasters/). Use a verified
+property covering `https://rlouf.github.io/ansi/`. Record the submission
+status and date in the tracking issue. After discovery, use URL Inspection
+in both services to check the homepage, book and reference. Record any
+indexing errors and unexpected canonical selections.

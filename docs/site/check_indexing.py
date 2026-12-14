@@ -1,0 +1,104 @@
+"""Check the published Pages site with public GET requests, without JavaScript."""
+
+from html.parser import HTMLParser
+import re
+from urllib.error import HTTPError
+from urllib.parse import urljoin
+from urllib.request import Request, urlopen
+from urllib.robotparser import RobotFileParser
+from xml.etree import ElementTree as ET
+
+PUBLIC = "https://rlouf.github.io/ansi/"
+ROUTES = ("", "book/", "reference/")
+CRAWLERS = ("Googlebot", "Bingbot", "OAI-SearchBot", "Claude-SearchBot")
+ROBOTS_NAMES = {"robots"} | {agent.lower() for agent in CRAWLERS}
+NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+
+
+class Page(HTMLParser):
+    """Read canonical links, crawler directives and paragraph text from raw HTML."""
+
+    def __init__(self):
+        super().__init__()
+        self.canonicals = []
+        self.directives = []
+        self.paragraphs = []
+        self.in_paragraph = False
+        self.in_head = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "head":
+            self.in_head = True
+        if tag == "link" and "canonical" in attrs.get("rel", "").lower().split():
+            assert self.in_head, "canonical link outside <head>"
+            self.canonicals.append(attrs.get("href"))
+        if tag == "meta" and attrs.get("name", "").lower() in ROBOTS_NAMES:
+            self.directives.append(attrs.get("content", ""))
+        if tag == "p":
+            self.in_paragraph = True
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
+        if tag == "p":
+            self.in_paragraph = False
+
+    def handle_data(self, data):
+        if self.in_paragraph:
+            self.paragraphs.append(data)
+
+
+def fetch(url, agent):
+    request = Request(url, headers={"User-Agent": agent})
+    with urlopen(request, timeout=30) as response:
+        assert response.status == 200 and response.url == url, (url, response.status, response.url)
+        return response.headers, response.read()
+
+
+def check_robots(agent):
+    # The origin's robots.txt governs all GitHub Pages projects on this host.
+    url = urljoin(PUBLIC, "/robots.txt")
+    try:
+        _, body = fetch(url, agent)
+    except HTTPError as error:
+        if error.code == 404:
+            print(f"{agent}: {url} returned 404 (no rules)")
+            return
+        raise
+    rules = RobotFileParser()
+    rules.parse(body.decode("utf-8-sig").splitlines())
+    for path in (*ROUTES, "sitemap.xml"):
+        assert rules.can_fetch(agent, PUBLIC + path), (agent, "blocked by robots.txt", path)
+
+
+def check_indexing(base, agent="ansi-site-test"):
+    # Compare against the public routes even when serving a local preview.
+    for path in ROUTES:
+        url = base + path
+        headers, body = fetch(url, agent)
+        assert headers.get_content_type() == "text/html", url
+        page = Page()
+        page.feed(body.decode("utf-8"))
+        page.close()
+        assert len(" ".join(page.paragraphs).strip()) > 100, (url, "missing page text")
+        assert page.canonicals == [PUBLIC + path], (url, page.canonicals)
+        for directive in page.directives + headers.get_all("X-Robots-Tag", []):
+            assert not re.search(r"\b(noindex|none)\b", directive, re.I), (url, directive)
+
+    _, body = fetch(base + "sitemap.xml", agent)
+    root = ET.fromstring(body)
+    assert root.tag == NS + "urlset", root.tag
+    locations = []
+    for entry in root:
+        locs = entry.findall(NS + "loc")
+        assert entry.tag == NS + "url" and len(locs) == 1 and locs[0].text, ET.tostring(entry)
+        locations.append(locs[0].text)
+    assert sorted(locations) == sorted(PUBLIC + path for path in ROUTES), locations
+    print(f"{agent}: checked {len(locations)} canonical pages and sitemap.xml at {base}")
+
+
+if __name__ == "__main__":
+    for crawler in CRAWLERS:
+        check_robots(crawler)
+        check_indexing(PUBLIC, crawler)
