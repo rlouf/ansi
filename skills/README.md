@@ -3,8 +3,19 @@
 The [ansi skill](ansi/SKILL.md) walks a coding agent through setting up an
 [ansi project](https://rlouf.github.io/ansi/reference/#quickstart) and adding
 a plugin. You can start with an empty directory or bring an existing project.
-Installing the skill adds one Markdown file. The runtime has its own
-installation and model setup.
+The runtime has its own installation and model setup.
+
+## Install
+
+Run this command from your project directory and select Codex, Claude Code
+or both when prompted.
+
+```sh
+npx skills add rlouf/ansi --skill ansi
+```
+
+Add `-g` to use the skill across projects, including in an empty directory.
+You can also [install it manually](#manual-installation).
 
 ## Try it
 
@@ -24,7 +35,7 @@ one to your project.
 The plugin example installs a Python MCP server on the host. Review the
 server and its tool permissions before running it.
 
-## Install
+## Manual installation
 
 Download [SKILL.md](ansi/SKILL.md) or use the copy in an ansi checkout.
 From the root of the project **where you want to use ansi**, set `src` to
