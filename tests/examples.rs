@@ -106,6 +106,13 @@ fn pr_triage_automation_example_loads_http_webhook_agents_and_graph() {
 }
 
 #[test]
+fn python_client_example_exposes_the_builds_agent() {
+    let dir = example_dir("python-client");
+    let project = ProjectRevision::load(&dir).expect("python-client agents must parse");
+    project.agent("builds").expect("builds agent must exist");
+}
+
+#[test]
 fn manager_and_reports_example_loads_agents_jobs_and_graph() {
     let dir = example_dir("manager-and-reports");
     ProjectConfig::load(&dir).expect("manager-and-reports ansi.toml must parse");

@@ -1,5 +1,6 @@
 """Exercise the built site under the GitHub Pages project prefix in Chrome."""
 
+from ast import PyCF_ALLOW_TOP_LEVEL_AWAIT
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,6 +18,8 @@ from check_indexing import PUBLIC, ROUTES, check_indexing
 
 PAGES = Path(__file__).resolve().parents[2] / "target/pages"
 MD = MarkdownIt("commonmark").enable("table")
+TASKS = ("background-sessions", "sandbox-codex", "read-only-mcp", "python-reconnect",
+         "python-backend", "schedule-an-agent", "coordinate-agents")
 
 
 def check_published_routes(routes):
@@ -24,7 +27,7 @@ def check_published_routes(routes):
     guides = ("cli", "sessions", "models", "agents", "plugins", "sdk", "remote",
               "namespace", "quickstart", "concepts", "compare", "harnesses")
     chapters = tomllib.loads(Path(__file__).with_name("chapters.toml").read_text(encoding="utf-8"))
-    for collection, keys in (("reference", guides), ("book", chapters)):
+    for collection, keys in (("reference", guides), ("book", chapters), ("guides", TASKS)):
         for key in keys:
             path = f"{collection}/{key}/"
             assert path in routes, f"missing published page: {path}"
@@ -119,7 +122,7 @@ def check_links(page, base, routes):
     assert PUBLIC + "book/close-the-terminal.md" in urls
     assert code == examples, "full export must contain every example in order"
     for md, source in exports.items():
-        if md.startswith("reference/"):
+        if md.startswith(("reference/", "guides/")):
             assert PUBLIC + md in urls and source.strip() in full, md
         else:
             assert "##" + source.splitlines()[0] in full, md
@@ -215,6 +218,23 @@ def check_guide(page, base):
     expect(page.locator(":target")).to_be_in_viewport()
 
 
+def check_tasks(page, base):
+    for path in ("", "guides/", "reference/"):
+        page.goto(base + path)
+        links = page.locator("[data-task] a").evaluate_all("nodes => nodes.map(a => a.href)")
+        assert links == [f"{base}guides/{key}/" for key in TASKS], path
+    for key in TASKS:
+        page.goto(f"{base}guides/{key}/")
+        assert page.locator("article h1").text_content().endswith("?")
+        expect(page.locator("article > p").first).to_be_visible()
+        expect(page.locator("article pre").first).to_be_visible()
+        for block in page.locator("pre code.language-python").all_text_contents():
+            compile(block, key, "exec", flags=PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        page.locator(".outline summary").click()
+        page.locator(".outline nav a").first.click()
+        expect(page.locator("h2:target")).to_be_in_viewport()
+
+
 def check_search(page, base, width):
     page.set_viewport_size({"width": width, "height": 800})
     page.goto(base + "reference/")
@@ -253,6 +273,9 @@ def check_search(page, base, width):
     if width < 900:
         page.locator(".index-link").click()
         expect(field).to_be_in_viewport()
+    field.fill("recover a specific turn")
+    field.press("Enter")
+    expect(page).to_have_url(base + "guides/python-reconnect/")
     page.locator("header img").click()
     expect(page).to_have_url(base)
 
@@ -272,6 +295,7 @@ def run(browser, base):
     page = browser.new_page(java_script_enabled=False)
     check_chapter(page, base)
     check_guide(page, base)
+    check_tasks(page, base)
 
 
 if __name__ == "__main__":

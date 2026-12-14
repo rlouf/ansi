@@ -17,6 +17,9 @@ Demonstrates ansi's declarative Plan 9 mounts (`/agents/<slug>/`), directory-bac
 
 ## Usage
 
+Follow [How do I run an agent on a schedule?](../../docs/guides/schedule-an-agent.md)
+to set a timezone, inspect the scheduled answer and disable the job.
+
 ```sh
 cd examples/coach-and-mounts
 

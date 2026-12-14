@@ -25,6 +25,9 @@ every result. A standing watch keeps what arrives in the meantime as mail.
 
 ## Usage
 
+Follow [How do I coordinate several agents from one event?](../../docs/guides/coordinate-agents.md)
+to trace the manager and its three children in the journal.
+
 ```sh
 cd examples/manager-and-reports
 ansi agents graph

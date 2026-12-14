@@ -21,6 +21,10 @@ same URLs to `sitemap.xml`. Search runs in the browser over the rendered text.
 ## Editing the site
 
 - Edit [home.html](home.html) for the documentation directory.
+- Edit the [task guides](../guides/) and the `TASKS` mapping in [build.py](build.py).
+  The filename determines the stable URL. Start with a question as the sole
+  `#` heading, answer it directly and use `##` for the steps. The short titles
+  and descriptions appear on the homepage, in the reference search and on cards.
 - Edit [book.md](../book.md) for the book. Use `##` for a part, `###` for a
   chapter and `####` for a heading within a chapter. Follow a fenced listing
   with a paragraph in italics for its caption. The build numbers listings and
@@ -67,8 +71,8 @@ at `/ansi/reference/plugins.md`. The same convention applies to chapters.
 Links in the Markdown are absolute so a saved copy still points to the
 published documentation and repository.
 
-Edit the task links in [llms.txt](llms.txt). The builder fills in `{site}`
-and generates `{guides}` from the reference entries. The full export at
+Edit the chapter links in [llms.txt](llms.txt). The builder fills in `{site}`,
+`{tasks}` and the reference entries in `{guides}`. The full export at
 `/ansi/llms-full.txt` contains the complete book followed by each guide once.
 Only the canonical HTML pages belong in the sitemap.
 

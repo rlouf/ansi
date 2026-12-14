@@ -99,6 +99,10 @@ pre :is(.s, .s1, .s2, .sh, .sb, .mi, .l, .se) { color: #f6c177 }
 .home li a { font-weight: 600 }
 .home li a[href^="https:"]::after { content: " ↗"; font: 15px var(--mono) }
 .home li span { display: block; font-size: 16px; color: var(--muted) }
+.guides.home .tasks { border-top: 1px solid; margin-top: 36px; padding-top: 24px }
+.guides.guide h1 { text-wrap: balance }
+.reference .tasks li { margin-bottom: 8px }
+.reference .tasks span { display: block; font-size: 16px; color: var(--muted) }
 
 /* Book, individual chapters and print edition */
 .book { max-width: 800px; padding-inline: clamp(18px, 5vw, 48px); line-height: 1.58 }

@@ -2,7 +2,10 @@
 import asyncio
 from contextlib import aclosing
 import json
+import os
 import struct
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -32,6 +35,7 @@ class FakeRuntime:
         self.controls = []
         self.reads = []
         self.turn_status = b"completed\n"
+        self.turn_numbers = iter(())
         self.tasks = set()
         self.version = b"ansi-namespace-v1\n"
 
@@ -69,7 +73,9 @@ class FakeRuntime:
                     record = json.loads(data[16:])
                     self.controls.append((attach, fids[fid], record))
                     if record["op"] == "send":
-                        replies[fid] = b'{"queued":{"turn":1,"run_id":"run-one"}}\n'
+                        turn = next(self.turn_numbers, 1)
+                        run_id = "run-one" if turn == 1 else "run-two"
+                        replies[fid] = json.dumps({"queued": {"turn": turn, "run_id": run_id}}).encode()
                     elif record["op"] == "fork":
                         replies[fid] = b'{"session":"forked"}\n'
                     else:
@@ -86,6 +92,8 @@ class FakeRuntime:
                         "status": b'{"project":{"agents":[{"slug":"researcher"}]}}\n',
                         "sessions/self/turns/1/answer": b"hello\n",
                         "sessions/self/turns/1/status": self.turn_status,
+                        "sessions/self/turns/2/answer": b"follow-up\n",
+                        "sessions/self/turns/2/status": self.turn_status,
                         "sessions/self/turns/1/item.json": b'{"event_id":"evt-one"}\n',
                         "journal/events/evt-one": b'{"payload":{"input":{"number":42}}}\n',
                     }
@@ -170,6 +178,36 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await turn.result(), "hello")
             # No new turn was submitted by reattachment.
             self.assertEqual(len(self.peer.controls), 1)
+
+    async def test_python_client_examples(self):
+        example = Path(__file__).resolve().parents[3] / "examples/python-client"
+        with tempfile.TemporaryDirectory() as directory:
+            async def run(*args, expected=0):
+                command = [sys.executable]
+                env = {**os.environ, "ANSI_ENDPOINT": self.address}
+                if sys.flags.isolated:
+                    command.append("-I")  # Package checks use the installed SDK.
+                else:
+                    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+                result = await asyncio.to_thread(
+                    subprocess.run, [*command, example / args[0], *args[1:]],
+                    cwd=directory, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return (result.stderr if expected else result.stdout).strip()
+
+            self.peer.turn_numbers = iter([1, 1, 2])
+            receipt = await run("receipt.py", "submit")
+            Path(directory, "receipt.json").unlink()  # Lost the reply, kept the request.
+            self.assertEqual(await run("receipt.py", "retry"), receipt)
+            self.assertEqual(self.peer.controls[0], self.peer.controls[1])
+            self.assertEqual(await run("receipt.py", "follow-up"), "follow-up")
+            self.assertEqual(await run("receipt.py", "collect"), "hello")
+            self.assertEqual(len(self.peer.controls), 3)
+            self.assertEqual({s for s, _, _ in self.peer.controls}, {json.loads(receipt)["session"]})
+            self.assertIn("completed\nhello", await run("backend.py"))
+            self.peer.turn_status = b"failed\n"
+            self.assertIn("turn 1: failed", await run("backend.py", expected=1))
 
     async def test_cursor_stream_reassembles_records(self):
         async with Runtime.connect(self.address) as rt:
