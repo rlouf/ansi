@@ -255,19 +255,6 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         }
         None => String::new(),
     };
-    if let Some(controller) =
-        std::env::var_os("ANSI_SHELL_CONTROLLER").filter(|value| !value.is_empty())
-    {
-        push(
-            "vm",
-            "ok",
-            format!(
-                "using ANSI_SHELL_CONTROLLER={}{oci_suffix}",
-                Path::new(&controller).display()
-            ),
-        );
-        return;
-    }
     let host = crate::cli::host_check::check();
     let status = if host.issues.is_empty() && !host.cold {
         "ok"

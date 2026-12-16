@@ -16,7 +16,7 @@ use ansi_frontend::model::providers::{
     DetectedEndpoint, ModelFetchError, ModelProvider, ProviderAuthKind, ProviderCredentials,
     ProviderDetection, all as all_providers, by_id as provider_by_id,
 };
-use ansi_frontend::model::{list_profiles, save_local_profile, verify_draft};
+use ansi_frontend::model::{save_local_profile, setup_profiles, verify_draft};
 
 const EXIT_CANCELLED: u8 = 130;
 const SUBSCRIPTION: &str = "Uses ChatGPT subscription limits. OpenAI API billing is separate.";
@@ -101,11 +101,9 @@ async fn run_scripted_init(provider_id: String, args: InitArgs) -> Result<u8, Cl
     match provider.auth_kind() {
         ProviderAuthKind::BrowserOAuth { logged_in, .. } => {
             if !logged_in {
-                let mut stderr = io::stderr();
-                provider
-                    .login(&mut stderr)
-                    .await
-                    .map_err(session_backend_error)?;
+                return Err(usage_error(
+                    "No file-backed ChatGPT login. Run `ansi init` or `codex login --device-auth` first.",
+                ));
             }
         }
         ProviderAuthKind::ApiKey {
@@ -268,7 +266,7 @@ async fn run_interactive_init(
         }
     };
     eprintln!("\nChecking local profiles, credentials and server ports...");
-    let profiles = list_profiles(workspace).map_err(session_backend_error)?;
+    let profiles = setup_profiles(workspace).map_err(session_backend_error)?;
     let local = ansi_frontend::model::local_profiles().map_err(session_backend_error)?;
     let active = profiles.iter().find(|p| p.default);
     if let Some(profile) = active {
@@ -424,6 +422,13 @@ async fn run_interactive_init(
             Review::Cancel => return Ok(EXIT_CANCELLED),
             Review::Save { verified } => verified,
         };
+        // A catalog lookup or a live test can leave this prompt open for minutes.
+        // Do not silently replace a new profile or change a newly chosen default.
+        if ansi_frontend::model::local_profiles().map_err(session_backend_error)? != local {
+            return Err(usage_error(
+                "Profiles changed during setup. Run `ansi init` again to review them.",
+            ));
+        }
         save_local_profile(&draft).map_err(session_backend_error)?;
         let status = if verified {
             "verified"
@@ -548,20 +553,32 @@ async fn pick_provider() -> Result<Option<(Box<dyn ModelProvider>, ProviderDetec
             eprintln!(
                 "Codex needs file-backed ChatGPT auth. Keychain-only logins cannot be read.\nOver SSH, run in another shell:\n  codex login status\n  codex login --device-auth"
             );
-            match choose(
-                "Additional options",
-                &[
-                    "Google Gemini",
-                    "Recheck Codex login",
-                    "Sign in with a browser",
-                    "Back",
-                ],
-            )? {
+            let additional = [
+                "Google Gemini",
+                "Recheck Codex login",
+                "Sign in with a browser",
+                "Back",
+            ]
+            .map(|label| SelectItem::new(label, None));
+            let default = usize::from(index == 2);
+            match select_option("Additional options", &additional, default)? {
                 PromptOutcome::Value(0) => index = 4,
                 PromptOutcome::Value(2) => {
                     eprintln!("Waiting for ChatGPT browser sign-in...");
                     if providers[2].login(&mut io::stderr()).await.is_err() {
                         eprintln!("Sign-in failed.");
+                    }
+                    continue;
+                }
+                PromptOutcome::Value(1) => {
+                    if !matches!(
+                        providers[2].auth_kind(),
+                        ProviderAuthKind::BrowserOAuth {
+                            logged_in: true,
+                            ..
+                        }
+                    ) {
+                        eprintln!("No file-backed ChatGPT login found yet.");
                     }
                     continue;
                 }
@@ -621,13 +638,10 @@ fn prompt_endpoint(
         }
     }
 
+    // A pasted URL may include a key. Only echo it after validation.
+    eprintln!("Enter a base or full Chat Completions URL (e.g. https://openrouter.ai/api/v1).");
     loop {
-        match prompt_text(
-            "Base or full Chat Completions URL (e.g. https://openrouter.ai/api/v1)",
-            None,
-        )
-        .map_err(io_error)?
-        {
+        match prompt_secret("URL (hidden until validated)").map_err(io_error)? {
             PromptOutcome::Cancelled => return Ok(PromptOutcome::Cancelled),
             PromptOutcome::Value(raw) => match provider.normalize_url(&raw) {
                 Ok(normalized) => {
@@ -666,6 +680,12 @@ async fn collect_credentials(
                 true
             };
             if need_login {
+                if !matches!(
+                    prompt_confirm("Start browser sign-in?", false)?,
+                    PromptOutcome::Value(true)
+                ) {
+                    return Ok(PromptOutcome::Cancelled);
+                }
                 eprintln!("Waiting for browser sign-in...");
                 let mut stderr = io::stderr();
                 provider

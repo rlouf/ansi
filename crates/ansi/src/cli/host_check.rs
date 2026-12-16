@@ -40,11 +40,21 @@ fn prerequisites(os: &str, arch: &str, installed: bool, kvm: io::Result<()>) -> 
 }
 
 pub(super) fn check() -> HostCheck {
-    if env::var_os("ANSI_SHELL_CONTROLLER").is_some_and(|v| !v.is_empty()) {
+    if let Some(controller) = env::var_os("ANSI_SHELL_CONTROLLER").filter(|v| !v.is_empty()) {
+        let path = Path::new(&controller);
+        let found = if path.parent() == Some(Path::new("")) {
+            path.to_str().is_some_and(on_path)
+        } else {
+            executable(path)
+        };
         return HostCheck {
-            issues: vec![],
+            issues: if found {
+                vec![]
+            } else {
+                vec!["ANSI_SHELL_CONTROLLER is not executable. Restore VM mode in your shell:\n  unset ANSI_SHELL_CONTROLLER".into()]
+            },
             cold: false,
-            cache: "Using ANSI_SHELL_CONTROLLER. VM checks skipped.",
+            cache: "ANSI_SHELL_CONTROLLER overrides the VM backend.",
         };
     }
     let arch = env::consts::ARCH;

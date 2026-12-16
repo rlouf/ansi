@@ -47,7 +47,9 @@ The profile contains no tokens. ChatGPT subscription limits apply separately
 from OpenAI API billing.
 
 **Compatible servers.** Pick a detected server or enter a base URL such as
-`https://gateway.example/v1`. Confirm that the displayed destination ends in
+`https://gateway.example/v1`. Setup masks your input and displays the URL only
+after validation.
+Confirm that the displayed destination ends in
 `/v1/chat/completions`, or supply the full Chat Completions URL. Omit embedded
 credentials, queries and fragments. Use HTTPS for remote hosts. Loopback
 HTTP such as `http://127.0.0.1:11434` works without a key.
@@ -55,7 +57,8 @@ HTTP such as `http://127.0.0.1:11434` works without a key.
 Choose `OPENAI_COMPATIBLE_API_KEY`, a dedicated environment variable, or paste
 a hidden key. OpenRouter supports `OPENROUTER_API_KEY`. Setup keeps
 `OPENAI_API_KEY` separate. Catalog lookup sends the selected credentials to
-the server's models endpoint. If discovery fails, retry credentials, edit
+the server's models endpoint. Catalog and verification requests stop at redirects.
+Use the final endpoint URL. If discovery fails, retry credentials, edit
 the URL or enter an ID like `org/model:tag` manually.
 
 **Review.** Check the name, model, destination, credential source and global
@@ -82,6 +85,9 @@ You can also configure a provider in one command (useful in dotfiles or automati
 ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY
 ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder
 ```
+
+For `--provider codex`, sign in before running the script. A missing login
+returns an error without starting browser authorization.
 
 Scripted setup still verifies by default. Pass `--no-verify` to skip generation
 and `--model` to skip discovery. Use `--api-key-env NAME` or `--api-key-stdin`

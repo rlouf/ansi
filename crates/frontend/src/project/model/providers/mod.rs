@@ -292,6 +292,7 @@ pub fn env_var_present(name: &str) -> bool {
 
 pub fn discovery_client() -> Result<reqwest::Client, ModelFetchError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(MODEL_DISCOVERY_TIMEOUT)
         .timeout(MODEL_DISCOVERY_TIMEOUT)
         .build()
@@ -399,9 +400,13 @@ pub async fn fetch_bearer_models(
     let document: Value = serde_json::from_str(&body).map_err(|error| {
         ModelFetchError::Unavailable(format!("invalid JSON from {models_url}: {error}"))
     })?;
-    Ok(parse_openai_model_list(
-        &document,
-        filter,
-        strip_models_prefix,
-    ))
+    let mut models = parse_openai_model_list(&document, filter, strip_models_prefix);
+    // Custom catalogs are untrusted terminal input. Avoid printing or saving
+    // credentials reflected by a server in a model id or display name.
+    let safe = |text: &str| {
+        !text.chars().any(char::is_control)
+            && !secret.is_some_and(|key| !key.is_empty() && text.contains(key))
+    };
+    models.retain(|model| safe(&model.id) && model.display_name.as_deref().is_none_or(safe));
+    Ok(models)
 }
