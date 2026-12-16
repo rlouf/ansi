@@ -37,26 +37,25 @@ If the first command on Linux fails with `channel is empty and sending half is c
 
 ## 2. Connect a model
 
-If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a Codex CLI login (`~/.codex/auth.json`) in your environment, **ansi picks it up automatically** — you can skip straight to Step 3.
-
-Otherwise, run the guided setup:
+If ansi already finds a default profile, a supported API key or a ChatGPT login through Codex, you can skip to step 3. To check the host or choose a provider, run the wizard.
 
 ```sh
 ansi init
 ```
 
-`ansi init` walks you through choosing a provider — **ChatGPT / Codex** (browser OAuth), **Anthropic**, **OpenAI**, **Google Gemini**, or any **OpenAI-compatible** endpoint (OpenRouter, Ollama, LM Studio, vLLM) — fetches available models, verifies the connection live, and saves your profile to `~/.ansi/models.toml`.
+1. **Check the host.** The wizard checks QEMU and access to `/dev/kvm` on Linux or vfkit on Apple Silicon. You can apply the suggested fix in a second terminal and recheck, or finish model setup first. A missing boot bundle downloads on first launch.
+2. **Choose a provider.** Press Enter to keep a working default. Choose **1** for Anthropic, **2** for OpenAI, **3** for a detected Codex subscription, **4** for a compatible server or **5** for Gemini and Codex sign-in. Type `?` for help. On a DGX Spark over SSH, sign in with `codex login --device-auth` as the Linux user running ansi, then recheck in the wizard.
+3. **Review and save.** You can browse the provider's catalog or enter a model ID manually. Confirm the destination and credential source. Save without testing or choose a live request, which can use subscription quota or API credits. Personal profiles live in `~/.ansi/models.toml`.
 
-> **Tip:** If you forget to run `ansi init` and just type `ansi`, it launches that same quick setup inline before opening your session.
+On a first interactive launch with no default, `ansi` runs the same wizard. If the host is ready it continues your session, including any prompt you supplied. The session itself makes model requests even if you skipped the setup test.
 
-Check that everything is healthy:
+Run local checks at any time.
 
 ```sh
 ansi doctor
-ansi models doctor
 ```
 
-`ansi doctor` checks your workspace config, model profile, VM readiness, agents, plugins, skills, and local database. `ansi models doctor` pings your configured model endpoints live.
+`ansi doctor` checks workspace configuration, model profiles, VM readiness, agents, plugins, skills and the local database. For a live request to one profile, run `ansi models doctor NAME`. See [model setup](models-and-environment.md#guided-interactive-setup-ansi-init) for compatible endpoints and credential storage.
 
 ## 3. Start an interactive session
 

@@ -393,7 +393,7 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
     let codex_ready =
         super::inspect_auth_status(&codex, ModelApi::CodexResponses, |_| false, || true);
     assert!(codex_ready.ready);
-    assert_eq!(codex_ready.detail, "~/.codex/auth.json");
+    assert_eq!(codex_ready.detail, super::codex_auth::store_label());
 
     let local_chat = super::ModelProfile {
         name: Some("local".to_owned()),
@@ -472,6 +472,40 @@ fn model_list_parsing_sorts_newest_first_for_timestamps_and_strips_prefix() {
         super::providers::parse_openai_model_list(&prefixed, |id| id.starts_with("gemini-"), true);
     assert_eq!(stripped.len(), 1);
     assert_eq!(stripped[0].id, "gemini-2.5-pro");
+}
+
+#[test]
+fn wizard_checks_destinations_without_echoing_bad_urls() {
+    use super::providers::setup_endpoint;
+    for (base, full) in [
+        (
+            "https://api.example.com",
+            "https://api.example.com/v1/chat/completions",
+        ),
+        (
+            "https://example.com/custom/v1/",
+            "https://example.com/custom/v1/chat/completions",
+        ),
+        ("http://[::1]:8000", "http://[::1]:8000/v1/chat/completions"),
+        (
+            "http://localhost:8000/v1",
+            "http://localhost:8000/v1/chat/completions",
+        ),
+    ] {
+        assert_eq!(setup_endpoint(base).unwrap(), full);
+        assert_eq!(setup_endpoint(full).unwrap(), full);
+    }
+    for bad in [
+        "http://remote.example/v1",
+        "https://user:secret@example.com",
+        "https://example.com?token=secret",
+        "https://example.com/#secret",
+        "https://example.com:0",
+        "http://localhost.example.com",
+        "not a URL",
+    ] {
+        assert!(!setup_endpoint(bad).unwrap_err().contains("secret"));
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ If you haven't created a config file yet, ansi automatically checks for existing
 2. `OPENAI_API_KEY` (OpenAI)
 3. `GEMINI_API_KEY` (Google Gemini)
 4. `OPENROUTER_API_KEY` (OpenRouter)
-5. `~/.codex/auth.json` (ChatGPT / Codex CLI login)
+5. A ChatGPT login in `$CODEX_HOME/auth.json` or, by default, `~/.codex/auth.json`
 
 If one is present, you can start using `ansi` immediately with no setup step.
 
@@ -29,17 +29,21 @@ To choose a specific provider, model, or local server (like Ollama or LM Studio)
 ansi init
 ```
 
-`ansi init` detects existing API keys, Codex logins, and local servers on `localhost`, fetches live model catalogs (newest first), lets you pick a model, verifies the connection live, and writes the profile to `~/.ansi/models.toml`.
+The wizard checks the host and detects credentials and local servers without sending a model request. It shows the current default and its source. Use `k` to keep a working profile, or pick a provider. The menu order is independent of automatic selection.
 
-Supported providers:
+| Choice | Provider | `--provider` ID | Authentication |
+|---|---|---|---|
+| 1 | Anthropic (API Key) | `anthropic` | `ANTHROPIC_API_KEY` or a hidden key prompt |
+| 2 | OpenAI (API Key) | `openai` | `OPENAI_API_KEY` with separate API billing |
+| 3 | Codex Subscription | `codex` | Existing file-backed ChatGPT login |
+| 4 | OpenAI-compatible endpoint (API Key) | `openai-compatible` | A separate key, or no key for a local model |
+| 5 | More options | `gemini`, `codex` | Google Gemini with `GEMINI_API_KEY`, or sign in to Codex |
 
-| Provider | `--provider` ID | Authentication |
-|---|---|---|
-| **ChatGPT / Codex** | `codex` | Browser OAuth (`~/.codex/auth.json`, works with ChatGPT Plus / Pro / Team) |
-| **Anthropic** | `anthropic` | API key (`ANTHROPIC_API_KEY` or saved in `~/.ansi/models.toml`) |
-| **OpenAI** | `openai` | API key (`OPENAI_API_KEY` or saved in `~/.ansi/models.toml`) |
-| **Google Gemini** | `gemini` | API key (`GEMINI_API_KEY` or saved in `~/.ansi/models.toml`) |
-| **OpenAI-compatible** | `openai-compatible` | OpenRouter, Ollama, LM Studio, llama.cpp, vLLM, or any custom base URL |
+**Codex on a remote host.** Choice 3 appears only when ansi can read a ChatGPT login for the user running setup. A Codex binary, an API-key login or credentials stored only in the system keychain won't enable the shortcut. Use choice 5 for browser login. Over SSH, open another terminal on that host and run `codex login status`. If needed, run `codex login --device-auth` and follow the instructions. Choose **Recheck the login on this host**. ansi reads and refreshes the original login and stores only the model settings in its own profile.
+
+**Compatible servers.** Choose a detected server or enter a base URL such as `http://127.0.0.1:8000/v1` or `https://gateway.example.com/v1`. A full Chat Completions URL also works. Use HTTPS for remote servers. Omit credentials, queries and fragments. Check the displayed destination before choosing a credential. Use `OPENAI_COMPATIBLE_API_KEY` or a server-specific variable. OpenRouter uses `OPENROUTER_API_KEY`. The wizard keeps `OPENAI_API_KEY` for OpenAI. Local servers such as Ollama, LM Studio, llama.cpp and vLLM may work without a key.
+
+**Model selection and testing.** Fetching the catalog sends credentials to the selected provider. You can skip it or enter an ID such as `org/model:tag` if discovery fails. Review the destination, model, credential source and default before saving. A live test is optional and may use quota or credits. You can retry, correct a key or URL, save unverified or cancel. Pasted keys are stored in the private profile file (mode `0600`). Environment references store only the variable name. Existing personal profiles require confirmation before replacement, and project profiles keep precedence.
 
 ### Non-interactive / scripted setup
 
@@ -49,6 +53,8 @@ You can also configure a provider in one command (useful in dotfiles or automati
 ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY
 ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder
 ```
+
+Scripted setup still verifies by default. Supply an explicit `--model` and `--no-verify` to skip both discovery and the live test. For noninteractive Codex setup, sign in first.
 
 ### Checking and testing profiles
 

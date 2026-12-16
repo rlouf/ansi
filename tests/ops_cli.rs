@@ -896,6 +896,74 @@ fn cli_models_doctor_probes_live_endpoint_and_reports_latency() {
 }
 
 #[test]
+fn cli_init_drives_the_interactive_wizard_and_inline_session() {
+    let result = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/init_terminal.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_ansi"))
+        .arg(env!("CARGO_BIN_EXE_ansi-test-shell-controller"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn cli_init_noninteractive_codex_never_opens_browser_or_saves_invalid_login() {
+    let env = TestEnv::new();
+    let home = env.home.path().join("custom codex");
+    fs::create_dir(&home).unwrap();
+    for login in [
+        r#"{"OPENAI_API_KEY":"fixture-secret"}"#,
+        "bad fixture-secret",
+    ] {
+        fs::write(home.join("auth.json"), login).unwrap();
+        let result = env
+            .cmd()
+            .env("CODEX_HOME", &home)
+            .args([
+                "init",
+                "--provider",
+                "codex",
+                "--model",
+                "offline",
+                "--no-verify",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("codex login --device-auth") && !error.contains("fixture-secret"));
+        assert!(result.stdout.is_empty());
+        assert!(!env.home.path().join(".ansi/models.toml").exists());
+    }
+    let login = r#"{"tokens":{"account_id":"test","access_token":"fixture-secret"}}"#;
+    fs::write(home.join("auth.json"), login).unwrap();
+    let result = env
+        .cmd()
+        .env("CODEX_HOME", &home)
+        .args([
+            "init",
+            "--provider=codex",
+            "--name=liaison",
+            "--model=offline",
+            "--no-verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let profile = fs::read_to_string(env.home.path().join(".ansi/models.toml")).unwrap();
+    assert!(profile.contains("liaison") && !profile.contains("fixture-secret"));
+    assert_eq!(fs::read_to_string(home.join("auth.json")).unwrap(), login);
+}
+
+#[test]
 fn cli_init_scripted_and_project_scaffolding_work_offline() {
     let env = TestEnv::new();
 
