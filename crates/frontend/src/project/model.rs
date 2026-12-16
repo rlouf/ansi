@@ -211,7 +211,10 @@ struct ListedProfile {
     source: ProfileSource,
 }
 
-fn collect_profiles(project_root: &Path) -> Result<Vec<ListedProfile>, String> {
+fn collect_profiles(
+    project_root: &Path,
+    include_shadowed_default: bool,
+) -> Result<Vec<ListedProfile>, String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut has_default = false;
@@ -241,7 +244,11 @@ fn collect_profiles(project_root: &Path) -> Result<Vec<ListedProfile>, String> {
             let name = required_profile_field(profile.name.as_deref(), "name")
                 .map_err(|error| format!("{}: {error}", local_path.display()))?
                 .to_owned();
-            if seen.insert(name.clone()) {
+            // A project entry shadows an explicit name, but only a project
+            // default can shadow the global default for a bare session.
+            if seen.insert(name.clone())
+                || (include_shadowed_default && profile.default && !has_default)
+            {
                 let is_default = profile.default && !has_default;
                 has_default |= is_default;
                 out.push(ListedProfile {
@@ -281,12 +288,12 @@ fn inspect_auth_status(
             if codex_present() {
                 ModelAuthStatus {
                     ready: true,
-                    detail: "~/.codex/auth.json".to_owned(),
+                    detail: providers::login_label().to_owned(),
                 }
             } else {
                 ModelAuthStatus {
                     ready: false,
-                    detail: "~/.codex/auth.json (run `codex login`)".to_owned(),
+                    detail: format!("{} (run `codex login`)", providers::login_label()),
                 }
             }
         }
@@ -345,8 +352,17 @@ fn inspect_auth_status(
 /// Lists all configured model profiles (project `ansi.toml` before `~/.ansi/models.toml`),
 /// appending an auto-detected default profile if neither file defines a default.
 pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, String> {
-    let listed = collect_profiles(project_root)?;
-    Ok(listed
+    collect_profiles(project_root, false).map(summarize_profiles)
+}
+
+/// Include a global default even when the project shadows its explicit name.
+/// This matches bare session selection without adding extra live doctor probes.
+pub fn setup_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, String> {
+    collect_profiles(project_root, true).map(summarize_profiles)
+}
+
+fn summarize_profiles(listed: Vec<ListedProfile>) -> Vec<ModelProfileSummary> {
+    listed
         .into_iter()
         .map(|entry| {
             let auth = inspect_auth_status(
@@ -366,7 +382,7 @@ pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, St
                 auth,
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Returns actionable guidance for configuring a model profile when none are present.
@@ -387,7 +403,7 @@ pub async fn doctor_models(
     project_root: &Path,
     requested_profile: Option<&str>,
 ) -> Result<Vec<ModelDoctorResult>, String> {
-    let listed = collect_profiles(project_root)?;
+    let listed = collect_profiles(project_root, false)?;
     let targets: Vec<ListedProfile> = match requested_profile {
         Some(name) => {
             if let Some(found) = listed.into_iter().find(|entry| entry.name == name) {
@@ -635,6 +651,7 @@ async fn verify(selection: &ModelSelection) -> Result<(), String> {
         VERIFY_IDLE_TIMEOUT,
         VERIFY_TOTAL_TIMEOUT,
     ))
+    .without_redirects()
     .with_retry_policy(ModelRetryPolicy::none());
     let mut gateway = HttpModelGateway::new(config)
         .map_err(|error| format!("cannot prepare model {:?}: {error}", selection.name))?;
@@ -783,6 +800,14 @@ pub fn is_missing_default_profile(project_root: &Path) -> bool {
     auto_detected_profile().is_none()
 }
 
+/// Global profile names and default flags, including entries shadowed by a project.
+pub fn local_profiles() -> Result<BTreeMap<String, bool>, String> {
+    Ok(configured_profiles(&model_config_path()?)?
+        .into_iter()
+        .filter_map(|profile| Some((profile.name?, profile.default)))
+        .collect())
+}
+
 /// Resolves credentials and runs the live verification probe against one draft
 /// profile before saving it, returning elapsed round-trip milliseconds on success.
 pub async fn verify_draft(draft: &providers::ProfileDraft) -> Result<u64, String> {
@@ -802,7 +827,7 @@ fn env_var_present(name: &str) -> bool {
 }
 
 pub(crate) fn codex_auth_file_present() -> bool {
-    codex_auth::default_auth_path().is_ok_and(|path| path.is_file())
+    codex_auth::default_auth_path().is_ok_and(|path| codex_auth::has_login(&path))
 }
 
 fn missing_model_message(project_path: &Path, local_path: &Path) -> String {

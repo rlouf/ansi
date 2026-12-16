@@ -103,36 +103,6 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Disables terminal echo on `stdin` for line-oriented secret reads when
-/// `stdin` is a TTY even if `stderr` is redirected or `TERM=dumb`.
-struct NoEchoGuard {
-    original: rustix::termios::Termios,
-}
-
-impl NoEchoGuard {
-    fn enter() -> io::Result<Self> {
-        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-
-        let stdin = io::stdin();
-        let original = tcgetattr(&stdin).map_err(io::Error::from)?;
-        let mut muted = original.clone();
-        muted.local_modes.remove(LocalModes::ECHO);
-        tcsetattr(&stdin, OptionalActions::Now, &muted).map_err(io::Error::from)?;
-        Ok(Self { original })
-    }
-}
-
-impl Drop for NoEchoGuard {
-    fn drop(&mut self) {
-        let stdin = io::stdin();
-        let _ = rustix::termios::tcsetattr(
-            &stdin,
-            rustix::termios::OptionalActions::Now,
-            &self.original,
-        );
-    }
-}
-
 /// Presents a single-choice selector on `stderr` and returns the chosen index.
 ///
 /// # Errors
@@ -311,30 +281,15 @@ pub fn prompt_text(label: &str, default: Option<&str>) -> io::Result<PromptOutco
 ///
 /// Returns an I/O error if reading terminal input or writing to `stderr` fails.
 pub fn prompt_secret(label: &str) -> io::Result<PromptOutcome<String>> {
-    if !is_interactive_tty() {
-        if io::stdin().is_terminal() {
-            let mut stderr = io::stderr().lock();
-            write!(stderr, "{label}: ")?;
-            stderr.flush()?;
-            drop(stderr);
-
-            let _no_echo = NoEchoGuard::enter()?;
-            let mut line = String::new();
-            let bytes = io::stdin().lock().read_line(&mut line)?;
-            drop(_no_echo);
-            let _ = writeln!(io::stderr());
-            if bytes == 0 {
-                return Ok(PromptOutcome::Cancelled);
-            }
-            return Ok(PromptOutcome::Value(line.trim().to_owned()));
-        }
+    if !io::stdin().is_terminal() {
         return prompt_text(label, None);
     }
+    // Read Ctrl-C as a key even on dumb terminals so the guard restores echo.
+    let _guard = RawModeGuard::enter_with_cursor(true)?;
     let mut stderr = io::stderr();
     write!(stderr, "{label}: ")?;
     stderr.flush()?;
 
-    let _guard = RawModeGuard::enter_with_cursor(true)?;
     let mut value = String::new();
     loop {
         let Event::Key(key) = event::read()? else {
@@ -428,29 +383,27 @@ fn select_option_plain(
         }
     }
     let default_num = default_index.min(items.len() - 1) + 1;
-    write!(
-        stderr,
-        "Select [1-{}] (default {default_num}): ",
-        items.len()
-    )?;
-    stderr.flush()?;
-    drop(stderr);
-
-    let mut line = String::new();
-    let bytes = io::stdin().lock().read_line(&mut line)?;
-    if bytes == 0 {
-        return Ok(PromptOutcome::Cancelled);
+    loop {
+        write!(
+            stderr,
+            "Select [1-{}] (default {default_num}): ",
+            items.len()
+        )?;
+        stderr.flush()?;
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(PromptOutcome::Cancelled);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(PromptOutcome::Value(default_num - 1));
+        }
+        if let Ok(parsed) = trimmed.parse::<usize>()
+            && (1..=items.len()).contains(&parsed)
+        {
+            return Ok(PromptOutcome::Value(parsed - 1));
+        }
     }
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(PromptOutcome::Value(default_num - 1));
-    }
-    if let Ok(parsed) = trimmed.parse::<usize>()
-        && (1..=items.len()).contains(&parsed)
-    {
-        return Ok(PromptOutcome::Value(parsed - 1));
-    }
-    Ok(PromptOutcome::Value(default_num - 1))
 }
 
 fn filter_indices(items: &[SelectItem], filter: &str) -> Vec<usize> {
@@ -552,6 +505,11 @@ fn render_list(
             let idx = start + offset;
             let active = idx == selected;
             let prefix = if active { "› " } else { "  " };
+            let prefix = if filter.is_none() {
+                format!("{prefix}{}. ", idx + 1)
+            } else {
+                prefix.to_owned()
+            };
             let prefix_len = prefix.width();
             let label = truncate_display_width(&item.label, max_cols.saturating_sub(prefix_len));
             let label_len = label.width();

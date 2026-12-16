@@ -197,3 +197,27 @@ fn refresh_failures_name_the_oauth_status() {
         "OAuth endpoint returned HTTP 401: refresh token revoked"
     );
 }
+
+#[test]
+fn offline_detection_requires_a_chatgpt_account_and_usable_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    assert!(!has_login(&path));
+    for raw in [
+        "{",
+        r#"{"OPENAI_API_KEY":"key"}"#,
+        r#"{"tokens":{"access_token":"opaque"}}"#,
+        r#"{"tokens":{"access_token":" ","account_id":"user"}}"#,
+        r#"{"auth_mode":"apikey","tokens":{"access_token":"opaque","account_id":"user"}}"#,
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert!(!has_login(&path));
+    }
+    write_login(&path, &access_token(1, "user"), "");
+    assert!(!has_login(&path));
+    write_login(&path, &access_token(1, "user"), "refresh");
+    let before = fs::read(&path).unwrap();
+    assert!(has_login(&path));
+    assert_eq!(before, fs::read(&path).unwrap());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}

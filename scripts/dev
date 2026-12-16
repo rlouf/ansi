@@ -23,6 +23,7 @@ case "${1:-}" in
     # Use the same workspace features for both passes so Cargo can reuse
     # the host test binary. Run the bounded cases once, with their traces.
     ANSI_TEST_PYTHON_SDK=1 cargo test --workspace --all-targets --locked -- --skip "$schedules"
+    python3 tests/first_run.py
     run_bounded_schedules --workspace ;;
   *) echo 'Usage: scripts/dev {check|unit|runtime [filter]|demo|scenarios|protocol|integration}' >&2
      exit 2 ;;

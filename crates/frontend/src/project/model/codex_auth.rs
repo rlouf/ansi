@@ -542,6 +542,27 @@ fn read_auth_document(path: &Path) -> Result<serde_json::Value, CodexAuthError> 
     serde_json::from_str(&body).map_err(|error| invalid_login(path, error))
 }
 
+/// Inspect the file without locking, refreshing, or contacting ChatGPT.
+pub(super) fn has_login(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(document) = read_auth_document(path) else {
+        return false;
+    };
+    if document
+        .get("auth_mode")
+        .is_some_and(|mode| mode != "chatgpt")
+    {
+        return false;
+    }
+    read_tokens(path, &document).is_ok_and(|tokens| {
+        account_id(&tokens).is_some()
+            && (!is_expiring(token_expiry(&tokens.access_token))
+                || !tokens.refresh_token.is_empty())
+    })
+}
+
 fn read_tokens(path: &Path, document: &serde_json::Value) -> Result<AuthTokens, CodexAuthError> {
     let Some(tokens) = document
         .get("tokens")

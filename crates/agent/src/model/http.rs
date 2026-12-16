@@ -160,6 +160,7 @@ pub struct HttpModelGatewayConfig {
     anthropic: Option<ModelHttpEndpoint>,
     timeouts: ModelTransportTimeouts,
     retry: ModelRetryPolicy,
+    follow_redirects: bool,
     max_sse_event_bytes: usize,
 }
 
@@ -175,6 +176,7 @@ impl HttpModelGatewayConfig {
             anthropic: None,
             timeouts: ModelTransportTimeouts::default(),
             retry: ModelRetryPolicy::default(),
+            follow_redirects: true,
             max_sse_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
         }
     }
@@ -194,6 +196,12 @@ impl HttpModelGatewayConfig {
     /// Replaces the transient retry policy.
     pub fn with_retry_policy(mut self, retry: ModelRetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Require the configured endpoint itself to answer the request.
+    pub fn without_redirects(mut self) -> Self {
+        self.follow_redirects = false;
         self
     }
 
@@ -221,8 +229,11 @@ impl HttpModelGateway {
         validate_endpoint(config.chat_completions.as_ref())?;
         validate_endpoint(config.responses.as_ref())?;
         validate_endpoint(config.anthropic.as_ref())?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(config.timeouts.first_output)
+        let mut builder = reqwest::Client::builder().connect_timeout(config.timeouts.first_output);
+        if !config.follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .build()
             .map_err(|error| AgentError::model(format!("model client failed: {error}")))?;
         Ok(HttpModelGateway { client, config })
