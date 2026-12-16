@@ -532,6 +532,42 @@ fn is_expiring(expires_at: Option<u64>) -> bool {
     expires_at <= unix_timestamp().saturating_add(EXPIRY_MARGIN_SECONDS)
 }
 
+/// Inspect the same fields as the request path, without acquiring a lock,
+/// refreshing a token or contacting the provider during local detection.
+pub(super) fn login_available() -> bool {
+    default_auth_path().is_ok_and(|path| has_login(&path))
+}
+
+/// Re-read the login after the operator signs in from a separate terminal.
+/// Forget the previous account before any subsequent model requests.
+#[must_use]
+pub fn recheck_login() -> bool {
+    let Ok(path) = default_auth_path() else {
+        return false;
+    };
+    invalidate_cached(&path);
+    has_login(&path)
+}
+
+fn has_login(path: &Path) -> bool {
+    path.is_file()
+        && read_auth_document(path)
+            .and_then(|document| read_tokens(path, &document))
+            .is_ok_and(|tokens| {
+                account_id(&tokens).is_some()
+                    && (!is_expiring(token_expiry(&tokens.access_token))
+                        || !tokens.refresh_token.is_empty())
+            })
+}
+
+pub(super) fn store_label() -> &'static str {
+    if env::var_os("CODEX_HOME").is_some() {
+        "$CODEX_HOME/auth.json"
+    } else {
+        "~/.codex/auth.json"
+    }
+}
+
 fn read_auth_document(path: &Path) -> Result<serde_json::Value, CodexAuthError> {
     let body = fs::read_to_string(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => CodexAuthError::MissingLogin {

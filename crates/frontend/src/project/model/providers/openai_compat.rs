@@ -192,6 +192,30 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 }
 
+/// Check a destination before the wizard offers any credentials. Scripted
+/// profiles can still point at an unauthenticated server on a private network.
+pub fn setup_endpoint(raw: &str) -> Result<String, &'static str> {
+    let message =
+        "Use an HTTPS URL without credentials, query or fragment. HTTP works on localhost.";
+    let url = reqwest::Url::parse(raw).map_err(|_| message)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+        || raw.contains(['@', '\\'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback(&url)))
+    {
+        return Err(message);
+    }
+    normalize_compat_url(url.as_str()).map_err(|_| message)
+}
+
+fn loopback(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
 /// Normalizes a user-supplied base URL into a chat-completions endpoint URL.
 pub(crate) fn normalize_compat_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -212,9 +236,6 @@ pub(crate) fn normalize_compat_url(raw: &str) -> Result<String, String> {
     if path.is_empty() {
         return Ok(format!("{trimmed}/v1/chat/completions"));
     }
-    if path.ends_with("/v1") || path.ends_with("/openai") {
-        return Ok(format!("{trimmed}/chat/completions"));
-    }
     Ok(format!("{trimmed}/chat/completions"))
 }
 
@@ -233,7 +254,7 @@ pub(crate) fn models_url_from_chat_url(chat_url: &str) -> String {
 fn profile_slug_from_url(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
     let host = parsed.host_str()?;
-    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+    if loopback(&parsed) {
         return Some(match parsed.port() {
             Some(11434) => "ollama".to_owned(),
             Some(1234) => "lmstudio".to_owned(),

@@ -17,6 +17,31 @@ fn access_token(expires_at: u64, account_id: &str) -> String {
     format!("header.{payload}.signature")
 }
 
+#[test]
+fn offline_detection_requires_an_account_and_a_usable_or_refreshable_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    assert!(!has_login(&path));
+    for data in [
+        "invalid JSON",
+        r#"{"OPENAI_API_KEY":"fixture"}"#,
+        r#"{"tokens":{"access_token":" ","account_id":"test"}}"#,
+        r#"{"tokens":{"access_token":"no-account"}}"#,
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(!has_login(&path));
+    }
+    write_login(&path, &access_token(1, "test"), "");
+    assert!(!has_login(&path));
+    write_login(&path, &access_token(1, "test"), "refreshable");
+    let before = fs::read(&path).unwrap();
+    assert!(has_login(&path));
+    assert_eq!(before, fs::read(&path).unwrap());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    write_login(&path, &access_token(unix_timestamp() + 3600, "test"), "");
+    assert!(has_login(&path));
+}
+
 fn write_login(path: &Path, access_token: &str, refresh_token: &str) {
     fs::write(
         path,

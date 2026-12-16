@@ -255,44 +255,18 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         }
         None => String::new(),
     };
-    if let Some(controller) =
-        std::env::var_os("ANSI_SHELL_CONTROLLER").filter(|value| !value.is_empty())
-    {
-        push(
-            "vm",
-            "ok",
-            format!(
-                "using ANSI_SHELL_CONTROLLER={}{oci_suffix}",
-                Path::new(&controller).display()
-            ),
-        );
-        return;
-    }
-    match crate::cli::vm::cache_dir() {
-        Ok(cache) => {
-            let bundle = cache.join("microvm-v6");
-            if bundle.join("vmlinuz").is_file() && bundle.join("initramfs.cpio.gz").is_file() {
-                push(
-                    "vm",
-                    "ok",
-                    format!(
-                        "micro-VM kernel+initrd ready at {}{oci_suffix}",
-                        bundle.display()
-                    ),
-                );
-            } else {
-                push(
-                    "vm",
-                    "warn",
-                    format!(
-                        "micro-VM boot bundle not downloaded yet in {}; will download (~15 MB) on first run{oci_suffix}",
-                        bundle.display()
-                    ),
-                );
-            }
-        }
-        Err(error) => push("vm", "warn", error.to_string()),
-    }
+    let mut host = crate::cli::host_check::Host::inspect();
+    let status = if host.problems.is_empty() && !host.cold {
+        "ok"
+    } else {
+        "warn"
+    };
+    host.problems.extend(host.notes);
+    push(
+        "vm",
+        status,
+        format!("{}{oci_suffix}", host.problems.join(" ")),
+    );
 }
 
 fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {

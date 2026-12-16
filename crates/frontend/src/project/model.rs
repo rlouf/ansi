@@ -281,12 +281,12 @@ fn inspect_auth_status(
             if codex_present() {
                 ModelAuthStatus {
                     ready: true,
-                    detail: "~/.codex/auth.json".to_owned(),
+                    detail: codex_auth::store_label().to_owned(),
                 }
             } else {
                 ModelAuthStatus {
                     ready: false,
-                    detail: "~/.codex/auth.json (run `codex login`)".to_owned(),
+                    detail: format!("{} (run `codex login`)", codex_auth::store_label()),
                 }
             }
         }
@@ -353,7 +353,7 @@ pub fn list_profiles(project_root: &Path) -> Result<Vec<ModelProfileSummary>, St
                 &entry.profile,
                 entry.selection.api,
                 env_var_present,
-                codex_auth_file_present,
+                codex_auth::login_available,
             );
             ModelProfileSummary {
                 name: entry.name,
@@ -801,10 +801,6 @@ fn env_var_present(name: &str) -> bool {
     env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
-pub(crate) fn codex_auth_file_present() -> bool {
-    codex_auth::default_auth_path().is_ok_and(|path| path.is_file())
-}
-
 fn missing_model_message(project_path: &Path, local_path: &Path) -> String {
     format!(
         "no default model profile is configured in {} or {}.\n\
@@ -971,6 +967,14 @@ fn remove_header_ignore_ascii_case(headers: &mut BTreeMap<String, String>, targe
     }
 }
 
+fn default_url(api: ModelApi) -> &'static str {
+    match api {
+        ModelApi::CodexResponses => DEFAULT_CODEX_URL,
+        ModelApi::AnthropicMessages => DEFAULT_ANTHROPIC_URL,
+        ModelApi::ChatCompletions => DEFAULT_CHAT_URL,
+    }
+}
+
 fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, String> {
     let name = required_profile_field(profile.name.as_deref(), "name")?;
     let model = required_profile_field(profile.model.as_deref(), "model")?;
@@ -984,11 +988,7 @@ fn selection_from_profile(profile: &ModelProfile) -> Result<ModelSelection, Stri
     let url = match profile.url.as_deref() {
         Some(url) if !url.trim().is_empty() => url.to_owned(),
         Some(_) => return Err(format!("model profile {name:?} has an empty URL")),
-        None => match api {
-            ModelApi::CodexResponses => DEFAULT_CODEX_URL.to_owned(),
-            ModelApi::AnthropicMessages => DEFAULT_ANTHROPIC_URL.to_owned(),
-            ModelApi::ChatCompletions => DEFAULT_CHAT_URL.to_owned(),
-        },
+        None => default_url(api).to_owned(),
     };
     Ok(ModelSelection {
         name: model.to_owned(),

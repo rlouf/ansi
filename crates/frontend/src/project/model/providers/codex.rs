@@ -8,9 +8,7 @@ use super::{
     ModelFetchError, ModelProvider, ProfileDraft, ProviderAuthKind, ProviderCredentials,
     ProviderDetection, RemoteModel, discovery_client,
 };
-use crate::project::model::{
-    DEFAULT_CODEX_URL, ModelApi, codex_auth, codex_auth_file_present, codex_headers,
-};
+use crate::project::model::{DEFAULT_CODEX_URL, ModelApi, codex_auth, codex_headers};
 
 const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models?client_version=0.1.0";
 const DEFAULT_CODEX_MODEL: &str = "gpt-5.3-codex";
@@ -41,15 +39,15 @@ impl ModelProvider for CodexProvider {
 
     fn auth_kind(&self) -> ProviderAuthKind {
         ProviderAuthKind::BrowserOAuth {
-            logged_in: codex_auth_file_present(),
-            store_label: "~/.codex/auth.json",
+            logged_in: codex_auth::login_available(),
+            store_label: codex_auth::store_label(),
         }
     }
 
     async fn detect(&self) -> ProviderDetection {
-        if codex_auth_file_present() {
+        if codex_auth::login_available() {
             ProviderDetection {
-                badge: Some("detected: ~/.codex/auth.json".to_owned()),
+                badge: Some(format!("detected: {}", codex_auth::store_label())),
                 ..ProviderDetection::default()
             }
         } else {
@@ -122,7 +120,7 @@ impl ModelProvider for CodexProvider {
     }
 
     fn auto_detect_profile(&self) -> Option<ProfileDraft> {
-        if !codex_auth_file_present() {
+        if !codex_auth::login_available() {
             return None;
         }
         Some(ProfileDraft {

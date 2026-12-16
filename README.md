@@ -177,13 +177,13 @@ rerun its installer.
 
 ### 2. Connect a model
 
-If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a Codex login (`~/.codex/auth.json`), ansi detects it automatically. Otherwise, run:
+If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a file-backed ChatGPT login through Codex, ansi can start immediately. Run the [guided setup](docs/quickstart.md#2-connect-a-model) to check this computer or choose a different provider.
 
 ```sh
 ansi init
 ```
 
-You can verify everything is ready anytime with `ansi doctor` and `ansi models doctor`.
+Use `ansi doctor` for local checks. `ansi models doctor` sends live requests that may use quota or credits.
 
 ### 3. Run your first session
 

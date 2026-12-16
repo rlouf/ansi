@@ -2,6 +2,7 @@
 
 mod delegation;
 mod entry;
+mod host_check;
 mod init;
 mod inspect;
 mod new;

@@ -11,6 +11,8 @@ mod gemini;
 mod openai;
 mod openai_compat;
 
+pub use openai_compat::setup_endpoint;
+
 use std::cmp::Reverse;
 use std::env;
 use std::fmt;
@@ -109,6 +111,14 @@ pub struct ProfileDraft {
 }
 
 impl ProfileDraft {
+    /// The request destination, including the protocol default for implicit URLs.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        self.url
+            .as_deref()
+            .unwrap_or_else(|| super::default_url(self.api))
+    }
+
     pub(super) fn to_model_profile(&self) -> ModelProfile {
         ModelProfile {
             name: Some(self.name.clone()),
