@@ -37,26 +37,26 @@ If the first command on Linux fails with `channel is empty and sending half is c
 
 ## 2. Connect a model
 
-If you already have `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or a Codex CLI login (`~/.codex/auth.json`) in your environment, **ansi picks it up automatically** — you can skip straight to Step 3.
+Type `ansi` in your project. With a default profile, a supported API key or a
+file-backed ChatGPT login, you go straight to your session. Otherwise the
+terminal walks you through setup and continues with your original prompt.
+Run `ansi init` to check the host or change your model at any time.
 
-Otherwise, run the guided setup:
+The VM isolates tool execution. On Ubuntu, setup checks QEMU and opens
+`/dev/kvm` as your user. On Apple Silicon it checks for executable `vfkit`.
+Follow the command shown for your platform and choose **Recheck host**.
+If you need to log out for a group change, you can still save a model now.
+Reconnect and run `ansi doctor` before starting your session.
 
-```sh
-ansi init
-```
+On a DGX Spark over SSH, choose **3** to reuse a ChatGPT login on the Spark.
+If signed out, open **Additional options**, run `codex login --device-auth`
+in another SSH shell on that machine and recheck. For a local server or
+custom gateway, choose **4** and check the destination before selecting a key.
 
-`ansi init` walks you through choosing a provider — **ChatGPT / Codex** (browser OAuth), **Anthropic**, **OpenAI**, **Google Gemini**, or any **OpenAI-compatible** endpoint (OpenRouter, Ollama, LM Studio, vLLM) — fetches available models, verifies the connection live, and saves your profile to `~/.ansi/models.toml`.
-
-> **Tip:** If you forget to run `ansi init` and just type `ansi`, it launches that same quick setup inline before opening your session.
-
-Check that everything is healthy:
-
-```sh
-ansi doctor
-ansi models doctor
-```
-
-`ansi doctor` checks your workspace config, model profile, VM readiness, agents, plugins, skills, and local database. `ansi models doctor` pings your configured model endpoints live.
+Review the profile and press Enter to **Save unverified**. Looking up the model
+catalog does not generate an answer. **Test and save** sends a live request
+that may cost money or use subscription quota. See [model setup](models-and-environment.md)
+for credentials, defaults and scripted setup.
 
 ## 3. Start an interactive session
 

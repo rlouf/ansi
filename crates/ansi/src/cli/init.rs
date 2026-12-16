@@ -1,21 +1,16 @@
-//! Provider-agnostic setup command (`ansi init`) and inline first-launch
-//! onboarding.
-//!
-//! All provider-specific URLs, auth protocols, OAuth handshakes, environment
-//! variables, and `/models` parsers live inside
-//! `ansi_frontend::model::providers`; this module discovers available
-//! integrations dynamically through [`ModelProvider`].
+//! Scripted profile creation and guided setup shared by init and first launch.
+//! Menu order is independent of the registry's automatic selection priority.
 
 mod project;
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
 
 use crate::cli::args::SharedArgs;
 use crate::cli::{CliError, block_on, io_error, session_backend_error, usage_error};
 use crate::ui::terminal::{
-    PromptOutcome, SelectItem, is_interactive_tty, prompt_confirm, prompt_secret, prompt_text,
-    select_filterable, select_option,
+    PromptOutcome, SelectItem, prompt_confirm, prompt_secret, prompt_text, select_filterable,
+    select_option,
 };
 use ansi_frontend::model::providers::{
     DetectedEndpoint, ModelFetchError, ModelProvider, ProviderAuthKind, ProviderCredentials,
@@ -24,6 +19,7 @@ use ansi_frontend::model::providers::{
 use ansi_frontend::model::{list_profiles, save_local_profile, verify_draft};
 
 const EXIT_CANCELLED: u8 = 130;
+const SUBSCRIPTION: &str = "Uses ChatGPT subscription limits. OpenAI API billing is separate.";
 
 pub(super) use ansi_cli::cli::init::*;
 pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliError> {
@@ -34,22 +30,27 @@ pub(super) fn run_init(args: InitArgs, shared: SharedArgs) -> Result<u8, CliErro
     if let Some(provider_id) = args.provider.clone() {
         return block_on(run_scripted_init(provider_id, args));
     }
-    if !is_interactive_tty() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err(usage_error(format!(
             "ansi init requires an interactive terminal (or pass --provider <{}>, or --project --yes)",
             available_provider_ids()
         )));
     }
-    block_on(run_interactive_init(&workspace, false, args.no_verify))
+    block_on(run_interactive_init(
+        &workspace,
+        false,
+        args.no_verify,
+        args.no_default,
+    ))
 }
 
 /// Runs streamlined inline setup when a user launches bare `ansi` or
 /// `ansi '<prompt>'` in an interactive terminal before any model is configured.
 ///
 /// Returns `Ok(None)` when setup succeeded and the caller should continue into
-/// the session, or `Ok(Some(130))` when the user cancelled cleanly.
+/// the session, or an exit code for cancellation or a blocked host.
 pub(super) fn run_inline_onboarding(workspace: &Path) -> Result<Option<u8>, CliError> {
-    let exit = block_on(run_interactive_init(workspace, true, false))?;
+    let exit = block_on(run_interactive_init(workspace, true, false, false))?;
     if exit == 0 { Ok(None) } else { Ok(Some(exit)) }
 }
 
@@ -134,6 +135,12 @@ async fn run_scripted_init(provider_id: String, args: InitArgs) -> Result<u8, Cl
         }
     }
 
+    if provider.needs_endpoint() && api_key_env.as_deref().map(str::trim) == Some("OPENAI_API_KEY")
+    {
+        return Err(usage_error(
+            "Use a dedicated endpoint key such as OPENAI_COMPATIBLE_API_KEY",
+        ));
+    }
     let creds = ProviderCredentials {
         url: url.clone(),
         api_key_env,
@@ -197,192 +204,376 @@ async fn run_scripted_init(provider_id: String, args: InitArgs) -> Result<u8, Cl
     Ok(0)
 }
 
+// Every cancelled prompt unwinds the wizard before the single write below.
+macro_rules! answer {
+    ($prompt:expr) => {
+        match $prompt? {
+            PromptOutcome::Value(value) => value,
+            PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
+        }
+    };
+}
+
+fn choose(title: &str, labels: &[&str]) -> io::Result<PromptOutcome<usize>> {
+    let items = labels
+        .iter()
+        .map(|label| SelectItem::new(*label, None))
+        .collect::<Vec<_>>();
+    select_option(title, &items, 0)
+}
+
+fn finish(inline: bool, blocked: bool, default: bool) -> u8 {
+    if blocked {
+        eprintln!("Session blocked. Fix the VM issues above, then run `ansi doctor`.");
+        return u8::from(inline);
+    }
+    if !inline {
+        if default {
+            eprintln!("Start a session with `ansi`.");
+        } else {
+            eprintln!("Inspect profiles with `ansi models`.");
+        }
+    }
+    0
+}
+
 async fn run_interactive_init(
     workspace: &Path,
     inline: bool,
     no_verify: bool,
+    no_default: bool,
 ) -> Result<u8, CliError> {
-    let providers = all_providers();
-    let detections = detect_all(&providers).await;
-
-    {
-        let mut stderr = io::stderr().lock();
-        if inline {
-            writeln!(
-                stderr,
-                "ansi · no model configured yet — quick setup (~/.ansi/models.toml)\n"
-            )?;
-        } else {
-            writeln!(stderr, "ansi · setup (~/.ansi/models.toml)\n")?;
+    eprintln!(
+        "ansi {} · {} {}\n\nChecking host...\nThe VM isolates tool execution from your host.",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let blocked = loop {
+        let host = super::host_check::check();
+        for issue in &host.issues {
+            eprintln!("{issue}");
         }
-    }
-
-    let provider_items: Vec<SelectItem> = providers
-        .iter()
-        .zip(&detections)
-        .map(|(provider, detection)| {
-            let detail = match &detection.badge {
-                Some(badge) => format!("{}  [{badge}]", provider.summary()),
-                None => provider.summary().to_owned(),
-            };
-            SelectItem::new(provider.label(), Some(detail))
-        })
-        .collect();
-
-    let chosen_index = match select_option("Provider", &provider_items, 0).map_err(io_error)? {
-        PromptOutcome::Value(idx) => idx,
-        PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-    };
-    let provider = &providers[chosen_index];
-    let detection = &detections[chosen_index];
-
-    let endpoint = if provider.needs_endpoint() {
-        match prompt_endpoint(provider.as_ref(), &detection.endpoints)? {
-            PromptOutcome::Value(selection) => selection,
-            PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
+        eprintln!("{}", host.cache);
+        if host.issues.is_empty() {
+            break false;
         }
-    } else {
-        EndpointChoice::default()
+        match answer!(choose(
+            "Session blocked",
+            &["Continue with model setup", "Recheck host", "Cancel"]
+        )) {
+            0 => break true,
+            1 => continue,
+            _ => return Ok(EXIT_CANCELLED),
+        }
     };
-
-    let effective_detected_env = endpoint
-        .detected_env
-        .or_else(|| detection.detected_env.clone());
-
-    let (creds, model) = loop {
-        let creds = match collect_credentials(
-            provider.as_ref(),
-            endpoint.url.clone(),
-            effective_detected_env.as_deref(),
-        )
-        .await?
+    eprintln!("\nChecking local profiles, credentials and server ports...");
+    let profiles = list_profiles(workspace).map_err(session_backend_error)?;
+    let local = ansi_frontend::model::local_profiles().map_err(session_backend_error)?;
+    let active = profiles.iter().find(|p| p.default);
+    if let Some(profile) = active {
+        eprintln!(
+            "Active profile {:?} · {} ({})",
+            profile.name, profile.model, profile.source
+        );
+        eprintln!("Local check only · {}", profile.auth.detail);
+        if profile.api == ansi_frontend::model::ModelApi::CodexResponses {
+            eprintln!("{SUBSCRIPTION}");
+        }
+        if !profile.auth.ready {
+            eprintln!("Required credentials are missing.");
+        }
+        if !inline
+            && answer!(prompt_confirm(
+                "Keep this selection and finish?",
+                profile.auth.ready
+            ))
         {
-            PromptOutcome::Value(creds) => creds,
-            PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-        };
-
-        let _ = writeln!(io::stderr(), "Fetching available models...");
-        match provider.fetch_models(&creds).await {
-            Ok(models) if !models.is_empty() => {
-                match pick_remote_model(&models, provider.fallback_model())? {
-                    PromptOutcome::Value(model) => break (creds, model),
-                    PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-                }
-            }
-            Ok(_) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Provider returned no selectable models; enter a model ID manually."
-                );
-                match prompt_manual_model(provider.fallback_model())? {
-                    PromptOutcome::Value(model) => break (creds, model),
-                    PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-                }
-            }
-            Err(ModelFetchError::Unauthorized(error)) => {
-                let _ = writeln!(io::stderr(), "error: {error}");
-                let retry_items = vec![
-                    SelectItem::new("Re-enter credentials", None),
-                    SelectItem::new("Continue with manual model ID", None),
-                    SelectItem::new("Cancel", None),
-                ];
-                match select_option("Authentication failed", &retry_items, 0).map_err(io_error)? {
-                    PromptOutcome::Value(0) => continue,
-                    PromptOutcome::Value(1) => {
-                        match prompt_manual_model(provider.fallback_model())? {
-                            PromptOutcome::Value(model) => break (creds, model),
-                            PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-                        }
-                    }
-                    PromptOutcome::Value(_) | PromptOutcome::Cancelled => {
-                        return Ok(EXIT_CANCELLED);
-                    }
-                }
-            }
-            Err(ModelFetchError::Unavailable(error)) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Could not fetch model list ({error}); enter a model ID manually."
-                );
-                match prompt_manual_model(provider.fallback_model())? {
-                    PromptOutcome::Value(model) => break (creds, model),
-                    PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
-                }
-            }
+            return Ok(finish(false, blocked, profile.auth.ready));
         }
-    };
-
-    let existing_profiles = list_profiles(workspace).unwrap_or_default();
-    let default_name = endpoint
-        .profile_name
-        .unwrap_or_else(|| provider.default_profile_name(creds.url.as_deref()));
-
-    let (profile_name, is_default) = if inline || existing_profiles.is_empty() {
-        (default_name, true)
-    } else {
-        let name = match prompt_text("Profile name", Some(&default_name)).map_err(io_error)? {
-            PromptOutcome::Value(name) if !name.trim().is_empty() => name,
-            PromptOutcome::Value(_) => default_name,
-            PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
+    }
+    let project_default = active.is_some_and(|p| p.source == "ansi.toml");
+    if project_default {
+        eprintln!("The project default takes precedence over global profiles.");
+    }
+    'edit: loop {
+        let Some((provider, detection)) = pick_provider().await? else {
+            return Ok(EXIT_CANCELLED);
         };
-        let make_default =
-            match prompt_confirm("Set as default profile?", true).map_err(io_error)? {
-                PromptOutcome::Value(flag) => flag,
-                PromptOutcome::Cancelled => return Ok(EXIT_CANCELLED),
+        let provider = provider.as_ref();
+        let mut endpoint = if provider.needs_endpoint() {
+            answer!(prompt_endpoint(provider, &detection.endpoints))
+        } else {
+            EndpointChoice::default()
+        };
+        let (creds, model) = loop {
+            if let Some(url) = &endpoint.url {
+                eprintln!("\nChat Completions destination\n  {url}");
+            }
+            let detected = endpoint
+                .detected_env
+                .as_deref()
+                .or(detection.detected_env.as_deref());
+            let creds =
+                answer!(collect_credentials(provider, endpoint.url.clone(), detected).await);
+            if provider.id() == "codex"
+                && !answer!(prompt_confirm("Look up the ChatGPT model catalog?", false))
+            {
+                break (
+                    creds,
+                    answer!(prompt_manual_model(provider.fallback_model())),
+                );
+            }
+            eprintln!("Looking up the model catalog (no generation)...");
+            let models = provider.fetch_models(&creds).await;
+            if let Ok(items) = &models
+                && !items.is_empty()
+            {
+                eprintln!("Catalog returned {} models.", items.len());
+                break (
+                    creds,
+                    answer!(pick_remote_model(items, provider.fallback_model())),
+                );
+            }
+            let rejected = matches!(models, Err(ModelFetchError::Unauthorized(_)));
+            let title = if rejected {
+                "Catalog rejected credentials"
+            } else {
+                "Catalog unavailable or empty"
             };
-        (name, make_default)
-    };
-
-    let draft = provider.build_profile(&creds, model, profile_name, is_default);
-
-    if !no_verify {
-        loop {
-            let _ = write!(io::stderr(), "Verifying {}... ", draft.model);
-            let _ = io::stderr().flush();
-            match verify_draft(&draft).await {
-                Ok(ms) => {
-                    let _ = writeln!(io::stderr(), "ok ({ms}ms)");
-                    break;
+            let edit = if provider.needs_endpoint() {
+                "Edit endpoint URL"
+            } else {
+                "Change provider"
+            };
+            let options = [
+                "Enter model ID manually",
+                "Retry credentials",
+                edit,
+                "Cancel",
+            ]
+            .map(|s| SelectItem::new(s, None));
+            match answer!(select_option(title, &options, usize::from(rejected))) {
+                0 => {
+                    break (
+                        creds,
+                        answer!(prompt_manual_model(provider.fallback_model())),
+                    );
                 }
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "failed\n  {error}");
-                    let choices = vec![
-                        SelectItem::new("Retry verification", None),
-                        SelectItem::new("Save profile anyway", None),
-                        SelectItem::new("Cancel without saving", None),
-                    ];
-                    match select_option("Verification failed", &choices, 0).map_err(io_error)? {
-                        PromptOutcome::Value(0) => continue,
-                        PromptOutcome::Value(1) => break,
-                        PromptOutcome::Value(_) | PromptOutcome::Cancelled => {
-                            return Ok(EXIT_CANCELLED);
-                        }
-                    }
+                1 => continue,
+                2 if provider.needs_endpoint() => {
+                    endpoint = answer!(prompt_endpoint(provider, &[]));
                 }
+                2 => continue 'edit,
+                _ => return Ok(EXIT_CANCELLED),
             }
+        };
+        let suggested = endpoint
+            .profile_name
+            .unwrap_or_else(|| provider.default_profile_name(creds.url.as_deref()));
+        let name = loop {
+            let name = if profiles.is_empty() && local.is_empty() {
+                suggested.clone()
+            } else {
+                answer!(prompt_text("Global profile name", Some(&suggested)))
+            };
+            if profiles
+                .iter()
+                .any(|p| p.source == "ansi.toml" && p.name == name)
+            {
+                eprintln!("That name belongs to the project. Choose another.");
+                continue;
+            }
+            break name;
+        };
+        let replacing_default = local.get(&name) == Some(&true);
+        let default = !no_default
+            && (inline
+                || replacing_default
+                || (active.is_none() && local.is_empty())
+                || answer!(prompt_confirm("Make this the global default?", false)));
+        let draft = provider.build_profile(&creds, model, name, default);
+        let source = match provider.auth_kind() {
+            ProviderAuthKind::BrowserOAuth { store_label, .. } => store_label,
+            _ if creds.api_key.is_some() => "hidden key in private profile",
+            _ => creds.api_key_env.as_deref().unwrap_or("no key"),
+        };
+        let change = if default {
+            "set as global default"
+        } else if replacing_default {
+            "remove global default"
+        } else {
+            "leave global default unchanged"
+        };
+        eprintln!(
+            "\nReview\n  Profile  {:?} ({change})\n  Model    {}\n  Send to  {}\n  Auth     {source}",
+            draft.name,
+            draft.model,
+            draft.destination().map_err(session_backend_error)?
+        );
+        if local.contains_key(&draft.name)
+            && !answer!(prompt_confirm(
+                "Replace the existing global profile?",
+                false
+            ))
+        {
+            return Ok(EXIT_CANCELLED);
+        }
+        let verified = match review(&draft, no_verify).await? {
+            Review::Edit => continue,
+            Review::Cancel => return Ok(EXIT_CANCELLED),
+            Review::Save { verified } => verified,
+        };
+        save_local_profile(&draft).map_err(session_backend_error)?;
+        let status = if verified {
+            "verified"
+        } else {
+            "live access unverified"
+        };
+        eprintln!("Saved {:?} in ~/.ansi/models.toml · {status}.", draft.name);
+        return Ok(finish(inline, blocked, default && !project_default));
+    }
+}
+
+enum Review {
+    Edit,
+    Cancel,
+    Save { verified: bool },
+}
+
+async fn review(
+    draft: &ansi_frontend::model::providers::ProfileDraft,
+    no_verify: bool,
+) -> Result<Review, CliError> {
+    let mut actions = vec!["Save unverified", "Edit", "Cancel without saving"];
+    if !no_verify {
+        actions.push("Test and save (may incur charges or use quota)");
+    }
+    match choose("Finish", &actions)? {
+        PromptOutcome::Value(0) => return Ok(Review::Save { verified: false }),
+        PromptOutcome::Value(1) => return Ok(Review::Edit),
+        PromptOutcome::Value(3) => {}
+        _ => return Ok(Review::Cancel),
+    }
+    loop {
+        eprintln!("Waiting for a live model response...");
+        if let Ok(ms) = verify_draft(draft).await {
+            eprintln!("Live test passed in {ms} ms.");
+            return Ok(Review::Save { verified: true });
+        }
+        match choose(
+            "Live test failed",
+            &["Edit", "Retry live test", "Save unverified", "Cancel"],
+        )? {
+            PromptOutcome::Value(0) => return Ok(Review::Edit),
+            PromptOutcome::Value(1) => continue,
+            PromptOutcome::Value(2) => return Ok(Review::Save { verified: false }),
+            _ => return Ok(Review::Cancel),
         }
     }
+}
 
-    let saved_path = save_local_profile(&draft).map_err(session_backend_error)?;
-    let default_tag = if draft.default { " (default)" } else { "" };
-    let mut stderr = io::stderr().lock();
-    writeln!(
-        stderr,
-        "✓ Saved profile {:?}{} to {}",
-        draft.name,
-        default_tag,
-        saved_path.display()
-    )?;
-    if !inline {
-        report_vm_readiness(&mut stderr)?;
-        writeln!(
-            stderr,
-            "\nReady. Run `ansi` to start a session, `ansi models` to inspect profiles, or `ansi init --project` to configure a workspace."
-        )?;
-    } else {
-        writeln!(stderr)?;
+async fn pick_provider() -> Result<Option<(Box<dyn ModelProvider>, ProviderDetection)>, CliError> {
+    loop {
+        let providers = [
+            "anthropic",
+            "openai",
+            "codex",
+            "openai-compatible",
+            "gemini",
+        ]
+        .map(|id| provider_by_id(id).expect("registered provider"));
+        let detections = detect_all(&providers).await;
+        let signed_in = matches!(
+            providers[2].auth_kind(),
+            ProviderAuthKind::BrowserOAuth {
+                logged_in: true,
+                ..
+            }
+        );
+        let labels = [
+            "Anthropic (API Key)",
+            "OpenAI (API Key)",
+            if signed_in {
+                "Codex Subscription"
+            } else {
+                "Codex unavailable (sign in or recheck)"
+            },
+            "OpenAI-compatible endpoint (API Key)",
+            "Additional options",
+        ];
+        let mut items = labels
+            .iter()
+            .zip(&detections)
+            .map(|(label, d)| SelectItem::new(*label, d.badge.clone()))
+            .collect::<Vec<_>>();
+        items[4].detail = Some(
+            if detections[4].badge.is_some() {
+                "Gemini key found · Codex sign-in"
+            } else {
+                "Gemini · Codex sign-in"
+            }
+            .into(),
+        );
+        let fallback = if detections[3].endpoints.is_empty() {
+            0
+        } else {
+            3
+        };
+        let recommended = providers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                detections[*i].detected_env.is_some()
+                    || (*i == 2 && signed_in)
+                    || detections[*i]
+                        .endpoints
+                        .iter()
+                        .any(|e| e.detected_env.is_some())
+            })
+            .min_by_key(|(_, p)| p.auto_detect_priority())
+            .map_or(fallback, |(i, _)| i);
+        let PromptOutcome::Value(mut index) = select_option(
+            "Provider (Enter for default, 5 for help)",
+            &items,
+            recommended,
+        )?
+        else {
+            return Ok(None);
+        };
+        if index == 4 || (index == 2 && !signed_in) {
+            eprintln!(
+                "API keys use provider billing. Option 4 also supports keyless local models."
+            );
+            eprintln!(
+                "Codex needs file-backed ChatGPT auth. Keychain-only logins cannot be read.\nOver SSH, run in another shell:\n  codex login status\n  codex login --device-auth"
+            );
+            match choose(
+                "Additional options",
+                &[
+                    "Google Gemini",
+                    "Recheck Codex login",
+                    "Sign in with a browser",
+                    "Back",
+                ],
+            )? {
+                PromptOutcome::Value(0) => index = 4,
+                PromptOutcome::Value(2) => {
+                    eprintln!("Waiting for ChatGPT browser sign-in...");
+                    if providers[2].login(&mut io::stderr()).await.is_err() {
+                        eprintln!("Sign-in failed.");
+                    }
+                    continue;
+                }
+                PromptOutcome::Value(_) => continue,
+                PromptOutcome::Cancelled => return Ok(None),
+            }
+        }
+        if index == 2 {
+            eprintln!("{SUBSCRIPTION}");
+        }
+        return Ok(providers.into_iter().zip(detections).nth(index));
     }
-    Ok(0)
 }
 
 async fn detect_all(providers: &[Box<dyn ModelProvider>]) -> Vec<ProviderDetection> {
@@ -432,7 +623,7 @@ fn prompt_endpoint(
 
     loop {
         match prompt_text(
-            "Endpoint URL (e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:11434)",
+            "Base or full Chat Completions URL (e.g. https://openrouter.ai/api/v1)",
             None,
         )
         .map_err(io_error)?
@@ -440,16 +631,10 @@ fn prompt_endpoint(
             PromptOutcome::Cancelled => return Ok(PromptOutcome::Cancelled),
             PromptOutcome::Value(raw) => match provider.normalize_url(&raw) {
                 Ok(normalized) => {
-                    let detected_env = provider
-                        .default_env_for_url(Some(&normalized))
-                        .filter(|var| {
-                            std::env::var(var).is_ok_and(|value| !value.trim().is_empty())
-                        })
-                        .map(str::to_owned);
                     return Ok(PromptOutcome::Value(EndpointChoice {
                         url: Some(normalized),
                         profile_name: None,
-                        detected_env,
+                        detected_env: None,
                     }));
                 }
                 Err(error) => {
@@ -481,6 +666,7 @@ async fn collect_credentials(
                 true
             };
             if need_login {
+                eprintln!("Waiting for browser sign-in...");
                 let mut stderr = io::stderr();
                 provider
                     .login(&mut stderr)
@@ -498,6 +684,20 @@ async fn collect_credentials(
             required,
             keys_url,
         } => {
+            let default_env = default_env
+                .or_else(|| provider.default_env_for_url(url.as_deref()))
+                .or_else(|| {
+                    provider
+                        .needs_endpoint()
+                        .then_some("OPENAI_COMPATIBLE_API_KEY")
+                });
+            let detected_env = detected_env.or_else(|| {
+                default_env.filter(|key| ansi_frontend::model::providers::env_var_present(key))
+            });
+            let required = required
+                || url
+                    .as_deref()
+                    .is_some_and(|url| !ansi_frontend::model::providers::is_loopback_url(url));
             if let Some(keys_url) = keys_url
                 && detected_env.is_none()
             {
@@ -510,7 +710,7 @@ async fn collect_credentials(
             if let Some(env_name) = detected_env {
                 choices.push(SelectItem::new(
                     format!("Use ${env_name} from environment"),
-                    Some("Recommended — keeps secret out of config files".to_owned()),
+                    None,
                 ));
                 actions.push(ApiKeyAction::UseEnv(env_name.to_owned()));
             }
@@ -573,6 +773,13 @@ async fn collect_credentials(
                 ApiKeyAction::ChooseEnv => loop {
                     match prompt_text("Environment variable name", default_env).map_err(io_error)? {
                         PromptOutcome::Cancelled => return Ok(PromptOutcome::Cancelled),
+                        PromptOutcome::Value(var)
+                            if provider.needs_endpoint() && var == "OPENAI_API_KEY" =>
+                        {
+                            eprintln!(
+                                "Use a dedicated variable such as OPENAI_COMPATIBLE_API_KEY."
+                            );
+                        }
                         PromptOutcome::Value(var) if var.trim().is_empty() => {
                             let _ = writeln!(
                                 io::stderr(),
@@ -633,44 +840,5 @@ fn prompt_manual_model(fallback: Option<&str>) -> Result<PromptOutcome<String>, 
             }
             PromptOutcome::Value(value) => return Ok(PromptOutcome::Value(value)),
         }
-    }
-}
-
-fn report_vm_readiness(stderr: &mut impl io::Write) -> io::Result<()> {
-    if cfg!(target_os = "macos") {
-        let vfkit = std::env::var_os("ANSI_VFKIT")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                ["/opt/homebrew/bin/vfkit", "/usr/local/bin/vfkit"]
-                    .iter()
-                    .map(std::path::PathBuf::from)
-                    .find(|path| path.is_file())
-            })
-            .or_else(|| {
-                std::env::var_os("PATH").and_then(|paths| {
-                    std::env::split_paths(&paths)
-                        .map(|dir| dir.join("vfkit"))
-                        .find(|path| path.is_file())
-                })
-            });
-        match vfkit {
-            Some(path) => writeln!(stderr, "✓ VM backend ready ({})", path.display()),
-            None => writeln!(
-                stderr,
-                "! VM backend (vfkit) not found — install with: brew install vfkit"
-            ),
-        }
-    } else if cfg!(target_os = "linux") {
-        if Path::new("/dev/kvm").exists() {
-            writeln!(stderr, "✓ VM backend ready (/dev/kvm)")
-        } else {
-            writeln!(
-                stderr,
-                "! /dev/kvm not found — VM execution requires KVM (use --ephemeral on non-KVM hosts)"
-            )
-        }
-    } else {
-        Ok(())
     }
 }

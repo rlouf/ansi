@@ -17,7 +17,7 @@ If you haven't created a config file yet, ansi automatically checks for existing
 2. `OPENAI_API_KEY` (OpenAI)
 3. `GEMINI_API_KEY` (Google Gemini)
 4. `OPENROUTER_API_KEY` (OpenRouter)
-5. `~/.codex/auth.json` (ChatGPT / Codex CLI login)
+5. A readable ChatGPT login in `$CODEX_HOME/auth.json` (defaults to `~/.codex/auth.json`)
 
 If one is present, you can start using `ansi` immediately with no setup step.
 
@@ -29,7 +29,40 @@ To choose a specific provider, model, or local server (like Ollama or LM Studio)
 ansi init
 ```
 
-`ansi init` detects existing API keys, Codex logins, and local servers on `localhost`, fetches live model catalogs (newest first), lets you pick a model, verifies the connection live, and writes the profile to `~/.ansi/models.toml`.
+Setup shows the active selection first. Keep it with Enter or choose another
+profile. The menu numbers are independent of automatic priority.
+
+1. Anthropic (API Key)
+2. OpenAI (API Key)
+3. Codex Subscription, available with a file-backed ChatGPT login
+4. OpenAI-compatible endpoint (API Key), including keyless local servers
+5. Additional options for Gemini, browser sign-in and Codex recheck
+
+**Codex.** Setup inspects the local token and account fields offline. A CLI
+binary, an API-key login or a keychain-only login is insufficient. Over SSH,
+run `codex login status` and, if needed, `codex login --device-auth` on the
+remote host. Use file-backed storage and recheck in setup. Keep the same
+`CODEX_HOME` in future sessions. ansi reuses and refreshes the original login.
+The profile contains no tokens. ChatGPT subscription limits apply separately
+from OpenAI API billing.
+
+**Compatible servers.** Pick a detected server or enter a base URL such as
+`https://gateway.example/v1`. Confirm that the displayed destination ends in
+`/v1/chat/completions`, or supply the full Chat Completions URL. Omit embedded
+credentials, queries and fragments. Use HTTPS for remote hosts. Loopback
+HTTP such as `http://127.0.0.1:11434` works without a key.
+
+Choose `OPENAI_COMPATIBLE_API_KEY`, a dedicated environment variable, or paste
+a hidden key. OpenRouter supports `OPENROUTER_API_KEY`. Setup keeps
+`OPENAI_API_KEY` separate. Catalog lookup sends the selected credentials to
+the server's models endpoint. If discovery fails, retry credentials, edit
+the URL or enter an ID like `org/model:tag` manually.
+
+**Review.** Check the name, model, destination, credential source and global
+default. Project defaults still take precedence. Replacing a profile needs
+confirmation. Enter saves without a live test. Choose **Test and save** for
+a potentially billable request. If it fails, retry, edit, save unverified or
+cancel. Saved profiles live in `~/.ansi/models.toml` with mode 0600.
 
 Supported providers:
 
@@ -49,6 +82,10 @@ You can also configure a provider in one command (useful in dotfiles or automati
 ansi init --provider anthropic --api-key-env ANTHROPIC_API_KEY
 ansi init --provider openai-compatible --url http://127.0.0.1:11434 --model qwen3-coder
 ```
+
+Scripted setup still verifies by default. Pass `--no-verify` to skip generation
+and `--model` to skip discovery. Use `--api-key-env NAME` or `--api-key-stdin`
+for credentials and `--no-default` for a secondary profile.
 
 ### Checking and testing profiles
 

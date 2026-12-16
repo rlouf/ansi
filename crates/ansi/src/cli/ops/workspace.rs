@@ -268,31 +268,15 @@ fn doctor_vm(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {
         );
         return;
     }
-    match crate::cli::vm::cache_dir() {
-        Ok(cache) => {
-            let bundle = cache.join("microvm-v6");
-            if bundle.join("vmlinuz").is_file() && bundle.join("initramfs.cpio.gz").is_file() {
-                push(
-                    "vm",
-                    "ok",
-                    format!(
-                        "micro-VM kernel+initrd ready at {}{oci_suffix}",
-                        bundle.display()
-                    ),
-                );
-            } else {
-                push(
-                    "vm",
-                    "warn",
-                    format!(
-                        "micro-VM boot bundle not downloaded yet in {}; will download (~15 MB) on first run{oci_suffix}",
-                        bundle.display()
-                    ),
-                );
-            }
-        }
-        Err(error) => push("vm", "warn", error.to_string()),
-    }
+    let host = crate::cli::host_check::check();
+    let status = if host.issues.is_empty() && !host.cold {
+        "ok"
+    } else {
+        "warn"
+    };
+    let mut details = host.issues;
+    details.push(host.cache.to_owned());
+    push("vm", status, format!("{}{oci_suffix}", details.join("\n")));
 }
 
 fn doctor_agents(workspace: &Path, push: &mut impl FnMut(&str, &str, String)) {

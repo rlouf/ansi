@@ -393,7 +393,14 @@ fn inspect_auth_status_reports_readiness_for_all_apis() {
     let codex_ready =
         super::inspect_auth_status(&codex, ModelApi::CodexResponses, |_| false, || true);
     assert!(codex_ready.ready);
-    assert_eq!(codex_ready.detail, "~/.codex/auth.json");
+    assert_eq!(
+        codex_ready.detail,
+        if std::env::var_os("CODEX_HOME").is_some() {
+            "$CODEX_HOME/auth.json"
+        } else {
+            "~/.codex/auth.json"
+        }
+    );
 
     let local_chat = super::ModelProfile {
         name: Some("local".to_owned()),

@@ -198,24 +198,40 @@ pub(crate) fn normalize_compat_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("endpoint URL must not be empty".to_owned());
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|error| format!("invalid URL {trimmed:?}: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "endpoint URL must start with http:// or https:// (got {trimmed:?})"
-        ));
+    let mut parsed = reqwest::Url::parse(trimmed).map_err(|_| "Enter a valid endpoint URL.")?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || trimmed.contains(['@', '\\'])
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("Remove credentials, query strings and fragments from the URL.".into());
+    }
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback(&parsed))) {
+        return Err("Use HTTPS, or HTTP on localhost or a loopback address.".into());
     }
     let path = parsed.path().trim_end_matches('/');
-    if path.ends_with("/chat/completions") {
-        return Ok(trimmed.to_owned());
-    }
     if path.is_empty() {
-        return Ok(format!("{trimmed}/v1/chat/completions"));
+        parsed.set_path("/v1/chat/completions");
+    } else if !path.ends_with("/chat/completions") {
+        parsed.set_path(&format!("{path}/chat/completions"));
     }
-    if path.ends_with("/v1") || path.ends_with("/openai") {
-        return Ok(format!("{trimmed}/chat/completions"));
-    }
-    Ok(format!("{trimmed}/chat/completions"))
+    Ok(parsed.into())
+}
+
+/// Whether a compatible endpoint is local and can be used without a key.
+pub fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| loopback(&url))
+}
+
+fn loopback(url: &reqwest::Url) -> bool {
+    url.host_str() == Some("localhost")
+        || url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 /// Derives the `/models` catalog URL from a `/chat/completions` URL.
@@ -251,4 +267,39 @@ fn profile_slug_from_url(url: &str) -> Option<String> {
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
     if slug.is_empty() { None } else { Some(slug) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_chat_and_catalog_without_exposing_credentials() {
+        for base in [
+            "https://example.org/proxy",
+            "http://[::1]:8000/v1",
+            "http://127.0.0.2/v1",
+            "http://localhost/v1",
+        ] {
+            let chat = format!("{base}/chat/completions");
+            assert_eq!(normalize_compat_url(base).unwrap(), chat);
+            assert_eq!(normalize_compat_url(&chat).unwrap(), chat);
+            assert_eq!(models_url_from_chat_url(&chat), format!("{base}/models"));
+        }
+        for invalid in [
+            "https://secret@example.org",
+            "https://user:secret@example.org",
+            "https://example.org/?secret",
+            "https://example.org/#secret",
+            "http://localhost.example.org",
+            "http://192.168.1.1",
+            "file:///secret",
+        ] {
+            assert!(
+                !normalize_compat_url(invalid)
+                    .unwrap_err()
+                    .contains("secret")
+            );
+        }
+    }
 }

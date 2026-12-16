@@ -42,14 +42,14 @@ impl ModelProvider for CodexProvider {
     fn auth_kind(&self) -> ProviderAuthKind {
         ProviderAuthKind::BrowserOAuth {
             logged_in: codex_auth_file_present(),
-            store_label: "~/.codex/auth.json",
+            store_label: login_label(),
         }
     }
 
     async fn detect(&self) -> ProviderDetection {
         if codex_auth_file_present() {
             ProviderDetection {
-                badge: Some("detected: ~/.codex/auth.json".to_owned()),
+                badge: Some(format!("ChatGPT in {}", login_label())),
                 ..ProviderDetection::default()
             }
         } else {
@@ -175,4 +175,12 @@ pub(crate) fn parse_codex_models(document: &Value) -> Vec<RemoteModel> {
         });
     }
     out
+}
+
+pub(crate) fn login_label() -> &'static str {
+    if std::env::var_os("CODEX_HOME").is_some() {
+        "$CODEX_HOME/auth.json"
+    } else {
+        "~/.codex/auth.json"
+    }
 }

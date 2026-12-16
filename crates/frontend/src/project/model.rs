@@ -281,12 +281,12 @@ fn inspect_auth_status(
             if codex_present() {
                 ModelAuthStatus {
                     ready: true,
-                    detail: "~/.codex/auth.json".to_owned(),
+                    detail: providers::login_label().to_owned(),
                 }
             } else {
                 ModelAuthStatus {
                     ready: false,
-                    detail: "~/.codex/auth.json (run `codex login`)".to_owned(),
+                    detail: format!("{} (run `codex login`)", providers::login_label()),
                 }
             }
         }
@@ -783,6 +783,14 @@ pub fn is_missing_default_profile(project_root: &Path) -> bool {
     auto_detected_profile().is_none()
 }
 
+/// Global profile names and default flags, including entries shadowed by a project.
+pub fn local_profiles() -> Result<BTreeMap<String, bool>, String> {
+    Ok(configured_profiles(&model_config_path()?)?
+        .into_iter()
+        .filter_map(|profile| Some((profile.name?, profile.default)))
+        .collect())
+}
+
 /// Resolves credentials and runs the live verification probe against one draft
 /// profile before saving it, returning elapsed round-trip milliseconds on success.
 pub async fn verify_draft(draft: &providers::ProfileDraft) -> Result<u64, String> {
@@ -802,7 +810,7 @@ fn env_var_present(name: &str) -> bool {
 }
 
 pub(crate) fn codex_auth_file_present() -> bool {
-    codex_auth::default_auth_path().is_ok_and(|path| path.is_file())
+    codex_auth::default_auth_path().is_ok_and(|path| codex_auth::has_login(&path))
 }
 
 fn missing_model_message(project_path: &Path, local_path: &Path) -> String {

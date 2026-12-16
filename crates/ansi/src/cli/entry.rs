@@ -81,7 +81,7 @@ pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
     };
     let has_controller_override =
         env::var_os("ANSI_SHELL_CONTROLLER").is_some_and(|value| !value.is_empty());
-    if automatic && !has_controller_override {
+    if automatic && (!has_controller_override || interactive_session(&cli)) {
         // A missing --workspace is a usage error whether or not the VM is
         // prepared; check it before setup resolves the path.
         if let Some(workspace) = &cli.shared.workspace
@@ -100,8 +100,7 @@ pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
         // target database (except `runtime serve`/`runtime restart`/`--ephemeral`,
         // which launch a runtime of their own), or when a session-targeted
         // command names a missing session that will fail before starting a daemon.
-        let needs_vm_launch = command_needs_vm_launch(&cli);
-        if needs_vm_launch {
+        if !has_controller_override && command_needs_vm_launch(&cli) {
             let extra_runners: &[&str] = match &cli.command {
                 Some(Command::Run(args)) => match args.runner {
                     super::args::InteractiveRunner::Claude => &["claude"],
@@ -166,6 +165,14 @@ fn live_daemon_available(shared: &SharedArgs) -> bool {
         .is_some()
 }
 
+fn interactive_session(cli: &Cli) -> bool {
+    cli.command.is_none()
+        && !cli.session.jsonl
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+}
+
 fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
     let (model_name, agent_slug, allow_default_global_agent) = match &cli.command {
         None => (
@@ -192,13 +199,10 @@ fn precheck_model_before_vm(cli: &Cli) -> Result<Option<u8>, CliError> {
         return Ok(None);
     }
     let workspace = cli.shared.workspace()?;
-    if cli.command.is_none()
+    if interactive_session(cli)
         && !delegates(&cli.session)
         && model_name.is_none()
         && agent_slug.is_none()
-        && !cli.session.jsonl
-        && io::stdin().is_terminal()
-        && io::stderr().is_terminal()
         && ansi_frontend::model::is_missing_default_profile(&workspace)
     {
         return run_inline_onboarding(&workspace);

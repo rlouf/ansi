@@ -2,14 +2,16 @@
 //!
 //! Each provider owns its endpoint defaults, authentication mode, environment
 //! detection, live `/models` discovery (ordered newest to oldest), and profile
-//! construction. Callers such as `ansi init` interact strictly through
-//! [`ModelProvider`] and [`all`] without hard-coding provider-specific details.
+//! construction. The CLI owns the menu order and uses
+//! [`ModelProvider`] for detection, catalog access and profile creation.
 
 mod anthropic;
 mod codex;
+pub(super) use codex::login_label;
 mod gemini;
 mod openai;
 mod openai_compat;
+pub use openai_compat::is_loopback_url;
 
 use std::cmp::Reverse;
 use std::env;
@@ -109,6 +111,11 @@ pub struct ProfileDraft {
 }
 
 impl ProfileDraft {
+    /// Resolve the same destination used for verification without loading secrets.
+    pub fn destination(&self) -> Result<String, String> {
+        super::selection_from_profile(&self.to_model_profile()).map(|selection| selection.url)
+    }
+
     pub(super) fn to_model_profile(&self) -> ModelProfile {
         ModelProfile {
             name: Some(self.name.clone()),
@@ -221,7 +228,7 @@ pub trait ModelProvider: Send + Sync {
     }
 }
 
-/// Returns all available model provider integrations in picker display order.
+/// Returns all available model provider integrations in registry order.
 #[must_use]
 pub fn all() -> Vec<Box<dyn ModelProvider>> {
     vec![
