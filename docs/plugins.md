@@ -239,6 +239,41 @@ With a guard:
 The interface is `CallGuard` and `CallPolicy` in
 [`ansi-host`](../crates/host/src/namespace/services/mcp/guard.rs).
 
+### Building a runtime with a guard
+
+ansi depends on no policy engine, so its own build needs nothing beyond this
+repository. To enforce policies, build the runtime from a crate of your own
+that links the engine. Name the binary `ansi-runtime`.
+
+```toml
+[dependencies]
+ansi = { git = "https://github.com/rlouf/ansi", rev = "..." }
+
+[[bin]]
+name = "ansi-runtime"
+path = "src/main.rs"
+```
+
+```rust
+fn main() -> std::process::ExitCode {
+    let guard = std::sync::Arc::new(my_engine::Guard::new());
+    // The first guard named for a process stays. Stop if it is not this one.
+    if let Err(error) = ansi::host::configure_call_guard(guard) {
+        eprintln!("error: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    ansi::runtime_main()
+}
+```
+
+Install the binary beside `ansi`, in place of the released `ansi-runtime`.
+The `ansi` command starts its sibling for every command that needs the
+workspace, so sessions, scheduled agents and `ansi runtime serve` all run
+with the guard. The engine is compiled with the features ansi sets on
+`serde_json`: `arbitrary_precision` and `preserve_order`. See the
+[allow-list example](../crates/ansi/examples/guarded_runtime.rs) for a
+complete binary.
+
 ## Web search
 
 When using a `codex-responses` model profile, ansi automatically mounts `/tools/web/search` inside the VM (routed through your host credentials), so agents can search the web without giving the VM general internet access.
