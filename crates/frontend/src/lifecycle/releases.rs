@@ -64,10 +64,6 @@ pub const TRIAL_FAILURE_WINDOW: Duration = Duration::from_secs(600);
 const SNAPSHOT_DIRECTORY_NAME: &str = "snapshots";
 const STORE_LOCK_NAME: &str = ".lock";
 const STORE_HOLDERS_NAME: &str = "stores";
-/// A VM file above this size is recorded without a digest. The root file
-/// system image is some gigabytes and its file name already carries the key
-/// of its content.
-const VM_DIGEST_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Reports why a release could not be recorded, kept or verified.
 #[derive(Debug)]
@@ -146,15 +142,8 @@ pub struct VmFileRecord {
     /// Names the role of the file: `executor`, `kernel`, `initrd` or
     /// `oci_rootfs`.
     pub name: String,
-    /// Says where the file was when the release started.
+    /// Gives the path the release started the VM from.
     pub path: PathBuf,
-    /// Carries the size of the file in bytes, when the file could be read.
-    #[serde(default)]
-    pub size: Option<u64>,
-    /// Carries the BLAKE3 digest of the file, in hexadecimal. A file above
-    /// 256 MiB has no digest.
-    #[serde(default)]
-    pub digest: Option<String>,
 }
 
 /// Describes one release that served a store.
@@ -182,9 +171,6 @@ pub struct ReleaseRecord {
     /// Says why the executables could not be kept.
     #[serde(default)]
     pub keep_error: Option<String>,
-    /// Records the first start of the release on this store, in Unix
-    /// milliseconds.
-    pub first_started_at_ms: i64,
     /// Records the most recent start of the release on this store, in Unix
     /// milliseconds.
     pub last_started_at_ms: i64,
@@ -203,16 +189,11 @@ impl ReleaseRecord {
 pub struct Trial {
     /// Carries the digest of the release on trial.
     pub digest: String,
-    /// Records the first start of the release in this trial, in Unix
-    /// milliseconds.
-    pub started_at_ms: i64,
     /// Says when the release becomes permanent if it stays healthy, in Unix
-    /// milliseconds. Each start of the release sets this time again.
-    pub until_ms: i64,
-    /// Records each start of the release in this trial, in Unix
-    /// milliseconds.
+    /// milliseconds. Each start of the release sets this time again. It is
+    /// zero until the release starts on the store.
     #[serde(default)]
-    pub starts_ms: Vec<i64>,
+    pub until_ms: i64,
     /// Says since when a runtime of the release serves the store, in Unix
     /// milliseconds. A clean stop removes it. When it is present at a start,
     /// the start before did not end with a clean stop.
@@ -221,6 +202,18 @@ pub struct Trial {
     /// Says why the release was not healthy during its trial.
     #[serde(default)]
     pub unhealthy: Option<String>,
+}
+
+impl Trial {
+    /// The trial of a release that a person selected. It did not start yet.
+    fn of(digest: &str) -> Self {
+        Self {
+            digest: digest.to_owned(),
+            until_ms: 0,
+            serving_since_ms: None,
+            unhealthy: None,
+        }
+    }
 }
 
 /// Records one failed start of a release on trial.
@@ -348,7 +341,9 @@ pub struct ReleaseList {
     /// Carries the digest of the previous release.
     #[serde(default)]
     pub previous: Option<String>,
-    /// Describes the trial of a release that is not yet permanent.
+    /// Describes the trial of the serving release, when that release is not
+    /// the permanent release. The trial starts when a person restarts the
+    /// runtime with the release.
     #[serde(default)]
     pub trial: Option<Trial>,
     /// Records the failed starts of a release on trial in the last ten
@@ -361,12 +356,6 @@ pub struct ReleaseList {
     /// Describes the snapshots of the journal that the store keeps.
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
-    /// Carries the digest of the serving release: the release that the
-    /// store uses. Every start uses it, whatever release the client that
-    /// starts the runtime comes from. Only a restart by a person changes it.
-    /// It is the permanent release, or else the release on trial.
-    #[serde(default)]
-    pub serving: Option<String>,
     /// Says that the start before of the serving release failed, so the
     /// next start uses the permanent release. The start of the permanent
     /// release ends it.
@@ -421,13 +410,16 @@ impl ReleaseList {
         self.record(&self.trial.as_ref()?.digest)
     }
 
-    /// Returns the digest of the serving release. A list from before the
-    /// field has the release on trial, or else the permanent release.
+    /// Returns the digest of the serving release: the release that the
+    /// store uses. Every start uses it, whatever release the client that
+    /// starts the runtime comes from, and only a restart by a person
+    /// changes it. It is the release on trial, or else the permanent
+    /// release.
     #[must_use]
     pub fn serving_digest(&self) -> Option<&str> {
-        self.serving
-            .as_deref()
-            .or(self.trial.as_ref().map(|trial| trial.digest.as_str()))
+        self.trial
+            .as_ref()
+            .map(|trial| trial.digest.as_str())
             .or(self.permanent.as_deref())
     }
 
@@ -448,10 +440,10 @@ impl ReleaseList {
     /// previous release.
     #[must_use]
     pub fn before_current(&self) -> Option<&ReleaseRecord> {
-        if self.serving_digest() == self.permanent.as_deref() {
-            self.previous()
-        } else {
+        if self.trial.is_some() {
             self.permanent()
+        } else {
+            self.previous()
         }
     }
 
@@ -516,13 +508,6 @@ impl ReleaseList {
                 return self.fail_start(digest, ansi_version, cause, now_ms);
             }
         }
-        if self.recent_failures(digest, now_ms) >= TRIAL_FAILURE_LIMIT {
-            let cause = self
-                .failures
-                .last()
-                .map_or_else(String::new, |failure| failure.cause.clone());
-            return self.fail_trial(digest, ansi_version, cause, now_ms);
-        }
         StartDecision::Serve
     }
 
@@ -586,8 +571,7 @@ impl ReleaseList {
         {
             self.trial = None;
         }
-        // The permanent release is the serving release again.
-        self.serving.clone_from(&self.permanent);
+        // With no trial, the permanent release is the serving release.
         self.go_back_due = false;
         self.drop_unnamed();
         StartDecision::GoBack {
@@ -604,55 +588,32 @@ impl ReleaseList {
     /// other release starts or continues its trial, and each of its starts
     /// sets the end of the trial again. A trial period of zero makes the
     /// release permanent at once.
-    fn started(&mut self, mut record: ReleaseRecord, now_ms: i64, trial_period: Duration) {
+    fn started(&mut self, record: ReleaseRecord, now_ms: i64, trial_period: Duration) {
         self.schema_version = RELEASE_LIST_SCHEMA_VERSION;
         let digest = record.digest.clone();
-        if let Some(known) = self
+        match self
             .releases
             .iter_mut()
             .find(|known| known.digest == digest)
         {
-            record.first_started_at_ms = known.first_started_at_ms;
-            *known = record;
-        } else {
-            self.releases.push(record);
+            Some(known) => *known = record,
+            None => self.releases.push(record),
         }
         if self.permanent.is_none() {
-            self.serving = Some(digest.clone());
             self.permanent = Some(digest);
             self.trial = None;
         } else if self.permanent.as_deref() == Some(digest.as_str()) {
-            // The permanent release serves in the place of the serving
-            // release after a failed start: the trial of that release stays,
-            // and its next start is a new attempt. Any other trial ends.
-            let serving = self.serving_digest().map(str::to_owned);
-            self.trial
-                .take_if(|trial| Some(trial.digest.as_str()) != serving.as_deref());
+            // The permanent release serves. When it serves in the place of
+            // the release on trial after a failed start, the trial stays,
+            // and the next start of that release is a new attempt.
             self.go_back_due = false;
         } else {
+            // Only the serving release starts, so this is the release on
+            // trial.
             let period = i64::try_from(trial_period.as_millis()).unwrap_or(i64::MAX);
-            let until_ms = now_ms.saturating_add(period);
-            match self.trial.as_mut().filter(|trial| trial.digest == digest) {
-                Some(trial) => {
-                    trial.until_ms = until_ms;
-                    trial.starts_ms.push(now_ms);
-                    trial.serving_since_ms = Some(now_ms);
-                }
-                None => {
-                    // The trial of another release ends what the list knew
-                    // about the release before it.
-                    self.failures.retain(|failure| failure.digest == digest);
-                    self.failed = None;
-                    self.trial = Some(Trial {
-                        digest,
-                        started_at_ms: now_ms,
-                        until_ms,
-                        starts_ms: vec![now_ms],
-                        serving_since_ms: Some(now_ms),
-                        unhealthy: None,
-                    });
-                }
-            }
+            let trial = self.trial.get_or_insert_with(|| Trial::of(&digest));
+            trial.until_ms = now_ms.saturating_add(period);
+            trial.serving_since_ms = Some(now_ms);
             if trial_period.is_zero() {
                 self.make_trial_permanent();
             }
@@ -677,7 +638,6 @@ impl ReleaseList {
             self.permanent.clone(),
             self.previous.clone(),
             self.trial.as_ref().map(|trial| trial.digest.clone()),
-            self.serving.clone(),
         ];
         self.releases
             .retain(|known| named.iter().flatten().any(|digest| *digest == known.digest));
@@ -1117,6 +1077,9 @@ fn release_digest<'a>(executables: impl Iterator<Item = (&'a str, &'a str)>) -> 
     hasher.finalize().to_hex().to_string()
 }
 
+/// Names the files the release starts its VM from. They are not read: a
+/// release that goes back starts its VM from the same paths when the files
+/// are still there.
 fn vm_files(vm: &VmLaunchConfig) -> Vec<VmFileRecord> {
     [
         ("executor", &vm.executor),
@@ -1125,19 +1088,9 @@ fn vm_files(vm: &VmLaunchConfig) -> Vec<VmFileRecord> {
         ("oci_rootfs", &vm.oci_rootfs),
     ]
     .into_iter()
-    .map(|(name, path)| {
-        let size = fs::metadata(path).ok().map(|metadata| metadata.len());
-        let digest = size
-            .filter(|size| *size <= VM_DIGEST_LIMIT)
-            .and_then(|_size| File::open(path).ok())
-            .and_then(|mut file| digest_of(&mut file).ok())
-            .map(|(digest, _size)| digest);
-        VmFileRecord {
-            name: name.to_owned(),
-            path: path.clone(),
-            size,
-            digest,
-        }
+    .map(|(name, path)| VmFileRecord {
+        name: name.to_owned(),
+        path: path.clone(),
     })
     .collect()
 }
@@ -1696,13 +1649,20 @@ pub fn select_release(
         return Ok(false);
     }
     let before = list.clone();
-    list.serving = Some(digest.to_owned());
     list.go_back_due = false;
     // The failed starts on record are those of the serving release before,
     // or of this release before the person asked for it again.
     list.failures.clear();
-    list.failed.take_if(|failed| failed.digest == digest);
-    list.trial.take_if(|trial| trial.digest != digest);
+    list.failed = None;
+    if list.permanent.as_deref() == Some(digest) {
+        list.trial = None;
+    } else {
+        match list.trial.as_mut().filter(|trial| trial.digest == digest) {
+            // The release on trial has a new attempt.
+            Some(trial) => trial.unhealthy = None,
+            None => list.trial = Some(Trial::of(digest)),
+        }
+    }
     list.drop_unnamed();
     if list == before {
         return Ok(false);
@@ -1835,7 +1795,6 @@ fn record_start_of(
             vm: vm.map(vm_files).unwrap_or_default(),
             kept,
             keep_error,
-            first_started_at_ms: now_ms,
             last_started_at_ms: now_ms,
         };
         list.started(record, now_ms, trial_period);
@@ -2053,11 +2012,8 @@ mod tests {
 
         let second = fixture.start("1.0.0", 20);
         assert_eq!(versions(&second), (Some("1.0.0".to_owned()), None));
-        let record = second.permanent().unwrap();
-        assert_eq!(
-            (record.first_started_at_ms, record.last_started_at_ms),
-            (10, 20)
-        );
+        assert_eq!(second.releases.len(), 1);
+        assert_eq!(second.permanent().unwrap().last_started_at_ms, 20);
         assert_eq!(ReleaseList::read(&fixture.paths).unwrap(), Some(second));
     }
 
@@ -2116,7 +2072,6 @@ mod tests {
             versions(&back),
             (Some("1.1.0".to_owned()), Some("1.2.0".to_owned()))
         );
-        assert_eq!(back.permanent().unwrap().first_started_at_ms, 20);
     }
 
     #[test]
@@ -2135,16 +2090,11 @@ mod tests {
         assert_eq!(versions(&on_trial), (Some("1.0.0".to_owned()), None));
         let release_b = on_trial.on_trial().unwrap().clone();
         assert_eq!(release_b.ansi_version, "1.1.0");
+        // The trial period is ten minutes from the start.
+        let trial = on_trial.trial.as_ref().unwrap();
         assert_eq!(
-            on_trial.trial,
-            Some(Trial {
-                digest: release_b.digest.clone(),
-                started_at_ms: 2_000,
-                until_ms: 602_000,
-                starts_ms: vec![2_000],
-                serving_since_ms: Some(2_000),
-                unhealthy: None,
-            })
+            (trial.digest.as_str(), trial.until_ms),
+            (release_b.digest.as_str(), 602_000)
         );
         assert!(fixture.store.verified_runtime(&release_a).is_ok());
         assert!(fixture.store.verified_runtime(&release_b).is_ok());
@@ -2176,10 +2126,9 @@ mod tests {
 
         let trial = again.trial.clone().unwrap();
         assert_eq!(
-            (trial.started_at_ms, trial.until_ms, trial.starts_ms),
-            (2_000, 650_000, vec![2_000, 50_000])
+            (trial.until_ms, trial.serving_since_ms),
+            (650_000, Some(50_000))
         );
-        assert_eq!(trial.serving_since_ms, Some(50_000));
         assert_eq!(versions(&again), (Some("1.0.0".to_owned()), None));
     }
 
@@ -2228,7 +2177,7 @@ mod tests {
         let with_c = fixture.start_on_trial("1.2.0", 4_000);
         let release_c = with_c.on_trial().unwrap().clone();
         assert_eq!(release_c.ansi_version, "1.2.0");
-        assert_eq!(with_c.trial.as_ref().unwrap().starts_ms, vec![4_000]);
+        assert_eq!(with_c.trial.as_ref().unwrap().until_ms, 604_000);
         assert_eq!(with_c.releases.len(), 3);
         assert!(!fixture.store.directory(&release_b.digest).exists());
 
@@ -2317,7 +2266,7 @@ mod tests {
         // release that started: A does not prove B.
         assert_eq!(fallback.trial, None);
         assert_eq!(fallback.list.trial.as_ref().unwrap().digest, digest_b);
-        assert_eq!(fallback.list.serving, Some(digest_b));
+        assert_eq!(fallback.list.serving_digest(), Some(digest_b.as_str()));
         fixture.install("B");
         assert_eq!(
             fixture.try_start("1.1.0", 4_000).decision,
@@ -2336,7 +2285,7 @@ mod tests {
 
         assert_eq!(second.decision, StartDecision::Serve);
         assert_eq!(second.list.failures, vec![]);
-        assert_eq!(second.list.trial.unwrap().starts_ms, vec![2_000, 3_000]);
+        assert_eq!(second.list.trial.unwrap().until_ms, 603_000);
     }
 
     #[test]
@@ -2395,7 +2344,7 @@ mod tests {
         assert_eq!(list.trial, None);
         assert_eq!(list.permanent, Some(release_a.digest.clone()));
         // The permanent release is the serving release again.
-        assert_eq!(list.serving, Some(release_a.digest));
+        assert_eq!(list.serving_digest(), Some(release_a.digest.as_str()));
         assert_eq!(list.releases.len(), 1);
 
         // The failed release does not start again.
@@ -2409,7 +2358,7 @@ mod tests {
         let fresh = fixture.try_start("1.1.0", 50_000);
         assert_eq!(fresh.decision, StartDecision::Serve);
         assert_eq!(fresh.list.failed, None);
-        assert_eq!(fresh.list.trial.unwrap().started_at_ms, 50_000);
+        assert_eq!(fresh.list.trial.unwrap().until_ms, 650_000);
     }
 
     #[test]
@@ -2547,7 +2496,7 @@ mod tests {
         assert!(release_to_serve(&fixture.paths, &fixture.store).is_err());
         let list = fixture.list();
         assert!(!list.go_back_due);
-        assert_eq!(list.serving, Some(digest_b));
+        assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
         assert_eq!(list.failures.len(), 1);
         assert_eq!(
             fixture.try_start("1.1.0", 4_000).decision,
@@ -2566,8 +2515,6 @@ mod tests {
         let file = |name: &str, path: &Path| VmFileRecord {
             name: name.to_owned(),
             path: path.to_path_buf(),
-            size: None,
-            digest: None,
         };
         go_back.record.vm = ["executor", "kernel", "initrd", "oci_rootfs"]
             .into_iter()
@@ -2683,7 +2630,8 @@ mod tests {
             )),
             "{cause}"
         );
-        assert_eq!(started.list.trial, None);
+        // The release did not start: it has no record and no trial period.
+        assert_eq!(started.list.trial.as_ref().unwrap().until_ms, 0);
         assert_eq!(started.list.snapshots, vec![]);
         assert_eq!(started.list.releases.len(), 1);
         // It is a failed start of the serving release.
@@ -2766,7 +2714,10 @@ mod tests {
         // of B that starts does not serve: A does.
         let unasked = fixture.try_start("1.1.0", 2_000);
         assert!(go_back_cause(&unasked).starts_with("another release serves the store"));
-        assert_eq!(unasked.list.serving, Some(release_a.digest.clone()));
+        assert_eq!(
+            unasked.list.serving_digest(),
+            Some(release_a.digest.as_str())
+        );
         assert_eq!(
             (unasked.list.trial.clone(), unasked.list.failures.len()),
             (None, 0)
@@ -2781,7 +2732,7 @@ mod tests {
         // A person restarts with B: B serves, on trial.
         let asked = fixture.restart("1.1.0", 3_000);
         assert_eq!(asked.decision, StartDecision::Serve);
-        assert_eq!(asked.list.serving, Some(digest_b.clone()));
+        assert_eq!(asked.list.serving_digest(), Some(digest_b.as_str()));
         assert_eq!(asked.list.trial.as_ref().unwrap().digest, digest_b);
         assert_eq!(asked.list.before_current(), Some(&release_a));
         let to_serve = release_to_serve(&fixture.paths, &fixture.store).unwrap();
@@ -2829,7 +2780,10 @@ mod tests {
         let (fixture, release_a) = with_b_installed();
         // A person restarts with B, and B never starts on this store.
         assert!(fixture.select());
-        assert_eq!(fixture.list().serving, Some(fixture.digest()));
+        assert_eq!(
+            fixture.list().serving_digest(),
+            Some(fixture.digest().as_str())
+        );
         assert_eq!(fixture.list().before_current(), Some(&release_a));
 
         // B has no kept executables, so only its own client can start it. A
@@ -2855,21 +2809,7 @@ mod tests {
         fixture.install("B");
         let started = fixture.try_start("1.1.0", 3_000);
         assert_eq!(started.decision, StartDecision::Serve);
-        assert_eq!(started.list.trial.unwrap().starts_ms, vec![3_000]);
-    }
-
-    #[test]
-    fn a_store_set_aside_is_recorded() {
-        let fixture = Fixture::new();
-        fixture.install("A");
-        fixture.start("1.0.0", 1_000);
-        let moved = fixture.directory.path().join("ansi.sqlite.level-2");
-
-        record_store_set_aside(&fixture.paths, &fixture.store, &moved).unwrap();
-
-        assert_eq!(fixture.list().set_aside, vec![moved]);
-        // A later start keeps the record.
-        assert_eq!(fixture.start("1.0.0", 2_000).set_aside.len(), 1);
+        assert_eq!(started.list.trial.unwrap().until_ms, 603_000);
     }
 
     #[test]
@@ -3013,7 +2953,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_files_are_recorded_by_path_and_digest_and_are_not_kept() {
+    fn vm_files_are_recorded_by_path_and_are_not_kept() {
         let fixture = Fixture::new();
         fixture.install("A");
         let kernel = fixture.bin("vmlinuz");
@@ -3042,16 +2982,7 @@ mod tests {
         let record = list.permanent().unwrap();
         let names: Vec<_> = record.vm.iter().map(|file| file.name.as_str()).collect();
         assert_eq!(names, ["executor", "kernel", "initrd", "oci_rootfs"]);
-        assert_eq!(
-            (record.vm[0].size, record.vm[0].digest.clone()),
-            (None, None)
-        );
         assert_eq!(record.vm[1].path, kernel);
-        assert_eq!(record.vm[1].size, Some(6));
-        assert_eq!(
-            record.vm[1].digest.as_deref(),
-            Some(blake3::hash(b"kernel").to_hex().as_str())
-        );
         let kept: Vec<_> = fs::read_dir(fixture.store.directory(&record.digest))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())

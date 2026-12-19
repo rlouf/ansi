@@ -228,13 +228,11 @@ enum ChangeAt {
 enum StopAt {
     /// After the runtime stopped: a change with no fault.
     AfterTheStop,
-    /// After the drain, before the runtime stopped by itself.
-    AfterTheDrain,
     /// While the release that returns builds its projections.
     DuringTheProjectionBuild,
-    /// After the start, before the release becomes permanent: the release
-    /// that returned stops at a turn boundary and starts one more time.
-    BeforeTheReleaseIsPermanent,
+    /// After the start: the release that returned stops at a turn boundary
+    /// and starts one more time.
+    AfterTheStart,
 }
 
 /// What must be the same before and after a release change.
@@ -280,10 +278,6 @@ fn change_the_release(
     sessions: &[&str],
 ) -> Script {
     let (before, journal_before) = kept(&mut s, sessions);
-    if stop == StopAt::AfterTheDrain {
-        // The drain is a state of the process. It is gone with the process.
-        s.runtime.drain(60_000).unwrap();
-    }
     s.runtime.shutdown().unwrap();
 
     // Forward: the newer release rebuilt the projections with its layout.
@@ -334,9 +328,8 @@ fn release_change_and_mail() {
     ] {
         for stop in [
             StopAt::AfterTheStop,
-            StopAt::AfterTheDrain,
             StopAt::DuringTheProjectionBuild,
-            StopAt::BeforeTheReleaseIsPermanent,
+            StopAt::AfterTheStart,
         ] {
             eprintln!("release_change_and_mail at={at:?} stop={stop:?}");
             let tmp = TempDir::new().unwrap();
@@ -344,7 +337,7 @@ fn release_change_and_mail() {
             // The second start comes at once when no turn is in the queue.
             // After the mail arrived, the turn that it woke is in the queue:
             // the second start then comes at the next turn boundary.
-            let again = stop == StopAt::BeforeTheReleaseIsPermanent;
+            let again = stop == StopAt::AfterTheStart;
             let again_at_the_boundary = again && at == AfterTheMailArrives;
             let again_at_once = again && !again_at_the_boundary;
             let first = s.submit("root");

@@ -27,7 +27,7 @@ The other exhaustive tests run with `cargo test --workspace`.
 
 ## Runtime regression schedules
 
-Run `scripts/dev scenarios` to repeat the twenty-eight cases in
+Run `scripts/dev scenarios` to repeat the twenty-four cases in
 [bounded.rs](../../crates/host/src/runtime/tests/script/bounded.rs). CI
 prints the selected order, test name and elapsed time. Each case starts
 a fresh SQLite database with one actor, at most one child and a test clock.
@@ -41,7 +41,7 @@ stalled test. It never decides when an event should occur.
 | 2 | Heartbeat just before expiry or exactly at expiry | Only the current claim can win. Reopen finds one attempt |
 | 2 | Shutdown with a failed save or after repair | Retry saves once. An undurable completion is reported |
 | 2 | Retry an outstanding key or reattach after completion | One durable receipt and queue item |
-| 16 | A release change at four points of one scenario, with the process stopped at four points of the change | The child gets its mail one time and the parent gets the result one time. No turn runs two times. The journal from before the change is the start of the journal after it |
+| 12 | A release change at four points of one scenario, with the process stopped at three points of the change | The child gets its mail one time and the parent gets the result one time. No turn runs two times. The journal from before the change is the start of the journal after it |
 
 The release change cases use one scenario: a parent delegates to a child, the
 child parks on a wait, and mail arrives for the child. The release changes
@@ -49,8 +49,7 @@ before the delegation, while the child runs, while the child is parked, or
 after the mail arrives. Each change goes forward and back: a release with a
 newer projection layout takes the store, then this release returns and builds
 its projections from the journal. The process stops after the stop of the
-runtime, after the drain, during the projection build, or after the start and
-before the release is permanent. The session identifiers, the names and the
+runtime, during the projection build, or one more time after the start. The session identifiers, the names and the
 waits are the same after the change. Each case prints its point and its stop
 before it runs, and a failed assertion prints the command trace.
 

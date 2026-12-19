@@ -167,7 +167,7 @@ fn record_release(paths: &RuntimePaths, trial_period: Duration) -> Option<Starte
                 &ansi_dispatch::Release::current(),
                 ansi_frontend::vm_launch_config().as_ref(),
                 trial_period,
-                now_ms(),
+                ansi_frontend::now_ms(),
             )
             .map_err(|error| error.to_string())
         });
@@ -250,7 +250,7 @@ fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<
 async fn prove_release(state: Arc<ApplicationState>, paths: RuntimePaths, trial: Trial) {
     println!(
         "This release is on trial for {} s. It becomes permanent if it stays healthy.",
-        u64::try_from(trial.until_ms.saturating_sub(now_ms()))
+        u64::try_from(trial.until_ms.saturating_sub(ansi_frontend::now_ms()))
             .unwrap_or(0)
             .div_ceil(1000)
     );
@@ -273,7 +273,8 @@ async fn prove_release(state: Arc<ApplicationState>, paths: RuntimePaths, trial:
             }
             return;
         }
-        let remaining = u64::try_from(trial.until_ms.saturating_sub(now_ms())).unwrap_or(0);
+        let remaining =
+            u64::try_from(trial.until_ms.saturating_sub(ansi_frontend::now_ms())).unwrap_or(0);
         if remaining == 0 {
             break;
         }
@@ -287,14 +288,6 @@ async fn prove_release(state: Arc<ApplicationState>, paths: RuntimePaths, trial:
         Ok(false) => {}
         Err(error) => eprintln!("warning: cannot make this release permanent: {error}"),
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 /// What `ansi runtime serve` does when another process already holds the lease:
