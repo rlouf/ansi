@@ -460,6 +460,36 @@ tools:
 }
 
 #[test]
+fn a_policy_is_a_path_inside_the_plugin_directory_of_an_mcp_plugin() {
+    let base = "name: example\nversion: 1\ndescription: Check.\n";
+    let mcp = format!("{base}mcp: https://example.test/mcp\ntools: {{find: read}}\n");
+    assert_eq!(parse_manifest(mcp.as_bytes()).unwrap().policy, None);
+    for good in ["policy.rbr", "./policies/writes.rbr"] {
+        let manifest = parse_manifest(format!("{mcp}policy: {good}\n").as_bytes()).unwrap();
+        assert_eq!(manifest.policy.as_deref(), Some(good));
+    }
+    for bad in [
+        "''",
+        "'  '",
+        "/etc/policy.rbr",
+        "../policy.rbr",
+        "policies/../../policy.rbr",
+        "[policy.rbr, other.rbr]",
+    ] {
+        assert!(
+            parse_manifest(format!("{mcp}policy: {bad}\n").as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        parse_manifest(
+            format!("{base}listener: {{command: [listen]}}\npolicy: policy.rbr\n").as_bytes()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn call_hooks_accept_argv_and_executable_names_only_on_mcp_plugins() {
     let base = "name: example\nversion: 1\ndescription: Check.\n";
     let mcp = format!("{base}mcp: https://example.test/mcp\ntools: {{find: read}}\n");

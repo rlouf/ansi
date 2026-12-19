@@ -226,6 +226,18 @@ async fn discover_one_plugin(
     plugin_help: Option<String>,
     allowed: BTreeMap<String, Permission>,
 ) -> Result<Vec<MountedTool>, PluginError> {
+    // A policy is a promise to check every call. This runtime has no guard
+    // to keep it, so the plugin stays unmounted instead of running unguarded.
+    // An untrusted manifest falls through to the connection plan's refusal.
+    if let Some(policy) = manifest.policy.as_deref().filter(|_| trusted) {
+        return Err(PluginError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "{}: the manifest names the policy `{policy}`, but this runtime has no policy guard to enforce it; its tools are not mounted",
+                manifest.name
+            ),
+        ));
+    }
     let (connection, connection_key) = service
         .inner
         .connection_for_plugin(manifest, plugin_dir, workspace, trusted)

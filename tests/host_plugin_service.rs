@@ -1351,3 +1351,58 @@ print('{"allow":true}')
         assert!(f.server.received().is_empty());
     }
 }
+
+mod policies {
+    use super::*;
+
+    #[test]
+    fn a_runtime_without_a_guard_does_not_mount_a_plugin_that_names_a_policy() {
+        let f = Fixture::new();
+        f.connect("remi@example.test");
+        let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
+        fs::write(dir.join("policy.rbr"), "allow search_threads;\n").unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!("{}policy: policy.rbr\n", manifest(&f.server.base)),
+        )
+        .unwrap();
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let service = f.service();
+        let discovered = service
+            .discover_filesystem_tools(&request.grants, request.source, None)
+            .unwrap();
+        assert!(discovered.tools.is_empty());
+        let error = &discovered.unavailable[0].error;
+        assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
+        assert!(error.message.contains("no policy guard"), "{error}");
+        assert!(
+            service
+                .filesystem_tools(&request.grants, request.source)
+                .is_err()
+        );
+        // Refused before connecting: the server never hears of the plugin.
+        assert!(f.server.received().is_empty());
+    }
+
+    #[test]
+    fn a_workspace_manifest_cannot_name_a_policy() {
+        let f = Fixture::new();
+        let dir = f.workspace.join("plugins/gmail");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!("{}policy: policy.rbr\n", manifest(&f.server.base)),
+        )
+        .unwrap();
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let discovered = f
+            .service()
+            .discover_filesystem_tools(&request.grants, request.source, Some(&f.workspace))
+            .unwrap();
+        assert!(discovered.tools.is_empty());
+        let error = &discovered.unavailable[0].error;
+        assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
+        assert!(error.message.contains("ansi plugins install"), "{error}");
+        assert!(f.server.received().is_empty());
+    }
+}
