@@ -102,7 +102,6 @@ ansi-journal = { path = "crates/journal" }
 ansi-manifest = { path = "crates/manifest" }
 ansi-ninep = { path = "crates/ninep" }
 ansi-plugin = { path = "crates/plugin" }
-ansi-substrate = { path = "crates/substrate" }
 shell-words = { workspace = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }

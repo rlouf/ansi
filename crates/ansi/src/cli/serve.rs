@@ -12,8 +12,7 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, u
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
     DEFAULT_TRIAL_PERIOD, GoBack, GoBackError, ReleaseList, ReleaseRecord, ReleaseStore,
-    RuntimePaths, Snapshot, TRIAL_FAILURE_WINDOW, journal_cannot_be_saved, kept_release,
-    record_store_set_aside, release_digest_at, select_release,
+    RuntimePaths, TRIAL_FAILURE_WINDOW, kept_release, release_digest_at, select_release,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -204,14 +203,6 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
     let workspace = report
         .project_root
         .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
-    // A release that raises the journal level saves the journal when it
-    // starts. Find a journal that cannot be saved now, while the runtime
-    // that runs can continue.
-    if let Some(cause) = journal_cannot_be_saved(&paths, &ansi_dispatch::Release::current()) {
-        return Err(session_backend_error(format!(
-            "this executable raises the journal level of the store, and the journal cannot be saved first: {cause}\nThe runtime continues."
-        )));
-    }
     wait_for_a_turn_boundary(&paths, args)?;
     // A person who restarts the runtime with a release asks for that
     // release. The store takes it as its serving release: every start uses
@@ -338,10 +329,10 @@ fn print_trial(list: &ReleaseList) {
 /// kept executables. The steps are those of a restart: check, wait for a
 /// turn boundary, stop, start, trial. The same command goes forward again.
 ///
-/// The release becomes the serving release of the store, so that a client of
-/// another release starts that release too. When the release cannot read the store because
-/// the journal level went up, the command shows the snapshot and what a
-/// return to it loses, and does nothing more without `--from-snapshot`.
+/// The release becomes the serving release of the store, so that a client
+/// of another release starts that release too. A release cannot read a store
+/// that is above its journal level: the command then changes nothing and
+/// gives the cause.
 pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
     let paths = runtime_paths(&shared)?;
     let store = ReleaseStore::for_user()?;
@@ -366,9 +357,6 @@ pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Re
     let workspace = report.project_root.clone();
     let name = format!("{} ({})", target.ansi_version, target.short_digest());
     match kept {
-        Ok(_checked) if args.from_snapshot => Err(usage_error(format!(
-            "release {name} can read the store as it is; --from-snapshot is not necessary and loses journal entries"
-        ))),
         Ok(checked) => {
             if running {
                 wait_for_a_turn_boundary(&paths, args)?;
@@ -380,35 +368,6 @@ pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Re
             }
             stop(&paths)?;
             start_selected(&paths, workspace.as_deref(), &name, &checked.runtime)
-        }
-        Err(GoBackError::JournalLevel { snapshot, .. }) if args.from_snapshot => {
-            let Some(snapshot) = snapshot else {
-                return Err(session_backend_error(format!(
-                    "the store has no snapshot that release {name} can read"
-                )));
-            };
-            let runtime = store
-                .verified_runtime(&target)
-                .map_err(session_backend_error)?;
-            snapshot.verify().map_err(session_backend_error)?;
-            if running {
-                wait_for_a_turn_boundary(&paths, args)?;
-                stop(&paths)?;
-            }
-            let moved = start_from_snapshot(&paths, &store, &target, &runtime, &snapshot)?;
-            println!(
-                "The store as it was is at {}. ansi does not remove it.",
-                moved.display()
-            );
-            if !running {
-                println!("Runtime is stopped. The next start uses release {name} on the snapshot.");
-                return Ok(0);
-            }
-            start_selected(&paths, workspace.as_deref(), &name, &runtime)
-        }
-        Err(refusal @ GoBackError::JournalLevel { .. }) => {
-            print_what_a_return_loses(&paths, &name, &refusal)?;
-            Ok(1)
         }
         Err(refusal) => Err(session_backend_error(format!(
             "release {name} cannot serve the store: {refusal}"
@@ -435,126 +394,6 @@ fn start_selected(
         print_trial(&list);
     }
     Ok(0)
-}
-
-/// Moves the store to one side, imports the snapshot into a new store with
-/// the runtime of the release, and makes the release the serving release. When the import fails,
-/// the store goes back to its place. Returns where the store was moved to.
-fn start_from_snapshot(
-    paths: &RuntimePaths,
-    store: &ReleaseStore,
-    target: &ReleaseRecord,
-    runtime: &Path,
-    snapshot: &Snapshot,
-) -> Result<std::path::PathBuf, CliError> {
-    let database = paths.dispatch();
-    let mut moved = database.as_os_str().to_owned();
-    moved.push(format!(".before-snapshot-{}", ansi_frontend::now_ms()));
-    let moved = std::path::PathBuf::from(moved);
-    // SQLite keeps recent writes in files beside the store.
-    let beside = |path: &Path, suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        std::path::PathBuf::from(name)
-    };
-    let files = [
-        (database.to_path_buf(), moved.clone()),
-        (beside(database, "-wal"), beside(&moved, "-wal")),
-        (beside(database, "-shm"), beside(&moved, "-shm")),
-    ];
-    for (from, to) in &files {
-        if from.exists() {
-            std::fs::rename(from, to)?;
-        }
-    }
-    let imported = std::process::Command::new(runtime)
-        .arg("import")
-        .arg(database)
-        .arg(&snapshot.path)
-        .output();
-    let failure = match imported {
-        Ok(output) if output.status.success() => None,
-        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-        Err(error) => Some(error.to_string()),
-    };
-    if let Some(failure) = failure {
-        // Put the store back, over what the failed import left.
-        for (from, to) in &files {
-            let _removed = std::fs::remove_file(from);
-            if to.exists() {
-                std::fs::rename(to, from)?;
-            }
-        }
-        return Err(session_backend_error(format!(
-            "release {} cannot import the snapshot: {failure}\nThe store is in its place again.",
-            target.ansi_version
-        )));
-    }
-    record_store_set_aside(paths, store, &moved).map_err(session_backend_error)?;
-    select_release(paths, store, &target.digest).map_err(session_backend_error)?;
-    println!(
-        "Release {} imported {} journal entries from {}.",
-        target.ansi_version,
-        snapshot.cursor,
-        snapshot.path.display()
-    );
-    Ok(moved)
-}
-
-/// Shows why a release cannot read the store, the snapshot it can read, and
-/// the journal entries a return to the snapshot loses.
-fn print_what_a_return_loses(
-    paths: &RuntimePaths,
-    name: &str,
-    refusal: &GoBackError,
-) -> Result<(), CliError> {
-    let GoBackError::JournalLevel {
-        store,
-        release,
-        snapshot,
-        ..
-    } = refusal
-    else {
-        return Ok(());
-    };
-    println!(
-        "Release {name} cannot read the store: the store is at journal level {store}, and the release reads up to level {release}."
-    );
-    let Some(snapshot) = snapshot else {
-        println!("The store has no snapshot that the release can read.");
-        return Ok(());
-    };
-    let after = ansi_dispatch::Dispatch::entries_after(paths.dispatch(), snapshot.cursor)
-        .map_err(session_backend_error)?;
-    println!(
-        "Snapshot: {}, with the first {} journal entries.",
-        snapshot.path.display(),
-        snapshot.cursor
-    );
-    println!(
-        "Journal entries after the snapshot: {}. A return to the snapshot loses them.",
-        after.entries
-    );
-    if after.sessions.is_empty() {
-        println!("Sessions with entries after the snapshot: none.");
-    } else {
-        let shown: Vec<&str> = after.sessions.iter().take(20).map(String::as_str).collect();
-        let more = after.sessions.len() - shown.len();
-        println!(
-            "Sessions with entries after the snapshot: {}{}",
-            shown.join(", "),
-            if more > 0 {
-                format!(", and {more} more")
-            } else {
-                String::new()
-            }
-        );
-    }
-    println!(
-        "To start the release on the snapshot: ansi runtime restart --previous --from-snapshot"
-    );
-    println!("The store as it is now then moves to one side. ansi does not remove it.");
-    Ok(())
 }
 
 /// Reports what `restart --previous` would do, and changes nothing.
@@ -629,11 +468,6 @@ fn print_previous_check(
             }
             println!("Result: release {name} can serve the store. No journal entry is lost.");
             Ok(0)
-        }
-        Err(refusal @ GoBackError::JournalLevel { .. }) => {
-            print_what_a_return_loses(paths, &name, refusal)?;
-            println!("Result: release {name} cannot serve the store as it is.");
-            Ok(1)
         }
         Err(refusal) => {
             println!("Result: release {name} cannot serve the store: {refusal}");
@@ -818,7 +652,7 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
     if effect.journal_level_after > store.journal_level {
         writeln!(
             stdout,
-            "Journal level: goes from {} to {}. The journal is saved first, as a snapshot in the state directory.",
+            "Journal level: goes from {} to {}. An older release cannot read the store afterwards. To keep a copy of the journal, run `ansi runtime journal export` first.",
             store.journal_level, effect.journal_level_after
         )?;
     } else {
@@ -1053,18 +887,6 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
                 serving.get(..12).unwrap_or(serving)
             )?;
         }
-        for moved in &releases.set_aside {
-            writeln!(stdout, "Store set aside: {}", moved.display())?;
-        }
-    }
-    for snapshot in report.releases.iter().flat_map(|list| &list.snapshots) {
-        writeln!(
-            stdout,
-            "Snapshot: the journal before level {}, {} entries, {}",
-            snapshot.for_level,
-            snapshot.cursor,
-            snapshot.path.display()
-        )?;
     }
     if let Some(refusal) = &report.go_back_refusal {
         writeln!(stdout, "Go back: not possible. {refusal}")?;

@@ -81,7 +81,6 @@ Global flags accepted before subcommands:
 | `ansi runtime restart --check [--json]` | Report what a restart with this executable would do, and change nothing |
 | `ansi runtime restart --with PATH [--check]` | Restart with another executable: a directory that contains `ansi-runtime`, or the path of `ansi-runtime` |
 | `ansi runtime restart --previous [--check]` | Go back to the release before the one that serves the store, from its kept executables |
-| `ansi runtime restart --previous --from-snapshot` | Start that release on the snapshot of the journal, and move the store as it is to one side |
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
@@ -155,12 +154,7 @@ executables. `ansi runtime restart` without `--previous` serves the store with
 the release of the client that runs it.
 
 A release cannot read a store that is above its journal level. `--previous`
-then starts nothing. It shows the snapshot that the release can read, the number
-of journal entries after the snapshot and the sessions that they belong to.
-`--previous --from-snapshot` starts the release on the snapshot: ansi moves the
-store as it is to one side, the release imports the snapshot into a new store,
-and the runtime starts on it. ansi does not remove the store that it moved;
-`ansi runtime status` gives its path.
+then changes nothing and gives the cause.
 
 A session cannot restart the runtime that runs it: `ansi runtime restart`
 refuses in the shell of a session. The boundary itself is the VM. A session's
@@ -220,26 +214,21 @@ and the failed release does not start again until a person runs `ansi runtime
 restart` with it. A runtime that is slow to become ready is not a failed start; only an exit
 is.
 
-### Snapshots and the journal level
+### The journal level
 
-A release that raises the journal level of a store first saves the journal: a
-verified export, as `ansi runtime journal export` writes it, in `snapshots/` in
-the state directory. The release list records the path, the digest and the
-cursor of the last entry, and `ansi runtime status` lists the snapshots. A
-release that cannot save the journal does not serve the store, and that start
-is a failed start. `ansi runtime
-restart` finds a journal that does not verify before it stops the runtime, and
-the runtime continues. ansi keeps a snapshot until the release that raised the
-level is permanent and one more release has replaced it. A restart that does
-not raise the journal level saves no snapshot.
+A release that writes a kind of journal entry that an older release cannot
+read raises the journal level of the store. An older release does not serve
+the store after that: ansi starts no runtime of that release, and gives the
+cause. `ansi runtime restart --check` says when a restart raises the journal
+level, before anything changes. ansi keeps no copy of the journal from before
+the change; `ansi runtime journal export` writes one. No release raises the
+journal level today.
 
-The permanent release does not serve a store that is above its journal level.
-ansi then starts no runtime, gives the cause and names the snapshot that the
-permanent release can read. `ansi runtime status` shows
-the failed starts of the release on trial, the release that failed its trial,
-the causes, and why the permanent release cannot serve the store. The runtime
-log has the same causes. `ansi runtime restart` exits with code 1 when the
-permanent release serves the store in the place of its own release.
+`ansi runtime status` shows the failed starts of the release on trial, the
+release that failed its trial, the causes, and why the permanent release
+cannot serve the store. The runtime log has the same causes. `ansi runtime
+restart` exits with code 1 when the permanent release serves the store in the
+place of its own release.
 
 ### Health
 

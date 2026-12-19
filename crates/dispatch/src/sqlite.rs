@@ -15,9 +15,7 @@ pub use resources::{MAX_WATCHES, MailScan};
 mod journal;
 mod projection;
 mod release;
-pub use release::{
-    EntriesAfter, JOURNAL_LEVEL, RELEASE_STARTED_EVENT, Release, ReleaseEffect, StoreLayout,
-};
+pub use release::{JOURNAL_LEVEL, RELEASE_STARTED_EVENT, Release, ReleaseEffect, StoreLayout};
 mod resources;
 mod routing;
 mod schema;

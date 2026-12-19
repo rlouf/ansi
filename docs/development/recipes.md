@@ -126,10 +126,10 @@ of a field that a projection reads, raises `JOURNAL_LEVEL` in
 cargo test --locked -p ansi-dispatch --test runtime a_store_above_the_journal_level_of_the_release_is_refused_unchanged
 ```
 
-A higher level has a cost for every person who upgrades. The release saves a
-snapshot of the journal before it serves the store. An older release refuses
-the store from then on, and `ansi runtime restart --previous` needs
-`--from-snapshot`, which loses the entries after the snapshot. Prefer a type
-that an older release can skip. When the level must go up, say so in the
-release notes, and test the refusal, the snapshot and an import of the
-snapshot with the release at the lower level.
+A higher level has a cost for every person who upgrades. An older release
+refuses the store from then on, so `ansi runtime restart --previous` cannot go
+back, and ansi keeps no copy of the journal from before the change. Prefer a
+type that an older release can skip. The first release that raises the level
+must also bring the way back: a snapshot of the journal before the change, and
+a return to it. When the level must go up, say so in the release notes, and
+test the refusal with the release at the lower level.

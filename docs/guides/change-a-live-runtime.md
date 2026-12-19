@@ -42,7 +42,7 @@ The check changes nothing. It answers the questions that matter before a change:
 
 - Can this executable open the store? If not, the check exits with code 1 and gives the cause.
 - Does it build the projections again? That takes time on a large journal and loses nothing.
-- Does the journal level go up? Then an older release cannot read the store afterwards, and ansi saves a snapshot of the journal first.
+- Does the journal level go up? Then an older release cannot read the store afterwards. Run `ansi runtime journal export` first to keep a copy of the journal.
 - Can you go back to the release that served the store?
 - Does this executable start on trial?
 - How many turns run now, and how many sessions wait?
@@ -114,18 +114,13 @@ The release you went back to is now the serving release of the store. The instal
 
 ### When the journal level went up
 
-A release cannot read a store above its journal level. `--previous` then starts nothing. It shows what a return would lose:
+A release cannot read a store above its journal level. `--previous` then changes nothing and gives the cause:
 
 ```text
-Release 0.11.0 (59900a284a07) cannot read the store: the store is at journal level 2, and the release reads up to level 1.
-Snapshot: /home/you/.ansi/snapshots/journal-1284-level-1.jsonl, with the first 1284 journal entries.
-Journal entries after the snapshot: 96. A return to the snapshot loses them.
-Sessions with entries after the snapshot: 7c1d2e…, a3f09b…
-To start the release on the snapshot: ansi runtime restart --previous --from-snapshot
-The store as it is now then moves to one side. ansi does not remove it.
+release 0.11.0 (59900a284a07) cannot serve the store: the store is at journal level 2; release 0.11.0 reads up to level 1
 ```
 
-`ansi runtime restart --previous --from-snapshot` accepts that loss. ansi moves the store to one side, the release imports the snapshot into a new store, and the runtime starts on it. The status gives the path of the store that ansi moved.
+The check before the restart says when a restart raises the journal level. No release raises it today.
 
 ## Where ansi keeps what
 
@@ -133,7 +128,6 @@ The store as it is now then moves to one side. ansi does not remove it.
 | --- | --- |
 | The releases of a store: serving, permanent, previous, on trial | `releases.json` in the state directory |
 | The executables of those releases | `releases/` in the data directory: `$XDG_DATA_HOME/ansi`, `~/.local/share/ansi`, or `~/Library/Application Support/ansi` on macOS |
-| Snapshots of the journal | `snapshots/` in the state directory |
 | Causes of a failed start | `runtime.log` in the state directory, and `ansi runtime status` |
 | Each release that served the store | `runtime.release.started` entries in the journal |
 
