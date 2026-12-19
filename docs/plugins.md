@@ -263,7 +263,12 @@ path = "src/main.rs"
 
 ```rust
 fn main() -> std::process::ExitCode {
-    ansi::host::configure_call_guard(std::sync::Arc::new(my_engine::Guard::new()));
+    let guard = std::sync::Arc::new(my_engine::Guard::new());
+    // The first guard named for a process stays. Stop if it is not this one.
+    if let Err(error) = ansi::host::configure_call_guard(guard) {
+        eprintln!("error: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     ansi::runtime_main()
 }
 ```

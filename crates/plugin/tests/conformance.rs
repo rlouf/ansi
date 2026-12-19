@@ -475,6 +475,11 @@ fn a_policy_is_a_path_inside_the_plugin_directory_of_an_mcp_plugin() {
         "../policy.rbr",
         "policies/../../policy.rbr",
         "[policy.rbr, other.rbr]",
+        // Inside the directory, and no file.
+        ".",
+        "./",
+        "policies/",
+        "policies/.",
     ] {
         assert!(
             parse_manifest(format!("{mcp}policy: {bad}\n").as_bytes()).is_err(),
