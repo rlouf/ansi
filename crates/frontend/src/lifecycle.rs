@@ -28,8 +28,9 @@ pub use error::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
 pub use paths::RuntimePaths;
 pub use paths::{prepare_socket_dir, runtime_dir};
 pub use releases::{
-    CLI_EXECUTABLE, ExecutableRecord, RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord,
-    ReleaseStore, VmFileRecord, data_dir, record_start,
+    CLI_EXECUTABLE, DEFAULT_TRIAL_PERIOD, ExecutableRecord, RUNTIME_EXECUTABLE, ReleaseError,
+    ReleaseList, ReleaseRecord, ReleaseStore, Trial, VmFileRecord, data_dir, make_permanent,
+    record_start, running_release_digest,
 };
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
 use socket::{inspect_runtime_socket, reconcile_runtime_socket};

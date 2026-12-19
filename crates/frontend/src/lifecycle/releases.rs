@@ -11,12 +11,17 @@
 //! copy when it does not. An installer puts a new file in the place of the
 //! old one, so the link keeps the old file at no cost. A kept executable is
 //! checked against its digest before it is used, whatever made it.
+//!
+//! A release that is not the permanent release starts on trial. It becomes
+//! permanent when it has stayed healthy for the trial period. Until then the
+//! permanent release is the release to go back to.
 
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -31,6 +36,9 @@ const RELEASE_LIST_UNREADABLE_NAME: &str = "releases.json.unreadable";
 pub const RUNTIME_EXECUTABLE: &str = "ansi-runtime";
 /// The executable a person runs. It starts its sibling runtime executable.
 pub const CLI_EXECUTABLE: &str = "ansi";
+/// How long a new release stays on trial, unless the project sets another
+/// period.
+pub const DEFAULT_TRIAL_PERIOD: Duration = Duration::from_secs(600);
 const STORE_LOCK_NAME: &str = ".lock";
 const STORE_HOLDERS_NAME: &str = "stores";
 /// A VM file above this size is recorded without a digest. The root file
@@ -167,8 +175,26 @@ impl ReleaseRecord {
     }
 }
 
-/// Names the releases of one store: the permanent release, which serves the
-/// store, and the previous release, which served it before.
+/// Describes the trial of a release that is not yet permanent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Trial {
+    /// Carries the digest of the release on trial.
+    pub digest: String,
+    /// Records the first start of the release in this trial, in Unix
+    /// milliseconds.
+    pub started_at_ms: i64,
+    /// Says when the release becomes permanent if it stays healthy, in Unix
+    /// milliseconds. Each start of the release sets this time again.
+    pub until_ms: i64,
+    /// Records each start of the release in this trial, in Unix
+    /// milliseconds.
+    #[serde(default)]
+    pub starts_ms: Vec<i64>,
+}
+
+/// Names the releases of one store: the permanent release, which is proved
+/// on the store, the previous release, which was permanent before it, and
+/// the release on trial, when there is one.
 ///
 /// # Examples
 ///
@@ -188,6 +214,9 @@ pub struct ReleaseList {
     /// Carries the digest of the previous release.
     #[serde(default)]
     pub previous: Option<String>,
+    /// Describes the trial of a release that is not yet permanent.
+    #[serde(default)]
+    pub trial: Option<Trial>,
     /// Describes the releases that this list names.
     #[serde(default)]
     pub releases: Vec<ReleaseRecord>,
@@ -228,16 +257,26 @@ impl ReleaseList {
         self.record(self.previous.as_deref()?)
     }
 
+    /// Returns the record of the release on trial.
+    #[must_use]
+    pub fn on_trial(&self) -> Option<&ReleaseRecord> {
+        self.record(&self.trial.as_ref()?.digest)
+    }
+
     /// Returns the record of the release with this digest.
     #[must_use]
     pub fn record(&self, digest: &str) -> Option<&ReleaseRecord> {
         self.releases.iter().find(|record| record.digest == digest)
     }
 
-    /// Records one start of a release. A release that was not the permanent
-    /// release becomes it, and the release it replaces becomes the previous
-    /// release. The list drops every other release.
-    fn started(&mut self, mut record: ReleaseRecord) {
+    /// Records one start of a release.
+    ///
+    /// The first release of a store is permanent at once: there is no release
+    /// to go back to. The permanent release has no trial, and its start ends
+    /// the trial of another release. Any other release starts or continues
+    /// its trial, and each of its starts sets the end of the trial again. A
+    /// trial period of zero makes the release permanent at once.
+    fn started(&mut self, mut record: ReleaseRecord, now_ms: i64, trial_period: Duration) {
         self.schema_version = RELEASE_LIST_SCHEMA_VERSION;
         let digest = record.digest.clone();
         if let Some(known) = self
@@ -250,14 +289,58 @@ impl ReleaseList {
         } else {
             self.releases.push(record);
         }
-        if self.permanent.as_deref() != Some(digest.as_str()) {
-            self.previous = self.permanent.take();
+        if self.permanent.is_none() || self.permanent.as_deref() == Some(digest.as_str()) {
             self.permanent = Some(digest);
+            self.trial = None;
+        } else {
+            let period = i64::try_from(trial_period.as_millis()).unwrap_or(i64::MAX);
+            let until_ms = now_ms.saturating_add(period);
+            match self.trial.as_mut().filter(|trial| trial.digest == digest) {
+                Some(trial) => {
+                    trial.until_ms = until_ms;
+                    trial.starts_ms.push(now_ms);
+                }
+                None => {
+                    self.trial = Some(Trial {
+                        digest,
+                        started_at_ms: now_ms,
+                        until_ms,
+                        starts_ms: vec![now_ms],
+                    });
+                }
+            }
+            if trial_period.is_zero() {
+                self.make_trial_permanent();
+            }
         }
-        let (permanent, previous) = (self.permanent.clone(), self.previous.clone());
-        self.releases.retain(|known| {
-            Some(&known.digest) == permanent.as_ref() || Some(&known.digest) == previous.as_ref()
-        });
+        self.drop_unnamed();
+    }
+
+    /// Makes the release on trial the permanent release. The release it
+    /// replaces becomes the previous release.
+    fn make_trial_permanent(&mut self) {
+        if let Some(trial) = self.trial.take() {
+            self.previous = self.permanent.replace(trial.digest);
+        }
+        self.drop_unnamed();
+    }
+
+    /// Drops the records of the releases that the list names no more.
+    fn drop_unnamed(&mut self) {
+        let named = [
+            self.permanent.clone(),
+            self.previous.clone(),
+            self.trial.as_ref().map(|trial| trial.digest.clone()),
+        ];
+        self.releases
+            .retain(|known| named.iter().flatten().any(|digest| *digest == known.digest));
+    }
+
+    fn digests(&self) -> Vec<&str> {
+        self.releases
+            .iter()
+            .map(|record| record.digest.as_str())
+            .collect()
     }
 
     fn write(&self, paths: &RuntimePaths) -> Result<(), ReleaseError> {
@@ -669,9 +752,10 @@ fn vm_files(vm: &VmLaunchConfig) -> Vec<VmFileRecord> {
 /// Records that the release of this process starts to serve the store at
 /// `paths`, and keeps its executables in `store`.
 ///
-/// The release becomes the permanent release of the store. The release it
-/// replaces becomes the previous release. A release that the list names no
-/// more loses its kept executables, unless another store holds them.
+/// The first release of a store is its permanent release. Another release
+/// starts on trial for `trial_period`; see [`make_permanent`]. A release
+/// that the list names no more loses its kept executables, unless another
+/// store holds them.
 ///
 /// Call this with the runtime lease held. A failure to keep the executables
 /// does not fail the record: the record then says why they are not kept. A
@@ -686,10 +770,63 @@ pub fn record_start(
     store: &ReleaseStore,
     release: &ansi_dispatch::Release,
     vm: Option<&VmLaunchConfig>,
+    trial_period: Duration,
     now_ms: i64,
 ) -> Result<ReleaseList, ReleaseError> {
     let mut sources = running_executables()?;
-    record_start_of(paths, store, release, &mut sources, vm, now_ms)
+    record_start_of(
+        paths,
+        store,
+        release,
+        &mut sources,
+        vm,
+        trial_period,
+        now_ms,
+    )
+}
+
+/// Makes the release with `digest` the permanent release of the store, when
+/// it is the release on trial. The release it replaces becomes the previous
+/// release. Returns whether the list changed.
+///
+/// Call this with the runtime lease held, when the release has stayed
+/// healthy for its trial period.
+///
+/// # Errors
+///
+/// Returns [`ReleaseError::Io`] when the release list or the release store
+/// cannot be read or written.
+pub fn make_permanent(
+    paths: &RuntimePaths,
+    store: &ReleaseStore,
+    digest: &str,
+) -> Result<bool, ReleaseError> {
+    let _lock = store.lock()?;
+    let Some(mut list) = ReleaseList::read(paths)? else {
+        return Ok(false);
+    };
+    if list.trial.as_ref().map(|trial| trial.digest.as_str()) != Some(digest) {
+        return Ok(false);
+    }
+    list.make_trial_permanent();
+    list.write(paths)?;
+    store.remove_unheld(paths.state_dir(), &list.digests())?;
+    Ok(true)
+}
+
+/// Returns the digest of the release this process runs from: the runtime
+/// executable of this process and the `ansi` executable beside it.
+///
+/// # Errors
+///
+/// Returns [`ReleaseError::Io`] when an executable cannot be read.
+pub fn running_release_digest() -> Result<String, ReleaseError> {
+    let sources = running_executables()?;
+    Ok(release_digest(
+        sources
+            .iter()
+            .map(|source| (source.name, source.digest.as_str())),
+    ))
 }
 
 fn record_start_of(
@@ -698,6 +835,7 @@ fn record_start_of(
     release: &ansi_dispatch::Release,
     sources: &mut [Source],
     vm: Option<&VmLaunchConfig>,
+    trial_period: Duration,
     now_ms: i64,
 ) -> Result<ReleaseList, ReleaseError> {
     let digest = release_digest(
@@ -742,14 +880,9 @@ fn record_start_of(
             ReleaseList::default()
         }
     };
-    list.started(record);
+    list.started(record, now_ms, trial_period);
     list.write(paths)?;
-    let listed: Vec<&str> = list
-        .releases
-        .iter()
-        .map(|record| record.digest.as_str())
-        .collect();
-    store.remove_unheld(paths.state_dir(), &listed)?;
+    store.remove_unheld(paths.state_dir(), &list.digests())?;
     Ok(list)
 }
 
@@ -804,7 +937,13 @@ mod tests {
                 .collect()
         }
 
-        fn start_in(&self, paths: &RuntimePaths, version: &str, now_ms: i64) -> ReleaseList {
+        fn start_in(
+            &self,
+            paths: &RuntimePaths,
+            version: &str,
+            now_ms: i64,
+            trial_period: Duration,
+        ) -> ReleaseList {
             let release = ansi_dispatch::Release {
                 ansi_version: version.to_owned(),
                 ..ansi_dispatch::Release::current()
@@ -815,13 +954,21 @@ mod tests {
                 &release,
                 &mut self.sources(),
                 None,
+                trial_period,
                 now_ms,
             )
             .unwrap()
         }
 
+        /// Starts the installed release with no trial period, so that it is
+        /// permanent at once.
         fn start(&self, version: &str, now_ms: i64) -> ReleaseList {
-            self.start_in(&self.paths, version, now_ms)
+            self.start_in(&self.paths, version, now_ms, Duration::ZERO)
+        }
+
+        /// Starts the installed release with a trial period of ten minutes.
+        fn start_on_trial(&self, version: &str, now_ms: i64) -> ReleaseList {
+            self.start_in(&self.paths, version, now_ms, DEFAULT_TRIAL_PERIOD)
         }
     }
 
@@ -919,6 +1066,125 @@ mod tests {
     }
 
     #[test]
+    fn another_release_starts_on_trial_and_becomes_permanent() {
+        let fixture = Fixture::new();
+        fixture.install("A");
+        // The first release of a store has no release to go back to.
+        let first = fixture.start_on_trial("1.0.0", 1_000);
+        assert_eq!(versions(&first), (Some("1.0.0".to_owned()), None));
+        assert_eq!(first.trial, None);
+        let release_a = first.permanent().unwrap().clone();
+
+        fixture.install("B");
+        let on_trial = fixture.start_on_trial("1.1.0", 2_000);
+
+        assert_eq!(versions(&on_trial), (Some("1.0.0".to_owned()), None));
+        let release_b = on_trial.on_trial().unwrap().clone();
+        assert_eq!(release_b.ansi_version, "1.1.0");
+        assert_eq!(
+            on_trial.trial,
+            Some(Trial {
+                digest: release_b.digest.clone(),
+                started_at_ms: 2_000,
+                until_ms: 602_000,
+                starts_ms: vec![2_000],
+            })
+        );
+        assert!(fixture.store.verified_runtime(&release_a).is_ok());
+        assert!(fixture.store.verified_runtime(&release_b).is_ok());
+
+        // Another digest than the release on trial changes nothing.
+        assert!(!make_permanent(&fixture.paths, &fixture.store, &release_a.digest).unwrap());
+        assert_eq!(ReleaseList::read(&fixture.paths).unwrap(), Some(on_trial));
+
+        assert!(make_permanent(&fixture.paths, &fixture.store, &release_b.digest).unwrap());
+        let permanent = ReleaseList::read(&fixture.paths).unwrap().unwrap();
+        assert_eq!(
+            versions(&permanent),
+            (Some("1.1.0".to_owned()), Some("1.0.0".to_owned()))
+        );
+        assert_eq!(permanent.trial, None);
+        assert!(!make_permanent(&fixture.paths, &fixture.store, &release_b.digest).unwrap());
+    }
+
+    #[test]
+    fn a_start_during_the_trial_continues_it_and_sets_its_end_again() {
+        let fixture = Fixture::new();
+        fixture.install("A");
+        fixture.start_on_trial("1.0.0", 1_000);
+        fixture.install("B");
+        fixture.start_on_trial("1.1.0", 2_000);
+
+        let again = fixture.start_on_trial("1.1.0", 50_000);
+
+        let trial = again.trial.clone().unwrap();
+        assert_eq!(
+            (trial.started_at_ms, trial.until_ms, trial.starts_ms),
+            (2_000, 650_000, vec![2_000, 50_000])
+        );
+        assert_eq!(versions(&again), (Some("1.0.0".to_owned()), None));
+    }
+
+    #[test]
+    fn a_start_of_the_permanent_release_ends_the_trial_of_another() {
+        let fixture = Fixture::new();
+        fixture.install("A");
+        fixture.start_on_trial("1.0.0", 1_000);
+        fixture.install("B");
+        let release_b = fixture
+            .start_on_trial("1.1.0", 2_000)
+            .on_trial()
+            .unwrap()
+            .clone();
+
+        fixture.install("A");
+        let back = fixture.start_on_trial("1.0.0", 3_000);
+
+        assert_eq!(versions(&back), (Some("1.0.0".to_owned()), None));
+        assert_eq!(back.trial, None);
+        assert_eq!(back.releases.len(), 1);
+        assert!(!fixture.store.directory(&release_b.digest).exists());
+    }
+
+    #[test]
+    fn a_trial_keeps_three_releases_and_a_newer_trial_replaces_an_older_one() {
+        let fixture = Fixture::new();
+        fixture.install("Z");
+        let release_z = fixture.start("0.9.0", 1_000).permanent().unwrap().clone();
+        fixture.install("A");
+        fixture.start("1.0.0", 2_000);
+        fixture.install("B");
+        let with_b = fixture.start_on_trial("1.1.0", 3_000);
+        let release_b = with_b.on_trial().unwrap().clone();
+
+        // The permanent release, the previous release and the release on
+        // trial are all kept.
+        assert_eq!(
+            versions(&with_b),
+            (Some("1.0.0".to_owned()), Some("0.9.0".to_owned()))
+        );
+        assert_eq!(with_b.releases.len(), 3);
+        assert!(fixture.store.verified_runtime(&release_z).is_ok());
+
+        fixture.install("C");
+        let with_c = fixture.start_on_trial("1.2.0", 4_000);
+        let release_c = with_c.on_trial().unwrap().clone();
+        assert_eq!(release_c.ansi_version, "1.2.0");
+        assert_eq!(with_c.trial.as_ref().unwrap().starts_ms, vec![4_000]);
+        assert_eq!(with_c.releases.len(), 3);
+        assert!(!fixture.store.directory(&release_b.digest).exists());
+
+        // C becomes permanent: A is the previous release and Z goes.
+        assert!(make_permanent(&fixture.paths, &fixture.store, &release_c.digest).unwrap());
+        let permanent = ReleaseList::read(&fixture.paths).unwrap().unwrap();
+        assert_eq!(
+            versions(&permanent),
+            (Some("1.2.0".to_owned()), Some("1.0.0".to_owned()))
+        );
+        assert!(!fixture.store.directory(&release_z.digest).exists());
+    }
+
+    #[test]
     fn a_damaged_or_absent_kept_file_is_refused() {
         let fixture = Fixture::new();
         fixture.install("A");
@@ -970,7 +1236,7 @@ mod tests {
         fs::create_dir_all(other.state_dir()).unwrap();
         fixture.install("A");
         let release_a = fixture.start("1.0.0", 10).permanent().unwrap().clone();
-        fixture.start_in(&other, "1.0.0", 11);
+        fixture.start_in(&other, "1.0.0", 11, Duration::ZERO);
 
         // The first store moves on by two releases and lists A no more.
         fixture.install("B");
@@ -1002,6 +1268,7 @@ mod tests {
             &release,
             &mut sources,
             None,
+            Duration::ZERO,
             10,
         )
         .unwrap();
@@ -1077,6 +1344,7 @@ mod tests {
             &ansi_dispatch::Release::current(),
             &mut fixture.sources(),
             Some(&vm),
+            Duration::ZERO,
             10,
         )
         .unwrap();

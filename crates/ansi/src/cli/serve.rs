@@ -9,7 +9,10 @@ use std::path::Path;
 
 use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
-use ansi_frontend::runtime_services::RuntimePaths;
+use ansi_frontend::ProjectConfig;
+use ansi_frontend::runtime_services::{
+    DEFAULT_TRIAL_PERIOD, ReleaseList, RuntimePaths, running_release_digest,
+};
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
     probe_runtime, reload_runtime, runtime_command, status_report, stop_runtime,
@@ -141,6 +144,20 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
         "Runtime restarted with {}.",
         std::env::current_exe()?.display()
     );
+    if let Ok(Some(list)) = ReleaseList::read(&paths)
+        && let (Some(trial), Some(record)) = (&list.trial, list.on_trial())
+    {
+        let period = trial
+            .starts_ms
+            .last()
+            .map_or(0, |start| trial.until_ms.saturating_sub(*start));
+        println!(
+            "Release {} ({}) is on trial. It becomes permanent in {} if it stays healthy.",
+            record.ansi_version,
+            record.short_digest(),
+            span_text(period)
+        );
+    }
     Ok(0)
 }
 
@@ -157,6 +174,22 @@ struct RestartCheck {
     effect: Option<ansi_dispatch::ReleaseEffect>,
     /// Work a restart touches. Absent when no runtime answers.
     work: Option<CheckedWork>,
+    /// How the store sees the release of this executable. Absent when the
+    /// executables or the release list cannot be read.
+    release: Option<CheckedRelease>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CheckedRelease {
+    /// The digest of the executables a restart would start.
+    digest: String,
+    /// Whether the store has a permanent release.
+    store_has_permanent: bool,
+    /// Whether a restart starts this release on trial: the store has a
+    /// permanent release, and it is another release.
+    starts_on_trial: bool,
+    /// The trial period of the project, in seconds.
+    trial_seconds: u64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -193,6 +226,7 @@ pub(super) fn run_restart_check(shared: SharedArgs, format: OutputFormat) -> Res
         None
     };
     let effect = store.as_ref().map(|store| store.effect_of(&executable));
+    let release = checked_release(&shared, &paths, report.project_root.as_deref());
     let check = RestartCheck {
         runtime: CheckedRuntime {
             status: report.status,
@@ -206,6 +240,7 @@ pub(super) fn run_restart_check(shared: SharedArgs, format: OutputFormat) -> Res
         executable,
         store,
         effect,
+        release,
     };
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string(&check).map_err(io_error)?),
@@ -216,6 +251,35 @@ pub(super) fn run_restart_check(shared: SharedArgs, format: OutputFormat) -> Res
         .as_ref()
         .is_some_and(|effect| effect.refusal.is_some());
     Ok(u8::from(refused))
+}
+
+/// Compares the release of this executable with the permanent release of
+/// the store, and reads the trial period of the project.
+fn checked_release(
+    shared: &SharedArgs,
+    paths: &RuntimePaths,
+    served_workspace: Option<&std::path::Path>,
+) -> Option<CheckedRelease> {
+    let digest = running_release_digest().ok()?;
+    let list = ReleaseList::read(paths).ok()?.unwrap_or_default();
+    let workspace = match served_workspace {
+        Some(workspace) => workspace.to_path_buf(),
+        None => shared.workspace().ok()?,
+    };
+    let trial_period = ProjectConfig::load(&workspace)
+        .ok()?
+        .trial_period
+        .unwrap_or(DEFAULT_TRIAL_PERIOD);
+    let another = list
+        .permanent
+        .as_ref()
+        .is_some_and(|permanent| *permanent != digest);
+    Some(CheckedRelease {
+        digest,
+        store_has_permanent: list.permanent.is_some(),
+        starts_on_trial: another && !trial_period.is_zero(),
+        trial_seconds: trial_period.as_secs(),
+    })
 }
 
 fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
@@ -289,6 +353,34 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
             "Go back: not possible. The release that served the store refuses newer projections."
         )?;
     }
+    if let Some(release) = &check.release {
+        if release.starts_on_trial {
+            writeln!(
+                stdout,
+                "Release: this executable is not the permanent release of the store. It starts on trial for {}.",
+                span_text(
+                    i64::try_from(release.trial_seconds)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1000)
+                )
+            )?;
+        } else if !release.store_has_permanent {
+            writeln!(
+                stdout,
+                "Release: the store has no permanent release. This executable becomes it."
+            )?;
+        } else if release.trial_seconds == 0 {
+            writeln!(
+                stdout,
+                "Release: the trial period of the project is zero. This executable is permanent at once."
+            )?;
+        } else {
+            writeln!(
+                stdout,
+                "Release: this executable is the permanent release of the store. No trial."
+            )?;
+        }
+    }
     if let Some(work) = &check.work {
         writeln!(
             stdout,
@@ -306,6 +398,31 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
     }
     writeln!(stdout, "Result: this executable can serve the store.")?;
     Ok(())
+}
+
+/// Prints a span of time for a person: `58s`, `9m 58s`, `10m`, `1h 5m`.
+fn span_text(milliseconds: i64) -> String {
+    let seconds = milliseconds.max(0).div_euclid(1000);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    let parts: Vec<String> = [(hours, "h"), (minutes, "m"), (seconds, "s")]
+        .into_iter()
+        .filter(|(count, _unit)| *count > 0)
+        .map(|(count, unit)| format!("{count}{unit}"))
+        .take(2)
+        .collect();
+    if parts.is_empty() {
+        "0s".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn plural(turns: usize) -> &'static str {
@@ -397,6 +514,22 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             writeln!(
                 stdout,
                 "{role}: {} ({}), {kept}",
+                record.ansi_version,
+                record.short_digest()
+            )?;
+        }
+        if let (Some(trial), Some(record)) = (&releases.trial, releases.on_trial()) {
+            let remaining = trial.until_ms.saturating_sub(now_ms());
+            let state = if report.status != DaemonStatus::Running {
+                "its trial continues at the next start".to_owned()
+            } else if remaining > 0 {
+                format!("becomes permanent in {}", span_text(remaining))
+            } else {
+                "becomes permanent when it is healthy".to_owned()
+            };
+            writeln!(
+                stdout,
+                "Trial release: {} ({}), {state}",
                 record.ansi_version,
                 record.short_digest()
             )?;

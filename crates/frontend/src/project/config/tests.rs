@@ -128,3 +128,30 @@ fn sandbox_rejects_paths_outside_the_workspace_and_unknown_keys() {
     assert!(parse_project_config("[sandbox]\nwritable = []\n").is_err());
     assert!(parse_project_config("[sandbox]\nread_only = []\nread_only = []\n").is_err());
 }
+
+#[test]
+fn the_trial_period_of_a_new_release_is_read_from_the_runtime_section() {
+    use std::time::Duration;
+    assert_eq!(parse_project_config("").unwrap().trial_period, None);
+    assert_eq!(
+        parse_project_config("[runtime]\ntrial_seconds = 90\n")
+            .unwrap()
+            .trial_period,
+        Some(Duration::from_secs(90))
+    );
+    // Zero makes a new release permanent at once.
+    assert_eq!(
+        parse_project_config("[runtime]\ntrial_seconds = 0\n")
+            .unwrap()
+            .trial_period,
+        Some(Duration::ZERO)
+    );
+    for invalid in [
+        "[runtime]\ntrial_seconds = 86401\n",
+        "[runtime]\ntrial_seconds = \"10m\"\n",
+        "[runtime]\ntrial_seconds = 1\ntrial_seconds = 2\n",
+        "[runtime]\ntrial = 1\n",
+    ] {
+        assert!(parse_project_config(invalid).is_err(), "{invalid}");
+    }
+}

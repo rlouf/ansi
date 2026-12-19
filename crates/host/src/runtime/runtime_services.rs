@@ -14,9 +14,10 @@ pub use delegation::{
 
 use ansi_frontend::lifecycle;
 pub use lifecycle::{
-    ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, RuntimeLease, RuntimeLifecycleError,
-    RuntimeLifecycleErrorKind, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase,
-    RuntimeSocketDisposition, RuntimeSocketReconciliation, record_start,
+    DEFAULT_TRIAL_PERIOD, ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, RuntimeLease,
+    RuntimeLifecycleError, RuntimeLifecycleErrorKind, RuntimeMetadata, RuntimeOwnerMode,
+    RuntimePaths, RuntimePhase, RuntimeSocketDisposition, RuntimeSocketReconciliation, Trial,
+    make_permanent, record_start, running_release_digest,
 };
 pub(crate) use lifecycle::{prepare_socket_dir, runtime_dir};
 
