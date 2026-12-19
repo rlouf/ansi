@@ -28,6 +28,9 @@ pub struct RestartArgs {
     /// Interrupt running turns at once instead of waiting for a turn boundary.
     #[arg(long, conflicts_with = "check")]
     pub now: bool,
+    /// Restart with another executable: a directory that contains ansi-runtime, or the path of ansi-runtime.
+    #[arg(long, value_name = "PATH")]
+    pub with: Option<std::path::PathBuf>,
 }
 
 /// Parses a wait such as `30s`, `10m` or `1h`.
