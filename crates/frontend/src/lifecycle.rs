@@ -5,7 +5,9 @@
 //! Without the lease two servers could open one database; without the
 //! metadata a client could not find the socket. The paths both use are in
 //! `paths`, the failures they report in `error`, and the proof that a
-//! leftover socket is stale before it is removed in `socket`.
+//! leftover socket is stale before it is removed in `socket`. The releases
+//! that served a store, and the executables kept for them, are in
+//! `releases`.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,10 +22,15 @@ const RUNTIME_METADATA_TEMP_NAME: &str = "runtime.json.tmp";
 
 mod error;
 mod paths;
+mod releases;
 mod socket;
 pub use error::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
 pub use paths::RuntimePaths;
 pub use paths::{prepare_socket_dir, runtime_dir};
+pub use releases::{
+    CLI_EXECUTABLE, ExecutableRecord, RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord,
+    ReleaseStore, VmFileRecord, data_dir, record_start,
+};
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
 use socket::{inspect_runtime_socket, reconcile_runtime_socket};
 

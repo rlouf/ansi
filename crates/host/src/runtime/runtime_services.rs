@@ -14,9 +14,9 @@ pub use delegation::{
 
 use ansi_frontend::lifecycle;
 pub use lifecycle::{
-    RuntimeLease, RuntimeLifecycleError, RuntimeLifecycleErrorKind, RuntimeMetadata,
-    RuntimeOwnerMode, RuntimePaths, RuntimePhase, RuntimeSocketDisposition,
-    RuntimeSocketReconciliation,
+    ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, RuntimeLease, RuntimeLifecycleError,
+    RuntimeLifecycleErrorKind, RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase,
+    RuntimeSocketDisposition, RuntimeSocketReconciliation, record_start,
 };
 pub(crate) use lifecycle::{prepare_socket_dir, runtime_dir};
 

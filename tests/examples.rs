@@ -88,6 +88,7 @@ fn pr_triage_automation_example_loads_http_webhook_agents_and_graph() {
         .current_dir(&dir)
         .env("HOME", home.path())
         .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
         .env_remove("ANSI_SESSION")
         .env_remove("ANSI_SESSION_STORE")
         .stdin(Stdio::null())

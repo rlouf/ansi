@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -147,12 +147,18 @@ ansi() { command "$ANSI_TEST_BINARY" "$@"; }
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ansi"));
+        self.command_of(Path::new(env!("CARGO_BIN_EXE_ansi")))
+    }
+
+    /// A command for the `ansi` of another release, in this workspace.
+    fn command_of(&self, ansi: &Path) -> Command {
+        let mut command = Command::new(ansi);
         command
             .current_dir(self.root.path())
             .env("HOME", self.home.path())
             .env("ZDOTDIR", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env("ANSI_SHELL_CONTROLLER", self.controller())
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
@@ -1612,6 +1618,157 @@ fn serve_owns_the_runtime_until_stopped() {
         stdout_of(&after).starts_with("Runtime: stopped\n"),
         "{}",
         stdout_of(&after)
+    );
+}
+
+/// Makes another release from this build without a change to an executable.
+/// The runtime executable is the same file. The `ansi` beside it is a script
+/// that starts it, and `mark` makes the script, and so the digest of the
+/// release, different.
+fn another_release(directory: &Path, mark: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::create_dir_all(directory).unwrap();
+    let built = Path::new(env!("CARGO_BIN_EXE_ansi")).with_file_name("ansi-runtime");
+    let runtime = directory.join("ansi-runtime");
+    if fs::hard_link(&built, &runtime).is_err() {
+        fs::copy(&built, &runtime).unwrap();
+    }
+    let ansi = directory.join("ansi");
+    fs::write(
+        &ansi,
+        format!(
+            "#!/bin/sh\n# release {mark}\nexec \"$(dirname \"$0\")/ansi-runtime\" local-cli \"$0\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ansi, fs::Permissions::from_mode(0o755)).unwrap();
+    ansi
+}
+
+#[test]
+fn a_store_keeps_the_previous_release_when_another_release_starts() {
+    use ansi_host::runtime_services::{ReleaseList, ReleaseStore, RuntimePaths};
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let releases = tempfile::tempdir().unwrap();
+    let release_b = another_release(&releases.path().join("b"), "B");
+    let release_c = another_release(&releases.path().join("c"), "C");
+    let paths =
+        RuntimePaths::for_database(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
+    let store = ReleaseStore::new(workspace.home.path().join(".local/share/ansi/releases"));
+    let list = || ReleaseList::read(&paths).unwrap().unwrap();
+    let status_of = |ansi: &Path| {
+        let status = workspace
+            .command_of(ansi)
+            .args(["runtime", "status"])
+            .output()
+            .unwrap();
+        status.status.success().then(|| stdout_of(&status))
+    };
+    let restart_with = |ansi: &Path| {
+        let restart = workspace
+            .command_of(ansi)
+            .args(["runtime", "restart"])
+            .output()
+            .unwrap();
+        assert!(restart.status.success(), "{}", stderr_of(&restart));
+    };
+
+    // Release B serves the store first. It is the permanent release.
+    let mut server = workspace
+        .command_of(&release_b)
+        .args(["runtime", "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let running = poll_until(Duration::from_secs(10), "release B reports running", || {
+        status_of(&release_b)
+    });
+    let first = list();
+    let record_b = first.permanent().unwrap().clone();
+    assert_eq!(first.previous(), None);
+    assert_eq!(record_b.executables.len(), 2);
+    assert_eq!(
+        record_b.executables[0].path,
+        release_b.with_file_name("ansi-runtime")
+    );
+    assert!(
+        running.contains(&format!(
+            "Permanent release: {} ({}), kept\n",
+            env!("CARGO_PKG_VERSION"),
+            record_b.short_digest()
+        )),
+        "{running}"
+    );
+    assert!(!running.contains("Previous release"), "{running}");
+
+    // A restart with release C: the list contains B and C.
+    restart_with(&release_c);
+    assert!(server.wait().unwrap().success());
+    let second = list();
+    let record_c = second.permanent().unwrap().clone();
+    assert_ne!(record_c.digest, record_b.digest);
+    assert_eq!(second.previous(), Some(&record_b));
+    let running = status_of(&release_c).unwrap();
+    assert!(
+        running.contains(&format!(
+            "Previous release: {} ({}), kept\n",
+            env!("CARGO_PKG_VERSION"),
+            record_b.short_digest()
+        )),
+        "{running}"
+    );
+    let status = workspace
+        .command_of(&release_c)
+        .args(["runtime", "status", "--json"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["releases"]["permanent"], record_c.digest.as_str());
+    assert_eq!(status["releases"]["previous"], record_b.digest.as_str());
+
+    // An installer replaces the executables of B on the disk. The kept
+    // executables of B stay, and they have the digests on record.
+    let replacement = release_b.with_file_name("ansi.new");
+    fs::write(&replacement, "#!/bin/sh\n# the next release\n").unwrap();
+    fs::rename(&replacement, &release_b).unwrap();
+    fs::remove_file(release_b.with_file_name("ansi-runtime")).unwrap();
+    let kept_b = store.verified_runtime(&record_b).unwrap();
+    assert!(
+        fs::read_to_string(kept_b.with_file_name("ansi"))
+            .unwrap()
+            .contains("# release B\n")
+    );
+
+    // A third release starts: this build. The kept executables of B, the
+    // oldest release, are removed. The permanent release and the previous
+    // release stay.
+    restart_with(Path::new(env!("CARGO_BIN_EXE_ansi")));
+    let third = list();
+    let record_a = third.permanent().unwrap().clone();
+    assert_eq!(third.previous(), Some(&record_c));
+    assert_eq!(third.releases.len(), 2);
+    assert!(!store.directory(&record_b.digest).exists());
+    store.verified_runtime(&record_c).unwrap();
+    store.verified_runtime(&record_a).unwrap();
+
+    let stopped = workspace
+        .command()
+        .args(["runtime", "stop"])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{}", stderr_of(&stopped));
+    // A stopped store still names its releases.
+    let status = workspace
+        .command()
+        .args(["runtime", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        stdout_of(&status).contains(&format!("({}), kept\n", record_a.short_digest())),
+        "{}",
+        stdout_of(&status)
     );
 }
 
@@ -3553,6 +3710,7 @@ fn plugins_help_drops_stale_bang_syntax_and_missing_model_fails_before_vm() {
         .current_dir(root.path())
         .env("HOME", home.path())
         .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
         .env_remove("ANSI_SHELL_CONTROLLER")
         .env_remove("ANSI_SESSION")
         .env_remove("ANSI_SESSION_STORE")

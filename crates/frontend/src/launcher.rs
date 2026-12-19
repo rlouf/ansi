@@ -11,7 +11,9 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 
 use crate::RuntimeHealth;
-use crate::runtime_services::{RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase};
+use crate::runtime_services::{
+    ReleaseList, RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase,
+};
 use crate::{ActiveProjectStatus, RootClient, RuntimeStatus};
 
 /// How long a client waits for a runtime it just started to answer.
@@ -89,6 +91,9 @@ pub struct StatusReport {
     pub health: Option<RuntimeHealth>,
     /// Preserves the counter-read failure without replacing maintenance diagnostics.
     pub runtime_error: Option<String>,
+    /// The permanent release and the previous release of the store, when a
+    /// durable runtime has served it.
+    pub releases: Option<ReleaseList>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +120,7 @@ impl StatusReport {
             runtime: None,
             health: None,
             runtime_error: None,
+            releases: ReleaseList::read(paths).ok().flatten(),
         }
     }
 
@@ -138,6 +144,7 @@ impl StatusReport {
             runtime: None,
             health: None,
             runtime_error: None,
+            releases: ReleaseList::read(paths).ok().flatten(),
         }
     }
 

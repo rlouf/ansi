@@ -44,6 +44,7 @@ impl TestEnv {
             .arg(&self.database)
             .env("HOME", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env(
                 "ANSI_SHELL_CONTROLLER",
                 env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
@@ -115,6 +116,7 @@ impl Drop for RunningServer {
             .args(["runtime", "stop"])
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .stdin(Stdio::null())
             .output();
         let _waited = self.child.wait();

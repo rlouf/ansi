@@ -1,7 +1,7 @@
 //! Acquires the runtime lease before binding any public listener.
 use super::CliError;
 use super::{io_error, session_backend_error};
-use ansi_host::runtime_services::{RuntimeOwnerMode, RuntimePaths};
+use ansi_host::runtime_services::{ReleaseStore, RuntimeOwnerMode, RuntimePaths, record_start};
 use ansi_host::{
     ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, ProjectConfig,
     RootClient, check_project_models, probe_runtime, wait_for_shutdown,
@@ -29,7 +29,14 @@ pub(super) async fn serve(
             RuntimeOwnerMode::Foreground => OwnedRuntimeStart::Foreground,
             RuntimeOwnerMode::Detached => OwnedRuntimeStart::Detached,
         };
-        match OwnedRuntime::bind(&workspace, paths.clone(), start, &instance_id).await {
+        let bound = OwnedRuntime::bind_with(
+            &workspace,
+            paths.clone(),
+            start,
+            &instance_id,
+            record_release,
+        );
+        match bound.await {
             Ok(bound) => {
                 owned = Some(bound);
                 break;
@@ -100,6 +107,41 @@ pub(super) async fn serve(
     stopped.map_err(session_backend_error)?;
     println!("Runtime stopped.");
     Ok(0)
+}
+
+/// Records the release of this process in the release list of the store and
+/// keeps its executables, so that the release can start again after an
+/// installer has replaced it. The runtime serves the store also when this
+/// fails: the kept release is a way back, not a condition to run.
+fn record_release(paths: &RuntimePaths) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    let recorded = ReleaseStore::for_user()
+        .map_err(|error| error.to_string())
+        .and_then(|store| {
+            record_start(
+                paths,
+                &store,
+                &ansi_dispatch::Release::current(),
+                ansi_frontend::vm_launch_config().as_ref(),
+                now_ms,
+            )
+            .map_err(|error| error.to_string())
+        });
+    match recorded {
+        Ok(list) => {
+            if let Some(cause) = list
+                .permanent()
+                .and_then(|record| record.keep_error.as_ref())
+            {
+                eprintln!("warning: the executables of this release are not kept: {cause}");
+            }
+        }
+        Err(error) => eprintln!("warning: cannot record this release: {error}"),
+    }
 }
 
 /// What `ansi runtime serve` does when another process already holds the lease:

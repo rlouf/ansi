@@ -71,6 +71,7 @@ fn ansi_cmd(home: &TempDir, workspace: &TempDir) -> Command {
     cmd.current_dir(workspace.path())
         .env("HOME", home.path())
         .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
         .env(
             "ANSI_SHELL_CONTROLLER",
             env!("CARGO_BIN_EXE_ansi-test-shell-controller"),
