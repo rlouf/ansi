@@ -2373,11 +2373,11 @@ fn the_permanent_release_does_not_serve_a_store_above_its_journal_level() {
     let asked = releases.run(release_b, &["a question"]);
     assert!(!asked.status.success());
     let refusal = format!(
-        "the store is at journal level {level}; the permanent release {version} reads up to level {}",
+        "the store is at journal level {level}; release {version} reads up to level {}",
         ansi_dispatch::JOURNAL_LEVEL
     );
     assert!(
-        stderr_of(&asked).contains(&format!("The permanent release cannot serve it: {refusal}")),
+        stderr_of(&asked).contains(&format!("No other release can serve it: {refusal}")),
         "{}",
         stderr_of(&asked)
     );
@@ -2575,6 +2575,327 @@ fn restart_with_a_path_checks_the_candidate_first_and_then_starts_it() {
         "{status}"
     );
     releases.stop(this_build);
+}
+
+impl Releases<'_> {
+    /// The sessions of the store, as `ansi ls --json` gives them.
+    fn sessions(&self, ansi: &Path) -> Vec<(String, String)> {
+        let list = self.run(ansi, &["ls", "--json"]);
+        let sessions: Value = serde_json::from_slice(&list.stdout).unwrap();
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| {
+                (
+                    session["id"].as_str().unwrap().to_owned(),
+                    session["name"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
+    let server = FakeServer::new(vec![
+        assistant_stream("Before the change."),
+        assistant_stream("After the return."),
+    ]);
+    let workspace = Workspace::new(&server);
+    // No trial: a release is permanent as soon as it starts.
+    workspace.set_trial_seconds(0);
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+    let version = env!("CARGO_PKG_VERSION");
+
+    releases.start(Releases::this_build());
+    assert_eq!(
+        releases.ask(release_b, "a question"),
+        "Before the change.\n"
+    );
+    let sessions = releases.sessions(release_b);
+    assert_eq!(sessions.len(), 1);
+
+    // Nothing to go back to before a second release has served the store.
+    let nothing = releases.run(release_b, &["runtime", "restart", "--previous"]);
+    assert!(!nothing.status.success());
+    assert!(
+        stderr_of(&nothing).contains("there is no release to go back to"),
+        "{}",
+        stderr_of(&nothing)
+    );
+
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    let list = releases.list();
+    let (record_a, record_b) = (
+        list.previous().unwrap().clone(),
+        list.permanent().unwrap().clone(),
+    );
+    let name_a = format!("{version} ({})", record_a.short_digest());
+
+    // The check names the release and changes nothing.
+    let check = releases.run(release_b, &["runtime", "restart", "--previous", "--check"]);
+    assert!(check.status.success(), "{}", stderr_of(&check));
+    let check = stdout_of(&check);
+    assert!(
+        check.starts_with("Restart check. Nothing is changed.\n"),
+        "{check}"
+    );
+    assert!(
+        check.contains(&format!("Release to go back to: {name_a}\n")),
+        "{check}"
+    );
+    assert!(
+        check.contains(&format!(
+            "Result: release {name_a} can serve the store. No journal entry is lost."
+        )),
+        "{check}"
+    );
+    assert_eq!(releases.list(), list);
+
+    // Release A serves the store again, from its kept executables. The
+    // sessions are the same.
+    let back = releases.run(release_b, &["runtime", "restart", "--previous"]);
+    assert!(back.status.success(), "{}", stderr_of(&back));
+    let kept = fs::canonicalize(record_a.kept.clone().unwrap()).unwrap();
+    assert!(
+        stdout_of(&back).contains(&format!("Runtime restarted with release {name_a} from ")),
+        "{}",
+        stdout_of(&back)
+    );
+    let list = releases.list();
+    assert_eq!(list.pinned, Some(record_a.digest.clone()));
+    assert_eq!(list.permanent, Some(record_a.digest.clone()));
+    assert_eq!(list.previous, Some(record_b.digest.clone()));
+    assert_eq!(
+        fs::canonicalize(&list.permanent().unwrap().executables[0].path).unwrap(),
+        kept.join("ansi-runtime")
+    );
+    assert_eq!(releases.sessions(release_b), sessions);
+    let status = releases.status(release_b);
+    assert!(
+        status.contains(&format!(
+            "Pinned release: {name_a}. A person went back to it"
+        )),
+        "{status}"
+    );
+
+    // The runtime stops. A client of release B starts the runtime again:
+    // the release that the person went back to serves, not release B.
+    releases.stop(release_b);
+    assert_eq!(
+        releases.ask(release_b, "another question"),
+        "After the return.\n"
+    );
+    assert_eq!(releases.list().permanent, Some(record_a.digest.clone()));
+    server.finish(2);
+
+    // The same command goes forward: release B serves the store.
+    let forward = releases.run(release_b, &["runtime", "restart", "--previous"]);
+    assert!(forward.status.success(), "{}", stderr_of(&forward));
+    let list = releases.list();
+    assert_eq!(list.pinned, Some(record_b.digest.clone()));
+    assert_eq!(list.permanent, Some(record_b.digest.clone()));
+    assert_eq!(list.previous, Some(record_a.digest.clone()));
+    assert_eq!(releases.sessions(release_b).len(), 2);
+
+    // A release that can read the store does not start from a snapshot.
+    let refused = releases.run(
+        release_b,
+        &["runtime", "restart", "--previous", "--from-snapshot"],
+    );
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
+
+    // A restart with a release ends the pin.
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    assert_eq!(releases.list().pinned, None);
+    assert_eq!(releases.list().permanent, Some(record_b.digest));
+    releases.stop(release_b);
+}
+
+#[test]
+fn restart_previous_shows_what_a_return_to_a_snapshot_loses_and_starts_from_it() {
+    use ansi_dispatch::{Dispatch, JOURNAL_LEVEL, Release};
+    let server = FakeServer::new(vec![
+        assistant_stream("Before the snapshot."),
+        assistant_stream("After the snapshot."),
+    ]);
+    let workspace = Workspace::new(&server);
+    workspace.set_trial_seconds(0);
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+    let version = env!("CARGO_PKG_VERSION");
+    let database = releases.paths.dispatch();
+
+    releases.start(Releases::this_build());
+    assert_eq!(
+        releases.ask(release_b, "first question"),
+        "Before the snapshot.\n"
+    );
+    let before = releases.sessions(release_b);
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    let record_a = releases.list().previous().unwrap().clone();
+    let name_a = format!("{version} ({})", record_a.short_digest());
+    releases.stop(release_b);
+
+    // Release B stands for a release that raises the journal level. It saved
+    // the journal when it started: here the test writes that snapshot and
+    // its record, as the release would.
+    let snapshot = releases
+        .paths
+        .state_dir()
+        .join("snapshots/journal-level-1.jsonl");
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    let mut lines = Vec::new();
+    let entries = Dispatch::export_journal_from(database, &mut lines).unwrap();
+    fs::write(&snapshot, &lines).unwrap();
+    let mut list: Value =
+        serde_json::from_slice(&fs::read(releases.paths.releases()).unwrap()).unwrap();
+    list["snapshots"] = json!([{
+        "path": snapshot,
+        "digest": ansi_substrate::hash_bytes(&lines).to_hex(),
+        "cursor": entries,
+        "journal_level": JOURNAL_LEVEL,
+        "for_release": list["permanent"],
+        "for_level": JOURNAL_LEVEL + 1,
+        "saved_at_ms": 1,
+    }]);
+    fs::write(
+        releases.paths.releases(),
+        serde_json::to_vec(&list).unwrap(),
+    )
+    .unwrap();
+
+    // Release B then served one more session and wrote at its level.
+    assert_eq!(
+        releases.ask(release_b, "second question"),
+        "After the snapshot.\n"
+    );
+    server.finish(2);
+    let after = releases.sessions(release_b);
+    assert_eq!(after.len(), 2);
+    let lost: Vec<&str> = after
+        .iter()
+        .filter(|session| !before.contains(session))
+        .map(|(id, _name)| id.as_str())
+        .collect();
+    releases.stop(release_b);
+    {
+        let mut dispatch = Dispatch::open(database).unwrap();
+        let raised = Release {
+            journal_level: JOURNAL_LEVEL + 1,
+            ..Release::current()
+        };
+        dispatch.record_release(&raised, 2).unwrap();
+    }
+    let all_entries = Dispatch::inspect(database).unwrap().journal_entries;
+
+    // The return is refused, and the person sees what it would lose.
+    for arguments in [
+        vec!["runtime", "restart", "--previous"],
+        vec!["runtime", "restart", "--previous", "--check"],
+    ] {
+        let refused = releases.run(release_b, &arguments);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr_of(&refused));
+        let said = stdout_of(&refused);
+        assert!(
+            said.contains(&format!(
+                "Release {name_a} cannot read the store: the store is at journal level {}, and the release reads up to level {JOURNAL_LEVEL}.",
+                JOURNAL_LEVEL + 1
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "Snapshot: {}, with the first {entries} journal entries.",
+                snapshot.display()
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "Journal entries after the snapshot: {}. A return to the snapshot loses them.",
+                all_entries - entries as u64
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "Sessions with entries after the snapshot: {}",
+                lost.join(", ")
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("ansi runtime restart --previous --from-snapshot"),
+            "{said}"
+        );
+    }
+    assert_eq!(releases.list().pinned, None);
+    assert!(database.exists());
+
+    // With --from-snapshot, release A gets a store made from the snapshot,
+    // and the store as it was stays on the disk.
+    let from_snapshot = releases.run(
+        release_b,
+        &["runtime", "restart", "--previous", "--from-snapshot"],
+    );
+    assert!(
+        from_snapshot.status.success(),
+        "{}",
+        stderr_of(&from_snapshot)
+    );
+    let said = stdout_of(&from_snapshot);
+    assert!(
+        said.contains(&format!(
+            "imported {entries} journal entries from {}",
+            snapshot.display()
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("Runtime is stopped. The next start uses release"),
+        "{said}"
+    );
+    let list = releases.list();
+    assert_eq!(list.pinned, Some(record_a.digest.clone()));
+    let [moved] = list.set_aside.as_slice() else {
+        panic!("one store set aside: {:?}", list.set_aside);
+    };
+    assert!(
+        said.contains(&format!("The store as it was is at {}", moved.display())),
+        "{said}"
+    );
+    assert_eq!(
+        Dispatch::inspect(moved).unwrap().journal_entries,
+        all_entries
+    );
+    assert_eq!(
+        Dispatch::inspect(database).unwrap().journal_level,
+        JOURNAL_LEVEL
+    );
+
+    // A client of release B starts the runtime: release A serves the store
+    // made from the snapshot. The session from before the snapshot is there,
+    // and the session after it is not.
+    releases.start(release_b);
+    assert_eq!(releases.sessions(release_b), before);
+    let list = releases.list();
+    assert_eq!(list.permanent, Some(record_a.digest.clone()));
+    let status = releases.status(release_b);
+    assert!(
+        status.contains(&format!("Store set aside: {}", moved.display())),
+        "{status}"
+    );
+    releases.stop(release_b);
 }
 
 #[test]

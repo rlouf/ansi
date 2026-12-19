@@ -31,6 +31,12 @@ pub struct RestartArgs {
     /// Restart with another executable: a directory that contains ansi-runtime, or the path of ansi-runtime.
     #[arg(long, value_name = "PATH")]
     pub with: Option<std::path::PathBuf>,
+    /// Go back to the release before the one that serves the store, from its kept executables.
+    #[arg(long, conflicts_with = "with")]
+    pub previous: bool,
+    /// With --previous, start the release on the snapshot of the journal when it cannot read the store. The store as it is moves to one side.
+    #[arg(long, requires = "previous", conflicts_with = "check")]
+    pub from_snapshot: bool,
 }
 
 /// Parses a wait such as `30s`, `10m` or `1h`.

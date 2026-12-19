@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::RuntimeHealth;
 use crate::runtime_services::{
     GoBack, ReleaseList, ReleaseStore, RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase,
-    permanent_runtime, record_failed_start, release_digest_at,
+    record_failed_start, release_digest_at, release_to_serve,
 };
 use crate::{ActiveProjectStatus, RootClient, RuntimeStatus};
 
@@ -279,7 +279,7 @@ pub fn ensure_runtime_with_exe(
     loop {
         if child.is_none() && !lease_is_held(&paths)? {
             if gone_back.is_none()
-                && let Some(permanent) = permanent_in_place_of_failed(&paths, &executable)?
+                && let Some(permanent) = release_in_place_of(&paths, &executable)?
             {
                 executable.clone_from(&permanent.runtime);
                 gone_back = Some(permanent);
@@ -358,22 +358,43 @@ pub fn ensure_runtime_with_exe(
     }
 }
 
-/// Returns the permanent release when the release at `executable` failed its
-/// trial on this store: a failed release does not start again. The digest
-/// of the executables is computed only when the list names a failed release.
-fn permanent_in_place_of_failed(
-    paths: &RuntimePaths,
-    executable: &Path,
-) -> Result<Option<GoBack>, String> {
+/// Returns the release to start in the place of the release at
+/// `executable`, when the store asks for another one: a person went back to
+/// another release, or the release at `executable` failed its trial and
+/// does not start again. The digest of the executables is computed only
+/// when the list names a pinned or a failed release.
+fn release_in_place_of(paths: &RuntimePaths, executable: &Path) -> Result<Option<GoBack>, String> {
     let Ok(Some(list)) = ReleaseList::read(paths) else {
         return Ok(None);
     };
-    let Some(failed) = &list.failed else {
-        return Ok(None);
-    };
-    if release_digest_at(executable).ok().as_ref() != Some(&failed.digest) {
+    if list.pinned.is_none() && list.failed.is_none() {
         return Ok(None);
     }
+    let digest = release_digest_at(executable).ok();
+    if let Some(pinned) = &list.pinned {
+        if digest.as_ref() == Some(pinned) {
+            return Ok(None);
+        }
+        // The person asked for the pinned release, so its start needs no
+        // message. A pinned release that cannot serve is an error.
+        return ReleaseStore::for_user()
+            .map_err(|error| error.to_string())
+            .and_then(|store| release_to_serve(paths, &store).map_err(|error| error.to_string()))
+            .map(Some)
+            .map_err(|refusal| {
+                format!(
+                    "a person went back to release {} with `ansi runtime restart --previous`, and that release cannot serve the store: {refusal}\n`ansi runtime restart` serves the store with this release again.",
+                    pinned.get(..12).unwrap_or(pinned)
+                )
+            });
+    }
+    let Some(failed) = list
+        .failed
+        .as_ref()
+        .filter(|failed| digest.as_ref() == Some(&failed.digest))
+    else {
+        return Ok(None);
+    };
     let cause = format!("it failed its trial: {}", failed.cause);
     go_back(paths, &failed.digest, &cause).map(Some)
 }
@@ -410,14 +431,15 @@ fn go_back(paths: &RuntimePaths, digest: &str, cause: &str) -> Result<GoBack, St
     let short = digest.get(..12).unwrap_or(digest);
     let permanent = ReleaseStore::for_user()
         .map_err(|error| error.to_string())
-        .and_then(|store| permanent_runtime(paths, &store).map_err(|error| error.to_string()))
+        .and_then(|store| release_to_serve(paths, &store).map_err(|error| error.to_string()))
         .map_err(|refusal| {
             format!(
-                "release {short} does not serve the store: {cause}\nThe permanent release cannot serve it: {refusal}"
+                "release {short} does not serve the store: {cause}\nNo other release can serve it: {refusal}"
             )
         })?;
     let message = format!(
-        "release {short} does not serve the store: {cause}\nThe permanent release {} ({}) serves it.",
+        "release {short} does not serve the store: {cause}\nThe {} release {} ({}) serves it.",
+        permanent.role,
         permanent.record.ansi_version,
         permanent.record.short_digest()
     );
@@ -571,7 +593,7 @@ pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
             .as_ref()
             .is_some_and(|list| list.failed.is_some() || !list.failures.is_empty());
         if start_failed && let Ok(store) = ReleaseStore::for_user() {
-            report.go_back_refusal = permanent_runtime(paths, &store)
+            report.go_back_refusal = release_to_serve(paths, &store)
                 .err()
                 .map(|refusal| refusal.to_string());
         }

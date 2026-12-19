@@ -106,6 +106,7 @@ dependencies = [
  "ansi-plugin",
  "ansi-remote",
  "ansi-shell-protocol",
+ "ansi-substrate",
  "ansi-transport",
  "ansi-ui",
  "clap",
