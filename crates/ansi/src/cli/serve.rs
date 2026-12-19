@@ -112,6 +112,170 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     Ok(0)
 }
 
+/// What `ansi runtime restart --check` reports. Nothing here is written.
+#[derive(Debug, serde::Serialize)]
+struct RestartCheck {
+    /// The runtime that serves the store now, when one does.
+    runtime: CheckedRuntime,
+    /// The release a restart would start.
+    executable: ansi_dispatch::Release,
+    /// The store as it is on disk. Absent before a runtime first served it.
+    store: Option<ansi_dispatch::StoreLayout>,
+    /// What the executable does to the store. Absent without a store.
+    effect: Option<ansi_dispatch::ReleaseEffect>,
+    /// Work a restart touches. Absent when no runtime answers.
+    work: Option<CheckedWork>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CheckedRuntime {
+    status: DaemonStatus,
+    ansi_version: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CheckedWork {
+    /// Turns that run now. A restart interrupts them.
+    turns_running: usize,
+    /// Sessions parked on a wait. A restart leaves them parked.
+    sessions_waiting: usize,
+    /// Queue items by state.
+    queue: std::collections::BTreeMap<String, usize>,
+}
+
+/// Reports what a restart with this executable would do, and changes nothing.
+///
+/// The store is read through a read-only connection and the runtime is only
+/// asked for its status. Exits with a failure when this executable cannot
+/// open the store, so a script can gate a restart on the check.
+pub(super) fn run_restart_check(shared: SharedArgs, format: OutputFormat) -> Result<u8, CliError> {
+    let paths = runtime_paths(&shared)?;
+    let report = block_on(async { Ok(status_report(&paths).await) })?;
+    let executable = ansi_dispatch::Release::current();
+    let store = if paths.dispatch().exists() {
+        Some(
+            ansi_dispatch::Dispatch::inspect(paths.dispatch())
+                .map_err(|error| session_backend_error(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let effect = store.as_ref().map(|store| store.effect_of(&executable));
+    let check = RestartCheck {
+        runtime: CheckedRuntime {
+            status: report.status,
+            ansi_version: report.ansi_version.clone(),
+        },
+        work: report.runtime.as_ref().map(|runtime| CheckedWork {
+            turns_running: runtime.active_agents,
+            sessions_waiting: runtime.active_waits,
+            queue: runtime.queue.clone(),
+        }),
+        executable,
+        store,
+        effect,
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string(&check).map_err(io_error)?),
+        OutputFormat::Text => print_restart_check(&check)?,
+    }
+    let refused = check
+        .effect
+        .as_ref()
+        .is_some_and(|effect| effect.refusal.is_some());
+    Ok(u8::from(refused))
+}
+
+fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "Restart check. Nothing is changed.")?;
+    match &check.runtime.ansi_version {
+        Some(version) => writeln!(
+            stdout,
+            "Runtime: {}, version {version}",
+            check.runtime.status.name()
+        )?,
+        None => writeln!(stdout, "Runtime: {}", check.runtime.status.name())?,
+    }
+    writeln!(
+        stdout,
+        "This executable: version {}",
+        check.executable.ansi_version
+    )?;
+    let (Some(store), Some(effect)) = (&check.store, &check.effect) else {
+        writeln!(stdout, "Store: none yet. A restart has nothing to change.")?;
+        return Ok(());
+    };
+    match &store.last_release {
+        Some(release) => writeln!(
+            stdout,
+            "Store: last served by version {}, {} journal entries",
+            release.ansi_version, store.journal_entries
+        )?,
+        None => writeln!(
+            stdout,
+            "Store: served by a release that recorded no version, {} journal entries",
+            store.journal_entries
+        )?,
+    }
+    if let Some(refusal) = &effect.refusal {
+        writeln!(stdout, "Result: this executable cannot open the store.")?;
+        writeln!(stdout, "Cause: {refusal}")?;
+        return Ok(());
+    }
+    if effect.rebuilds_projections {
+        writeln!(
+            stdout,
+            "Projections: built again from the journal (epoch {} to {})",
+            store.projection_epoch, check.executable.projection_epoch
+        )?;
+    } else {
+        writeln!(stdout, "Projections: no change")?;
+    }
+    if effect.journal_level_after > store.journal_level {
+        writeln!(
+            stdout,
+            "Journal level: goes from {} to {}",
+            store.journal_level, effect.journal_level_after
+        )?;
+    } else {
+        writeln!(stdout, "Journal level: stays at {}", store.journal_level)?;
+    }
+    if effect.can_go_back {
+        writeln!(
+            stdout,
+            "Go back: possible. The release that served the store can open it again."
+        )?;
+    } else if effect.journal_level_after > store.journal_level {
+        writeln!(
+            stdout,
+            "Go back: not possible. An older release cannot read the new journal level."
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "Go back: not possible. The release that served the store refuses newer projections."
+        )?;
+    }
+    if let Some(work) = &check.work {
+        writeln!(
+            stdout,
+            "Turns that run: {}. A restart interrupts them.",
+            work.turns_running
+        )?;
+        writeln!(
+            stdout,
+            "Sessions that wait: {}. They stay parked.",
+            work.sessions_waiting
+        )?;
+        for (status, count) in &work.queue {
+            writeln!(stdout, "  queue {status}: {count}")?;
+        }
+    }
+    writeln!(stdout, "Result: this executable can serve the store.")?;
+    Ok(())
+}
+
 fn runtime_paths(shared: &SharedArgs) -> Result<RuntimePaths, CliError> {
     Ok(RuntimePaths::for_database(shared.database()?)?)
 }

@@ -13,7 +13,7 @@ use super::inspect::{JournalArgs, ListArgs, RenameArgs, ShowArgs};
 use super::new::NewArgs;
 use super::ninep::NinePArgs;
 use super::ops::{AgentsArgs, EventsArgs, ModelsArgs};
-use super::serve::ServeArgs;
+use super::serve::{RestartArgs, ServeArgs};
 
 const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
@@ -369,9 +369,11 @@ pub enum RuntimeCommand {
     )]
     Reload(JsonArgs),
     #[command(
-        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped"
+        about = "Restart an existing runtime with this executable; leave a stopped runtime stopped",
+        long_about = "Stop the runtime that serves this database and start it again with this executable. A stopped runtime stays stopped. With --check, report what the restart would do and change nothing: the release that runs and the release of this executable, whether this executable builds the projections again, the journal level, whether you can go back to the release that runs, and the turns a restart would interrupt.",
+        after_long_help = "Examples:\n  ansi runtime restart --check\n  ansi runtime restart --check --json\n  ansi runtime restart"
     )]
-    Restart,
+    Restart(RestartArgs),
     #[command(about = "List queue items and their status")]
     Queue(JsonArgs),
     #[command(

@@ -1616,6 +1616,160 @@ fn serve_owns_the_runtime_until_stopped() {
 }
 
 #[test]
+fn restart_check_reports_the_effect_and_changes_nothing() {
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let version = env!("CARGO_PKG_VERSION");
+    let check = |arguments: &[&str]| {
+        workspace
+            .command()
+            .args(["runtime", "restart", "--check"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let epochs = |database: &Path| {
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .query_row(
+                "SELECT base_epoch, projection_epoch FROM dispatch_schema",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+
+    // Before a runtime first serves the store there is nothing to change.
+    let none = check(&[]);
+    assert!(none.status.success(), "{}", stderr_of(&none));
+    assert!(
+        stdout_of(&none).contains("Store: none yet."),
+        "{}",
+        stdout_of(&none)
+    );
+
+    // The JSON form belongs to the check only.
+    let json_alone = workspace
+        .command()
+        .args(["runtime", "restart", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_alone.status.code(),
+        Some(2),
+        "{}",
+        stderr_of(&json_alone)
+    );
+
+    let mut server = workspace
+        .command()
+        .args(["runtime", "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = || {
+        let status = workspace
+            .command()
+            .args(["runtime", "status", "--json"])
+            .output()
+            .unwrap();
+        status
+            .status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&status.stdout).unwrap())
+    };
+    let before = poll_until(
+        Duration::from_secs(10),
+        "the server reports running",
+        status,
+    );
+
+    let text = check(&[]);
+    assert!(text.status.success(), "{}", stderr_of(&text));
+    let text = stdout_of(&text);
+    for line in [
+        "Restart check. Nothing is changed.".to_owned(),
+        format!("Runtime: running, version {version}"),
+        format!("This executable: version {version}"),
+        format!("Store: last served by version {version}, 1 journal entries"),
+        "Projections: no change".to_owned(),
+        "Journal level: stays at 1".to_owned(),
+        "Go back: possible.".to_owned(),
+        "Turns that run: 0.".to_owned(),
+        "Result: this executable can serve the store.".to_owned(),
+    ] {
+        assert!(text.contains(&line), "missing {line:?} in:\n{text}");
+    }
+
+    let json = check(&["--json"]);
+    assert!(json.status.success(), "{}", stderr_of(&json));
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["runtime"]["status"], "running");
+    assert_eq!(json["runtime"]["ansi_version"], version);
+    assert_eq!(json["executable"]["ansi_version"], version);
+    assert_eq!(json["store"]["last_release"]["ansi_version"], version);
+    assert_eq!(json["store"]["journal_level"], 1);
+    assert_eq!(json["effect"]["refusal"], Value::Null);
+    assert_eq!(json["effect"]["rebuilds_projections"], false);
+    assert_eq!(json["effect"]["can_go_back"], true);
+    assert_eq!(json["work"]["turns_running"], 0);
+
+    // The check did not restart the runtime.
+    let after = status().unwrap();
+    assert_eq!(before["instance_id"], after["instance_id"]);
+    assert_eq!(before["pid"], after["pid"]);
+
+    let stop = workspace
+        .command()
+        .args(["runtime", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "stderr: {}", stderr_of(&stop));
+    assert!(server.wait().unwrap().success());
+
+    // A newer projection layout is rebuilt at the restart, not by the check.
+    let database = workspace.home.path().join(".ansi/ansi.sqlite");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("UPDATE dispatch_schema SET projection_epoch = 99", [])
+        .unwrap();
+    let newer = check(&[]);
+    assert!(newer.status.success(), "{}", stderr_of(&newer));
+    let newer = stdout_of(&newer);
+    assert!(newer.contains("Runtime: stopped"), "{newer}");
+    assert!(
+        newer.contains("Projections: built again from the journal (epoch 99 to "),
+        "{newer}"
+    );
+    assert!(newer.contains("Go back: possible."), "{newer}");
+    assert_eq!(epochs(&database).1, 99);
+
+    // An executable that cannot open the store fails the check and says why.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("UPDATE dispatch_schema SET base_epoch = 99", [])
+        .unwrap();
+    let refused = check(&[]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr_of(&refused));
+    let refused_text = stdout_of(&refused);
+    assert!(
+        refused_text.contains("Result: this executable cannot open the store."),
+        "{refused_text}"
+    );
+    assert!(
+        refused_text.contains("base schema epoch 99"),
+        "{refused_text}"
+    );
+    let refused_json = check(&["--json"]);
+    assert_eq!(refused_json.status.code(), Some(1));
+    let refused_json: Value = serde_json::from_slice(&refused_json.stdout).unwrap();
+    assert!(refused_json["effect"]["refusal"].is_string());
+    assert_eq!(refused_json["effect"]["can_go_back"], false);
+    assert_eq!(epochs(&database), (99, 99));
+}
+
+#[test]
 fn runtime_status_exposes_database_failure_without_blocking_stop() {
     let workspace = Workspace::without_model();
     let _command = workspace.native_command();
