@@ -126,6 +126,10 @@ pub struct GuardedCall<'a> {
     /// Who calls, as the host established it. The model cannot set it.
     /// Absent for a call made outside any session.
     pub caller: Option<&'a Caller>,
+    /// The database the caller's session is journaled in. Session names are
+    /// unique within one database and not across two, so a guard that keeps
+    /// state on disk keeps it per database. Absent with `caller`.
+    pub store: Option<&'a Path>,
 }
 
 /// Names one permitted call, so its outcome finds its decision. The value

@@ -51,6 +51,7 @@ use super::{Context, Operation, Outcome, failure, poison};
 use crate::mcp::client::{McpClient, Tool};
 use serde_json::Value;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -145,7 +146,7 @@ impl Operation for McpTool {
     }
 
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
-        self.call(input, cancellation, None)
+        self.call(input, cancellation, None, None)
     }
 
     /// Calls the tool for the session `ctx` is bound to, naming its caller
@@ -156,7 +157,12 @@ impl Operation for McpTool {
         input: Value,
         cancellation: Arc<AtomicBool>,
     ) -> io::Result<Outcome> {
-        self.call(input, cancellation, Some(&ctx.caller()))
+        self.call(
+            input,
+            cancellation,
+            Some(&ctx.caller()),
+            Some(&ctx.database),
+        )
     }
 }
 
@@ -166,6 +172,7 @@ impl McpTool {
         input: Value,
         cancellation: Arc<AtomicBool>,
         caller: Option<&Caller>,
+        store: Option<&Path>,
     ) -> io::Result<Outcome> {
         self.runtime.block_on(async {
             let cancelled = async {
@@ -176,12 +183,17 @@ impl McpTool {
             tokio::select! {
                 biased;
                 () = cancelled => Ok(Outcome::Cancelled(failure("cancelled", "Local execution stopped; remote completion is not confirmed. This invocation will not be replayed."))),
-                outcome = self.invoke(input, caller) => outcome,
+                outcome = self.invoke(input, caller, store) => outcome,
             }
         })
     }
 
-    async fn invoke(&self, mut input: Value, caller: Option<&Caller>) -> io::Result<Outcome> {
+    async fn invoke(
+        &self,
+        mut input: Value,
+        caller: Option<&Caller>,
+        store: Option<&Path>,
+    ) -> io::Result<Outcome> {
         // Match McpClient::call_tool_as. Only the host can supply caller metadata.
         if let Some(args) = input.as_object_mut() {
             args.remove("_meta");
@@ -207,6 +219,7 @@ impl McpTool {
                     tool: call.tool,
                     arguments: call.arguments,
                     caller,
+                    store,
                 };
                 match Permitted::ask(policy.as_ref(), guarded) {
                     Ok(permitted) => Some(permitted),

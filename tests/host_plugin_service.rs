@@ -1386,6 +1386,7 @@ mod policies {
     struct Log {
         loaded: Mutex<Vec<Value>>,
         heard: Mutex<Vec<String>>,
+        stores: Mutex<Vec<Option<PathBuf>>>,
         cancel: Mutex<Option<Arc<AtomicBool>>>,
     }
 
@@ -1429,6 +1430,11 @@ mod policies {
                 caller.revision_id.as_deref().unwrap_or("no revision"),
             ));
             assert!(call.arguments.get("_meta").is_none());
+            self.0
+                .stores
+                .lock()
+                .unwrap()
+                .push(call.store.map(std::path::Path::to_path_buf));
             match query {
                 "deny" => Err(Denial::denied("Look the thread up first.")),
                 "ask" => Err(Denial::approval_required("Search every mailbox?")),
@@ -1563,6 +1569,17 @@ mod policies {
         assert_eq!(code, 0, "{stderr}");
         assert!(stdout.contains("18c4"), "{stdout}");
         assert_eq!(calls_received(&f), 1);
+    }
+
+    #[test]
+    fn the_guard_is_told_which_database_journals_the_callers_session() {
+        let mut f = Fixture::new();
+        let guard = guarded(&mut f, "allow search_threads;\n", "");
+        call(&f, "pilot", Arc::default());
+        assert_eq!(
+            *guard.0.stores.lock().unwrap(),
+            [Some(f._root.path().join("journal.sqlite"))]
+        );
     }
 
     #[test]
