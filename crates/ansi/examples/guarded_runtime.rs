@@ -67,6 +67,10 @@ impl CallPolicy for Allowed {
 }
 
 fn main() -> ExitCode {
-    ansi::host::configure_call_guard(Arc::new(AllowLists));
+    // Stop instead of serving under another engine than the one linked here.
+    if let Err(error) = ansi::host::configure_call_guard(Arc::new(AllowLists)) {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     ansi::runtime_main()
 }

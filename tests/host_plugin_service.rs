@@ -60,6 +60,15 @@ fn plugin_server() -> FakeMcpServer {
                 if message["params"]["arguments"]["query"] == "slow" {
                     thread::sleep(Duration::from_millis(500));
                 }
+                if message["params"]["arguments"]["query"] == "held" {
+                    ARRIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while HELD.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::time::Instant::now() < until
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 if message["params"]["arguments"]["query"] == "transport-error" {
                     return Reply::empty(500);
                 }
@@ -89,6 +98,13 @@ fn plugin_server() -> FakeMcpServer {
         }
     })
 }
+
+/// Keeps the call with the query `held` at the server until a test lets
+/// it go, so that the test decides when a call in flight ends.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Whether the call with the query `held` has reached the server. The
+/// server logs a request only once it has answered it.
+static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Default)]
 struct MemoryJournal {
@@ -1432,15 +1448,19 @@ mod policies {
     impl CallPolicy for Recorder {
         fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial> {
             let query = call.arguments["query"].as_str().unwrap();
-            let caller = call.caller.expect("a call made for a session");
+            let caller = match call.caller {
+                Some(caller) => format!(
+                    "by {} in {} under {} at {}",
+                    caller.agent.as_deref().unwrap_or("a person"),
+                    caller.session_id,
+                    caller.root_session_id,
+                    caller.revision_id.as_deref().unwrap_or("no revision"),
+                ),
+                None => "outside any session".to_owned(),
+            };
             self.0.heard.lock().unwrap().push(format!(
-                "ask {}.{} {query} by {} in {} under {} at {}",
-                call.plugin,
-                call.tool,
-                caller.agent.as_deref().unwrap_or("a person"),
-                caller.session_id,
-                caller.root_session_id,
-                caller.revision_id.as_deref().unwrap_or("no revision"),
+                "ask {}.{} {query} {caller}",
+                call.plugin, call.tool
             ));
             assert!(call.arguments.get("_meta").is_none());
             self.0
@@ -1449,8 +1469,9 @@ mod policies {
                 .unwrap()
                 .push(call.store.map(std::path::Path::to_path_buf));
             match query {
-                "deny" => Err(Denial::denied("Look the thread up first.")
-                    .with_record(json!({"policy": "v1", "rule": "gmail.search_threads.deny"}))),
+                "deny" => Err(Denial::denied("Look the thread up first.").with_record(
+                    json!({"policy": "v1", "rule": "gmail.search_threads.deny", "call": query}),
+                )),
                 "ask" => Err(Denial::approval_required("Search every mailbox?")),
                 "undecided" => Err(Denial::unavailable("An earlier call is unresolved.")),
                 _ => {
@@ -1459,9 +1480,11 @@ mod policies {
                     {
                         cancel.store(true, Ordering::SeqCst);
                     }
-                    Ok(Permit::new(format!("permit-{query}")).with_record(
-                        json!({"policy": "v1", "rule": format!("{}.{}", call.plugin, call.tool)}),
-                    ))
+                    Ok(Permit::new(format!("permit-{query}")).with_record(json!({
+                        "policy": "v1",
+                        "rule": format!("{}.{}", call.plugin, call.tool),
+                        "call": query,
+                    })))
                 }
             }
         }
@@ -1595,7 +1618,55 @@ mod policies {
     }
 
     /// Sends a call through the action broker, as a session's shell does,
-    /// and returns what the journal keeps of how it ended.
+    /// and returns the invocation the journal names it by.
+    fn submit(
+        broker: &Arc<ansi::host::services::ActionBroker>,
+        ctx: &ansi::host::services::Context,
+        search: &Arc<dyn ansi::host::services::Operation>,
+        query: &str,
+    ) -> String {
+        let id = ansi_ninep::ActionId::new("gmail", "search_threads").unwrap();
+        let admitted = broker
+            .submit(
+                &id,
+                Some("read"),
+                None,
+                ctx,
+                search,
+                None,
+                json!({"query": query}),
+            )
+            .unwrap();
+        let ansi_ninep::ActionOutcome::Admitted { invocation, .. } = admitted else {
+            panic!("the call was not admitted")
+        };
+        invocation.id().to_string()
+    }
+
+    /// What the journal keeps of how `invocation` ended, once it has.
+    fn ended(fixture: &Fixture, invocation: &str) -> Option<serde_json::Map<String, Value>> {
+        let journal =
+            ansi_dispatch::Dispatch::open(fixture._root.path().join("journal.sqlite")).unwrap();
+        journal
+            .get_event(&format!("ansi.action.finished:{invocation}"))
+            .unwrap()
+            .map(|event| event.payload)
+    }
+
+    /// Waits for `condition`, which must come true within five seconds.
+    fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = condition() {
+                return found;
+            }
+            assert!(std::time::Instant::now() < until, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Makes one call through the action broker and returns what the
+    /// journal keeps of how it ended.
     fn journaled(fixture: &Fixture, query: &str) -> serde_json::Map<String, Value> {
         let request = fixture.request(Source::Model, &[Permission::Read]);
         let tools = discovered(fixture, &request).tools;
@@ -1604,32 +1675,58 @@ mod policies {
                 .tool_context
                 .with_caller(Some("liaison".into()), Some("rev".into()), None);
         let broker = Arc::new(ansi::host::services::ActionBroker::new());
-        let id = ansi_ninep::ActionId::new("gmail", "search_threads").unwrap();
-        let admitted = broker
-            .submit(
-                &id,
-                Some("read"),
-                None,
-                &ctx,
-                &tools[0].operation,
-                None,
-                json!({"query": query}),
-            )
-            .unwrap();
-        let ansi_ninep::ActionOutcome::Admitted { invocation, .. } = admitted else {
-            panic!("the call was not admitted")
-        };
-        let journal =
-            ansi_dispatch::Dispatch::open(fixture._root.path().join("journal.sqlite")).unwrap();
-        let finished = format!("ansi.action.finished:{}", invocation.id());
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(event) = journal.get_event(&finished).unwrap() {
-                return event.payload;
-            }
-            assert!(std::time::Instant::now() < until, "the call did not end");
-            thread::sleep(Duration::from_millis(10));
-        }
+        let invocation = submit(&broker, &ctx, &tools[0].operation, query);
+        wait_for("the call did not end", || ended(fixture, &invocation))
+    }
+
+    #[test]
+    fn calls_in_flight_from_one_context_each_journal_their_own_decision() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow gmail.search_threads;\n");
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let tools = discovered(&f, &request).tools;
+        let ctx =
+            request
+                .tool_context
+                .with_caller(Some("liaison".into()), Some("rev".into()), None);
+        let broker = Arc::new(ansi::host::services::ActionBroker::new());
+        let search = &tools[0].operation;
+
+        // The first call is permitted and stays at the server.
+        let permitted = submit(&broker, &ctx, search, "held");
+        wait_for("the permitted call did not reach the server", || {
+            super::ARRIVED.load(Ordering::SeqCst).then_some(())
+        });
+        // The second, from the same context, is denied and ends first.
+        let denied = submit(&broker, &ctx, search, "deny");
+        let denied = wait_for("the denied call did not end", || ended(&f, &denied));
+        assert!(
+            ended(&f, &permitted).is_none(),
+            "the permitted call is still at the server"
+        );
+        super::HELD.store(false, Ordering::SeqCst);
+        let permitted = wait_for("the permitted call did not end", || ended(&f, &permitted));
+
+        // Each event carries the decision of its own call. A place shared
+        // by the two would give the first call the second's denial, or
+        // nothing at all.
+        assert_eq!(denied["state"], "failed");
+        assert_eq!(
+            denied.get("policy"),
+            Some(&json!({
+                "decision": "policy_denied",
+                "record": {"policy": "v1", "rule": "gmail.search_threads.deny", "call": "deny"},
+            }))
+        );
+        assert_eq!(permitted["state"], "succeeded");
+        assert_eq!(
+            permitted.get("policy"),
+            Some(&json!({
+                "decision": "permitted",
+                "record": {"policy": "v1", "rule": "gmail.search_threads", "call": "held"},
+            }))
+        );
+        assert_eq!(calls_received(&f), 1);
     }
 
     #[test]
@@ -1641,14 +1738,14 @@ mod policies {
         assert_eq!(permitted["state"], "succeeded");
         assert_eq!(
             permitted["policy"],
-            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "gmail.search_threads"}})
+            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "gmail.search_threads", "call": "pilot"}})
         );
 
         let denied = journaled(&f, "deny");
         assert_eq!(denied["state"], "failed");
         assert_eq!(
             denied["policy"],
-            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "gmail.search_threads.deny"}})
+            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "gmail.search_threads.deny", "call": "deny"}})
         );
 
         // A guard that publishes nothing still has its decision named.
@@ -1665,10 +1762,44 @@ mod policies {
     fn the_guard_is_told_which_database_journals_the_callers_session() {
         let mut f = Fixture::new();
         let guard = guarded(&mut f, "allow gmail.search_threads;\n");
-        call(&f, "pilot", Arc::default());
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let tools = discovered(&f, &request).tools;
+        let search = &tools[0].operation;
+
+        // One guard and one session name, journaled by two runtimes. The
+        // store is told with each call: a guard that kept the first one it
+        // saw would mix the two sessions.
+        let one = f._root.path().join("one").join("ansi.sqlite");
+        let other = f._root.path().join("other").join("ansi.sqlite");
+        for database in [&one, &other, &one] {
+            let ctx = ansi::host::services::Context::new(
+                "session-1".into(),
+                "run-1".into(),
+                database.clone(),
+            )
+            .with_caller(Some("liaison".into()), Some("rev".into()), None);
+            search
+                .execute_for(&ctx, json!({"query": "pilot"}), Arc::default())
+                .unwrap();
+        }
+        // A call made outside any session has no caller and no database.
+        search
+            .execute(json!({"query": "pilot"}), Arc::default())
+            .unwrap();
+
+        assert_ne!(one, other);
         assert_eq!(
             *guard.0.stores.lock().unwrap(),
-            [Some(f._root.path().join("journal.sqlite"))]
+            [Some(one.clone()), Some(other), Some(one), None]
+        );
+        let asked: Vec<String> = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("ask "))
+            .collect();
+        assert_eq!(
+            asked[3],
+            "ask gmail.search_threads pilot outside any session"
         );
     }
 
@@ -1766,6 +1897,16 @@ mod policies {
                 "permit-slow unknown",
             ]
         );
+
+        // Exactly once: the server finishes the cancelled call later, and
+        // the guard is not told a second time.
+        thread::sleep(Duration::from_millis(700));
+        let slow = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("permit-slow"))
+            .count();
+        assert_eq!(slow, 1);
     }
 
     #[test]
