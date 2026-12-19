@@ -4,11 +4,15 @@
 //! indexes into no projection: a release that predates the entry skips its
 //! `runtime.` type, and replay treats it the same way.
 
-use ansi_journal::{Event, EventFilter};
-use rusqlite::{Connection, params};
+use std::path::Path;
+
+use ansi_journal::Event;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::schema::{BASE_EPOCH, PROJECTION_EPOCH};
+use super::journal::journal_head_cursor;
+use super::schema::{BASE_EPOCH, BUSY_TIMEOUT, PROJECTION_EPOCH};
 use super::{Dispatch, DispatchError, database_error};
 
 /// Names the entry a release appends when it starts to serve a store.
@@ -36,7 +40,7 @@ const FIRST_JOURNAL_LEVEL: i64 = 1;
 /// let release = ansi_dispatch::Release::current();
 /// assert_eq!(release.ansi_version, env!("CARGO_PKG_VERSION"));
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Release {
     /// Carries the ansi version of the build.
     pub ansi_version: String,
@@ -129,6 +133,94 @@ pub(super) fn store_journal_level(connection: &Connection) -> Result<i64, Dispat
     Ok(level)
 }
 
+fn last_release_in(connection: &Connection) -> Result<Option<Release>, DispatchError> {
+    let payload_bytes = connection
+        .query_row(
+            "SELECT payload_bytes FROM journal_entries
+             WHERE event_type = ?1 ORDER BY cursor DESC LIMIT 1",
+            params![RELEASE_STARTED_EVENT],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|error| database_error("read last release", error))?;
+    Ok(payload_bytes
+        .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+        .and_then(|payload| Release::from_payload(&payload)))
+}
+
+/// Describes what a store holds, for a release that has not opened it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct StoreLayout {
+    /// Carries the layout of the journal tables.
+    pub base_epoch: i64,
+    /// Carries the layout of the projection tables.
+    pub projection_epoch: i64,
+    /// Carries the highest journal level any release recorded.
+    pub journal_level: i64,
+    /// Counts the journal entries a rebuild replays.
+    pub journal_entries: u64,
+    /// Names the release that last recorded itself, when one did.
+    pub last_release: Option<Release>,
+}
+
+/// States what a release does to a store when it starts to serve it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReleaseEffect {
+    /// Explains why the release cannot open the store, when it cannot.
+    pub refusal: Option<String>,
+    /// Reports whether the release builds the projections again.
+    pub rebuilds_projections: bool,
+    /// Carries the journal level of the store once the release serves it.
+    pub journal_level_after: i64,
+    /// Reports whether the release on record can open the store afterwards.
+    pub can_go_back: bool,
+}
+
+impl StoreLayout {
+    /// States what `release` does to this store when it starts to serve it.
+    ///
+    /// The refusal is the one an open returns. To go back means that the
+    /// release on record opens the store again after `release` has served
+    /// it. That holds when `release` does not raise the journal level above
+    /// the level of the release on record. A store without a record was
+    /// last served by a release that refuses newer projections and knows no
+    /// level, so it also needs the projection epoch to stay as it is.
+    #[must_use]
+    pub fn effect_of(&self, release: &Release) -> ReleaseEffect {
+        let refusal = if self.base_epoch != release.base_epoch {
+            Some(
+                DispatchError::BaseSchemaEpoch {
+                    expected: release.base_epoch,
+                    actual: self.base_epoch,
+                }
+                .to_string(),
+            )
+        } else if self.journal_level > release.journal_level {
+            Some(
+                DispatchError::JournalLevel {
+                    supported: release.journal_level,
+                    actual: self.journal_level,
+                }
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        let rebuilds_projections = self.projection_epoch != release.projection_epoch;
+        let can_go_back = refusal.is_none()
+            && match &self.last_release {
+                Some(previous) => release.journal_level <= previous.journal_level,
+                None => !rebuilds_projections && release.journal_level <= FIRST_JOURNAL_LEVEL,
+            };
+        ReleaseEffect {
+            refusal,
+            rebuilds_projections,
+            journal_level_after: self.journal_level.max(release.journal_level),
+            can_go_back,
+        }
+    }
+}
+
 /// Refuses a store that a release above this one has served.
 pub(super) fn check_journal_level(connection: &Connection) -> Result<(), DispatchError> {
     let actual = store_journal_level(connection)?;
@@ -162,15 +254,41 @@ impl Dispatch {
     ///
     /// Returns [`DispatchError`] when the journal cannot be read.
     pub fn last_release(&self) -> Result<Option<Release>, DispatchError> {
-        let newest = self.list_events(&EventFilter {
-            event_type: Some(RELEASE_STARTED_EVENT.to_owned()),
-            limit: Some(1),
-            newest_first: true,
-            ..EventFilter::default()
-        })?;
-        Ok(newest
-            .first()
-            .and_then(|event| Release::from_payload(&event.payload)))
+        last_release_in(&self.connection)
+    }
+
+    /// Describes the store at `path` without opening it for use.
+    ///
+    /// Reads through a read-only connection and applies none of the checks
+    /// of an open, so it answers for a store this release would refuse and
+    /// for one a running runtime owns. Nothing is created, rebuilt or
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the file is missing, is not a Dispatch
+    /// store, or cannot be read.
+    pub fn inspect(path: impl AsRef<Path>) -> Result<StoreLayout, DispatchError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| database_error("open for inspection", error))?;
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|error| database_error("configure inspection timeout", error))?;
+        let (base_epoch, projection_epoch) = connection
+            .query_row(
+                "SELECT base_epoch, projection_epoch FROM dispatch_schema WHERE singleton = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(|error| database_error("read schema epoch", error))?;
+        Ok(StoreLayout {
+            base_epoch,
+            projection_epoch,
+            journal_level: store_journal_level(&connection)?,
+            journal_entries: journal_head_cursor(&connection)?,
+            last_release: last_release_in(&connection)?,
+        })
     }
 
     /// Appends a release entry when `release` differs from the last one.
@@ -320,6 +438,83 @@ mod tests {
 
         let error = dispatch.journal_level().unwrap_err();
         assert_eq!(error.reason(), "corrupt_journal");
+    }
+
+    fn layout(last_release: Option<Release>) -> StoreLayout {
+        StoreLayout {
+            base_epoch: BASE_EPOCH,
+            projection_epoch: PROJECTION_EPOCH,
+            journal_level: JOURNAL_LEVEL,
+            journal_entries: 3,
+            last_release,
+        }
+    }
+
+    #[test]
+    fn the_same_release_changes_nothing_and_can_go_back() {
+        let effect = layout(Some(Release::current())).effect_of(&Release::current());
+        assert_eq!(
+            effect,
+            ReleaseEffect {
+                refusal: None,
+                rebuilds_projections: false,
+                journal_level_after: JOURNAL_LEVEL,
+                can_go_back: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_newer_projection_layout_rebuilds_and_can_go_back() {
+        let newer = Release {
+            projection_epoch: PROJECTION_EPOCH + 1,
+            ..Release::current()
+        };
+        let effect = layout(Some(Release::current())).effect_of(&newer);
+        assert!(effect.refusal.is_none());
+        assert!(effect.rebuilds_projections);
+        assert!(effect.can_go_back);
+    }
+
+    #[test]
+    fn a_higher_journal_level_cannot_go_back() {
+        let newer = Release {
+            journal_level: JOURNAL_LEVEL + 1,
+            ..Release::current()
+        };
+        let effect = layout(Some(Release::current())).effect_of(&newer);
+        assert!(effect.refusal.is_none());
+        assert_eq!(effect.journal_level_after, JOURNAL_LEVEL + 1);
+        assert!(!effect.can_go_back);
+    }
+
+    #[test]
+    fn a_store_without_a_record_goes_back_only_with_the_same_projections() {
+        assert!(layout(None).effect_of(&Release::current()).can_go_back);
+        let newer = Release {
+            projection_epoch: PROJECTION_EPOCH + 1,
+            ..Release::current()
+        };
+        assert!(!layout(None).effect_of(&newer).can_go_back);
+    }
+
+    #[test]
+    fn a_release_that_cannot_open_the_store_gives_the_refusal_of_an_open() {
+        let other_base = StoreLayout {
+            base_epoch: BASE_EPOCH + 1,
+            ..layout(None)
+        };
+        let effect = other_base.effect_of(&Release::current());
+        assert!(effect.refusal.unwrap().contains("base schema epoch"));
+        assert!(!effect.can_go_back);
+
+        let above = StoreLayout {
+            journal_level: JOURNAL_LEVEL + 1,
+            ..layout(None)
+        };
+        let effect = above.effect_of(&Release::current());
+        assert!(effect.refusal.unwrap().contains("journal level 2"));
+        assert!(!effect.can_go_back);
     }
 
     #[test]

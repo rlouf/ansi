@@ -861,6 +861,39 @@ fn apply_newer_projection_layout(path: &std::path::Path) {
 }
 
 #[test]
+fn an_inspection_describes_a_store_an_open_would_refuse_and_changes_nothing() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("inspected.sqlite3");
+    {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-1", ansi_dispatch::JOURNAL_LEVEL + 1))
+            .unwrap();
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE dispatch_schema SET base_epoch = 99, projection_epoch = 98",
+            [],
+        )
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    let layout = Dispatch::inspect(&path).unwrap();
+
+    assert_eq!(layout.base_epoch, 99);
+    assert_eq!(layout.projection_epoch, 98);
+    assert_eq!(layout.journal_level, ansi_dispatch::JOURNAL_LEVEL + 1);
+    assert_eq!(layout.journal_entries, 1);
+    assert_eq!(layout.last_release.unwrap().ansi_version, "9.0.0");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let missing = directory.path().join("missing.sqlite3");
+    assert!(Dispatch::inspect(&missing).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
 fn a_release_rebuilds_projections_that_a_newer_release_left() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("newer-projection.sqlite3");

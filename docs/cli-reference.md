@@ -78,6 +78,7 @@ Global flags accepted before subcommands:
 | `ansi runtime reload [--json]` | Hot-reload declared agents, event schemas, and schedules without restarting |
 | `ansi runtime stop` | Stop the active runtime (and its VM) |
 | `ansi runtime restart` | Restart an active runtime (apply upgrades or VM setting changes) |
+| `ansi runtime restart --check [--json]` | Report what a restart with this executable would do, and change nothing |
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
@@ -88,6 +89,13 @@ Global flags accepted before subcommands:
 | `ansi 9p follow --after CURSOR journal/stream` | Stream journal entries after a durable cursor |
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
+
+`ansi runtime restart --check` reads the store and asks the runtime for its
+status. It shows the release that serves the store and the release of this
+executable, whether this executable builds the projections again, the journal
+level before and after, whether the release that served the store can open it
+again, and the turns a restart would interrupt. It exits with code 1 when this
+executable cannot open the store, and gives the cause.
 
 `ansi runtime status` reports `degraded` and exits with code 1 when background
 maintenance fails or runtime counters cannot be read. It shows the failure cause
