@@ -396,6 +396,43 @@ fn one_wait_receives_one_continuation_across_duplicate_delivery_and_reopen() {
     script.runtime.shutdown().unwrap();
 }
 
+#[test]
+fn a_release_records_itself_once_across_restarts() {
+    let dir = TempDir::new().unwrap();
+    let releases = |runtime: &Runtime| {
+        runtime
+            .query(|db| {
+                (
+                    db.list_events(&EventFilter {
+                        event_type: Some(ansi_dispatch::RELEASE_STARTED_EVENT.to_owned()),
+                        ..EventFilter::default()
+                    })
+                    .unwrap()
+                    .len(),
+                    db.last_release().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let current = Some(ansi_dispatch::Release::current());
+
+    let mut script = Script::open(dir.path());
+    assert_eq!(releases(&script.runtime), (1, current.clone()));
+    let turn = script.submit("solo");
+    script.park(turn, Some(1000));
+    script.runtime.shutdown().unwrap();
+
+    // The same release serves the store again and adds no entry. The parked
+    // session is the one the first runtime left.
+    let mut script = Script::start(dir.path(), script.clock);
+    assert_eq!(releases(&script.runtime), (1, current));
+    assert_eq!(
+        script.control(json!({"action":"show","id":"solo"}))["status"],
+        "waiting"
+    );
+    script.runtime.shutdown().unwrap();
+}
+
 fn result_counts(runtime: &Runtime) -> (usize, usize) {
     runtime
         .query(|db| {

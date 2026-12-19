@@ -67,6 +67,8 @@ pub struct StatusReport {
     pub pid: Option<u32>,
     /// Owner instance ID when recorded.
     pub instance_id: Option<String>,
+    /// ansi version of the runtime that owns the state directory, when recorded.
+    pub ansi_version: Option<String>,
     /// Served workspace root when recorded.
     pub project_root: Option<PathBuf>,
     /// Control socket path when recorded.
@@ -100,6 +102,7 @@ impl StatusReport {
             state_dir: paths.state_dir().to_path_buf(),
             pid: None,
             instance_id: None,
+            ansi_version: None,
             project_root: None,
             socket: None,
             started_at_ms: None,
@@ -122,6 +125,7 @@ impl StatusReport {
             state_dir: paths.state_dir().to_path_buf(),
             pid: Some(metadata.pid),
             instance_id: Some(metadata.instance_id),
+            ansi_version: Some(metadata.ansi_version),
             project_root: Some(metadata.project_root),
             socket: Some(metadata.socket),
             started_at_ms: Some(metadata.started_at_ms),

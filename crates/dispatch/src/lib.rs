@@ -30,7 +30,7 @@ pub use routing::{
 };
 pub use sqlite::{
     Dispatch, DispatchError, JOURNAL_EXPORT_FORMAT, JournalExportRecord, MAX_WATCHES, MailScan,
-    QueueLane,
+    QueueLane, RELEASE_STARTED_EVENT, Release,
 };
 pub use state::{
     AttemptFailureCode, AttemptStatus, FailureClass, QueueItemStatus, RetryPolicy,

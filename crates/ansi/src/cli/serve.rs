@@ -138,6 +138,9 @@ fn print_reloaded(report: &ReloadReport) -> Result<(), CliError> {
 fn print_status(report: &StatusReport) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "Runtime: {}", report.status.name())?;
+    if let Some(version) = &report.ansi_version {
+        writeln!(stdout, "Version: {version}")?;
+    }
     if let Some(pid) = report.pid {
         writeln!(stdout, "PID: {pid}")?;
     }

@@ -1551,6 +1551,10 @@ fn serve_owns_the_runtime_until_stopped() {
         },
     );
     assert!(running.starts_with("Runtime: running\n"), "{running}");
+    assert!(
+        running.contains(concat!("Version: ", env!("CARGO_PKG_VERSION"), "\n")),
+        "{running}"
+    );
     assert!(running.contains("map  Maps the workspace."), "{running}");
 
     let again = workspace
@@ -1567,6 +1571,7 @@ fn serve_owns_the_runtime_until_stopped() {
         .output()
         .unwrap();
     let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before["ansi_version"], env!("CARGO_PKG_VERSION"));
     let restart = workspace
         .command()
         .current_dir(workspace.home.path())
