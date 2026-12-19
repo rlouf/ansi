@@ -448,3 +448,139 @@ fn an_empty_agents_directory_declares_nothing() {
     .expect("agent source");
     assert!(ProjectRevision::declares_agents(temporary.path()));
 }
+
+/// The names of the policies that govern `slug`, outermost first.
+fn governing(revision: &ProjectRevision, slug: &str) -> Vec<String> {
+    revision
+        .policies_for(slug)
+        .into_iter()
+        .map(|policy| policy.name)
+        .collect()
+}
+
+#[test]
+fn a_revision_pins_the_projects_policy_and_each_agents_own() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let root = temporary.path();
+    let agents = root.join("agents");
+    write_agent(root, "plain", true);
+    for (slug, source) in [
+        ("base", "---\ndescription: Base.\n---\nBase.\n"),
+        ("liaison", "---\nextends: base\n---\nLiaison.\n"),
+    ] {
+        fs::create_dir(agents.join(slug)).expect("agent directory");
+        fs::write(agents.join(slug).join("AGENT.md"), source).expect("agent source");
+    }
+
+    // No policy anywhere: nothing governs, and the id is what it was
+    // before revisions carried policies.
+    let ungoverned = ProjectRevision::load(root).expect("project loads");
+    assert_eq!(ungoverned.policy(), None);
+    assert!(governing(&ungoverned, "liaison").is_empty());
+    assert!(
+        !serde_json::to_string(&ungoverned)
+            .unwrap()
+            .contains("polic")
+    );
+
+    fs::write(agents.join("policy.rbr"), "import lib.rules;\n").unwrap();
+    fs::write(agents.join("policy.tools.json"), "{\"tools\": []}\n").unwrap();
+    fs::write(agents.join("policy_test.rbr"), "test \"none\"\n").unwrap();
+    fs::create_dir_all(agents.join("lib/shared")).unwrap();
+    fs::write(agents.join("lib/rules.rbr"), "deny tool;\n").unwrap();
+    fs::write(agents.join("lib/shared/hours.rbr"), "deny other;\n").unwrap();
+    fs::write(agents.join("base/policy.rbr"), "deny base;\n").unwrap();
+    fs::write(agents.join("liaison/policy.rbr"), "deny liaison;\n").unwrap();
+
+    let revision = ProjectRevision::load(root).expect("project loads");
+    let project = revision.policy().expect("the project has a policy");
+    assert_eq!(project.name, "agents/policy.rbr");
+    // The policy, what is named after it, and its libraries. Its tests
+    // are for the author and stay out of the revision.
+    assert_eq!(
+        project.files.keys().collect::<Vec<_>>(),
+        [
+            "lib/rules.rbr",
+            "lib/shared/hours.rbr",
+            "policy.rbr",
+            "policy.tools.json"
+        ]
+    );
+    assert_eq!(project.files[POLICY_FILE], "import lib.rules;\n");
+
+    // Outermost first, an agent it extends before the agent itself. A
+    // person's session and an agent with no directory have the project's.
+    assert_eq!(governing(&revision, "plain"), ["agents/policy.rbr"]);
+    assert_eq!(governing(&revision, "a person"), ["agents/policy.rbr"]);
+    assert_eq!(
+        governing(&revision, "base"),
+        ["agents/policy.rbr", "agents/base/policy.rbr"]
+    );
+    assert_eq!(
+        governing(&revision, "liaison"),
+        [
+            "agents/policy.rbr",
+            "agents/base/policy.rbr",
+            "agents/liaison/policy.rbr"
+        ]
+    );
+
+    // The revision is what a session is judged by: it survives the store,
+    // and an edit on disk makes a different revision.
+    let path = root.join("active.json");
+    revision.write(&path).expect("revision writes");
+    assert_eq!(
+        ProjectRevision::read(&path).expect("revision reads"),
+        Some(revision.clone())
+    );
+    assert_ne!(revision.revision_id(), ungoverned.revision_id());
+    for edited in ["policy.rbr", "lib/rules.rbr", "liaison/policy.rbr"] {
+        let before = ProjectRevision::load(root).unwrap();
+        fs::write(agents.join(edited), "deny everything;\n").unwrap();
+        let after = ProjectRevision::load(root).unwrap();
+        assert_ne!(before.revision_id(), after.revision_id(), "{edited}");
+    }
+}
+
+#[test]
+fn a_policy_must_be_made_of_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().expect("temporary directory");
+    fs::write(outside.path().join("policy.rbr"), "allow everything;\n").unwrap();
+    for link in ["liaison/policy.rbr", "liaison/lib", "liaison/lib/more.rbr"] {
+        let temporary = TempDir::new().expect("temporary directory");
+        let agents = temporary.path().join("agents");
+        fs::create_dir_all(agents.join("liaison")).unwrap();
+        fs::write(
+            agents.join("liaison/AGENT.md"),
+            "---\ndescription: Liaison.\n---\nLiaison.\n",
+        )
+        .unwrap();
+        if link != "liaison/policy.rbr" {
+            fs::write(agents.join("liaison/policy.rbr"), "deny tool;\n").unwrap();
+        }
+        if link == "liaison/lib/more.rbr" {
+            fs::create_dir(agents.join("liaison/lib")).unwrap();
+        }
+        let target = if link == "liaison/lib" {
+            outside.path().to_path_buf()
+        } else {
+            outside.path().join("policy.rbr")
+        };
+        symlink(target, agents.join(link)).expect("link");
+
+        let error = ProjectRevision::load(temporary.path()).expect_err("a link must fail");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{link}: {error}"
+        );
+    }
+
+    // A workspace with no agents directory has no policy.
+    let bare = TempDir::new().expect("temporary directory");
+    assert_eq!(
+        ProjectRevision::load_project_policy(bare.path()).expect("no policy"),
+        None
+    );
+}

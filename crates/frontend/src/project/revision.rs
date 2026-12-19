@@ -15,8 +15,10 @@ use serde_json::Value;
 
 pub mod agents;
 pub mod assets;
+pub mod policies;
 pub use agents::global_agents_dir as global_agents_root;
 pub use assets::{AgentAssets, AssetRef};
+pub use policies::{POLICY_FILE, PolicySources};
 #[cfg(test)]
 mod tests;
 
@@ -193,6 +195,10 @@ pub struct ProjectRevision {
     /// in revisions recorded before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_config: Option<String>,
+    /// The project's policy, `agents/policy.rbr`, as it was loaded. It
+    /// governs every agent's tool calls and a person's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<Box<PolicySources>>,
 }
 
 fn event_registry_is_empty(registry: &EventRegistry) -> bool {
@@ -342,6 +348,31 @@ impl ProjectRevision {
             .read_only
     }
 
+    /// Returns the project's policy, when `agents/policy.rbr` exists.
+    pub fn policy(&self) -> Option<&PolicySources> {
+        self.policy.as_deref()
+    }
+
+    /// Returns the policies that govern one caller's tool calls, outermost
+    /// first: the project's, then the agent's own, an agent it extends
+    /// before itself. A call must pass every one, so a policy nearer the
+    /// agent can only restrict further. A person's session and the
+    /// built-in agent have only the project's.
+    pub fn policies_for(&self, slug: &str) -> Vec<PolicySources> {
+        let own = self
+            .agent_assets
+            .get(slug)
+            .map(|assets| assets.policies.as_slice())
+            .unwrap_or_default();
+        self.policy().into_iter().chain(own).cloned().collect()
+    }
+
+    /// Reads the project's policy from disk, for a session that is not
+    /// pinned to a revision.
+    pub fn load_project_policy(project_root: &Path) -> Result<Option<PolicySources>, ProjectError> {
+        policies::load_policy(&project_root.join("agents"), "agents")
+    }
+
     /// Returns all pinned agent directory assets keyed by agent slug.
     pub fn all_agent_assets(&self) -> &BTreeMap<String, AgentAssets> {
         &self.agent_assets
@@ -414,6 +445,7 @@ impl ProjectRevision {
         }
         let event_schemas = load_event_schemas(&project_root)?;
         let project_config = load_project_config(&project_root)?;
+        let policy = Self::load_project_policy(&project_root)?.map(Box::new);
         let mut revision = Self {
             schema: ACTIVE_PROJECT_SCHEMA.to_owned(),
             version: ACTIVE_PROJECT_VERSION,
@@ -423,6 +455,7 @@ impl ProjectRevision {
             event_schemas,
             agent_assets,
             project_config: Some(project_config),
+            policy,
         };
         revision.validate_provider_references(&revision.project_root)?;
         revision.revision_id = revision.expected_id()?;
@@ -531,6 +564,16 @@ impl ProjectRevision {
             && let Some(object) = value.as_object_mut()
         {
             object.insert("project_config".to_owned(), Value::String(source.clone()));
+        }
+        if let Some(policy) = &self.policy
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "policy".to_owned(),
+                serde_json::to_value(policy).map_err(|error| {
+                    ProjectError::new(format!("cannot encode the project policy: {error}"))
+                })?,
+            );
         }
         let bytes = canonical_json(&value).map_err(|error| {
             ProjectError::new(format!("cannot calculate project revision id: {error}"))
