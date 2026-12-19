@@ -1614,6 +1614,16 @@ mod policies {
                 "permit-slow unknown",
             ]
         );
+
+        // Exactly once: the server finishes the cancelled call later, and
+        // the guard is not told a second time.
+        thread::sleep(Duration::from_millis(700));
+        let slow = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("permit-slow"))
+            .count();
+        assert_eq!(slow, 1);
     }
 
     #[test]
