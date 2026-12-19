@@ -12,7 +12,7 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, u
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
     DEFAULT_TRIAL_PERIOD, ReleaseList, ReleaseStore, RuntimePaths, TRIAL_FAILURE_WINDOW,
-    forget_failure, release_digest_at,
+    forget_failure, journal_cannot_be_saved, release_digest_at,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -198,6 +198,14 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
     let workspace = report
         .project_root
         .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
+    // A release that raises the journal level saves the journal when it
+    // starts. Find a journal that cannot be saved now, while the runtime
+    // that runs can continue.
+    if let Some(cause) = journal_cannot_be_saved(&paths, &ansi_dispatch::Release::current()) {
+        return Err(session_backend_error(format!(
+            "this executable raises the journal level of the store, and the journal cannot be saved first: {cause}\nThe runtime continues."
+        )));
+    }
     if !args.now {
         // Let the turns that run reach a turn boundary. The runtime holds new
         // turns back meanwhile, so the wait cannot grow.
@@ -464,7 +472,7 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
     if effect.journal_level_after > store.journal_level {
         writeln!(
             stdout,
-            "Journal level: goes from {} to {}",
+            "Journal level: goes from {} to {}. The journal is saved first, as a snapshot in the state directory.",
             store.journal_level, effect.journal_level_after
         )?;
     } else {
@@ -688,6 +696,15 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
                 failed.cause
             )?;
         }
+    }
+    for snapshot in report.releases.iter().flat_map(|list| &list.snapshots) {
+        writeln!(
+            stdout,
+            "Snapshot: the journal before level {}, {} entries, {}",
+            snapshot.for_level,
+            snapshot.cursor,
+            snapshot.path.display()
+        )?;
     }
     if let Some(refusal) = &report.go_back_refusal {
         writeln!(stdout, "Go back: not possible. {refusal}")?;

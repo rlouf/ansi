@@ -97,6 +97,35 @@ impl JournalExportRecord {
     }
 }
 
+/// Verifies the journal a connection reads and writes it as JSON lines.
+fn export_entries(
+    connection: &rusqlite::Connection,
+    writer: &mut impl Write,
+) -> Result<usize, DispatchError> {
+    let entries = load_entries(connection, false)?;
+    let mut verifier = ChainVerifier::new();
+    for entry in &entries {
+        verifier.verify_next(entry)?;
+    }
+    let count = entries.len();
+    for entry in entries {
+        let record = JournalExportRecord::from_entry(entry)?;
+        let line = serde_json::to_string(&record).map_err(|error| DispatchError::Transport {
+            detail: format!("failed to encode journal export record: {error}"),
+        })?;
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .map_err(|error| DispatchError::Transport {
+                detail: format!("failed to write journal export: {error}"),
+            })?;
+    }
+    writer.flush().map_err(|error| DispatchError::Transport {
+        detail: format!("failed to flush journal export: {error}"),
+    })?;
+    Ok(count)
+}
+
 impl Dispatch {
     /// Exports the verified `journal-v0` hash chain as newline-delimited JSON.
     ///
@@ -113,29 +142,33 @@ impl Dispatch {
     /// if writing to `writer` fails, or [`DispatchError::Database`] on storage
     /// errors.
     pub fn export_journal(&self, writer: &mut impl Write) -> Result<usize, DispatchError> {
-        let entries = load_entries(&self.connection, false)?;
-        let mut verifier = ChainVerifier::new();
-        for entry in &entries {
-            verifier.verify_next(entry)?;
-        }
-        let count = entries.len();
-        for entry in entries {
-            let record = JournalExportRecord::from_entry(entry)?;
-            let line =
-                serde_json::to_string(&record).map_err(|error| DispatchError::Transport {
-                    detail: format!("failed to encode journal export record: {error}"),
-                })?;
-            writer
-                .write_all(line.as_bytes())
-                .and_then(|()| writer.write_all(b"\n"))
-                .map_err(|error| DispatchError::Transport {
-                    detail: format!("failed to write journal export: {error}"),
-                })?;
-        }
-        writer.flush().map_err(|error| DispatchError::Transport {
-            detail: format!("failed to flush journal export: {error}"),
-        })?;
-        Ok(count)
+        export_entries(&self.connection, writer)
+    }
+
+    /// Exports the verified journal of the store at `path` without opening
+    /// the store for use.
+    ///
+    /// Reads through a read-only connection and applies none of the checks
+    /// of an open, so a release can save the journal of a store before it
+    /// rebuilds a projection or writes an entry. The lines are those of
+    /// [`Dispatch::export_journal`]. Returns the number of exported entries,
+    /// which is also the cursor of the last one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the file is missing or cannot be read,
+    /// when the journal fails chain verification, or when `writer` fails.
+    pub fn export_journal_from(
+        path: impl AsRef<std::path::Path>,
+        writer: &mut impl Write,
+    ) -> Result<usize, DispatchError> {
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| database_error("open for export", error))?;
+        connection
+            .busy_timeout(super::BUSY_TIMEOUT)
+            .map_err(|error| database_error("configure export timeout", error))?;
+        export_entries(&connection, writer)
     }
 
     /// Imports a verified `journal-v0` JSONL stream into an empty database and
