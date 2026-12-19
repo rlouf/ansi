@@ -12,8 +12,8 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, u
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
     DEFAULT_TRIAL_PERIOD, GoBack, GoBackError, ReleaseList, ReleaseRecord, ReleaseStore,
-    RuntimePaths, Snapshot, TRIAL_FAILURE_WINDOW, forget_failure, journal_cannot_be_saved,
-    kept_release, pin_release, record_store_set_aside, release_digest_at, unpin_release,
+    RuntimePaths, Snapshot, TRIAL_FAILURE_WINDOW, journal_cannot_be_saved, kept_release,
+    record_store_set_aside, release_digest_at, select_release,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -185,6 +185,11 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
     match report.status {
         DaemonStatus::Stopped | DaemonStatus::Stale => {
             println!("Runtime is stopped; no restart needed.");
+            // The store decides which release serves it, and a restart is
+            // how a person changes that. It is the same with no runtime.
+            if select_own_release(&paths)? {
+                println!("The next start uses this executable.");
+            }
             return Ok(0);
         }
         DaemonStatus::Degraded => {
@@ -209,13 +214,11 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
     }
     wait_for_a_turn_boundary(&paths, args)?;
     // A person who restarts the runtime with a release asks for that
-    // release: a failure of an earlier trial does not keep it out, and a
-    // return to another release ends.
+    // release. The store takes it as its serving release: every start uses
+    // it from now on, and a failure of an earlier trial does not keep it
+    // out.
     let own = own_release_digest();
-    if let (Some(own), Ok(store)) = (&own, ReleaseStore::for_user()) {
-        forget_failure(&paths, &store, own).map_err(session_backend_error)?;
-        unpin_release(&paths, &store).map_err(session_backend_error)?;
-    }
+    select_own_release(&paths)?;
     stop(&paths)?;
     ensure_runtime(&workspace, paths.dispatch()).map_err(session_backend_error)?;
     let list = ReleaseList::read(&paths).ok().flatten();
@@ -251,6 +254,15 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
         print_trial(list);
     }
     Ok(0)
+}
+
+/// Makes the release of this executable the serving release of the store.
+/// Returns whether the store changed its serving release.
+fn select_own_release(paths: &RuntimePaths) -> Result<bool, CliError> {
+    let (Some(own), Ok(store)) = (own_release_digest(), ReleaseStore::for_user()) else {
+        return Ok(false);
+    };
+    select_release(paths, &store, &own).map_err(session_backend_error)
 }
 
 /// Lets the turns that run reach a turn boundary, unless the person asked
@@ -319,8 +331,8 @@ fn print_trial(list: &ReleaseList) {
 /// kept executables. The steps are those of a restart: check, wait for a
 /// turn boundary, stop, start, trial. The same command goes forward again.
 ///
-/// The store is pinned to the release, so that a client of another release
-/// starts that release too. When the release cannot read the store because
+/// The release becomes the serving release of the store, so that a client of
+/// another release starts that release too. When the release cannot read the store because
 /// the journal level went up, the command shows the snapshot and what a
 /// return to it loses, and does nothing more without `--from-snapshot`.
 pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
@@ -354,13 +366,13 @@ pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Re
             if running {
                 wait_for_a_turn_boundary(&paths, args)?;
             }
-            pin_release(&paths, &store, &target.digest).map_err(session_backend_error)?;
+            select_release(&paths, &store, &target.digest).map_err(session_backend_error)?;
             if !running {
                 println!("Runtime is stopped. The next start uses release {name}.");
                 return Ok(0);
             }
             stop(&paths)?;
-            start_pinned(&paths, workspace.as_deref(), &name, &checked.runtime)
+            start_selected(&paths, workspace.as_deref(), &name, &checked.runtime)
         }
         Err(GoBackError::JournalLevel { snapshot, .. }) if args.from_snapshot => {
             let Some(snapshot) = snapshot else {
@@ -385,7 +397,7 @@ pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Re
                 println!("Runtime is stopped. The next start uses release {name} on the snapshot.");
                 return Ok(0);
             }
-            start_pinned(&paths, workspace.as_deref(), &name, &runtime)
+            start_selected(&paths, workspace.as_deref(), &name, &runtime)
         }
         Err(refusal @ GoBackError::JournalLevel { .. }) => {
             print_what_a_return_loses(&paths, &name, &refusal)?;
@@ -397,9 +409,9 @@ pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Re
     }
 }
 
-/// Starts the runtime of a store that is pinned to a release. The launcher
-/// starts the pinned release from its kept executables.
-fn start_pinned(
+/// Starts the runtime of a store after a person selected its serving
+/// release. The launcher starts that release from its kept executables.
+fn start_selected(
     paths: &RuntimePaths,
     workspace: Option<&Path>,
     name: &str,
@@ -419,7 +431,7 @@ fn start_pinned(
 }
 
 /// Moves the store to one side, imports the snapshot into a new store with
-/// the runtime of the release, and pins the release. When the import fails,
+/// the runtime of the release, and makes the release the serving release. When the import fails,
 /// the store goes back to its place. Returns where the store was moved to.
 fn start_from_snapshot(
     paths: &RuntimePaths,
@@ -472,7 +484,7 @@ fn start_from_snapshot(
         )));
     }
     record_store_set_aside(paths, store, &moved).map_err(session_backend_error)?;
-    pin_release(paths, store, &target.digest).map_err(session_backend_error)?;
+    select_release(paths, store, &target.digest).map_err(session_backend_error)?;
     println!(
         "Release {} imported {} journal entries from {}.",
         target.ansi_version,
@@ -990,8 +1002,13 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             let remaining = trial.until_ms.saturating_sub(now_ms());
             let state = if let Some(cause) = &trial.unhealthy {
                 format!("not healthy: {cause}. Its next start uses the permanent release")
+            } else if releases.go_back_due {
+                "its start before failed. The next start uses the permanent release".to_owned()
             } else if report.status != DaemonStatus::Running {
                 "its trial continues at the next start".to_owned()
+            } else if trial.serving_since_ms.is_none() {
+                // The permanent release runs in its place.
+                "its start before failed. The permanent release serves the store now, and the trial continues at the next start".to_owned()
             } else if remaining > 0 {
                 format!("becomes permanent in {}", span_text(remaining))
             } else {
@@ -1025,16 +1042,16 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
         }
     }
     if let Some(releases) = &report.releases {
-        if let Some(pinned) = releases
-            .pinned
-            .as_deref()
-            .and_then(|digest| releases.record(digest))
+        // A release that a person restarted with, and that did not start on
+        // this store yet, has no record.
+        if let Some(serving) = releases
+            .serving_digest()
+            .filter(|digest| releases.record(digest).is_none())
         {
             writeln!(
                 stdout,
-                "Pinned release: {} ({}). A person went back to it; `ansi runtime restart` ends the pin.",
-                pinned.ansi_version,
-                pinned.short_digest()
+                "Serving release: {}. It did not start yet. Until its client starts it, the permanent release serves the store",
+                serving.get(..12).unwrap_or(serving)
             )?;
         }
         for moved in &releases.set_aside {

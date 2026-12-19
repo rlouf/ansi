@@ -31,9 +31,10 @@ pub use releases::{
     CLI_EXECUTABLE, DEFAULT_TRIAL_PERIOD, ExecutableRecord, FailedRelease, GoBack, GoBackError,
     RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, Snapshot,
     StartDecision, Started, TRIAL_FAILURE_LIMIT, TRIAL_FAILURE_WINDOW, Trial, TrialFailure,
-    VmFileRecord, data_dir, forget_failure, journal_cannot_be_saved, kept_release, make_permanent,
-    pin_release, record_clean_stop, record_failed_start, record_start, record_store_set_aside,
-    record_unhealthy, release_digest_at, release_to_serve, running_release_digest, unpin_release,
+    VmFileRecord, data_dir, journal_cannot_be_saved, kept_release, make_permanent,
+    permanent_release, record_clean_stop, record_failed_start, record_start,
+    record_store_set_aside, record_unhealthy, release_digest_at, release_to_serve,
+    running_release_digest, select_release,
 };
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
 use socket::{inspect_runtime_socket, reconcile_runtime_socket};

@@ -100,6 +100,14 @@ runs it. The guide [Change a runtime that has live sessions](guides/change-a-liv
 gives the procedure for each: check, change, examine the status, go back. The
 paragraphs below are the reference for each flag.
 
+The store decides which release serves it. Each store has one serving release,
+and every start of the runtime uses it: a client starts the serving release,
+whatever release the client itself is from. New executables on the disk, from
+an installation or a build, change nothing. `ansi runtime restart` is the
+command that changes the serving release: it serves the store with the release
+of the executable that runs it. With no runtime, it changes the release that
+the next start uses, and says so.
+
 `ansi runtime restart` first waits for the turns that run to reach a turn
 boundary. While it waits, the runtime starts no new turn, except a delegated
 turn whose parent turn runs; queued work runs after the restart, one time. A
@@ -131,8 +139,8 @@ other release.
 
 ### Go back to the release before
 
-`ansi runtime restart --previous` goes back to the release before the one that
-serves the store: the permanent release while another release is on trial,
+`ansi runtime restart --previous` goes back to the release before the serving
+release: the permanent release while the serving release is not permanent,
 otherwise the previous release. The steps are those of a restart: check, wait
 for a turn boundary, stop, start, trial. The release starts from its kept
 executables and builds the projections again when it needs to. No journal entry
@@ -141,11 +149,10 @@ command goes forward again, because the release that served the store is then
 the release before the current one. `--previous --check` shows the release and
 the effect, and changes nothing.
 
-After `--previous`, the store is pinned to that release: a client of another
-release, such as the installed one, starts the pinned release from its kept
-executables. `ansi runtime status` shows the pin. `ansi runtime restart` without
-`--previous` ends it and serves the store with its own release. A pinned
-release that fails gives the store back to the permanent release.
+After `--previous`, that release is the serving release of the store: a client
+of another release, such as the installed one, starts it from its kept
+executables. `ansi runtime restart` without `--previous` serves the store with
+the release of the client that runs it.
 
 A release cannot read a store that is above its journal level. `--previous`
 then starts nothing. It shows the snapshot that the release can read, the number
@@ -167,8 +174,15 @@ its release when it starts on a store: the version, the path and the digest of
 list is `releases.json` in the state directory. The permanent release is the
 release that is proved on the store: the first release of a store, and after it
 each release that passed its trial. The previous release is the release that
-the permanent release replaced. The list also names the release on trial and
-the release a person went back to. ansi keeps the executables of the releases
+the permanent release replaced. The list also names the serving release, which
+is the permanent release or else the release on trial. A client starts the
+serving release from the executables beside the client when they are that
+release, and otherwise from the kept executables. A runtime of another release
+that starts on the store, such as `ansi runtime serve` after an installation,
+gives its place to the serving release. When the kept executables of the
+serving release cannot be used, ansi starts no other release in its place: it
+gives the cause, and `ansi runtime restart` selects a release. ansi keeps the
+executables of the releases
 that the list names, by digest, in its data directory:
 `$XDG_DATA_HOME/ansi/releases`, or `~/.local/share/ansi/releases`, or
 `~/Library/Application Support/ansi/releases` on macOS. An installer that
@@ -199,9 +213,11 @@ healthy at a check during the trial. The start that follows a failed start uses
 the permanent release: ansi checks its kept executables against their digests
 and starts them. `ansi runtime serve` under a service manager follows the same
 rule, and the process that the service manager watches becomes the permanent
-release. A release with three failed starts in ten minutes has failed its
-trial. It does not start again until a person runs `ansi runtime restart` with
-it. A runtime that is slow to become ready is not a failed start; only an exit
+release. The release on trial is still the serving release: the start after
+that one is a new attempt. A release with three failed starts in ten minutes
+has failed its trial. The permanent release is then the serving release again,
+and the failed release does not start again until a person runs `ansi runtime
+restart` with it. A runtime that is slow to become ready is not a failed start; only an exit
 is.
 
 ### Snapshots and the journal level
@@ -210,7 +226,8 @@ A release that raises the journal level of a store first saves the journal: a
 verified export, as `ansi runtime journal export` writes it, in `snapshots/` in
 the state directory. The release list records the path, the digest and the
 cursor of the last entry, and `ansi runtime status` lists the snapshots. A
-release that cannot save the journal does not serve the store. `ansi runtime
+release that cannot save the journal does not serve the store, and that start
+is a failed start. `ansi runtime
 restart` finds a journal that does not verify before it stops the runtime, and
 the runtime continues. ansi keeps a snapshot until the release that raised the
 level is permanent and one more release has replaced it. A restart that does
