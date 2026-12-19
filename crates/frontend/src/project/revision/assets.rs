@@ -1,5 +1,6 @@
 //! Discovers, validates, hashes, and merges directory-backed agent assets:
-//! `bin/` executables, `hooks/` lifecycle scripts, and private `skills/`.
+//! `bin/` executables, `hooks/` lifecycle scripts, private `skills/`, and
+//! the agent's own policy.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,6 +11,7 @@ use ansi_substrate::hash_bytes;
 use serde::{Deserialize, Serialize};
 
 use super::ProjectError;
+use super::policies::{PolicySources, load_policy};
 
 /// Known Git-style executable hook names supported inside `agents/<slug>/hooks/`.
 pub const HOOK_PRE_COMMAND: &str = "pre-command";
@@ -65,6 +67,10 @@ pub struct AgentAssets {
     /// Content addresses of all files under private `skills/` directories.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub private_skill_hashes: BTreeMap<String, String>,
+    /// The agent's own policies, `policy.rbr` in its directory, as they
+    /// were loaded (parent before child). Each one restricts further.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<PolicySources>,
 }
 
 impl AgentAssets {
@@ -77,6 +83,7 @@ impl AgentAssets {
             && self.pre_finish.is_empty()
             && self.skill_roots.is_empty()
             && self.private_skill_hashes.is_empty()
+            && self.policies.is_empty()
     }
 }
 
@@ -91,6 +98,11 @@ pub(super) fn load_directory_assets(agent_dir: &Path) -> Result<AgentAssets, Pro
     load_hooks_dir(&hooks_dir, &mut assets)?;
     let skills_dir = agent_dir.join("skills");
     load_private_skills_dir(&skills_dir, &mut assets)?;
+    let name = agent_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map_or_else(|| "agents".to_owned(), |slug| format!("agents/{slug}"));
+    assets.policies = load_policy(agent_dir, &name)?.into_iter().collect();
     Ok(assets)
 }
 
@@ -112,6 +124,8 @@ pub(super) fn merge_agent_assets(parent: &AgentAssets, child: &AgentAssets) -> A
     for (rel, digest) in &child.private_skill_hashes {
         private_skill_hashes.insert(rel.clone(), digest.clone());
     }
+    let mut policies = parent.policies.clone();
+    policies.extend(child.policies.iter().cloned());
     AgentAssets {
         bin,
         pre_command,
@@ -119,6 +133,7 @@ pub(super) fn merge_agent_assets(parent: &AgentAssets, child: &AgentAssets) -> A
         pre_finish,
         skill_roots,
         private_skill_hashes,
+        policies,
     }
 }
 
