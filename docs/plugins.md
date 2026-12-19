@@ -226,8 +226,10 @@ With a guard:
   the tools the manifest authorizes and their schemas. A policy that does not
   load leaves the plugin unmounted.
 * The guard decides each call after grants, schema checks and the
-  `before-call` hook, and sees the same caller fields as a server does. A
-  call it stops never reaches the server. The agent receives the policy's
+  `before-call` hook. It sees the same caller fields as a server does, and
+  the database that journals the caller's session, so a guard that keeps
+  state on disk can keep it per runtime. A call it stops never reaches the
+  server. The agent receives the policy's
   message with one of three codes: `policy_denied`, `approval_required` when
   a person must approve first, or `policy_unavailable` when the policy could
   not decide.
