@@ -17,6 +17,7 @@ const RUNTIME_METADATA_NAME: &str = "runtime.json";
 const RUNTIME_SOCKET_NAME: &str = "runtime.sock";
 const RUNTIME_LOG_NAME: &str = "runtime.log";
 const ACTIVE_PROJECT_NAME: &str = "active-project.json";
+const RELEASE_LIST_NAME: &str = "releases.json";
 const DISPATCH_DATABASE_NAME: &str = "ansi.sqlite";
 
 /// Contains every path owned by the runtime lifecycle.
@@ -43,6 +44,7 @@ pub struct RuntimePaths {
     socket: PathBuf,
     log: PathBuf,
     active_project: PathBuf,
+    releases: PathBuf,
     dispatch: PathBuf,
 }
 
@@ -87,6 +89,7 @@ impl RuntimePaths {
             socket: socket_dir.join(RUNTIME_SOCKET_NAME),
             log: state_dir.join(RUNTIME_LOG_NAME),
             active_project: state_dir.join(ACTIVE_PROJECT_NAME),
+            releases: state_dir.join(RELEASE_LIST_NAME),
             dispatch: state_dir.join(DISPATCH_DATABASE_NAME),
             state_dir,
             socket_dir,
@@ -129,6 +132,12 @@ impl RuntimePaths {
     /// Returns the atomically replaced active project revision document.
     pub fn active_project(&self) -> &Path {
         &self.active_project
+    }
+
+    /// Returns the atomically replaced list of the releases that served the
+    /// store.
+    pub fn releases(&self) -> &Path {
+        &self.releases
     }
 
     /// Returns the durable native Dispatch database path.

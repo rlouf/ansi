@@ -248,6 +248,7 @@ impl ServedEnv {
             .arg(&self.database)
             .env("HOME", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env("TEST_ANSI_HTTP_TOKEN", &self.token)
             .env(
                 "ANSI_SHELL_CONTROLLER",
@@ -266,6 +267,7 @@ impl ServedEnv {
             .current_dir(self.root.path())
             .env("HOME", self.home.path())
             .env("XDG_STATE_HOME", self.home.path().join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env_remove("ANSI_SESSION")
             .env_remove("ANSI_SESSION_STORE")
             .env_remove("ANSI_AGENT_EXECUTION")

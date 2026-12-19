@@ -72,6 +72,24 @@ impl OwnedRuntime {
         start: OwnedRuntimeStart,
         instance_id: &str,
     ) -> Result<Self, OwnershipError> {
+        Self::bind_with(workspace, paths, start, instance_id, |_paths| {}).await
+    }
+
+    /// Does what [`OwnedRuntime::bind`] does, and calls `before_ready` when
+    /// the store is open and the lease is held, before a client can find the
+    /// runtime. A durable runtime records its release there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OwnershipError::LeaseHeld`] when another process serves the
+    /// database, and [`OwnershipError::Failed`] for any other failure.
+    pub async fn bind_with(
+        workspace: &Path,
+        paths: RuntimePaths,
+        start: OwnedRuntimeStart,
+        instance_id: &str,
+        before_ready: impl FnOnce(&RuntimePaths),
+    ) -> Result<Self, OwnershipError> {
         std::fs::create_dir_all(paths.state_dir()).map_err(|error| {
             failed(format!(
                 "cannot create runtime directory {}: {error}",
@@ -101,6 +119,7 @@ impl OwnedRuntime {
         }
         .map_err(failed)?;
         let state = Arc::new(state);
+        before_ready(&paths);
         let start_http = matches!(mode, RuntimeOwnerMode::Foreground);
         let server = Server::bind_with_options(Arc::clone(&state), &paths, instance_id, start_http)
             .await

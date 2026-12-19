@@ -74,7 +74,7 @@ Global flags accepted before subcommands:
 | Command | Purpose |
 |---|---|
 | `ansi runtime serve` | Run the workspace runtime in the foreground (fires schedules and routes events) |
-| `ansi runtime status` | Report whether a runtime is active, its ansi version and what it is running |
+| `ansi runtime status` | Report whether a runtime is active, its ansi version, its releases and what it is running |
 | `ansi runtime reload [--json]` | Hot-reload declared agents, event schemas, and schedules without restarting |
 | `ansi runtime stop` | Stop the active runtime (and its VM) |
 | `ansi runtime restart [--within DURATION \| --now]` | Restart an active runtime at a turn boundary (apply upgrades or VM setting changes) |
@@ -106,6 +106,20 @@ executable, whether this executable builds the projections again, the journal
 level before and after, whether the release that served the store can open it
 again, and the turns a restart waits for. It exits with code 1 when this
 executable cannot open the store, and gives the cause.
+
+`ansi runtime status` also shows the permanent release and the previous release
+of the store. A runtime records its release when it starts to serve a store: the
+version, the path and the digest of `ansi-runtime` and `ansi`, the epochs, the
+journal level and the VM files. The list is `releases.json` in the state
+directory. The permanent release is the release that served the store most
+recently. The previous release is the release it replaced. ansi keeps the
+executables of these two releases by digest in its data directory:
+`$XDG_DATA_HOME/ansi/releases`, or `~/.local/share/ansi/releases`, or
+`~/Library/Application Support/ansi/releases` on macOS. An installer that
+replaces the executables on the disk does not remove them. A kept executable is
+a hard link, or a copy when a link is not possible, and ansi checks it against
+its digest before it uses it. The kept executables of an older release are
+removed when no store lists that release. VM files are recorded, not kept.
 
 `ansi runtime status` reports `degraded` and exits with code 1 when background
 maintenance fails or runtime counters cannot be read. It shows the failure cause

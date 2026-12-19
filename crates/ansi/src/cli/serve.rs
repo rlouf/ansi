@@ -384,6 +384,24 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             writeln!(stdout, "  queue {status}: {count}")?;
         }
     }
+    if let Some(releases) = &report.releases {
+        for (role, record) in [
+            ("Permanent release", releases.permanent()),
+            ("Previous release", releases.previous()),
+        ] {
+            let Some(record) = record else { continue };
+            let kept = match &record.keep_error {
+                None => "kept".to_owned(),
+                Some(cause) => format!("not kept: {cause}"),
+            };
+            writeln!(
+                stdout,
+                "{role}: {} ({}), {kept}",
+                record.ansi_version,
+                record.short_digest()
+            )?;
+        }
+    }
     if let Some(detail) = &report.detail {
         writeln!(stdout, "Detail: {detail}")?;
     }
