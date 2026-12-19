@@ -80,6 +80,8 @@ Global flags accepted before subcommands:
 | `ansi runtime restart [--within DURATION \| --now]` | Restart an active runtime at a turn boundary (apply upgrades or VM setting changes) |
 | `ansi runtime restart --check [--json]` | Report what a restart with this executable would do, and change nothing |
 | `ansi runtime restart --with PATH [--check]` | Restart with another executable: a directory that contains `ansi-runtime`, or the path of `ansi-runtime` |
+| `ansi runtime restart --previous [--check]` | Go back to the release before the one that serves the store, from its kept executables |
+| `ansi runtime restart --previous --from-snapshot` | Start that release on the snapshot of the journal, and move the store as it is to one side |
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
@@ -117,6 +119,30 @@ the store, or cannot check a restart, ansi refuses and the runtime that runs
 continues. `--with PATH --check` shows the check of that executable and changes
 nothing. A release that starts this way is recorded and starts on trial as any
 other release.
+
+`ansi runtime restart --previous` goes back to the release before the one that
+serves the store: the permanent release while another release is on trial,
+otherwise the previous release. The steps are those of a restart: check, wait
+for a turn boundary, stop, start, trial. The release starts from its kept
+executables and builds the projections again when it needs to. No journal entry
+is lost, and the sessions, the waits and the mail are the same. The same
+command goes forward again, because the release that served the store is then
+the release before the current one. `--previous --check` shows the release and
+the effect, and changes nothing.
+
+After `--previous`, the store is pinned to that release: a client of another
+release, such as the installed one, starts the pinned release from its kept
+executables. `ansi runtime status` shows the pin. `ansi runtime restart` without
+`--previous` ends it and serves the store with its own release. A pinned
+release that fails gives the store back to the permanent release.
+
+A release cannot read a store that is above its journal level. `--previous`
+then starts nothing. It shows the snapshot that the release can read, the number
+of journal entries after the snapshot and the sessions that they belong to.
+`--previous --from-snapshot` starts the release on the snapshot: ansi moves the
+store as it is to one side, the release imports the snapshot into a new store,
+and the runtime starts on it. ansi does not remove the store that it moved;
+`ansi runtime status` gives its path.
 
 A session cannot restart the runtime that runs it: `ansi runtime restart`
 refuses in the shell of a session. The boundary itself is the VM. A session's

@@ -1032,6 +1032,37 @@ fn release_entry(id: &str, journal_level: i64) -> Event {
 }
 
 #[test]
+fn the_entries_after_a_cursor_are_counted_with_their_sessions() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("after.sqlite3");
+    {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        for (id, session) in [
+            ("one", Some("session-b")),
+            ("two", None),
+            ("three", Some("session-a")),
+            ("four", Some("session-b")),
+        ] {
+            let mut event = journal_event(id, None);
+            event.session_id = session.map(str::to_owned);
+            dispatch.append_trusted_event(event).unwrap();
+        }
+    }
+    let bytes = fs::read(&path).unwrap();
+
+    let all = Dispatch::entries_after(&path, 0).unwrap();
+    assert_eq!(all.entries, 4);
+    assert_eq!(all.sessions, ["session-a", "session-b"]);
+    let last_two = Dispatch::entries_after(&path, 2).unwrap();
+    assert_eq!((last_two.entries, last_two.sessions.len()), (2, 2));
+    let last = Dispatch::entries_after(&path, 3).unwrap();
+    assert_eq!(last.sessions, ["session-b"]);
+    let none = Dispatch::entries_after(&path, 4).unwrap();
+    assert_eq!((none.entries, none.sessions), (0, vec![]));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn the_journal_of_a_store_is_exported_without_an_open() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("exported.sqlite3");

@@ -17,8 +17,8 @@ use super::ops::{EventsCommand, run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{
-    RestartArgs, run_reload, run_restart, run_restart_check, run_restart_with, run_serve,
-    run_status, run_stop,
+    RestartArgs, run_reload, run_restart, run_restart_check, run_restart_previous,
+    run_restart_with, run_serve, run_status, run_stop,
 };
 use super::session::run_session;
 use super::shell::{run_history, run_shell_control};
@@ -332,6 +332,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
                 run_reload(shared, OutputFormat::from_json_flag(args.json))
             }
             RuntimeCommand::Restart(args) if args.with.is_some() => run_restart_with(shared, &args),
+            RuntimeCommand::Restart(args) if args.previous => run_restart_previous(shared, &args),
             RuntimeCommand::Restart(args) if args.check => {
                 run_restart_check(shared, OutputFormat::from_json_flag(args.json))
             }

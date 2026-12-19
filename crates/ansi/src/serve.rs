@@ -3,7 +3,7 @@ use super::CliError;
 use super::{io_error, session_backend_error};
 use ansi_host::runtime_services::{
     DEFAULT_TRIAL_PERIOD, ReleaseStore, RuntimeOwnerMode, RuntimePaths, StartDecision, Started,
-    Trial, make_permanent, permanent_runtime, record_clean_stop, record_start, record_unhealthy,
+    Trial, make_permanent, record_clean_stop, record_start, record_unhealthy, release_to_serve,
 };
 use ansi_host::{
     ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, ProjectConfig,
@@ -196,14 +196,15 @@ fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<
     eprintln!("This release does not serve the store: {cause}");
     let permanent = ReleaseStore::for_user()
         .map_err(|error| error.to_string())
-        .and_then(|store| permanent_runtime(paths, &store).map_err(|error| error.to_string()))
+        .and_then(|store| release_to_serve(paths, &store).map_err(|error| error.to_string()))
         .map_err(|refusal| {
             session_backend_error(format!(
-                "this release does not serve the store ({cause}), and the permanent release cannot serve it: {refusal}"
+                "this release does not serve the store ({cause}), and no other release can serve it: {refusal}"
             ))
         })?;
     eprintln!(
-        "Starting the permanent release {} ({}) from {}.",
+        "Starting the {} release {} ({}) from {}.",
+        permanent.role,
         permanent.record.ansi_version,
         permanent.record.short_digest(),
         permanent.runtime.display()

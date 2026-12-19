@@ -11,8 +11,9 @@ use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, usage_error};
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
-    DEFAULT_TRIAL_PERIOD, ReleaseList, ReleaseStore, RuntimePaths, TRIAL_FAILURE_WINDOW,
-    forget_failure, journal_cannot_be_saved, release_digest_at,
+    DEFAULT_TRIAL_PERIOD, GoBack, GoBackError, ReleaseList, ReleaseRecord, ReleaseStore,
+    RuntimePaths, Snapshot, TRIAL_FAILURE_WINDOW, forget_failure, journal_cannot_be_saved,
+    kept_release, pin_release, record_store_set_aside, release_digest_at, unpin_release,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -206,49 +207,16 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
             "this executable raises the journal level of the store, and the journal cannot be saved first: {cause}\nThe runtime continues."
         )));
     }
-    if !args.now {
-        // Let the turns that run reach a turn boundary. The runtime holds new
-        // turns back meanwhile, so the wait cannot grow.
-        // The count is only for the message. A runtime whose status this
-        // executable cannot read still restarts, as an upgrade needs.
-        let running = block_on(async { Ok(status_report(&paths).await) })?
-            .runtime
-            .map_or(0, |runtime| runtime.active_agents);
-        if running > 0 {
-            println!(
-                "Waiting for {running} running {} to reach a turn boundary (limit {}).",
-                plural(running),
-                wait_text(args.within)
-            );
-        }
-        let outcome = block_on(async {
-            drain_runtime(&paths, args.within)
-                .await
-                .map_err(session_backend_error)
-        })?;
-        match outcome {
-            DrainOutcome::Drained => {}
-            DrainOutcome::TimedOut { turns_running } => println!(
-                "The limit passed. Interrupting {turns_running} {} that still {}.",
-                plural(turns_running),
-                if turns_running == 1 { "runs" } else { "run" }
-            ),
-            DrainOutcome::Unsupported => println!(
-                "The runtime that runs cannot wait for a turn boundary. Interrupting its turns."
-            ),
-        }
-    }
+    wait_for_a_turn_boundary(&paths, args)?;
     // A person who restarts the runtime with a release asks for that
-    // release: a failure of an earlier trial does not keep it out.
+    // release: a failure of an earlier trial does not keep it out, and a
+    // return to another release ends.
     let own = own_release_digest();
     if let (Some(own), Ok(store)) = (&own, ReleaseStore::for_user()) {
         forget_failure(&paths, &store, own).map_err(session_backend_error)?;
+        unpin_release(&paths, &store).map_err(session_backend_error)?;
     }
-    block_on(async {
-        stop_runtime(&paths).await.map_err(session_backend_error)?;
-        println!("Runtime is stopped.");
-        Ok(())
-    })?;
+    stop(&paths)?;
     ensure_runtime(&workspace, paths.dispatch()).map_err(session_backend_error)?;
     let list = ReleaseList::read(&paths).ok().flatten();
     if let (Some(own), Some(list)) = (&own, &list)
@@ -279,9 +247,61 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
         "Runtime restarted with {}.",
         std::env::current_exe()?.display()
     );
-    if let Some(list) = &list
-        && let (Some(trial), Some(record)) = (&list.trial, list.on_trial())
-    {
+    if let Some(list) = &list {
+        print_trial(list);
+    }
+    Ok(0)
+}
+
+/// Lets the turns that run reach a turn boundary, unless the person asked
+/// for a restart now. The runtime holds new turns back meanwhile, so the
+/// wait cannot grow.
+fn wait_for_a_turn_boundary(paths: &RuntimePaths, args: &RestartArgs) -> Result<(), CliError> {
+    if args.now {
+        return Ok(());
+    }
+    // The count is only for the message. A runtime whose status this
+    // executable cannot read still restarts, as an upgrade needs.
+    let running = block_on(async { Ok(status_report(paths).await) })?
+        .runtime
+        .map_or(0, |runtime| runtime.active_agents);
+    if running > 0 {
+        println!(
+            "Waiting for {running} running {} to reach a turn boundary (limit {}).",
+            plural(running),
+            wait_text(args.within)
+        );
+    }
+    let outcome = block_on(async {
+        drain_runtime(paths, args.within)
+            .await
+            .map_err(session_backend_error)
+    })?;
+    match outcome {
+        DrainOutcome::Drained => {}
+        DrainOutcome::TimedOut { turns_running } => println!(
+            "The limit passed. Interrupting {turns_running} {} that still {}.",
+            plural(turns_running),
+            if turns_running == 1 { "runs" } else { "run" }
+        ),
+        DrainOutcome::Unsupported => println!(
+            "The runtime that runs cannot wait for a turn boundary. Interrupting its turns."
+        ),
+    }
+    Ok(())
+}
+
+fn stop(paths: &RuntimePaths) -> Result<(), CliError> {
+    block_on(async {
+        stop_runtime(paths).await.map_err(session_backend_error)?;
+        println!("Runtime is stopped.");
+        Ok(())
+    })
+}
+
+/// Says that the release that started is on trial, when it is.
+fn print_trial(list: &ReleaseList) {
+    if let (Some(trial), Some(record)) = (&list.trial, list.on_trial()) {
         let period = trial
             .starts_ms
             .last()
@@ -293,7 +313,314 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
             span_text(period)
         );
     }
+}
+
+/// Goes back to the release before the one that serves the store, from its
+/// kept executables. The steps are those of a restart: check, wait for a
+/// turn boundary, stop, start, trial. The same command goes forward again.
+///
+/// The store is pinned to the release, so that a client of another release
+/// starts that release too. When the release cannot read the store because
+/// the journal level went up, the command shows the snapshot and what a
+/// return to it loses, and does nothing more without `--from-snapshot`.
+pub(super) fn run_restart_previous(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
+    let paths = runtime_paths(&shared)?;
+    let store = ReleaseStore::for_user()?;
+    let list = ReleaseList::read(&paths)
+        .map_err(session_backend_error)?
+        .unwrap_or_default();
+    let Some(target) = list.before_current().cloned() else {
+        return Err(session_backend_error(
+            "the store has no release before the one that serves it; there is no release to go back to",
+        ));
+    };
+    let kept = kept_release(&paths, &store, &list, &target.digest);
+    let report = block_on(async { Ok(status_report(&paths).await) })?;
+    if args.check {
+        return print_previous_check(&paths, &report, &target, &kept, args.json);
+    }
+    refuse_inside_a_session()?;
+    let running = matches!(
+        report.status,
+        DaemonStatus::Running | DaemonStatus::Stopping | DaemonStatus::Degraded
+    );
+    let workspace = report.project_root.clone();
+    let name = format!("{} ({})", target.ansi_version, target.short_digest());
+    match kept {
+        Ok(_checked) if args.from_snapshot => Err(usage_error(format!(
+            "release {name} can read the store as it is; --from-snapshot is not necessary and loses journal entries"
+        ))),
+        Ok(checked) => {
+            if running {
+                wait_for_a_turn_boundary(&paths, args)?;
+            }
+            pin_release(&paths, &store, &target.digest).map_err(session_backend_error)?;
+            if !running {
+                println!("Runtime is stopped. The next start uses release {name}.");
+                return Ok(0);
+            }
+            stop(&paths)?;
+            start_pinned(&paths, workspace.as_deref(), &name, &checked.runtime)
+        }
+        Err(GoBackError::JournalLevel { snapshot, .. }) if args.from_snapshot => {
+            let Some(snapshot) = snapshot else {
+                return Err(session_backend_error(format!(
+                    "the store has no snapshot that release {name} can read"
+                )));
+            };
+            let runtime = store
+                .verified_runtime(&target)
+                .map_err(session_backend_error)?;
+            snapshot.verify().map_err(session_backend_error)?;
+            if running {
+                wait_for_a_turn_boundary(&paths, args)?;
+                stop(&paths)?;
+            }
+            let moved = start_from_snapshot(&paths, &store, &target, &runtime, &snapshot)?;
+            println!(
+                "The store as it was is at {}. ansi does not remove it.",
+                moved.display()
+            );
+            if !running {
+                println!("Runtime is stopped. The next start uses release {name} on the snapshot.");
+                return Ok(0);
+            }
+            start_pinned(&paths, workspace.as_deref(), &name, &runtime)
+        }
+        Err(refusal @ GoBackError::JournalLevel { .. }) => {
+            print_what_a_return_loses(&paths, &name, &refusal)?;
+            Ok(1)
+        }
+        Err(refusal) => Err(session_backend_error(format!(
+            "release {name} cannot serve the store: {refusal}"
+        ))),
+    }
+}
+
+/// Starts the runtime of a store that is pinned to a release. The launcher
+/// starts the pinned release from its kept executables.
+fn start_pinned(
+    paths: &RuntimePaths,
+    workspace: Option<&Path>,
+    name: &str,
+    runtime: &Path,
+) -> Result<u8, CliError> {
+    let workspace = workspace
+        .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
+    ensure_runtime(workspace, paths.dispatch()).map_err(session_backend_error)?;
+    println!(
+        "Runtime restarted with release {name} from {}.",
+        runtime.display()
+    );
+    if let Ok(Some(list)) = ReleaseList::read(paths) {
+        print_trial(&list);
+    }
     Ok(0)
+}
+
+/// Moves the store to one side, imports the snapshot into a new store with
+/// the runtime of the release, and pins the release. When the import fails,
+/// the store goes back to its place. Returns where the store was moved to.
+fn start_from_snapshot(
+    paths: &RuntimePaths,
+    store: &ReleaseStore,
+    target: &ReleaseRecord,
+    runtime: &Path,
+    snapshot: &Snapshot,
+) -> Result<std::path::PathBuf, CliError> {
+    let database = paths.dispatch();
+    let mut moved = database.as_os_str().to_owned();
+    moved.push(format!(".before-snapshot-{}", now_ms()));
+    let moved = std::path::PathBuf::from(moved);
+    // SQLite keeps recent writes in files beside the store.
+    let beside = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let files = [
+        (database.to_path_buf(), moved.clone()),
+        (beside(database, "-wal"), beside(&moved, "-wal")),
+        (beside(database, "-shm"), beside(&moved, "-shm")),
+    ];
+    for (from, to) in &files {
+        if from.exists() {
+            std::fs::rename(from, to)?;
+        }
+    }
+    let imported = std::process::Command::new(runtime)
+        .arg("import")
+        .arg(database)
+        .arg(&snapshot.path)
+        .output();
+    let failure = match imported {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(failure) = failure {
+        // Put the store back, over what the failed import left.
+        for (from, to) in &files {
+            let _removed = std::fs::remove_file(from);
+            if to.exists() {
+                std::fs::rename(to, from)?;
+            }
+        }
+        return Err(session_backend_error(format!(
+            "release {} cannot import the snapshot: {failure}\nThe store is in its place again.",
+            target.ansi_version
+        )));
+    }
+    record_store_set_aside(paths, store, &moved).map_err(session_backend_error)?;
+    pin_release(paths, store, &target.digest).map_err(session_backend_error)?;
+    println!(
+        "Release {} imported {} journal entries from {}.",
+        target.ansi_version,
+        snapshot.cursor,
+        snapshot.path.display()
+    );
+    Ok(moved)
+}
+
+/// Shows why a release cannot read the store, the snapshot it can read, and
+/// the journal entries a return to the snapshot loses.
+fn print_what_a_return_loses(
+    paths: &RuntimePaths,
+    name: &str,
+    refusal: &GoBackError,
+) -> Result<(), CliError> {
+    let GoBackError::JournalLevel {
+        store,
+        release,
+        snapshot,
+        ..
+    } = refusal
+    else {
+        return Ok(());
+    };
+    println!(
+        "Release {name} cannot read the store: the store is at journal level {store}, and the release reads up to level {release}."
+    );
+    let Some(snapshot) = snapshot else {
+        println!("The store has no snapshot that the release can read.");
+        return Ok(());
+    };
+    let after = ansi_dispatch::Dispatch::entries_after(paths.dispatch(), snapshot.cursor)
+        .map_err(session_backend_error)?;
+    println!(
+        "Snapshot: {}, with the first {} journal entries.",
+        snapshot.path.display(),
+        snapshot.cursor
+    );
+    println!(
+        "Journal entries after the snapshot: {}. A return to the snapshot loses them.",
+        after.entries
+    );
+    if after.sessions.is_empty() {
+        println!("Sessions with entries after the snapshot: none.");
+    } else {
+        let shown: Vec<&str> = after.sessions.iter().take(20).map(String::as_str).collect();
+        let more = after.sessions.len() - shown.len();
+        println!(
+            "Sessions with entries after the snapshot: {}{}",
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        );
+    }
+    println!(
+        "To start the release on the snapshot: ansi runtime restart --previous --from-snapshot"
+    );
+    println!("The store as it is now then moves to one side. ansi does not remove it.");
+    Ok(())
+}
+
+/// Reports what `restart --previous` would do, and changes nothing.
+fn print_previous_check(
+    paths: &RuntimePaths,
+    report: &StatusReport,
+    target: &ReleaseRecord,
+    kept: &Result<GoBack, GoBackError>,
+    json: bool,
+) -> Result<u8, CliError> {
+    let name = format!("{} ({})", target.ansi_version, target.short_digest());
+    let release = ansi_dispatch::Release {
+        ansi_version: target.ansi_version.clone(),
+        base_epoch: target.base_epoch,
+        projection_epoch: target.projection_epoch,
+        journal_level: target.journal_level,
+    };
+    let layout = if paths.dispatch().exists() {
+        Some(
+            ansi_dispatch::Dispatch::inspect(paths.dispatch())
+                .map_err(|error| session_backend_error(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let effect = layout.as_ref().map(|layout| layout.effect_of(&release));
+    let refusal = kept.as_ref().err().map(ToString::to_string);
+    if json {
+        let check = serde_json::json!({
+            "runtime": {"status": report.status, "ansi_version": report.ansi_version},
+            "release": target,
+            "store": layout,
+            "effect": effect,
+            "refusal": refusal,
+        });
+        println!("{}", serde_json::to_string(&check).map_err(io_error)?);
+        return Ok(u8::from(refusal.is_some()));
+    }
+    println!("Restart check. Nothing is changed.");
+    match &report.ansi_version {
+        Some(version) => println!("Runtime: {}, version {version}", report.status.name()),
+        None => println!("Runtime: {}", report.status.name()),
+    }
+    println!("Release to go back to: {name}");
+    match kept {
+        Ok(checked) => {
+            println!(
+                "Kept executables: {}, checked against their digests",
+                checked
+                    .runtime
+                    .parent()
+                    .unwrap_or(&checked.runtime)
+                    .display()
+            );
+            if effect
+                .as_ref()
+                .is_some_and(|effect| effect.rebuilds_projections)
+            {
+                println!("Projections: built again from the journal");
+            } else {
+                println!("Projections: no change");
+            }
+            if let Some(runtime) = &report.runtime {
+                println!(
+                    "Turns that run: {}. A restart waits for them, up to its limit.",
+                    runtime.active_agents
+                );
+                println!(
+                    "Sessions that wait: {}. They stay parked.",
+                    runtime.active_waits
+                );
+            }
+            println!("Result: release {name} can serve the store. No journal entry is lost.");
+            Ok(0)
+        }
+        Err(refusal @ GoBackError::JournalLevel { .. }) => {
+            print_what_a_return_loses(paths, &name, refusal)?;
+            println!("Result: release {name} cannot serve the store as it is.");
+            Ok(1)
+        }
+        Err(refusal) => {
+            println!("Result: release {name} cannot serve the store: {refusal}");
+            Ok(1)
+        }
+    }
 }
 
 /// What `ansi runtime restart --check` reports. Nothing here is written.
@@ -695,6 +1022,23 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
                 failed.digest.get(..12).unwrap_or(&failed.digest),
                 failed.cause
             )?;
+        }
+    }
+    if let Some(releases) = &report.releases {
+        if let Some(pinned) = releases
+            .pinned
+            .as_deref()
+            .and_then(|digest| releases.record(digest))
+        {
+            writeln!(
+                stdout,
+                "Pinned release: {} ({}). A person went back to it; `ansi runtime restart` ends the pin.",
+                pinned.ansi_version,
+                pinned.short_digest()
+            )?;
+        }
+        for moved in &releases.set_aside {
+            writeln!(stdout, "Store set aside: {}", moved.display())?;
         }
     }
     for snapshot in report.releases.iter().flat_map(|list| &list.snapshots) {

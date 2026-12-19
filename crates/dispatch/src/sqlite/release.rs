@@ -163,6 +163,15 @@ pub struct StoreLayout {
     pub last_release: Option<Release>,
 }
 
+/// Counts the journal entries after a cursor and names their sessions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EntriesAfter {
+    /// Counts the entries.
+    pub entries: u64,
+    /// Lists the sessions the entries belong to, in order.
+    pub sessions: Vec<String>,
+}
+
 /// States what a release does to a store when it starts to serve it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReleaseEffect {
@@ -288,6 +297,48 @@ impl Dispatch {
             journal_level: store_journal_level(&connection)?,
             journal_entries: journal_head_cursor(&connection)?,
             last_release: last_release_in(&connection)?,
+        })
+    }
+
+    /// Counts the journal entries of the store at `path` after `cursor`, and
+    /// lists the sessions that they belong to, without opening the store for
+    /// use. A person who goes back to a snapshot loses these entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] when the file is missing, is not a Dispatch
+    /// store, or cannot be read.
+    pub fn entries_after(
+        path: impl AsRef<Path>,
+        cursor: u64,
+    ) -> Result<EntriesAfter, DispatchError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| database_error("open for inspection", error))?;
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|error| database_error("configure inspection timeout", error))?;
+        let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+        let entries = connection
+            .query_row(
+                "SELECT COUNT(*) FROM journal_entries WHERE cursor > ?1",
+                [cursor],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| database_error("count journal entries", error))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT DISTINCT session_id FROM journal_entries
+                 WHERE cursor > ?1 AND session_id IS NOT NULL ORDER BY session_id",
+            )
+            .map_err(|error| database_error("prepare session read", error))?;
+        let sessions = statement
+            .query_map([cursor], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|error| database_error("read sessions", error))?;
+        Ok(EntriesAfter {
+            entries: u64::try_from(entries).unwrap_or(0),
+            sessions,
         })
     }
 
