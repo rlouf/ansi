@@ -74,7 +74,7 @@ Global flags accepted before subcommands:
 | Command | Purpose |
 |---|---|
 | `ansi runtime serve` | Run the workspace runtime in the foreground (fires schedules and routes events) |
-| `ansi runtime status` | Report whether a runtime is active and what it is running |
+| `ansi runtime status` | Report whether a runtime is active, its ansi version and what it is running |
 | `ansi runtime reload [--json]` | Hot-reload declared agents, event schemas, and schedules without restarting |
 | `ansi runtime stop` | Stop the active runtime (and its VM) |
 | `ansi runtime restart` | Restart an active runtime (apply upgrades or VM setting changes) |

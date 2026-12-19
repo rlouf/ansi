@@ -14,6 +14,8 @@ pub use export::{JOURNAL_EXPORT_FORMAT, JournalExportRecord};
 pub use resources::{MAX_WATCHES, MailScan};
 mod journal;
 mod projection;
+mod release;
+pub use release::{RELEASE_STARTED_EVENT, Release};
 mod resources;
 mod routing;
 mod schema;

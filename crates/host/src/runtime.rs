@@ -529,6 +529,10 @@ impl Runtime {
         let revision_id = Arc::new(Mutex::new(revision.revision_id().to_owned()));
         let mut dispatch = Dispatch::open(database_path)
             .map_err(|error| RuntimeError::new(format!("cannot open native dispatch: {error}")))?;
+        // The release that recovers the store is the release on record.
+        dispatch
+            .record_release(&ansi_dispatch::Release::current(), current_time_ms()?)
+            .map_err(|error| RuntimeError::new(format!("cannot record the release: {error}")))?;
         recover_interrupted_children(&mut dispatch)?;
         recover_open_calls(&mut dispatch)?;
         let plugins = ServiceConfig::for_this_process()
