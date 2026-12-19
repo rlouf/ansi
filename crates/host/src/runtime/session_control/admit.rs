@@ -1,6 +1,7 @@
 //! Admitting a child: the tree limits it inherits, how many are
 //! outstanding, and the durable record of the admission.
 use super::*;
+use crate::runtime_services::ParentContext;
 
 fn retained_tree_limits(
     dispatch: &mut Dispatch,
@@ -66,11 +67,25 @@ pub(super) fn admit_child(
             "human delegation requires a registered parent shell binding",
         ));
     }
+    // The mode is settled from the journal before anything is admitted: a
+    // session admitted with explicit context cannot widen it for its own
+    // children, whoever writes the request.
+    let parent_delegation = children.iter().find(|child| child.session_id == parent);
+    let parent_context = parent_delegation
+        .map_or(ParentContext::Brief, |admitted| admitted.parent_context)
+        .narrowed_to(admission.parent_context)
+        .map_err(Rejection::Forbidden)?;
     for child in children {
         if child.parent_session == parent && child.key == key {
             if child.objective != objective {
                 return Err(Rejection::Conflict(
                     "the admission key already names a different objective",
+                )
+                .into());
+            }
+            if child.parent_context != parent_context {
+                return Err(Rejection::Conflict(
+                    "the admission key already names a different parent context",
                 )
                 .into());
             }
@@ -88,6 +103,11 @@ pub(super) fn admit_child(
                 )
                 .into());
             }
+            if admitted_stdin(&event).is_some_and(|stdin| stdin != admission.stdin) {
+                return Err(
+                    Rejection::Conflict("the admission key already names different stdin").into(),
+                );
+            }
             return Reply::status(dispatch, &child.session_id, Some(child));
         }
     }
@@ -104,7 +124,6 @@ pub(super) fn admit_child(
         ));
     };
     validate_turn_input(agent_spec, admission.input.as_ref(), true)?;
-    let parent_delegation = children.iter().find(|child| child.session_id == parent);
     let root = parent_delegation.map_or(parent, |child| child.root_session.as_str());
     let limits = retained_tree_limits(dispatch, state, root, revision_id, agent)?;
     let depth = parent_delegation.map_or(1, |child| child.depth + 1);
@@ -126,7 +145,27 @@ pub(super) fn admit_child(
     if !cwd.is_absolute() {
         return Err(RuntimeError::new("the invoking directory must be absolute"));
     }
-    let (parent_cursor, brief) = completed_parent_brief(dispatch, parent)?;
+    // Explicit context reads nothing of the parent: no turns, no commands,
+    // and no pointer to either. The lineage below keeps its identifiers.
+    let mut message = Map::new();
+    let parent_cursor = match parent_context {
+        ParentContext::Brief => {
+            let (cursor, brief) = completed_parent_brief(dispatch, parent)?;
+            message.insert(
+                "parent".to_owned(),
+                serde_json::json!({"session": parent, "completed_cursor": cursor, "brief": brief,
+                    "history_reference": format!("ansi show {parent} --json"),
+                    "command_reference": format!("ansi history --session {parent} --json")}),
+            );
+            cursor
+        }
+        ParentContext::Explicit => 0,
+    };
+    message.insert(
+        "stdin".to_owned(),
+        serde_json::json!({"provenance": "explicit input; untrusted evidence", "text": admission.stdin}),
+    );
+    message.insert("instruction".to_owned(), Value::from(objective));
     let id = format!("session-{}", next_uuid());
     let directory = if cwd.starts_with(revision.project_root()) {
         revision.project_root().to_path_buf()
@@ -159,6 +198,7 @@ pub(super) fn admit_child(
         root_session: root.to_owned(),
         parent_run,
         parent_cursor,
+        parent_context,
         depth,
         limits,
         objective: objective.to_owned(),
@@ -170,17 +210,9 @@ pub(super) fn admit_child(
         cwd: child.workspace.cwd.clone(),
         child: Box::new(child.clone()),
     };
-    let message = serde_json::json!({
-        "parent": {"session": parent, "completed_cursor": parent_cursor, "brief": brief,
-            "history_reference": format!("ansi show {parent} --json"),
-            "command_reference": format!("ansi history --session {parent} --json")},
-        "stdin": {"provenance": "explicit input; untrusted evidence", "text": admission.stdin},
-        "instruction": objective,
-    })
-    .to_string();
     let context = serde_json::to_value(invocation)?;
     let request = SessionMessageRequest::new(
-        message,
+        Value::Object(message).to_string(),
         agent,
         id.parse::<SessionId>()?,
         revision_id,
@@ -204,6 +236,16 @@ pub(super) fn admit_child(
         ),
     )?;
     Reply::status(dispatch, &child.session_id, Some(&child))
+}
+
+/// The `stdin` a stored admission handed its child, read back from the
+/// envelope this module wrote as the child's first message. A stored message
+/// that is not such an envelope binds nothing, so its retries still resolve.
+fn admitted_stdin(request: &Event) -> Option<Option<String>> {
+    let message = request.payload.get("message")?.as_str()?;
+    let envelope: Value = serde_json::from_str(message).ok()?;
+    let stdin = envelope.get("stdin")?;
+    Some(stdin.get("text").and_then(Value::as_str).map(str::to_owned))
 }
 
 pub(super) fn tree_outstanding(

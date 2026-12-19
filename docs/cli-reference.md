@@ -47,6 +47,13 @@ Global flags accepted before subcommands:
 | `ansi wait SESSION` | Wait for the latest turn to complete and print its answer |
 | `ansi cancel SESSION [--cascade]` | Cancel active work (use `--cascade` to include child sessions) |
 
+`ansi spawn` starts a session with no parent. A prompt sent to the background
+from a shell (`ansi 'PROMPT' &`) becomes a child of a shell bound for that
+job. The CLI keeps the default parent brief for it, and that brief is empty
+because the new shell has no turns or commands. An agent or an application
+chooses what a child is told with `parent_context`. See
+[what a child is told of its parent](../spec/namespace-v1.md#what-a-child-is-told-of-its-parent).
+
 ## Workspace, Models & Plugins
 
 | Command | Purpose |

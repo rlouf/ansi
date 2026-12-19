@@ -368,6 +368,7 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
             root_session: "session-root".to_owned(),
             parent_run: None,
             parent_cursor: 0,
+            parent_context: ansi_session::delegation::ParentContext::Brief,
             depth: 2,
             limits: Default::default(),
             objective: "Comment on REM-1.".to_owned(),

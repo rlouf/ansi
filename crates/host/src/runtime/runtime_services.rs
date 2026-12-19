@@ -9,7 +9,8 @@
 
 use ansi_session::delegation;
 pub use delegation::{
-    ChildWorkspace, Delegation, TreeLimits, delegation_of, delegations, session_status,
+    ChildWorkspace, Delegation, ParentContext, TreeLimits, delegation_of, delegations,
+    session_status,
 };
 
 use ansi_frontend::lifecycle;

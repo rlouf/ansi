@@ -52,6 +52,10 @@ scope, projection rebuild, multi-session waits and parent loss. See
 named-run precedence, retries, nested trees, cutoff and unrelated siblings.
 [children.rs](../../crates/host/src/runtime/tests/children.rs) tests admission
 between durable cancellation and the worker receiving its signal.
+[parent_context.rs](../../crates/host/src/runtime/tests/parent_context.rs)
+puts markers in a parent's turns and commands. It checks what a child is
+handed, stores and can read of itself, across retries, a restart and nested
+admission.
 
 ## Parking and delivery
 

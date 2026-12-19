@@ -47,7 +47,7 @@ parameter keeps the bare flag and the runtime option automatically falls back to
 | `context/status`, `context/pins` | — | Read-only tab-separated summaries of prepared context and active pins |
 | `context/{compact,restore,pin,unpin}` | `.actions/context/{op}` | Working-memory mutations (synchronous; unmounted when `context_vm` is disabled) |
 | `events/{publish,wait,cancel}` | `.actions/events/{op}` | Stage downstream events, waits, and cancellations (synchronous). `wait` takes `type`, optional `fields` (exact equality on top-level payload keys), optional `where` (a subscription payload filter: dotted paths, lists of alternatives, and the `not`, `exists`, `glob`, `prefix`, and `contains` operators), and an optional `deadline`. In place of `type` it takes `any` or `all`: a list of up to 16 arms, each with its own `type`, `where` and `fields`, or `{"child": "<name or id>"}` for a child session, or `{"children": "all"}` for every child still working. A turn stages at most one wait. `wait` also takes `mail`, see section 7 |
-| `sessions/{spawn,send,cancel}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends) |
+| `sessions/{spawn,send,cancel}` | `.actions/sessions/{op}` | Create and steer child sessions (synchronous; raw `sessions/new` and `sessions/{id}/ctl` remain for frontends). `spawn` takes `parent_context`, see section 5 |
 
 The entire trusted root namespace remains unchanged from `ansi-namespace-v0`.
 
@@ -82,6 +82,54 @@ journal readers afterwards. Input is not inherited, and keyed retries
 with different input are refused. The existing `turns/N/input` text file
 retains its meaning. Input contracts are discoverable from the root
 `status` document in `project.agents[].input`.
+
+### What a child is told of its parent
+
+The child `spawn` action and the `sessions/new` control MAY carry
+`parent_context`, either `"brief"` or `"explicit"`. The runtime writes the
+child's first message as a JSON envelope. It always holds `instruction`,
+the objective, and `stdin`, an object with `provenance` and `text`.
+
+* `"brief"` adds a `parent` object to the envelope. It names the parent
+  session and carries up to three of its latest completed turns, each side
+  cut at 1,000 characters, and up to ten commands a person ran in the parent
+  or its descendants. It also gives the `ansi show` and `ansi history`
+  commands that read the rest.
+* `"explicit"` adds nothing. The child is told the objective, `stdin` and
+  `input`. The runtime reads no parent turn or command for the admission.
+
+When the field is absent, the child takes the mode of the admitting
+session: `"explicit"` when that session was itself admitted with it, and
+`"brief"` otherwise. A session admitted with `"explicit"` cannot admit a
+child with `"brief"`. The runtime refuses that admission on both
+attachments, for trusted clients and for guests. Narrowing from `"brief"`
+to `"explicit"` is always allowed. An unknown value is refused before
+anything is admitted.
+
+| Entry point | Mode when nothing is said | To choose |
+| --- | --- | --- |
+| `ansi 'PROMPT' &` from a shell | `brief`. The job's parent is a shell bound for it, so the brief has no turns or commands | Not selectable |
+| `sessions/spawn` in an agent's namespace | The session's own mode | `--parent-context explicit` |
+| `sessions/new` on either attachment | The admitting session's mode | `"parent_context"` in the record |
+
+The runtime records the mode in the child's immutable
+`session.message.requested` event at `payload.context.delegation.parent_context`
+and repeats it in the child's `status` and `config.json`. A brief is
+recorded by leaving the field out, so requests stored by earlier runtimes
+read as `"brief"`. Both modes keep the parent, root and run identifiers in
+that record. Lifecycle, cancellation, tree limits and audit use them.
+
+A keyed retry returns the admitted child only when the objective, the mode,
+`input` and `stdin` all match. Any difference is refused and nothing is
+queued. The runtime compares the mode the retry resolves to, so a retry that
+omits the field matches only while the default still resolves to the stored
+mode. The record is read from the journal, so the same rules hold after a
+restart.
+
+The mode limits what the runtime hands over and what the child's own session
+files hold. It does not isolate the child. A child whose shell can run the
+host's `ansi` command, or reach the root attachment, can still read any
+session. Run such a child in a sandboxed shell when it must not.
 
 ## 6. Session result
 
@@ -162,7 +210,8 @@ Show reads the status document directly. Send and cancel return session
 summaries immediately after processing the command. Send also returns a
 queued receipt with turn number, event, queue item and run IDs. Missing
 text, an invalid field type or reuse of a key with changed input fails.
-The admission reply does not wait for a model answer.
+The admission reply does not wait for a model answer. The `explicit_admit`
+example is an admission that selects its input and omits the parent brief.
 
 Run `scripts/dev protocol` twice to validate the examples against the Rust
 types, the live tree and the SDK. Review path changes against the version
@@ -183,7 +232,7 @@ The v1 tree classifies both snapshots and streams as files.
 | `S/status` | show | Session summary, including waiting status when parked |
 | `S/ctl` | send, cancel | Summary, plus a queued receipt for send |
 | `S/ctl` | name, fork, bind, command | Session and name, new session ID, session and workspace, or event ID and insertion flag |
-| `S/sessions/new` or `sessions/new` on a session attachment | admit | Child path as a line of text. The parent comes from the attachment or directory |
+| `S/sessions/new` or `sessions/new` on a session attachment | admit | Child path as a line of text. The parent comes from the attachment or directory. `parent_context` selects what the child is told of it, see section 5 |
 | `S/config.json`, `S/session.json` | read | Configuration and activity records |
 | `S/events`, `S/progress`, `T/progress` | stream | Event or progress records. Durable events carry a cursor |
 | `S/result`, `T/answer` | blocking stream | Session or turn answer under section 6 |
