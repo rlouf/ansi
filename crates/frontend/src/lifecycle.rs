@@ -29,11 +29,10 @@ pub use paths::RuntimePaths;
 pub use paths::{prepare_socket_dir, runtime_dir};
 pub use releases::{
     CLI_EXECUTABLE, DEFAULT_TRIAL_PERIOD, ExecutableRecord, FailedRelease, GoBack, GoBackError,
-    RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, Snapshot,
-    StartDecision, Started, TRIAL_FAILURE_LIMIT, TRIAL_FAILURE_WINDOW, Trial, TrialFailure,
-    VmFileRecord, data_dir, journal_cannot_be_saved, kept_release, make_permanent,
-    permanent_release, record_clean_stop, record_failed_start, record_start,
-    record_store_set_aside, record_unhealthy, release_digest_at, release_to_serve,
+    RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, StartDecision,
+    Started, TRIAL_FAILURE_LIMIT, TRIAL_FAILURE_WINDOW, Trial, TrialFailure, VmFileRecord,
+    data_dir, kept_release, make_permanent, permanent_release, record_clean_stop,
+    record_failed_start, record_start, record_unhealthy, release_digest_at, release_to_serve,
     running_release_digest, select_release,
 };
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};

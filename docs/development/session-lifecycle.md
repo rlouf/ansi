@@ -68,7 +68,7 @@ admitted with. No session changes state, and the runtime process is the same.
 | --- | --- | --- |
 | Drain | Starts no new turn, except a delegated turn whose parent turn runs. The drain is a state of the process: it ends at its end time or with the process | Running turns reach their boundaries. Queued work stays queued |
 | Stop | Stops when no turn runs, or at the limit of the wait | A turn that still runs is interrupted. It is not executed again |
-| Start | With the lease held and before it opens the store: records its release, decides whether it serves, and saves the journal when its journal level is above the level of the store. Then it opens the store, rebuilds the projections when the epoch differs, and recovers interrupted work | A parked session stays parked on the same wait. Queued work is claimed one time |
+| Start | With the lease held and before it opens the store: records its release and decides whether it serves. Then it opens the store, rebuilds the projections when the epoch differs, and recovers interrupted work | A parked session stays parked on the same wait. Queued work is claimed one time |
 | Trial | Checks its health every two seconds and becomes permanent at the end of the trial period | No difference |
 
 The store decides which release serves it. The release list names the serving

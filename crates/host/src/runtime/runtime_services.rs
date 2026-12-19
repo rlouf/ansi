@@ -17,10 +17,9 @@ pub use lifecycle::{
     DEFAULT_TRIAL_PERIOD, FailedRelease, GoBack, GoBackError, ReleaseError, ReleaseList,
     ReleaseRecord, ReleaseStore, RuntimeLease, RuntimeLifecycleError, RuntimeLifecycleErrorKind,
     RuntimeMetadata, RuntimeOwnerMode, RuntimePaths, RuntimePhase, RuntimeSocketDisposition,
-    RuntimeSocketReconciliation, Snapshot, StartDecision, Started, Trial, TrialFailure,
-    journal_cannot_be_saved, kept_release, make_permanent, permanent_release, record_clean_stop,
-    record_failed_start, record_start, record_store_set_aside, record_unhealthy, release_digest_at,
-    release_to_serve, running_release_digest, select_release,
+    RuntimeSocketReconciliation, StartDecision, Started, Trial, TrialFailure, kept_release,
+    make_permanent, permanent_release, record_clean_stop, record_failed_start, record_start,
+    record_unhealthy, release_digest_at, release_to_serve, running_release_digest, select_release,
 };
 pub(crate) use lifecycle::{prepare_socket_dir, runtime_dir};
 

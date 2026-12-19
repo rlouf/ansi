@@ -22,9 +22,8 @@
 //! that starts the runtime comes from. Only a person who restarts the
 //! runtime changes it. New executables on the disk change nothing.
 //!
-//! A release that raises the journal level of a store first saves the
-//! journal, as a snapshot in the state directory. An older release cannot
-//! read the store after that, so the snapshot is the way back.
+//! A release cannot read a store that is above its journal level. Such a
+//! release is not a release to go back to, and the refusal says why.
 //!
 //! A start of the release on trial fails when the runtime exits before it is
 //! ready, ends without a clean stop, or is not healthy. The start that
@@ -61,7 +60,6 @@ pub const TRIAL_FAILURE_LIMIT: usize = 3;
 /// The time in which [`TRIAL_FAILURE_LIMIT`] failed starts make a release
 /// fail its trial.
 pub const TRIAL_FAILURE_WINDOW: Duration = Duration::from_secs(600);
-const SNAPSHOT_DIRECTORY_NAME: &str = "snapshots";
 const STORE_LOCK_NAME: &str = ".lock";
 const STORE_HOLDERS_NAME: &str = "stores";
 
@@ -241,59 +239,6 @@ pub struct FailedRelease {
     pub cause: String,
 }
 
-/// Describes a snapshot of the journal, saved before a release raised the
-/// journal level of the store. It is a verified journal export, as `ansi
-/// runtime journal export` writes it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Snapshot {
-    /// Names the file.
-    pub path: PathBuf,
-    /// Carries the BLAKE3 digest of the file, in hexadecimal.
-    pub digest: String,
-    /// Carries the cursor of the last journal entry in the snapshot.
-    pub cursor: u64,
-    /// Carries the journal level of the store when the snapshot was saved.
-    /// A release that reads up to this level can read the snapshot.
-    pub journal_level: i64,
-    /// Carries the digest of the release that raised the level.
-    pub for_release: String,
-    /// Carries the journal level that release writes.
-    pub for_level: i64,
-    /// Says when the snapshot was saved, in Unix milliseconds.
-    pub saved_at_ms: i64,
-}
-
-impl Snapshot {
-    /// Checks the file of the snapshot against the digest on record. Call
-    /// this before a release starts from the snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReleaseError::Missing`] when the file is absent and
-    /// [`ReleaseError::Damaged`] when it does not have the digest on record.
-    pub fn verify(&self) -> Result<(), ReleaseError> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ReleaseError::Missing {
-                    path: self.path.clone(),
-                });
-            }
-            Err(error) => return Err(ReleaseError::io(&self.path, error)),
-        };
-        let (actual, _size) =
-            digest_of(&mut file).map_err(|error| ReleaseError::io(&self.path, error))?;
-        if actual != self.digest {
-            return Err(ReleaseError::Damaged {
-                path: self.path.clone(),
-                expected: self.digest.clone(),
-                actual,
-            });
-        }
-        Ok(())
-    }
-}
-
 /// Says what a release does when it starts on a store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StartDecision {
@@ -353,17 +298,11 @@ pub struct ReleaseList {
     /// Describes the release that failed its trial.
     #[serde(default)]
     pub failed: Option<FailedRelease>,
-    /// Describes the snapshots of the journal that the store keeps.
-    #[serde(default)]
-    pub snapshots: Vec<Snapshot>,
     /// Says that the start before of the serving release failed, so the
     /// next start uses the permanent release. The start of the permanent
     /// release ends it.
     #[serde(default)]
     pub go_back_due: bool,
-    /// Names the stores that a return to a snapshot moved to one side.
-    #[serde(default)]
-    pub set_aside: Vec<PathBuf>,
     /// Describes the releases that this list names.
     #[serde(default)]
     pub releases: Vec<ReleaseRecord>,
@@ -641,46 +580,6 @@ impl ReleaseList {
         ];
         self.releases
             .retain(|known| named.iter().flatten().any(|digest| *digest == known.digest));
-    }
-
-    /// Returns the newest snapshot that a release at `journal_level` can
-    /// read.
-    #[must_use]
-    pub fn snapshot_for(&self, journal_level: i64) -> Option<&Snapshot> {
-        self.snapshots
-            .iter()
-            .filter(|snapshot| snapshot.journal_level <= journal_level)
-            .max_by_key(|snapshot| snapshot.cursor)
-    }
-
-    /// Removes from the list the snapshots that no release needs, and
-    /// returns them. A snapshot is needed while the permanent release or
-    /// the previous release reads only up to its level, and while the
-    /// release that raised the level is permanent or on trial. Thus a
-    /// snapshot stays until the release that raised the level is permanent
-    /// and one more release has replaced it.
-    fn take_unneeded_snapshots(&mut self) -> Vec<Snapshot> {
-        let levels: Vec<i64> = [self.permanent(), self.previous()]
-            .into_iter()
-            .flatten()
-            .map(|record| record.journal_level)
-            .collect();
-        let current = [
-            self.permanent.clone(),
-            self.trial.as_ref().map(|trial| trial.digest.clone()),
-        ];
-        let (needed, unneeded) =
-            std::mem::take(&mut self.snapshots)
-                .into_iter()
-                .partition(|snapshot| {
-                    levels.iter().any(|level| *level <= snapshot.journal_level)
-                        || current
-                            .iter()
-                            .flatten()
-                            .any(|digest| *digest == snapshot.for_release)
-                });
-        self.snapshots = needed;
-        unneeded
     }
 
     fn digests(&self) -> Vec<&str> {
@@ -1238,118 +1137,9 @@ fn change_trial(
     if !change(&mut list) {
         return Ok(false);
     }
-    let unneeded = list.take_unneeded_snapshots();
     list.write(paths)?;
-    remove_snapshot_files(&unneeded);
     store.remove_unheld(paths.state_dir(), &list.digests())?;
     Ok(true)
-}
-
-fn remove_snapshot_files(snapshots: &[Snapshot]) {
-    for snapshot in snapshots {
-        let _removed = fs::remove_file(&snapshot.path);
-    }
-}
-
-/// Returns the layout of the store when `release` raises its journal level:
-/// the store exists, has entries, and is below the level of the release.
-fn level_increase(
-    paths: &RuntimePaths,
-    release: &ansi_dispatch::Release,
-) -> Option<ansi_dispatch::StoreLayout> {
-    if !paths.dispatch().exists() {
-        return None;
-    }
-    let layout = ansi_dispatch::Dispatch::inspect(paths.dispatch()).ok()?;
-    (layout.base_epoch == release.base_epoch
-        && layout.journal_entries > 0
-        && release.journal_level > layout.journal_level)
-        .then_some(layout)
-}
-
-/// Says why the journal of the store cannot be saved, when `release` raises
-/// its journal level. A launcher asks this before it stops the runtime that
-/// runs, so that a store with a journal that does not verify keeps its
-/// runtime. Nothing is written.
-#[must_use]
-pub fn journal_cannot_be_saved(
-    paths: &RuntimePaths,
-    release: &ansi_dispatch::Release,
-) -> Option<String> {
-    level_increase(paths, release)?;
-    ansi_dispatch::Dispatch::export_journal_from(paths.dispatch(), &mut io::sink())
-        .err()
-        .map(|error| error.to_string())
-}
-
-/// Writes what passes through to a file and to a digest.
-struct DigestWriter {
-    file: io::BufWriter<File>,
-    hasher: blake3::Hasher,
-}
-
-impl Write for DigestWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = self.file.write(bytes)?;
-        self.hasher.update(&bytes[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-/// Saves the journal of the store in the state directory, before the
-/// release with `digest` raises its journal level. The caller has the
-/// runtime lease, so no entry is added during the export.
-fn save_snapshot(
-    paths: &RuntimePaths,
-    layout: &ansi_dispatch::StoreLayout,
-    release: &ansi_dispatch::Release,
-    digest: &str,
-    now_ms: i64,
-) -> Result<Snapshot, ReleaseError> {
-    let directory = paths.state_dir().join(SNAPSHOT_DIRECTORY_NAME);
-    fs::create_dir_all(&directory).map_err(|error| ReleaseError::io(&directory, error))?;
-    let name = format!(
-        "journal-{}-level-{}.jsonl",
-        layout.journal_entries, layout.journal_level
-    );
-    let path = directory.join(&name);
-    let temporary = directory.join(format!(".{name}.tmp"));
-    let saved = (|| {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        let mut writer = DigestWriter {
-            file: io::BufWriter::new(file),
-            hasher: blake3::Hasher::new(),
-        };
-        let entries = ansi_dispatch::Dispatch::export_journal_from(paths.dispatch(), &mut writer)
-            .map_err(io::Error::other)?;
-        let file = writer.file.into_inner().map_err(io::Error::other)?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)?;
-        File::open(&directory)?.sync_all()?;
-        Ok::<_, io::Error>((entries, writer.hasher.finalize().to_hex().to_string()))
-    })();
-    let (entries, file_digest) = saved.map_err(|error| {
-        let _cleanup = fs::remove_file(&temporary);
-        ReleaseError::io(&path, error)
-    })?;
-    Ok(Snapshot {
-        path,
-        digest: file_digest,
-        cursor: entries as u64,
-        journal_level: layout.journal_level,
-        for_release: digest.to_owned(),
-        for_level: release.journal_level,
-        saved_at_ms: now_ms,
-    })
 }
 
 /// Records that a runtime of the release with `digest` exited before it was
@@ -1420,9 +1210,6 @@ pub enum GoBackError {
         release: i64,
         /// Carries the ansi version of the release.
         ansi_version: String,
-        /// Names the snapshot of the journal that the release can read,
-        /// when the store has one.
-        snapshot: Option<Box<Snapshot>>,
     },
     /// The store cannot be inspected.
     Store(String),
@@ -1437,22 +1224,10 @@ impl fmt::Display for GoBackError {
                 store,
                 release,
                 ansi_version,
-                snapshot,
-            } => {
-                write!(
-                    formatter,
-                    "the store is at journal level {store}; release {ansi_version} reads up to level {release}"
-                )?;
-                match snapshot {
-                    Some(snapshot) => write!(
-                        formatter,
-                        "; a snapshot of the journal from before the change, with its first {} entries, is at {}",
-                        snapshot.cursor,
-                        snapshot.path.display()
-                    ),
-                    None => Ok(()),
-                }
-            }
+            } => write!(
+                formatter,
+                "the store is at journal level {store}; release {ansi_version} reads up to level {release}"
+            ),
             Self::Store(detail) => write!(formatter, "the store cannot be read: {detail}"),
         }
     }
@@ -1605,10 +1380,6 @@ pub fn kept_release(
             return Err(GoBackError::JournalLevel {
                 store: layout.journal_level,
                 release: record.journal_level,
-                snapshot: list
-                    .snapshot_for(record.journal_level)
-                    .cloned()
-                    .map(Box::new),
                 ansi_version: record.ansi_version,
             });
         }
@@ -1672,24 +1443,6 @@ pub fn select_release(
     Ok(true)
 }
 
-/// Records that a return to a snapshot moved a store to one side, at
-/// `moved`. The file stays on the disk until a person removes it.
-///
-/// # Errors
-///
-/// Returns [`ReleaseError::Io`] when the release list or the release store
-/// cannot be read or written.
-pub fn record_store_set_aside(
-    paths: &RuntimePaths,
-    store: &ReleaseStore,
-    moved: &Path,
-) -> Result<(), ReleaseError> {
-    let _lock = store.lock()?;
-    let mut list = ReleaseList::read(paths)?.unwrap_or_default();
-    list.set_aside.push(moved.to_path_buf());
-    list.write(paths)
-}
-
 /// Returns the digest of the release this process runs from: the runtime
 /// executable of this process and the `ansi` executable beside it.
 ///
@@ -1746,32 +1499,7 @@ fn record_start_of(
             ReleaseList::default()
         }
     };
-    let mut decision = list.admit(&digest, &release.ansi_version, now_ms);
-    // A release that raises the journal level saves the journal first. A
-    // release that cannot save it does not serve the store.
-    if decision == StartDecision::Serve
-        && let Some(layout) = level_increase(paths, release)
-    {
-        match save_snapshot(paths, &layout, release, &digest, now_ms) {
-            Ok(snapshot) => {
-                list.snapshots.retain(|known| known.path != snapshot.path);
-                list.snapshots.push(snapshot);
-            }
-            Err(error) => {
-                // A release that cannot save the journal has a failed start,
-                // or it serves a store that has no release to go back to.
-                let cause = format!(
-                    "the journal cannot be saved before its level goes from {} to {}: {error}",
-                    layout.journal_level, release.journal_level
-                );
-                decision = if list.permanent.is_some() {
-                    list.fail_start(&digest, &release.ansi_version, cause, now_ms)
-                } else {
-                    StartDecision::GoBack { cause }
-                };
-            }
-        }
-    }
+    let decision = list.admit(&digest, &release.ansi_version, now_ms);
     if decision == StartDecision::Serve {
         let (kept, keep_error) = match store.keep(&digest, sources, paths.state_dir()) {
             Ok(directory) => (Some(directory), None),
@@ -1799,9 +1527,7 @@ fn record_start_of(
         };
         list.started(record, now_ms, trial_period);
     }
-    let unneeded = list.take_unneeded_snapshots();
     list.write(paths)?;
-    remove_snapshot_files(&unneeded);
     store.remove_unheld(paths.state_dir(), &list.digests())?;
     let trial = list
         .trial
@@ -1936,40 +1662,6 @@ mod tests {
 
         fn list(&self) -> ReleaseList {
             ReleaseList::read(&self.paths).unwrap().unwrap()
-        }
-
-        /// Gives the store a journal with `entries` entries at the journal
-        /// level of this build.
-        fn write_journal(&self, entries: usize) {
-            let mut dispatch = ansi_dispatch::Dispatch::open(self.paths.dispatch()).unwrap();
-            for entry in 0..entries {
-                let release = ansi_dispatch::Release {
-                    ansi_version: format!("0.0.{entry}"),
-                    ..ansi_dispatch::Release::current()
-                };
-                assert!(dispatch.record_release(&release, 1).unwrap());
-            }
-        }
-
-        /// A person restarts the runtime with the installed release, as a
-        /// release that writes a journal level one above this build.
-        fn start_at_the_next_level(&self, version: &str, now_ms: i64) -> Started {
-            self.select();
-            let release = ansi_dispatch::Release {
-                ansi_version: version.to_owned(),
-                journal_level: ansi_dispatch::JOURNAL_LEVEL + 1,
-                ..ansi_dispatch::Release::current()
-            };
-            record_start_of(
-                &self.paths,
-                &self.store,
-                &release,
-                &mut self.sources(),
-                None,
-                DEFAULT_TRIAL_PERIOD,
-                now_ms,
-            )
-            .unwrap()
         }
 
         /// A person restarts with the installed release and no trial period,
@@ -2533,176 +2225,6 @@ mod tests {
         // One file is gone: the environment is left as it is.
         go_back.record.vm[3].path = fixture.bin("absent.raw");
         assert_eq!(go_back.vm_environment(), vec![]);
-    }
-
-    #[test]
-    fn a_release_that_raises_the_journal_level_saves_the_journal_first() {
-        let (fixture, _release_a) = with_b_installed();
-        fixture.write_journal(3);
-        let level = ansi_dispatch::JOURNAL_LEVEL;
-
-        let started = fixture.start_at_the_next_level("2.0.0", 2_000);
-
-        assert_eq!(started.decision, StartDecision::Serve);
-        let digest_b = started.list.trial.clone().unwrap().digest;
-        let [snapshot] = started.list.snapshots.as_slice() else {
-            panic!("one snapshot: {:?}", started.list.snapshots);
-        };
-        assert_eq!(
-            snapshot.path,
-            fixture
-                .paths
-                .state_dir()
-                .join(format!("snapshots/journal-3-level-{level}.jsonl"))
-        );
-        assert_eq!(
-            (snapshot.cursor, snapshot.journal_level, snapshot.for_level),
-            (3, level, level + 1)
-        );
-        assert_eq!(
-            (snapshot.for_release.as_str(), snapshot.saved_at_ms),
-            (digest_b.as_str(), 2_000)
-        );
-        let bytes = fs::read(&snapshot.path).unwrap();
-        assert_eq!(snapshot.digest, blake3::hash(&bytes).to_hex().as_str());
-        assert!(snapshot.verify().is_ok());
-        let damaged = Snapshot {
-            digest: "0".repeat(64),
-            ..snapshot.clone()
-        };
-        assert!(matches!(
-            damaged.verify(),
-            Err(ReleaseError::Damaged { .. })
-        ));
-        assert_eq!(started.list.snapshot_for(level), Some(snapshot));
-        assert_eq!(started.list.snapshot_for(level - 1), None);
-
-        // An import of the snapshot into an empty store gives the journal
-        // from before the change.
-        let before = ansi_dispatch::Dispatch::open(fixture.paths.dispatch())
-            .unwrap()
-            .head()
-            .unwrap();
-        let restored = fixture.directory.path().join("restored.sqlite");
-        let mut dispatch = ansi_dispatch::Dispatch::open(&restored).unwrap();
-        assert_eq!(dispatch.import_journal(&mut bytes.as_slice()).unwrap(), 3);
-        assert_eq!(dispatch.head().unwrap(), before);
-
-        // The release ends before it wrote at the new level and starts
-        // again: one snapshot, saved again.
-        assert!(record_clean_stop(&fixture.paths, &fixture.store, &digest_b).unwrap());
-        let again = fixture.start_at_the_next_level("2.0.0", 3_000);
-        assert_eq!(again.list.snapshots.len(), 1);
-        assert_eq!(again.list.snapshots[0].saved_at_ms, 3_000);
-    }
-
-    #[test]
-    fn a_start_that_does_not_raise_the_journal_level_saves_no_snapshot() {
-        let (fixture, _release_a) = with_b_installed();
-        fixture.write_journal(3);
-
-        let started = fixture.restart("1.1.0", 2_000);
-
-        assert_eq!(started.decision, StartDecision::Serve);
-        assert_eq!(started.list.snapshots, vec![]);
-        assert!(!fixture.paths.state_dir().join("snapshots").exists());
-        assert_eq!(
-            journal_cannot_be_saved(&fixture.paths, &ansi_dispatch::Release::current()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_release_that_cannot_save_the_journal_does_not_serve_the_store() {
-        let (fixture, release_a) = with_b_installed();
-        fixture.write_journal(3);
-        // A file is where the directory of the snapshots must be.
-        fs::write(fixture.paths.state_dir().join("snapshots"), "in the way").unwrap();
-        let level = ansi_dispatch::JOURNAL_LEVEL;
-
-        let started = fixture.start_at_the_next_level("2.0.0", 2_000);
-
-        let cause = go_back_cause(&started);
-        assert!(
-            cause.starts_with(&format!(
-                "the journal cannot be saved before its level goes from {level} to {}: ",
-                level + 1
-            )),
-            "{cause}"
-        );
-        // The release did not start: it has no record and no trial period.
-        assert_eq!(started.list.trial.as_ref().unwrap().until_ms, 0);
-        assert_eq!(started.list.snapshots, vec![]);
-        assert_eq!(started.list.releases.len(), 1);
-        // It is a failed start of the serving release.
-        assert_eq!(started.list.failures.len(), 1);
-        // The release that served the store serves it again.
-        assert_eq!(
-            release_to_serve(&fixture.paths, &fixture.store)
-                .unwrap()
-                .record,
-            release_a
-        );
-    }
-
-    #[test]
-    fn a_snapshot_stays_until_one_more_release_replaces_the_release_that_raised_the_level() {
-        let (fixture, release_a) = with_b_installed();
-        fixture.write_journal(3);
-        let level = ansi_dispatch::JOURNAL_LEVEL;
-        let digest_b = fixture
-            .start_at_the_next_level("2.0.0", 2_000)
-            .list
-            .trial
-            .unwrap()
-            .digest;
-        let snapshot = fixture.list().snapshots[0].path.clone();
-
-        // The permanent release cannot read the store any more. The refusal
-        // names the snapshot.
-        {
-            let mut dispatch = ansi_dispatch::Dispatch::open(fixture.paths.dispatch()).unwrap();
-            let raised = ansi_dispatch::Release {
-                journal_level: level + 1,
-                ..ansi_dispatch::Release::current()
-            };
-            // Stand for release B at its own level: this build cannot open
-            // the store after this entry, so write it through an open that
-            // precedes it.
-            dispatch.record_release(&raised, 2).unwrap();
-        }
-        let list = fixture.list();
-        let refused =
-            kept_release(&fixture.paths, &fixture.store, &list, &release_a.digest).unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            format!(
-                "the store is at journal level {}; release 1.0.0 reads up to level {level}; a snapshot of the journal from before the change, with its first 3 entries, is at {}",
-                level + 1,
-                snapshot.display()
-            )
-        );
-
-        // B becomes permanent: A is the previous release, and the snapshot
-        // stays.
-        assert!(make_permanent(&fixture.paths, &fixture.store, &digest_b).unwrap());
-        assert_eq!(fixture.list().previous(), Some(&release_a));
-        assert_eq!(fixture.list().snapshots.len(), 1);
-        assert!(snapshot.exists());
-
-        // One more release replaces B: no release that the list names reads
-        // only the old level, and the snapshot goes.
-        fixture.install("C");
-        let digest_c = fixture
-            .start_at_the_next_level("2.1.0", 5_000)
-            .list
-            .trial
-            .unwrap()
-            .digest;
-        assert!(snapshot.exists());
-        assert!(make_permanent(&fixture.paths, &fixture.store, &digest_c).unwrap());
-        assert_eq!(fixture.list().snapshots, vec![]);
-        assert!(!snapshot.exists());
     }
 
     #[test]

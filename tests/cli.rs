@@ -2875,13 +2875,6 @@ fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
     assert_eq!(list.previous, Some(record_a.digest.clone()));
     assert_eq!(releases.sessions(release_b).len(), 2);
 
-    // A release that can read the store does not start from a snapshot.
-    let refused = releases.run(
-        release_b,
-        &["runtime", "restart", "--previous", "--from-snapshot"],
-    );
-    assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
-
     // A restart with the serving release changes nothing in the list.
     let restart = releases.run(release_b, &["runtime", "restart"]);
     assert!(restart.status.success(), "{}", stderr_of(&restart));
@@ -2894,191 +2887,57 @@ fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
 }
 
 #[test]
-fn restart_previous_shows_what_a_return_to_a_snapshot_loses_and_starts_from_it() {
+fn restart_previous_refuses_a_release_that_cannot_read_the_store() {
     use ansi_dispatch::{Dispatch, JOURNAL_LEVEL, Release};
-    let server = FakeServer::new(vec![
-        assistant_stream("Before the snapshot."),
-        assistant_stream("After the snapshot."),
-    ]);
-    let workspace = Workspace::new(&server);
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    // No trial: a release is permanent as soon as it starts.
     workspace.set_trial_seconds(0);
     let releases = Releases::new(&workspace);
     let directory = tempfile::tempdir().unwrap();
     let release_b = another_release(&directory.path().join("b"), "B");
     let release_b = release_b.as_path();
     let version = env!("CARGO_PKG_VERSION");
-    let database = releases.paths.dispatch();
 
     releases.start(Releases::this_build());
-    assert_eq!(
-        releases.ask(release_b, "first question"),
-        "Before the snapshot.\n"
-    );
-    let before = releases.sessions(release_b);
     let restart = releases.run(release_b, &["runtime", "restart"]);
     assert!(restart.status.success(), "{}", stderr_of(&restart));
-    let record_a = releases.list().previous().unwrap().clone();
+    releases.stop(release_b);
+    let before = releases.list();
+    let record_a = before.previous().unwrap().clone();
     let name_a = format!("{version} ({})", record_a.short_digest());
-    releases.stop(release_b);
 
-    // Release B stands for a release that raises the journal level. It saved
-    // the journal when it started: here the test writes that snapshot and
-    // its record, as the release would.
-    let snapshot = releases
-        .paths
-        .state_dir()
-        .join("snapshots/journal-level-1.jsonl");
-    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-    let mut lines = Vec::new();
-    let entries = Dispatch::export_journal_from(database, &mut lines).unwrap();
-    fs::write(&snapshot, &lines).unwrap();
-    let mut list: Value =
-        serde_json::from_slice(&fs::read(releases.paths.releases()).unwrap()).unwrap();
-    list["snapshots"] = json!([{
-        "path": snapshot,
-        "digest": ansi_substrate::hash_bytes(&lines).to_hex(),
-        "cursor": entries,
-        "journal_level": JOURNAL_LEVEL,
-        "for_release": list["permanent"],
-        "for_level": JOURNAL_LEVEL + 1,
-        "saved_at_ms": 1,
-    }]);
-    fs::write(
-        releases.paths.releases(),
-        serde_json::to_vec(&list).unwrap(),
-    )
-    .unwrap();
-
-    // Release B then served one more session and wrote at its level.
-    assert_eq!(
-        releases.ask(release_b, "second question"),
-        "After the snapshot.\n"
-    );
-    server.finish(2);
-    let after = releases.sessions(release_b);
-    assert_eq!(after.len(), 2);
-    let lost: Vec<&str> = after
-        .iter()
-        .filter(|session| !before.contains(session))
-        .map(|(id, _name)| id.as_str())
-        .collect();
-    releases.stop(release_b);
+    // Release B stands for a release that raised the journal level of the
+    // store. Here a release entry with a higher level stands for that.
     {
-        let mut dispatch = Dispatch::open(database).unwrap();
+        let mut dispatch = Dispatch::open(releases.paths.dispatch()).unwrap();
         let raised = Release {
             journal_level: JOURNAL_LEVEL + 1,
             ..Release::current()
         };
         dispatch.record_release(&raised, 2).unwrap();
     }
-    let all_entries = Dispatch::inspect(database).unwrap().journal_entries;
+    let cause = format!(
+        "release {name_a} cannot serve the store: the store is at journal level {}; release {version} reads up to level {JOURNAL_LEVEL}",
+        JOURNAL_LEVEL + 1
+    );
 
-    // The return is refused, and the person sees what it would lose.
-    for arguments in [
-        vec!["runtime", "restart", "--previous"],
-        vec!["runtime", "restart", "--previous", "--check"],
-    ] {
-        let refused = releases.run(release_b, &arguments);
-        assert_eq!(refused.status.code(), Some(1), "{}", stderr_of(&refused));
-        let said = stdout_of(&refused);
-        assert!(
-            said.contains(&format!(
-                "Release {name_a} cannot read the store: the store is at journal level {}, and the release reads up to level {JOURNAL_LEVEL}.",
-                JOURNAL_LEVEL + 1
-            )),
-            "{said}"
-        );
-        assert!(
-            said.contains(&format!(
-                "Snapshot: {}, with the first {entries} journal entries.",
-                snapshot.display()
-            )),
-            "{said}"
-        );
-        assert!(
-            said.contains(&format!(
-                "Journal entries after the snapshot: {}. A return to the snapshot loses them.",
-                all_entries - entries as u64
-            )),
-            "{said}"
-        );
-        assert!(
-            said.contains(&format!(
-                "Sessions with entries after the snapshot: {}",
-                lost.join(", ")
-            )),
-            "{said}"
-        );
-        assert!(
-            said.contains("ansi runtime restart --previous --from-snapshot"),
-            "{said}"
-        );
-    }
-    // Nothing changed: release B is still the serving release.
-    assert_eq!(
-        releases.list().serving_digest(),
-        releases.list().permanent.as_deref()
-    );
-    assert_ne!(
-        releases.list().serving_digest(),
-        Some(record_a.digest.as_str())
-    );
-    assert!(database.exists());
-
-    // With --from-snapshot, release A gets a store made from the snapshot,
-    // and the store as it was stays on the disk.
-    let from_snapshot = releases.run(
-        release_b,
-        &["runtime", "restart", "--previous", "--from-snapshot"],
-    );
+    // The check and the command give the cause, and nothing changes.
+    let check = releases.run(release_b, &["runtime", "restart", "--previous", "--check"]);
+    assert_eq!(check.status.code(), Some(1), "{}", stderr_of(&check));
     assert!(
-        from_snapshot.status.success(),
+        stdout_of(&check).contains(&format!("Result: {cause}")),
         "{}",
-        stderr_of(&from_snapshot)
+        stdout_of(&check)
     );
-    let said = stdout_of(&from_snapshot);
+    let refused = releases.run(release_b, &["runtime", "restart", "--previous"]);
+    assert!(!refused.status.success());
     assert!(
-        said.contains(&format!(
-            "imported {entries} journal entries from {}",
-            snapshot.display()
-        )),
-        "{said}"
+        stderr_of(&refused).contains(&cause),
+        "{}",
+        stderr_of(&refused)
     );
-    assert!(
-        said.contains("Runtime is stopped. The next start uses release"),
-        "{said}"
-    );
-    let list = releases.list();
-    assert_eq!(list.serving_digest(), Some(record_a.digest.as_str()));
-    let [moved] = list.set_aside.as_slice() else {
-        panic!("one store set aside: {:?}", list.set_aside);
-    };
-    assert!(
-        said.contains(&format!("The store as it was is at {}", moved.display())),
-        "{said}"
-    );
-    assert_eq!(
-        Dispatch::inspect(moved).unwrap().journal_entries,
-        all_entries
-    );
-    assert_eq!(
-        Dispatch::inspect(database).unwrap().journal_level,
-        JOURNAL_LEVEL
-    );
-
-    // A client of release B starts the runtime: release A serves the store
-    // made from the snapshot. The session from before the snapshot is there,
-    // and the session after it is not.
-    releases.start(release_b);
-    assert_eq!(releases.sessions(release_b), before);
-    let list = releases.list();
-    assert_eq!(list.permanent, Some(record_a.digest.clone()));
-    let status = releases.status(release_b);
-    assert!(
-        status.contains(&format!("Store set aside: {}", moved.display())),
-        "{status}"
-    );
-    releases.stop(release_b);
+    assert_eq!(releases.list(), before);
 }
 
 /// Runs every command of the guide "Change a runtime that has live
