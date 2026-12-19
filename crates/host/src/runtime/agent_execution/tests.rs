@@ -141,6 +141,7 @@ fn sample_task(root: &std::path::Path, session_id: &str, frontmatter: &str) -> A
         event_schemas,
         event_sink: None,
         plugins: None,
+        policies: Vec::new(),
         project_config: None,
         read_only: Vec::new(),
         revision_id: None,
@@ -316,6 +317,107 @@ impl SessionRunner for ToolCallingRunner {
 
 #[test]
 fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
+    let call = delegated_tool_call(None, Vec::new());
+    assert_eq!(
+        call.message["params"]["_meta"]["ansi"],
+        json!({
+            "session_id": "session-child",
+            "agent": "worker",
+            "revision_id": "revision-7",
+            "root_session_id": "session-root",
+        })
+    );
+    assert_eq!(
+        call.message["params"]["arguments"],
+        json!({"issue": "REM-1"})
+    );
+    assert_eq!(call.header("ansi-agent"), Some("worker"));
+    assert_eq!(call.header("ansi-root-session-id"), Some("session-root"));
+}
+
+/// A stand-in policy engine that permits every call and remembers what it
+/// was given.
+#[derive(Debug, Default)]
+struct Witness {
+    loaded: std::sync::Mutex<Vec<String>>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::services::mcp::CallGuard for Arc<Witness> {
+    fn load(
+        &self,
+        source: &crate::services::mcp::PolicySource<'_>,
+    ) -> Result<Arc<dyn crate::services::mcp::CallPolicy>, crate::services::mcp::GuardError> {
+        let layers: Vec<&str> = source.layers.iter().map(|layer| layer.name).collect();
+        let tools: Vec<String> = source
+            .tools
+            .iter()
+            .map(|tool| format!("{}.{}", tool.plugin, tool.name))
+            .collect();
+        self.loaded.lock().unwrap().push(format!(
+            "{} over {}",
+            layers.join(", "),
+            tools.join(", ")
+        ));
+        Ok(Arc::new(Arc::clone(self)))
+    }
+}
+
+impl crate::services::mcp::CallPolicy for Arc<Witness> {
+    fn before_call(
+        &self,
+        call: &crate::services::mcp::GuardedCall<'_>,
+    ) -> Result<crate::services::mcp::Permit, crate::services::mcp::Denial> {
+        let caller = call.caller.expect("an agent's call names its caller");
+        self.asked.lock().unwrap().push(format!(
+            "{}.{} by {} under {}",
+            call.plugin,
+            call.tool,
+            caller.agent.as_deref().unwrap_or("nobody"),
+            caller.root_session_id
+        ));
+        Ok(crate::services::mcp::Permit::new("permit"))
+    }
+
+    fn after_call(
+        &self,
+        _call: &crate::services::mcp::GuardedCall<'_>,
+        _permit: &crate::services::mcp::Permit,
+        _outcome: crate::services::mcp::CallOutcome<'_>,
+    ) {
+    }
+}
+
+#[test]
+fn an_agents_tool_calls_are_put_to_the_policies_its_task_carries() {
+    let policy = |name: &str| crate::project_revision::PolicySources {
+        name: name.to_owned(),
+        files: BTreeMap::from([("policy.rbr".to_owned(), "allow echo.inspect;\n".to_owned())]),
+    };
+    let witness = Arc::new(Witness::default());
+    delegated_tool_call(
+        Some(Arc::new(Arc::clone(&witness))),
+        vec![
+            policy("agents/policy.rbr"),
+            policy("agents/worker/policy.rbr"),
+        ],
+    );
+    assert_eq!(
+        *witness.loaded.lock().unwrap(),
+        ["agents/policy.rbr, agents/worker/policy.rbr over echo.inspect"]
+    );
+    assert_eq!(
+        *witness.asked.lock().unwrap(),
+        ["echo.inspect by worker under session-root"]
+    );
+}
+
+/// Runs the delegated agent `worker`, which calls `echo/inspect` once, and
+/// returns the request the plugin's server received for that call.
+fn delegated_tool_call(
+    guard: Option<Arc<dyn crate::services::mcp::CallGuard>>,
+    policies: Vec<crate::project_revision::PolicySources>,
+) -> crate::runtime::mcp_support::Received {
     let temp = TempDir::new().expect("tempdir");
     let database = temp.path().join("ansi.sqlite");
     let _journal = ansi_dispatch::Dispatch::open(&database).expect("journal");
@@ -380,6 +482,7 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
         }),
     };
     task.revision_id = Some("revision-7".to_owned());
+    task.policies = policies;
     // Stand in for the runtime actor: acknowledge what the run records.
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -404,7 +507,7 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
             credentials: None,
             runtime_dir: temp.path().join("run"),
             shim_executable: std::env::current_exe().expect("this executable"),
-            guard: None,
+            guard,
         },
     )));
 
@@ -414,32 +517,17 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
     };
 
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let call = loop {
+    loop {
         if let Some(call) = server
             .posted()
             .into_iter()
             .find(|request| request.rpc_method() == "tools/call")
         {
-            break call;
+            return call;
         }
         assert!(std::time::Instant::now() < until, "the tool was not called");
         std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    assert_eq!(
-        call.message["params"]["_meta"]["ansi"],
-        json!({
-            "session_id": "session-child",
-            "agent": "worker",
-            "revision_id": "revision-7",
-            "root_session_id": "session-root",
-        })
-    );
-    assert_eq!(
-        call.message["params"]["arguments"],
-        json!({"issue": "REM-1"})
-    );
-    assert_eq!(call.header("ansi-agent"), Some("worker"));
-    assert_eq!(call.header("ansi-root-session-id"), Some("session-root"));
+    }
 }
 
 #[test]

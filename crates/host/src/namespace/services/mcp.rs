@@ -27,8 +27,8 @@
 //! This exposes `/tools/example/TOOL` and `/.actions/example/TOOL` in the actor
 //! view. Schema validation runs once at [`super::ActionBroker`] admission.
 //! Installed plugins may veto dispatch or withhold the result before journaling.
-//! A plugin that names a policy is also checked by the runtime's guard, which
-//! decides last before dispatch and hears how every permitted call ended.
+//! When policies in `agents/` govern the caller, the runtime's guard decides
+//! last before dispatch and hears how every permitted call ended.
 //! Admitted tool errors retain the complete MCP result with failed status.
 //! Explicit cancellation stops local execution without promising remote cancellation;
 //! retries of that invocation recover its retained outcome instead of replaying.
@@ -42,7 +42,7 @@ use guard::Permitted;
 pub(crate) use guard::configured_call_guard;
 pub use guard::{
     CallGuard, CallOutcome, CallPolicy, Denial, DenialCode, GuardAlreadyConfigured, GuardError,
-    GuardedCall, Permit, PolicySource, PolicyTool, configure_call_guard,
+    GuardedCall, Permit, PolicyLayer, PolicySource, PolicyTool, configure_call_guard,
 };
 use hooks::Call;
 pub(crate) use hooks::Policy;
@@ -61,8 +61,16 @@ pub struct McpTool {
     client: Arc<McpClient>,
     runtime: tokio::runtime::Handle,
     policy: Option<Arc<Policy>>,
-    guard: Option<Arc<dyn CallPolicy>>,
+    guard: Option<Governed>,
     _owner: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+/// The policies that govern a mounted tool's caller, and the plugin the
+/// tool is served by, which is how those policies name it.
+#[derive(Clone)]
+pub(crate) struct Governed {
+    pub(crate) plugin: Arc<str>,
+    pub(crate) policy: Arc<dyn CallPolicy>,
 }
 
 impl McpTool {
@@ -104,7 +112,7 @@ impl McpTool {
         client: Arc<McpClient>,
         runtime: tokio::runtime::Handle,
         policy: Option<Arc<Policy>>,
-        guard: Option<Arc<dyn CallPolicy>>,
+        guard: Option<Governed>,
     ) -> Self {
         Self {
             tool,
@@ -208,8 +216,9 @@ impl McpTool {
         // The guard decides last: a call it permits is a call that is sent,
         // so what it remembers of this call matches what the server saw.
         let permitted = match &self.guard {
-            Some(policy) => {
+            Some(governed) => {
                 let guarded = GuardedCall {
+                    plugin: &governed.plugin,
                     tool: call.tool,
                     arguments: call.arguments,
                     caller,
@@ -225,7 +234,7 @@ impl McpTool {
                         ctx.note_decision(decided);
                     }
                 };
-                match Permitted::ask(policy.as_ref(), guarded) {
+                match Permitted::ask(governed.policy.as_ref(), guarded) {
                     Ok(permitted) => {
                         note("permitted", permitted.record());
                         Some(permitted)

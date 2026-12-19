@@ -300,6 +300,7 @@ fn build_agent_task(
         .agent_assets(&agent.slug)
         .cloned()
         .unwrap_or_default();
+    let policies = revision.policies_for(&agent.slug);
     Ok(AgentTask {
         queue_item_id: claim.queue_item_id().as_str().to_owned(),
         project_root: revision.project_root().to_path_buf(),
@@ -314,6 +315,7 @@ fn build_agent_task(
         event_schemas,
         event_sink: None,
         plugins: None,
+        policies,
         project_config: revision.project_config().map(str::to_owned),
         read_only: revision.read_only_paths(),
         revision_id: Some(revision.revision_id().to_owned()),

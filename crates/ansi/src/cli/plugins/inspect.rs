@@ -354,7 +354,6 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
             "default_account": default,
             "token_configured": matches!(auth_kind, Some(AuthKind::Bearer | AuthKind::Header)).then_some(token_stored || token_env.is_some()),
             "hooks": manifest.hooks,
-            "policy": manifest.policy,
             "webhook": manifest.webhook.as_ref().map(|w| serde_json::json!({
                 "path": format!("/hooks/{}", manifest.name),
                 "event": w.event,
@@ -455,9 +454,6 @@ pub(super) fn show(args: &ShowArgs) -> Result<u8, CliError> {
         if !hooks.env.is_empty() {
             writeln!(stdout, "hooks     env {}", hooks.env.join(", "))?;
         }
-    }
-    if let Some(policy) = &manifest.policy {
-        writeln!(stdout, "policy    {policy}")?;
     }
     if let Some(webhook) = &manifest.webhook {
         writeln!(

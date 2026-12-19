@@ -135,10 +135,112 @@ agents/worker/
 │   ├── pre-command    # Runs before each Bash command
 │   ├── post-command   # Runs after each Bash command
 │   └── pre-finish     # Runs before the agent delivers its final answer (e.g. verify tests pass)
-└── skills/            # Private skills visible only to this agent
+├── skills/            # Private skills visible only to this agent
+└── policy.rbr         # What this agent may do with its tools (see Policies)
 ```
 
 Hooks are ordinary executable scripts (with a `#!` shebang) that run inside the session's VM shell — like Git hooks for your agent.
+
+## Policies
+
+Grants say which tools an agent has. A policy says what the agent may do with
+them: which calls, with which arguments, after which other calls. Policies
+live beside the agents they govern.
+
+```text
+agents/
+├── policy.rbr         # Every agent, and your own sessions
+├── lib/               # Libraries that policy imports
+└── liaison/
+    ├── AGENT.md
+    ├── policy.rbr     # The agent `liaison`, on top of the first
+    └── lib/
+```
+
+* **A call must pass every policy that governs its caller.** The project's
+  policy is asked first, then the agent's own. An agent that `extends`
+  another is also governed by the parent's policy. A policy nearer the agent
+  can therefore take a call away and can never add one. No file is compared
+  with another to check this. It holds because each policy is asked.
+* **One policy covers all of an agent's plugins.** The policies are loaded
+  once for a caller, with every tool mounted for it and the plugin each tool
+  comes from. A rule can say that a write in one plugin needs a read in
+  another first.
+* **A policy is `policy.rbr`, the files named after it and `lib/`.** Files
+  such as `policy.tools.json` and everything under `lib/` travel with it.
+  Links are refused.
+* **A policy changes when you reload.** Policies are part of the project
+  revision. A runtime keeps the ones it loaded, and `ansi runtime reload`
+  puts an edit in force. A session you start yourself with `ansi run` reads
+  the workspace's `agents/policy.rbr` when it starts.
+* **Agents cannot change their policy.** `agents/` is read-only inside the
+  sandbox, and `mounts:` does not give another agent's policy. If you take
+  `agents/` out of `[sandbox] read_only`, an agent can edit the file that
+  the next reload reads.
+
+ansi does not read the policy. A runtime built with a policy guard loads and
+enforces it. A runtime without a guard, which includes the released binaries,
+mounts no plugin tools for a caller that a policy governs and gives the
+reason in the session's `/tools/help`. Tools never run unguarded.
+
+With a guard:
+
+* The guard loads a caller's policies each time the caller's tools are
+  mounted, together with those tools and their schemas. Policies that do not
+  load leave the caller without plugin tools.
+* The guard decides each call after grants, schema checks and the
+  [`before-call` hook](plugins.md#mcp-call-hooks). It sees the plugin, the
+  tool, the arguments, the same caller fields as a server does, and the
+  database that journals the caller's session. A call it stops never reaches
+  the server. The agent receives the policy's message with one of three
+  codes: `policy_denied`, `approval_required` when a person must approve
+  first, or `policy_unavailable` when the policy could not decide.
+* The guard is told how every call it permitted ended: the result, a tool
+  error, or nothing known when the transport failed or the call was
+  cancelled. An `after-call` hook can withhold a result from the agent, but
+  not from the guard.
+* The journal names each decision. The call's `ansi.action.finished` event
+  carries `policy`, with the decision (`permitted` or one of the three codes)
+  and the record the guard chose to publish, such as each policy's digest and
+  the rule that spoke. The agent does not see the record.
+
+The interface is `CallGuard` and `CallPolicy` in
+[`ansi-host`](../crates/host/src/namespace/services/mcp/guard.rs).
+
+### Building a runtime with a guard
+
+ansi depends on no policy engine, so its own build needs nothing beyond this
+repository. To enforce policies, build the runtime from a crate of your own
+that links the engine. Name the binary `ansi-runtime`.
+
+```toml
+[dependencies]
+ansi = { git = "https://github.com/rlouf/ansi", rev = "..." }
+
+[[bin]]
+name = "ansi-runtime"
+path = "src/main.rs"
+```
+
+```rust
+fn main() -> std::process::ExitCode {
+    let guard = std::sync::Arc::new(my_engine::Guard::new());
+    // The first guard named for a process stays. Stop if it is not this one.
+    if let Err(error) = ansi::host::configure_call_guard(guard) {
+        eprintln!("error: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    ansi::runtime_main()
+}
+```
+
+Install the binary beside `ansi`, in place of the released `ansi-runtime`.
+The `ansi` command starts its sibling for every command that needs the
+workspace, so sessions, scheduled agents and `ansi runtime serve` all run
+with the guard. The engine is compiled with the features ansi sets on
+`serde_json`: `arbitrary_precision` and `preserve_order`. See the
+[allow-list example](../crates/ansi/examples/guarded_runtime.rs) for a
+complete binary.
 
 ## Scheduled & event-driven automation (`ansi runtime serve`)
 

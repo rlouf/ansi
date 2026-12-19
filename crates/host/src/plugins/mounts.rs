@@ -1,9 +1,13 @@
 //! Selects filesystem operations from installed manifests and session grants.
 
 use super::*;
+use crate::mcp::client::{McpClient, Tool};
+use crate::project_revision::{POLICY_FILE, PolicySources};
 use crate::services::{
     Operation,
-    mcp::{CallGuard, CallPolicy, McpTool, Policy, PolicySource, PolicyTool},
+    mcp::{
+        CallGuard, CallPolicy, Governed, McpTool, Policy, PolicyLayer, PolicySource, PolicyTool,
+    },
 };
 use ansi_plugin::{Decision, ErrorCode, Permission, PluginError, PluginManifest, decide};
 
@@ -39,9 +43,45 @@ pub struct UnavailablePlugin {
 pub struct DiscoveredPlugins {
     /// Tools successfully discovered and authorized for mounting.
     pub tools: Vec<MountedTool>,
-    /// Granted plugins that failed authentication, connection, or catalogue validation.
+    /// Granted plugins that failed authentication, connection, or catalogue
+    /// validation, or that the caller's policies could not be enforced for.
     pub unavailable: Vec<UnavailablePlugin>,
 }
+
+impl DiscoveredPlugins {
+    /// Mounts nothing and says why for each of `servers`: the outcome for a
+    /// caller whose policies cannot be read or enforced.
+    #[must_use]
+    pub fn withheld(servers: impl IntoIterator<Item = String>, reason: &str) -> Self {
+        let mut unavailable: Vec<UnavailablePlugin> = servers
+            .into_iter()
+            .map(|server| UnavailablePlugin {
+                server,
+                description: None,
+                error: PluginError::new(ErrorCode::PermissionDenied, reason),
+            })
+            .collect();
+        unavailable.sort_by(|a, b| a.server.cmp(&b.server));
+        Self {
+            tools: Vec::new(),
+            unavailable,
+        }
+    }
+}
+
+/// One authorized tool a plugin's server lists, before the caller's
+/// policies are loaded against the whole catalogue.
+struct Found {
+    server: Arc<str>,
+    description: String,
+    help: Option<String>,
+    tool: Tool,
+    permission: Permission,
+    client: Arc<McpClient>,
+    hooks: Option<Arc<Policy>>,
+}
+
+const NO_GUARD: &str = "policies in `agents/` govern this session, but this runtime has no policy guard to enforce them; no plugin tools are mounted";
 
 impl PluginService {
     /// Discovers MCP tools covered by this caller's plugin grants, failing if
@@ -71,6 +111,9 @@ impl PluginService {
     /// per-user plugin directory, isolating per-plugin failures so one offline
     /// or disconnected plugin does not block other plugins or turns.
     ///
+    /// The tools are mounted for a caller that no policy governs. A session
+    /// of a project uses [`Self::discover_governed_tools`].
+    ///
     /// # Errors
     /// Returns an error only when the plugin runtime has stopped or a plugin
     /// manifest directory cannot be read/parsed.
@@ -79,6 +122,28 @@ impl PluginService {
         grants: &BTreeMap<String, Grants>,
         source: Source,
         workspace: Option<&Path>,
+    ) -> Result<DiscoveredPlugins, PluginError> {
+        self.discover_governed_tools(grants, source, workspace, &[])
+    }
+
+    /// Discovers MCP tools as [`Self::discover_filesystem_tools`] does, for
+    /// a caller whose calls must pass `policies`, outermost first.
+    ///
+    /// The runtime's guard loads the policies once, against every tool the
+    /// caller is about to be given, and then decides each call. A caller
+    /// that policies govern gets no plugin tools when the runtime has no
+    /// guard or the guard cannot load them: each granted plugin is reported
+    /// unavailable with the reason, and nothing runs unguarded.
+    ///
+    /// # Errors
+    /// Returns an error only when the plugin runtime has stopped or a plugin
+    /// manifest directory cannot be read/parsed.
+    pub fn discover_governed_tools(
+        self: &Arc<Self>,
+        grants: &BTreeMap<String, Grants>,
+        source: Source,
+        workspace: Option<&Path>,
+        policies: &[PolicySources],
     ) -> Result<DiscoveredPlugins, PluginError> {
         let runtime = crate::io_runtime::io_runtime().map_err(|error| {
             PluginError::new(
@@ -145,6 +210,24 @@ impl PluginService {
                 unavailable: pre_unavailable,
             });
         }
+        // Policies are a promise to check every call. A runtime with no
+        // guard cannot keep it, so nothing is connected or mounted.
+        let guard = match (&self.inner.config.guard, policies.is_empty()) {
+            (_, true) => None,
+            (Some(guard), false) => Some(Arc::clone(guard)),
+            (None, false) => {
+                let mut withheld = DiscoveredPlugins::withheld(
+                    candidates
+                        .iter()
+                        .map(|(manifest, ..)| manifest.name.to_string()),
+                    NO_GUARD,
+                );
+                withheld.unavailable.extend(pre_unavailable);
+                withheld.unavailable.sort_by(|a, b| a.server.cmp(&b.server));
+                return Ok(withheld);
+            }
+        };
+        let policies = policies.to_vec();
 
         let service = Arc::clone(self);
         let workspace = workspace.map(Path::to_path_buf);
@@ -154,14 +237,12 @@ impl PluginService {
             let mut tasks = Vec::with_capacity(candidates.len());
             for (manifest, plugin_dir, plugin_help, allowed, trusted) in candidates {
                 let service = Arc::clone(&service);
-                let handle = handle.clone();
                 let workspace = workspace.clone();
                 let server = manifest.name.to_string();
                 let description = Some(manifest.description.clone());
                 let task = tokio::spawn(async move {
                     let result = discover_one_plugin(
                         &service,
-                        &handle,
                         &manifest,
                         &plugin_dir,
                         workspace.as_deref(),
@@ -179,9 +260,10 @@ impl PluginService {
                 tools: Vec::new(),
                 unavailable: pre_unavailable,
             };
+            let mut found = Vec::new();
             for task in tasks {
                 match task.await {
-                    Ok((_, _, Ok(tools))) => discovered.tools.extend(tools),
+                    Ok((_, _, Ok(tools))) => found.extend(tools),
                     Ok((server, description, Err(error))) => {
                         discovered.unavailable.push(UnavailablePlugin {
                             server,
@@ -201,6 +283,34 @@ impl PluginService {
                     }
                 }
             }
+            // The policies are loaded once, against every tool the caller
+            // gets, so one policy can speak of several plugins.
+            let governed = match &guard {
+                Some(guard) if !found.is_empty() => {
+                    load_policies(guard.as_ref(), &policies, &found).map(Some)
+                }
+                _ => Ok(None),
+            };
+            match governed {
+                Ok(policy) => {
+                    for tool in found {
+                        discovered.tools.push(tool.mount(&handle, policy.as_ref()));
+                    }
+                }
+                Err(error) => {
+                    let mut servers = BTreeMap::new();
+                    for tool in found {
+                        servers.insert(tool.server, tool.description);
+                    }
+                    for (server, description) in servers {
+                        discovered.unavailable.push(UnavailablePlugin {
+                            server: server.to_string(),
+                            description: Some(description),
+                            error: error.clone(),
+                        });
+                    }
+                }
+            }
             discovered
                 .unavailable
                 .sort_by(|a, b| a.server.cmp(&b.server));
@@ -215,36 +325,41 @@ impl PluginService {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+impl Found {
+    /// Makes the tool an operation of the caller's namespace, checked by
+    /// the caller's policies when it has any.
+    fn mount(
+        self,
+        handle: &tokio::runtime::Handle,
+        policy: Option<&Arc<dyn CallPolicy>>,
+    ) -> MountedTool {
+        let name = self.tool.name.to_string();
+        let governed = policy.map(|policy| Governed {
+            plugin: Arc::clone(&self.server),
+            policy: Arc::clone(policy),
+        });
+        let operation =
+            McpTool::shared(self.tool, self.client, handle.clone(), self.hooks, governed);
+        MountedTool {
+            server: self.server.to_string(),
+            server_description: Some(self.description),
+            server_help: self.help,
+            tool: name,
+            permission: self.permission,
+            operation: Arc::new(operation),
+        }
+    }
+}
+
 async fn discover_one_plugin(
     service: &Arc<PluginService>,
-    handle: &tokio::runtime::Handle,
     manifest: &PluginManifest,
     plugin_dir: &Path,
     workspace: Option<&Path>,
     trusted: bool,
     plugin_help: Option<String>,
     allowed: BTreeMap<String, Permission>,
-) -> Result<Vec<MountedTool>, PluginError> {
-    // A policy is a promise to check every call. A runtime with no guard
-    // cannot keep it, so the plugin stays unmounted instead of running
-    // unguarded, and nothing is connected. An untrusted manifest falls
-    // through to the connection plan's refusal.
-    let guarded = match manifest.policy.as_deref().filter(|_| trusted) {
-        None => None,
-        Some(policy) => match &service.inner.config.guard {
-            Some(guard) => Some((guard, policy)),
-            None => {
-                return Err(PluginError::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "{}: the manifest names the policy `{policy}`, but this runtime has no policy guard to enforce it; its tools are not mounted",
-                        manifest.name
-                    ),
-                ));
-            }
-        },
-    };
+) -> Result<Vec<Found>, PluginError> {
     let (connection, connection_key) = service
         .inner
         .connection_for_plugin(manifest, plugin_dir, workspace, trusted)
@@ -252,13 +367,14 @@ async fn discover_one_plugin(
     let client = connection.client.protocol_client();
     // ConnectionPlan rejects workspace hooks before connecting, including
     // when the transport itself is HTTP or the connection is cached.
-    let policy = manifest.hooks.as_ref().map(|hooks| {
+    let hooks = manifest.hooks.as_ref().map(|hooks| {
         Arc::new(Policy {
             plugin: manifest.name.to_string(),
             directory: plugin_dir.to_owned(),
             hooks: hooks.clone(),
         })
     });
+    let server: Arc<str> = Arc::from(manifest.name.as_str());
 
     let (mut tools, mut from_cache) = match connection.list_tools(false).await {
         Ok(result) => result,
@@ -270,38 +386,24 @@ async fn discover_one_plugin(
     };
 
     loop {
-        // Loaded against the catalogue the tools are mounted from, so a
-        // refreshed catalogue is checked again.
-        let guard = guarded
-            .map(|(guard, policy)| {
-                load_policy(guard.as_ref(), manifest, plugin_dir, policy, &tools)
-            })
-            .transpose()?;
         let mut remaining = allowed.clone();
-        let mut mounted = Vec::new();
+        let mut found = Vec::new();
         for tool in tools {
-            let name = tool.name.to_string();
-            let Some(permission) = remaining.remove(&name) else {
+            let Some(permission) = remaining.remove(tool.name.as_ref()) else {
                 continue;
             };
-            let operation = McpTool::shared(
+            found.push(Found {
+                server: Arc::clone(&server),
+                description: manifest.description.clone(),
+                help: plugin_help.clone(),
                 tool,
-                Arc::clone(&client),
-                handle.clone(),
-                policy.clone(),
-                guard.clone(),
-            );
-            mounted.push(MountedTool {
-                server: manifest.name.to_string(),
-                server_description: Some(manifest.description.clone()),
-                server_help: plugin_help.clone(),
-                tool: name,
                 permission,
-                operation: Arc::new(operation),
+                client: Arc::clone(&client),
+                hooks: hooks.clone(),
             });
         }
         if remaining.is_empty() {
-            return Ok(mounted);
+            return Ok(found);
         }
         if from_cache {
             // Re-fetch once before failing in case the remote catalogue gained tools.
@@ -328,38 +430,41 @@ async fn discover_one_plugin(
     }
 }
 
-/// Hands the guard the policy the manifest names and the tools the manifest
-/// authorizes, as the server lists them. A policy that does not load leaves
-/// the plugin unmounted.
-fn load_policy(
+/// Hands the guard the caller's policies and every tool the caller is
+/// about to be given, as the servers list them. Policies that do not load
+/// leave the caller without plugin tools.
+fn load_policies(
     guard: &dyn CallGuard,
-    manifest: &PluginManifest,
-    plugin_dir: &Path,
-    policy: &str,
-    catalogue: &[crate::mcp::client::Tool],
+    policies: &[PolicySources],
+    found: &[Found],
 ) -> Result<Arc<dyn CallPolicy>, PluginError> {
-    let tools: Vec<PolicyTool<'_>> = catalogue
+    let layers: Vec<PolicyLayer<'_>> = policies
         .iter()
-        .filter(|tool| manifest.tools.contains_key(tool.name.as_ref()))
-        .map(|tool| PolicyTool {
-            name: tool.name.as_ref(),
-            description: tool.description.as_deref(),
-            input_schema: tool.input_schema.as_ref(),
+        .map(|policy| PolicyLayer {
+            name: &policy.name,
+            entry: POLICY_FILE,
+            files: &policy.files,
+        })
+        .collect();
+    let tools: Vec<PolicyTool<'_>> = found
+        .iter()
+        .map(|found| PolicyTool {
+            plugin: &found.server,
+            name: found.tool.name.as_ref(),
+            description: found.tool.description.as_deref(),
+            input_schema: found.tool.input_schema.as_ref(),
         })
         .collect();
     guard
         .load(&PolicySource {
-            plugin: manifest.name.as_str(),
-            directory: plugin_dir,
-            policy,
+            layers: &layers,
             tools: &tools,
         })
         .map_err(|error| {
             PluginError::new(
                 ErrorCode::PermissionDenied,
                 format!(
-                    "{}: the policy `{policy}` could not be loaded, so its tools are not mounted: {error}",
-                    manifest.name
+                    "the policies in `agents/` that govern this session could not be loaded, so no plugin tools are mounted: {error}"
                 ),
             )
         })

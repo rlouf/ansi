@@ -72,8 +72,8 @@ pub struct ServiceConfig {
     pub runtime_dir: PathBuf,
     /// The executable the shim symlinks point at.
     pub shim_executable: PathBuf,
-    /// The policy engine for plugins whose manifest names a policy. Without
-    /// one, such plugins are not mounted.
+    /// The policy engine for callers that policies in `agents/` govern.
+    /// Without one, such callers get no plugin tools.
     pub guard: Option<Arc<dyn crate::services::mcp::CallGuard>>,
 }
 
@@ -121,6 +121,9 @@ pub struct LeaseRequest {
     pub source_label: String,
     /// The permission classes granted per plugin name.
     pub grants: BTreeMap<String, Grants>,
+    /// The policies the calls must pass, outermost first. A person's shell
+    /// is governed by the project's policy.
+    pub policies: Vec<crate::project_revision::PolicySources>,
     /// Web search mounted at `/tools/web/search`, with credentials kept on the host.
     pub web_search: Option<crate::services::WebSearchConfig>,
     /// The journal event the shell runs under, if any.
@@ -368,7 +371,12 @@ impl PluginService {
         }
         if request.source == Source::Model || !namespace.has_services(&request.session_id)? {
             let discovered = self
-                .discover_filesystem_tools(&request.grants, request.source, workspace)
+                .discover_governed_tools(
+                    &request.grants,
+                    request.source,
+                    workspace,
+                    &request.policies,
+                )
                 .map_err(io::Error::other)?;
             namespace.configure_mcp_with_unavailable(
                 request.tool_context.clone(),

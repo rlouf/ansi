@@ -4,12 +4,16 @@
 //! only check after grants would be a hook program started for every call,
 //! which cannot keep history, explain a denial, or hear how a call ended.
 //!
-//! The runtime holds no policy semantics. It loads a plugin's policy when
-//! it mounts the plugin, asks before each dispatch, and reports every
-//! outcome, including the ones it knows nothing about.
+//! Policies belong to agents, not to plugins: a plugin is a connector any
+//! agent may be granted, and what an agent may do with it is said in
+//! `agents/`. The runtime holds no policy semantics. It hands the guard the
+//! policies that govern a caller when it mounts the caller's tools, asks
+//! before each dispatch, and reports every outcome, including the ones it
+//! knows nothing about.
 
 use super::{Caller, Outcome, failure};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -20,8 +24,8 @@ static CONFIGURED: OnceLock<Arc<dyn CallGuard>> = OnceLock::new();
 ///
 /// A binary that links an engine calls this once, at the process boundary,
 /// before it starts a runtime. The first caller wins; later calls change
-/// nothing. A process that never calls it has no guard, and plugins whose
-/// manifest names a policy are not mounted.
+/// nothing. A process that never calls it has no guard, and a caller that
+/// a policy governs gets no plugin tools.
 ///
 /// # Errors
 ///
@@ -84,7 +88,7 @@ pub(crate) fn configured_call_guard() -> Option<Arc<dyn CallGuard>> {
 /// impl CallPolicy for ReadOnly {
 ///     fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial> {
 ///         if call.tool.starts_with("get_") {
-///             Ok(Permit::new(call.tool))
+///             Ok(Permit::new(format!("{}.{}", call.plugin, call.tool)))
 ///         } else {
 ///             Err(Denial::denied("Only reads are allowed here."))
 ///         }
@@ -93,18 +97,18 @@ pub(crate) fn configured_call_guard() -> Option<Arc<dyn CallGuard>> {
 /// }
 /// ```
 pub trait CallGuard: fmt::Debug + Send + Sync {
-    /// Loads the policy an installed plugin names, checked against the tools
-    /// the plugin may call. Called each time the plugin is mounted, so a
-    /// changed policy or catalogue is seen at the next mount.
+    /// Loads the policies that govern one caller, checked against the
+    /// tools the caller is about to be given. Called each time a caller's
+    /// tools are mounted, so a changed catalogue is seen at the next mount.
     ///
     /// # Errors
     ///
-    /// A policy that cannot be loaded leaves the plugin unmounted. The
-    /// message is shown to the person and the agent.
+    /// Policies that cannot be loaded leave the caller without plugin
+    /// tools. The message is shown to the person and the agent.
     fn load(&self, source: &PolicySource<'_>) -> Result<Arc<dyn CallPolicy>, GuardError>;
 }
 
-/// One plugin's loaded policy.
+/// The loaded policies of one caller.
 ///
 /// Both methods run on the runtime's I/O threads between the host's checks
 /// and the dispatch. Keep them short and off the network.
@@ -131,22 +135,35 @@ pub trait CallPolicy: Send + Sync {
     fn after_call(&self, call: &GuardedCall<'_>, permit: &Permit, outcome: CallOutcome<'_>);
 }
 
-/// What a guard is given to load a plugin's policy.
+/// What a guard is given to load a caller's policies.
 #[derive(Clone, Copy, Debug)]
 pub struct PolicySource<'a> {
-    /// The plugin's name, the `<plugin>` of `/tools/<plugin>/<tool>`.
-    pub plugin: &'a str,
-    /// The installed plugin directory. Governed agents cannot write to it.
-    pub directory: &'a Path,
-    /// The manifest's `policy` path, relative to `directory`.
-    pub policy: &'a str,
-    /// The tools the manifest authorizes, as the server lists them now.
+    /// The policies a call must pass, outermost first: the project's, then
+    /// the agent's own. A call runs only when every layer allows it, so a
+    /// layer nearer the agent can restrict further and never widen.
+    pub layers: &'a [PolicyLayer<'a>],
+    /// Every plugin tool mounted for the caller, as its server lists it now.
     pub tools: &'a [PolicyTool<'a>],
+}
+
+/// One policy, as the project revision pinned it. Sandboxed agents cannot
+/// write to `agents/`, and an edit there applies only after a reload.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyLayer<'a> {
+    /// Where the policy was read from, for messages: `agents/policy.rbr`.
+    pub name: &'a str,
+    /// The file the policy starts from, a key of `files`.
+    pub entry: &'a str,
+    /// The policy's files by their path from its directory.
+    pub files: &'a BTreeMap<String, String>,
 }
 
 /// One tool a policy may govern.
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyTool<'a> {
+    /// The plugin that serves the tool, the `<plugin>` of
+    /// `/tools/<plugin>/<tool>`.
+    pub plugin: &'a str,
     /// The MCP tool name.
     pub name: &'a str,
     /// The server's description, when it gives one.
@@ -155,9 +172,11 @@ pub struct PolicyTool<'a> {
     pub input_schema: &'a Map<String, Value>,
 }
 
-/// One mounted tool call as its policy sees it.
+/// One mounted tool call as its policies see it.
 #[derive(Clone, Copy, Debug)]
 pub struct GuardedCall<'a> {
+    /// The plugin that serves the tool.
+    pub plugin: &'a str,
     /// The MCP tool name.
     pub tool: &'a str,
     /// The arguments that will be sent, without the reserved `_meta`.

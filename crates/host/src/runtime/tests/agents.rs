@@ -651,6 +651,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
             shim_executable: std::env::current_exe().expect("this executable"),
             guard: None,
         }))),
+        policies: Vec::new(),
         project_config: None,
         read_only: Vec::new(),
         revision_id: None,
@@ -804,6 +805,7 @@ fn check_native_model_tools(event_type: &str, expected_tools: &[&'static str]) {
         event_schemas: BTreeMap::new(),
         event_sink: None,
         plugins: None,
+        policies: Vec::new(),
         project_config: None,
         read_only: Vec::new(),
         revision_id: None,
@@ -929,4 +931,83 @@ fn a_persons_session_names_the_served_revision_to_plugin_servers() {
         caller_seen_by_server(&environment, &server, "person-2")["revision_id"],
         second.revision_id()
     );
+}
+
+#[test]
+fn a_persons_session_gets_no_plugin_tools_when_the_workspaces_policy_cannot_be_enforced() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let workspace = temporary.path().join("workspace");
+    let server = crate::runtime::mcp_support::mcp_server(|request| {
+        crate::runtime::mcp_support::handshake(request).unwrap_or_else(|| {
+            crate::runtime::mcp_support::Reply::result(
+                request,
+                serde_json::json!({"tools": [{
+                    "name": "inspect", "description": "Inspect.",
+                    "inputSchema": {"type": "object"}
+                }]}),
+            )
+        })
+    });
+    fs::create_dir_all(workspace.join("plugins").join("echo")).expect("plugin directory");
+    fs::write(
+        workspace.join("plugins").join("echo").join("plugin.yaml"),
+        format!(
+            "name: echo\nversion: 1\ndescription: Echoes.\nmcp: {}\nauth: none\ntools:\n  inspect: read\n",
+            server.url()
+        ),
+    )
+    .expect("plugin manifest");
+    let revision = project(&workspace);
+    let database = temporary.path().join("ansi.sqlite");
+    let environment = crate::environment::Environment::for_test();
+    let runtime = Runtime::start_inner(
+        &database,
+        revision,
+        None,
+        Lanes::server(),
+        Arc::new(crate::journal_read::SharedReaders::new(database.clone())),
+        Arc::clone(environment.namespace()),
+    )
+    .expect("runtime");
+    runtime
+        .configure_direct_sessions(&environment, &database)
+        .expect("direct sessions");
+    let tools_of = |session: &str| {
+        environment
+            .prepare_direct_session(session, &workspace)
+            .expect("prepare a person's session");
+        let namespace = environment.namespace();
+        let actor = namespace.resolve(session).expect("session actor");
+        let mut client =
+            ansi_ninep::Client::connect(namespace.socket(), &actor).expect("9p client");
+        let help = String::from_utf8(client.read("tools/help").expect("tools help")).unwrap();
+        let mounted = client
+            .list_actions()
+            .expect("actions")
+            .iter()
+            .any(|action| action.to_string().contains("echo"));
+        (mounted, help)
+    };
+
+    // Nothing governs the workspace yet: the plugin is mounted.
+    let (mounted, _help) = tools_of("person-1");
+    assert!(mounted);
+    let connected = server.posted().len();
+    assert!(connected > 0);
+
+    // This runtime links no policy engine, so it cannot keep the promise a
+    // policy makes, and the person is told why the tools are gone.
+    let policy = workspace.join("agents").join("policy.rbr");
+    fs::write(&policy, "allow echo.inspect;\n").expect("policy");
+    let (mounted, help) = tools_of("person-2");
+    assert!(!mounted);
+    assert!(help.contains("no policy guard"), "{help}");
+
+    // A policy that cannot be read safely protects in the same way.
+    fs::remove_file(&policy).expect("remove the policy");
+    std::os::unix::fs::symlink(temporary.path().join("elsewhere.rbr"), &policy).expect("link");
+    let (mounted, help) = tools_of("person-3");
+    assert!(!mounted);
+    assert!(help.contains("not a regular file"), "{help}");
+    assert_eq!(server.posted().len(), connected);
 }

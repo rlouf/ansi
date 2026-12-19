@@ -472,12 +472,28 @@ impl Runtime {
                             ansi_plugin::Grants::new([ansi_plugin::Permission::Read]),
                         );
                     }
-                    if let Ok(found) = service.discover_filesystem_tools(
-                        &grants,
-                        ansi_plugin::Source::Human,
-                        Some(workspace),
-                    ) {
-                        discovered = found;
+                    // The workspace's policy governs a person's calls too. One
+                    // that cannot be read mounts nothing, and says so.
+                    match crate::ProjectRevision::load_project_policy(workspace) {
+                        Ok(policy) => {
+                            let policies: Vec<_> = policy.into_iter().collect();
+                            if let Ok(found) = service.discover_governed_tools(
+                                &grants,
+                                ansi_plugin::Source::Human,
+                                Some(workspace),
+                                &policies,
+                            ) {
+                                discovered = found;
+                            }
+                        }
+                        Err(error) => {
+                            discovered = crate::plugins::DiscoveredPlugins::withheld(
+                                grants.into_keys(),
+                                &format!(
+                                    "{error}; no plugin tools are mounted until the policy can be read"
+                                ),
+                            );
+                        }
                     }
                 }
                 environment.configure_mcp_with_unavailable(
