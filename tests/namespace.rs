@@ -492,6 +492,91 @@ fn session_fact_and_admission_examples_work_on_a_live_attachment() {
 }
 
 #[test]
+fn an_admission_chooses_what_the_child_is_told_of_its_parent() {
+    const MARKER: &str = "PARENT-COMMAND-MARKER";
+    let runtime = Runtime::start_with_agent(true);
+    let mut parent = Client::attach(&runtime.socket(), "a").unwrap();
+    let mut root = Client::attach(&runtime.socket(), "").unwrap();
+    let examples = session_examples();
+    let send = format!("{}\n", ctl(&examples["operations"]["send"]).unwrap());
+    parent.call("sessions/self/ctl", send.as_bytes()).unwrap();
+    let command = json!({"op": "command", "record": {
+        "id": "marked", "actor": "human", "session": "a",
+        "command": format!("echo {MARKER}"), "cwd": "/",
+        "started_ms": 1, "completed_ms": 2, "exit_code": 0,
+        "outcome": "completed", "executed": true,
+    }});
+    parent
+        .call("sessions/self/ctl", format!("{command}\n").as_bytes())
+        .unwrap();
+
+    // Admits a child on `client`'s session and returns its session ID.
+    fn admit(client: &mut Client, record: &Value) -> std::io::Result<String> {
+        let path = client.call("sessions/new", format!("{record}\n").as_bytes())?;
+        Ok(String::from_utf8(path)
+            .unwrap()
+            .trim()
+            .trim_start_matches("/sessions/")
+            .to_owned())
+    }
+    // What the child was told and how the runtime says it was admitted.
+    let mut told = |child: &str| -> (Value, Value) {
+        let read = |root: &mut Client, file: &str| -> Value {
+            serde_json::from_slice(&root.read(&format!("sessions/{child}/{file}")).unwrap())
+                .unwrap()
+        };
+        (read(&mut root, "turns/1/input"), read(&mut root, "status"))
+    };
+
+    // Saying nothing keeps the brief, so existing clients see no change.
+    let brief = admit(&mut parent, &json!({"objective": "review", "key": "brief"})).unwrap();
+    let (envelope, status) = told(&brief);
+    assert!(envelope["parent"]["brief"].to_string().contains(MARKER));
+    assert_eq!(
+        envelope["parent"]["history_reference"],
+        "ansi show a --json"
+    );
+    assert!(status.get("parent_context").is_none(), "{status}");
+
+    // The example admission selects its input and nothing of the parent.
+    let example = &examples["explicit_admit"];
+    let explicit = admit(&mut parent, example).unwrap();
+    let (envelope, status) = told(&explicit);
+    assert!(envelope.get("parent").is_none(), "{envelope}");
+    assert!(!envelope.to_string().contains(MARKER));
+    assert_eq!(envelope["instruction"], example["objective"]);
+    assert_eq!(status["parent_context"], "explicit");
+    assert_eq!(status["parent_session"], "a");
+    assert_eq!(admit(&mut parent, example).unwrap(), explicit);
+    let mut changed = example.clone();
+    changed["parent_context"] = json!("brief");
+    assert!(admit(&mut parent, &changed).is_err());
+    changed["parent_context"] = json!("everything");
+    changed["key"] = json!("unknown-mode");
+    assert!(admit(&mut parent, &changed).is_err());
+
+    // The explicit child passes its mode on and cannot widen it.
+    let mut child = Client::attach(&runtime.socket(), &explicit).unwrap();
+    assert!(
+        admit(
+            &mut child,
+            &json!({"objective": "nested", "key": "wide", "parent_context": "brief"}),
+        )
+        .is_err()
+    );
+    let nested = admit(
+        &mut child,
+        &json!({"objective": "nested", "key": "inherited"}),
+    )
+    .unwrap();
+    let (envelope, status) = told(&nested);
+    assert!(envelope.get("parent").is_none(), "{envelope}");
+    assert_eq!(status["parent_context"], "explicit");
+    assert_eq!(status["parent_session"], explicit.as_str());
+    assert_eq!(status["root_session"], "a");
+}
+
+#[test]
 fn typed_inputs_are_validated_and_retained() {
     let runtime = Runtime::start_with_agent(true);
     let id = uuid::Uuid::new_v4().to_string();
@@ -634,6 +719,14 @@ async def main():
         assert await turn.input() == example["input"]
         assert (await session.status())["session_id"] == session.id
         assert (await session.fork(1)).id != session.id
+        child = await session.delegate("check", input=example["input"], key="delegated")
+        status = await child.status()
+        assert status["parent_session"] == session.id, status
+        assert status["parent_context"] == "explicit", status
+        told = json.loads(await child.namespace.read("sessions/self/turns/1/input"))
+        assert "parent" not in told and told["instruction"] == "check", told
+        again = await session.delegate("check", input=example["input"], key="delegated")
+        assert again.id == child.id
 asyncio.run(main())
 "#,
             )

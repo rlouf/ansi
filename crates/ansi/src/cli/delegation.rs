@@ -59,6 +59,9 @@ pub(super) fn run_delegation(args: CliSessionArgs, shared: SharedArgs) -> Result
             key: uuid::Uuid::new_v4().to_string(),
             stdin: input,
             input: None,
+            // The coding client keeps the brief. The shell bound just above
+            // has no history yet, so that brief is empty.
+            parent_context: None,
             cwd: Some(std::env::current_dir()?),
             revision_id: host.revision_id().to_owned(),
             agent: host.agent_slug().to_owned(),

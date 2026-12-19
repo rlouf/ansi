@@ -58,6 +58,60 @@ pub struct ChildWorkspace {
     pub cwd: PathBuf,
 }
 
+/// Chooses what the runtime tells a child about the session that admitted it.
+///
+/// The mode narrows down a tree and never widens: a session admitted with
+/// [`ParentContext::Explicit`] hands its own children explicit context too.
+///
+/// # Examples
+///
+/// ```
+/// use ansi_session::delegation::ParentContext;
+///
+/// let explicit: ParentContext = serde_json::from_str("\"explicit\"")?;
+/// assert_eq!(ParentContext::Brief.narrowed_to(Some(explicit)), Ok(explicit));
+/// assert_eq!(explicit.narrowed_to(None), Ok(explicit));
+/// assert!(explicit.narrowed_to(Some(ParentContext::Brief)).is_err());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentContext {
+    /// Sends the automatic brief: the parent's latest completed turns, the
+    /// commands a person ran in it, and where its history can be read.
+    #[default]
+    Brief,
+    /// Sends only what the admission names: the objective, `stdin` and
+    /// structured `input`.
+    Explicit,
+}
+
+impl ParentContext {
+    /// Reports whether this is the brief, which a stored request leaves
+    /// unstated so that it reads as it did before the choice existed.
+    #[must_use]
+    pub fn is_brief(&self) -> bool {
+        matches!(self, Self::Brief)
+    }
+
+    /// Returns the mode of a child admitted by a session that was itself
+    /// admitted under `self`: what the admission asks for, or the session's
+    /// own mode when it asks for nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal when the admission asks for more than the
+    /// admitting session was given.
+    pub fn narrowed_to(self, requested: Option<Self>) -> Result<Self, &'static str> {
+        match (self, requested) {
+            (Self::Explicit, Some(Self::Brief)) => Err(
+                "a session admitted with explicit parent context cannot hand its children the parent brief",
+            ),
+            (inherited, requested) => Ok(requested.unwrap_or(inherited)),
+        }
+    }
+}
+
 /// Keeps delegation lineage separate from transcript forks and process identities.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Delegation {
@@ -73,7 +127,12 @@ pub struct Delegation {
     /// Cancels only children of the interrupted turn when the foreground continues.
     pub parent_run: Option<String>,
     /// Excludes incomplete and subsequent parent turns from the child's brief.
+    /// Zero when the child was admitted without one.
     pub parent_cursor: u64,
+    /// Records what the child was told of its parent. Requests stored before
+    /// the choice existed leave it out, and they sent the brief.
+    #[serde(default, skip_serializing_if = "ParentContext::is_brief")]
+    pub parent_context: ParentContext,
     /// Bounds recursive delegation before work becomes eligible.
     pub depth: usize,
     /// Records the root allowance before this child can execute.

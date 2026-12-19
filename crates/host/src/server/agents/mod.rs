@@ -59,6 +59,9 @@ directory per child, named by the child's name or session id.\n\n\
 Executable commands (run any with --help or --describe):\n\
   /sessions/spawn --objective \"...\" [--name NAME] [--agent SLUG] [--cwd PATH] [--key KEY]\n\
       Create a child session (returns {\"id\":\"...\",\"path\":\"/sessions/<name-or-id>\"}).\n\
+      The child is told this session's recent turns and commands. Add \
+--parent-context explicit to send only the objective, --stdin and --input; a session \
+admitted that way sends its own children no more.\n\
   /sessions/send --session <name-or-id> --text \"...\" [--key KEY]\n\
       Send a follow-up turn to a child session (or self).\n\
   /sessions/cancel --session <name-or-id> [--cascade]\n\
@@ -363,7 +366,8 @@ impl Directories {
                         "revision_id": { "type": "string", "minLength": 1, "description": "Optional project revision id" },
                         "key": { "type": "string", "minLength": 1, "description": "Optional idempotency key" },
                         "stdin": { "type": "string", "description": "Optional stdin evidence text" },
-                        "input": { "type": "object", "description": "Structured input for the first turn" }
+                        "input": { "type": "object", "description": "Structured input for the first turn" },
+                        "parent_context": { "type": "string", "enum": ["brief", "explicit"], "description": "What the child is told of this session: 'brief' sends its recent turns and commands, 'explicit' sends only the objective, stdin and input. Defaults to this session's own mode, which is 'brief' unless it was admitted with 'explicit'; a session admitted with 'explicit' cannot ask for 'brief'" }
                     }
                 }),
                 Arc::clone(&agents),
@@ -506,7 +510,7 @@ impl New {
         let (revision_id, agent, cwd) = if !trusted {
             let (parent_revision, parent_agent, parent_cwd) = self
                 .0
-                .read(|dispatch| parent_context(dispatch, &self.0.session))?;
+                .read(|dispatch| parent_pins(dispatch, &self.0.session))?;
             if named("revision_id").is_some_and(|value| value != parent_revision)
                 || named("agent").is_some_and(|value| value != parent_agent)
                 || named("cwd").is_some_and(|value| Some(value) != parent_cwd.as_deref())
@@ -525,7 +529,7 @@ impl New {
                 (explicit_revision, explicit_agent, explicit_cwd) => {
                     let (parent_revision, parent_agent, parent_cwd) = self
                         .0
-                        .read(|dispatch| parent_context(dispatch, &self.0.session))?;
+                        .read(|dispatch| parent_pins(dispatch, &self.0.session))?;
                     (
                         explicit_revision
                             .map(str::to_owned)
@@ -563,6 +567,17 @@ impl New {
                         "input must be an object",
                     ));
                 }
+            },
+            // The runtime settles the mode against the journal: an agent can
+            // narrow what its child is told and cannot widen it.
+            parent_context: match record.get("parent_context") {
+                None | Some(Value::Null) => None,
+                Some(mode) => Some(serde_json::from_value(mode.clone()).map_err(|_error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "parent_context must be \"brief\" or \"explicit\"",
+                    )
+                })?),
             },
         });
         let admitted = self.0.act_with_trust(admission.to_params(), trusted)?;
@@ -708,10 +723,7 @@ impl Action for SessionAction {
 /// the session's latest turn. Event-driven daemon sessions may have no
 /// `payload.context.cwd`, in which case the runtime falls back to the agent's
 /// base directory in the pinned revision.
-fn parent_context(
-    dispatch: &Dispatch,
-    session: &str,
-) -> io::Result<(String, String, Option<String>)> {
+fn parent_pins(dispatch: &Dispatch, session: &str) -> io::Result<(String, String, Option<String>)> {
     let projection = Projection::new(dispatch);
     let turns = projection.turns(session).map_err(io::Error::other)?;
     let turn = turns

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::delegation::ParentContext;
 use crate::session_facts::ShellCommandRecord;
 
 /// One session-control request, tagged by its `action`.
@@ -105,6 +106,11 @@ pub struct Admission {
     /// Optional structured input to the child's first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Map<String, Value>>,
+    /// What the child is told of its parent. When absent the child inherits
+    /// the admitting session's mode, and a session that was not itself
+    /// admitted sends the brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_context: Option<ParentContext>,
 }
 
 /// A turn to queue in a session.
@@ -260,6 +266,32 @@ mod tests {
         assert!(parse(json!({"action": "send", "id": "", "text": "hi"})).is_err());
         assert!(parse(json!({"action": "shout"})).is_err());
         assert!(parse(json!({"id": "session-a"})).is_err());
+    }
+
+    #[test]
+    fn an_admission_names_its_parent_context_or_leaves_it_to_the_runtime() {
+        let examples: Value = serde_json::from_str(include_str!(
+            "../../../spec/vectors/namespace/sessions.json"
+        ))
+        .unwrap();
+        let mut record = examples["explicit_admit"].clone();
+        record["action"] = json!("admit");
+        let SessionRequest::Admit(admission) = parse(record.clone()).unwrap().request else {
+            panic!("the example is an admission");
+        };
+        assert_eq!(admission.parent_context, Some(ParentContext::Explicit));
+        assert_eq!(
+            SessionRequest::Admit(admission).to_ctl_line()["parent_context"],
+            "explicit"
+        );
+
+        // An admission that says nothing stays silent on the wire, so the
+        // runtime applies the admitting session's mode.
+        let silent = parse(examples["operations"]["admit"]["request"].clone()).unwrap();
+        assert!(!silent.request.to_params().contains_key("parent_context"));
+
+        record["parent_context"] = json!("everything");
+        assert!(parse(record).unwrap_err().contains("invalid admit request"));
     }
 
     #[test]

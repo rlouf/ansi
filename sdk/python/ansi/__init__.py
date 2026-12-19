@@ -327,6 +327,29 @@ class Session:
             delivery="steer", idempotency_key=key or str(uuid.uuid4()),
         )
 
+    async def delegate(
+        self, objective: str, *, input: dict | None = None, stdin: str | None = None,
+        agent: str | None = None, key: str | None = None,
+        parent_context: str = "explicit",
+    ) -> Session:
+        """Admit a child of this session, which needs a turn of its own first.
+
+        The child is told the objective, ``stdin`` and ``input`` and nothing
+        else of this session. ``parent_context="brief"`` also sends this
+        session's recent turns and commands; the runtime refuses that under a
+        session that was itself admitted with explicit context.
+        """
+        if parent_context not in ("explicit", "brief"):
+            raise ValueError('parent_context must be "explicit" or "brief"')
+        # A caller retrying an ambiguous network failure must reuse the key.
+        record = {"objective": objective, "key": key or str(uuid.uuid4()),
+                  "parent_context": parent_context}
+        for field, value in (("input", input), ("stdin", stdin), ("agent", agent)):
+            if value is not None:
+                record[field] = value
+        path = (await self.namespace.call("sessions/new", record)).decode().strip()
+        return Session(self.runtime, path.removeprefix("/sessions/"))
+
     async def status(self) -> dict:
         return json.loads(await self.namespace.read("sessions/self/status"))
 

@@ -119,5 +119,13 @@
     "op": "cancel",
     "run": "run-one",
     "cascade": false
+  },
+  "explicit_admit": {
+    "objective": "review",
+    "key": "child-2",
+    "input": {
+      "number": 42
+    },
+    "parent_context": "explicit"
   }
 }

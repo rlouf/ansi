@@ -195,6 +195,14 @@ Agents can coordinate cleanly through events instead of brittle glue scripts:
 
    A child can park in the same way, on an event or on children of its own. Its parent is resumed when the child's session comes to rest, not when the child's first turn ends, and `/sessions/<name>/result` reads the answer the child finally gave. A child still cannot publish events; it returns its result to its parent. A child that blocks on a child of its own instead of parking can leave that child nothing to run with: the read then fails at once with `Resource deadlock avoided`, and parking is the way out.
 
+   A child is told what its parent was doing: the parent's last three completed turns, the commands a person ran in it, and how to read the rest of its history. To hand over a task without any of that, add `--parent-context explicit`. The child then receives only the objective, `--stdin` and `--input`:
+   ```sh
+   /sessions/spawn --name reviewer --parent-context explicit \
+     --objective "Review the attached patch for unsafe SQL" \
+     --input '{"patch": "..."}'
+   ```
+   The runtime enforces the choice and records it with the admission, so it holds across retries and restarts. A session admitted with `explicit` sends its own children no more: they inherit `explicit`, and a request for the brief is refused. `explicit` limits what the runtime hands over. A child that must not read other sessions also needs a sandboxed shell, because any shell that can run the host's `ansi` command can read them.
+
    A wait hears one kind of thing until it is satisfied. To keep hearing something across turns, whether or not the session is waiting, add a standing watch. What it catches is the session's mail:
    ```sh
    /mailbox/watch --type linear.Comment --where '{"data.issueId": "REM-78"}'
