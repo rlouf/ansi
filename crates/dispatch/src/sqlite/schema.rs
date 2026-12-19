@@ -1,7 +1,8 @@
 //! Creates and checks the SQLite schema a Dispatch store opens with.
 //!
-//! Every open passes through here, so a store with an unknown epoch is refused
-//! and one with stale projections is rebuilt before any read sees its tables.
+//! Every open passes through here, so a store with an unknown base epoch or
+//! a journal level above this release is refused, and one whose projections
+//! have another layout is rebuilt before any read sees its tables.
 
 use std::time::Duration;
 
@@ -15,7 +16,8 @@ use super::{Dispatch, DispatchError, database_error};
 /// database from another base epoch is refused, never rewritten.
 pub(super) const BASE_EPOCH: i64 = 2;
 /// The layout of the projection tables. They hold nothing the journal does
-/// not, so an older projection epoch is dropped and rebuilt from the journal.
+/// not, so a store with any other projection epoch, older or newer, is
+/// dropped and rebuilt from the journal once its journal level is readable.
 pub(super) const PROJECTION_EPOCH: i64 = 17;
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -379,12 +381,6 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
     // The projections of a store above this release's level are not safe to
     // read or to rebuild: the journal holds entries this release misreads.
     check_journal_level(&transaction)?;
-    if projection_epoch > PROJECTION_EPOCH {
-        return Err(DispatchError::ProjectionSchemaEpoch {
-            expected: PROJECTION_EPOCH,
-            actual: projection_epoch,
-        });
-    }
     let mut projections_present = true;
     for expected in [
         "queue_items",
@@ -402,7 +398,13 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
             break;
         }
     }
-    if projection_epoch < PROJECTION_EPOCH || !projections_present {
+    // Projections hold nothing the journal does not, and the level check
+    // above proved this release reads the whole journal. So a newer layout
+    // is rebuilt like an older one: to go back to an older release is a new
+    // projection of the same facts, not a conversion of data. A table only a
+    // newer release knows is left alone; that release drops it when it opens
+    // the store again and finds this release's epoch.
+    if projection_epoch != PROJECTION_EPOCH || !projections_present {
         rebuild_projections_in_transaction(&transaction)?;
         transaction
             .execute(

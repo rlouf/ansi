@@ -91,11 +91,105 @@ fn is_queueable_event(event: &Event) -> bool {
     true
 }
 
+/// Names the tables [`DROP_PROJECTIONS`] removes.
+fn projection_tables() -> Vec<&'static str> {
+    DROP_PROJECTIONS
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("DROP TABLE IF EXISTS "))
+        .map(|name| name.trim_end_matches(';'))
+        .collect()
+}
+
+/// Drops the tables of a newer release that reference a projection table.
+///
+/// A table with a foreign key into a projection cannot outlive it, so it is
+/// a projection too, and the release that knows it builds it again. Left in
+/// place, its rows would make the drop of the table they reference fail and
+/// a person could not go back to this release. Any other table this release
+/// does not know stays as it is.
+fn drop_tables_derived_from_projections(connection: &Connection) -> Result<(), DispatchError> {
+    let failed = |error| database_error("drop newer projections", error);
+    let known = projection_tables();
+    let mut statement = connection
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_'",
+        )
+        .map_err(failed)?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    drop(statement);
+
+    let mut references: Vec<(String, Vec<String>)> = Vec::new();
+    for table in tables {
+        if known.contains(&table.as_str()) {
+            continue;
+        }
+        let mut statement = connection
+            .prepare("SELECT \"table\" FROM pragma_foreign_key_list(?1)")
+            .map_err(failed)?;
+        let parents = statement
+            .query_map(params![table], |row| row.get::<_, String>(0))
+            .map_err(failed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?;
+        references.push((table, parents));
+    }
+
+    // Follow the references to a fixed point: a table that references a
+    // derived table is derived as well.
+    let mut derived: Vec<String> = Vec::new();
+    loop {
+        let before = derived.len();
+        for (table, parents) in &references {
+            if derived.contains(table) {
+                continue;
+            }
+            if parents
+                .iter()
+                .any(|parent| known.contains(&parent.as_str()) || derived.contains(parent))
+            {
+                derived.push(table.clone());
+            }
+        }
+        if derived.len() == before {
+            break;
+        }
+    }
+
+    // A table drops only after the tables that reference its rows. Try each
+    // one until a pass drops nothing.
+    while !derived.is_empty() {
+        let before = derived.len();
+        let mut last_error = None;
+        derived.retain(|table| {
+            let quoted = table.replace('"', "\"\"");
+            match connection.execute_batch(&format!("DROP TABLE \"{quoted}\"")) {
+                Ok(()) => false,
+                Err(error) => {
+                    last_error = Some(error);
+                    true
+                }
+            }
+        });
+        if derived.len() == before {
+            return Err(failed(
+                last_error.expect("a table that stays failed to drop"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn rebuild_projections_in_transaction(
     connection: &Connection,
 ) -> Result<usize, DispatchError> {
     let entries = load_entries(connection, false)?;
     verify(&entries, HeadExpectation::Unanchored).map_err(DispatchError::Verification)?;
+    drop_tables_derived_from_projections(connection)?;
     connection
         .execute_batch(DROP_PROJECTIONS)
         .map_err(|error| database_error("drop projections", error))?;

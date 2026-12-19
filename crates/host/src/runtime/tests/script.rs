@@ -433,6 +433,53 @@ fn a_release_records_itself_once_across_restarts() {
     script.runtime.shutdown().unwrap();
 }
 
+#[test]
+fn a_parked_session_wakes_once_after_the_projections_change_layout() {
+    let dir = TempDir::new().unwrap();
+    let mut script = Script::open(dir.path());
+    let turn = script.submit("solo");
+    script.park(turn, Some(1000));
+    let show = json!({"action":"show","id":"solo"});
+    assert_eq!(script.control(show.clone())["status"], "waiting");
+    script.runtime.shutdown().unwrap();
+
+    // A release with a newer projection layout served the store and stopped.
+    // This release reads the whole journal, so it builds its own projections
+    // again and the session is parked on the same wait.
+    rusqlite::Connection::open(&script.db)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE waits ADD COLUMN future TEXT;
+             UPDATE dispatch_schema SET projection_epoch = 99;",
+        )
+        .unwrap();
+    let mut script = Script::start(dir.path(), script.clock);
+    assert_eq!(script.control(show.clone())["status"], "waiting");
+
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    let resume = script.claim("solo");
+    script.runtime.ingest(super::parking::approval()).unwrap();
+    script.finish(resume, vec![]);
+    script.drain();
+    assert_eq!(script.control(show)["status"], "completed");
+    assert_eq!(
+        script
+            .runtime
+            .query(|db| (
+                db.list_events(&EventFilter {
+                    event_type: Some("runtime.wait.matched".to_owned()),
+                    ..EventFilter::default()
+                })
+                .unwrap()
+                .len(),
+                crate::Projection::new(db).turns("solo").unwrap().len()
+            ))
+            .unwrap(),
+        (1, 2)
+    );
+    script.runtime.shutdown().unwrap();
+}
+
 fn result_counts(runtime: &Runtime) -> (usize, usize) {
     runtime
         .query(|db| {

@@ -28,7 +28,8 @@ pub enum DispatchError {
         /// Carries the stored unsupported epoch.
         actual: i64,
     },
-    /// The database declares a newer projection schema than this crate.
+    /// A read-only open found projections with another layout. Only the
+    /// owner of the store rebuilds them.
     ProjectionSchemaEpoch {
         /// Carries the only projection epoch understood by this crate.
         expected: i64,
@@ -315,7 +316,8 @@ impl fmt::Display for DispatchError {
             ),
             DispatchError::ProjectionSchemaEpoch { expected, actual } => write!(
                 formatter,
-                "unsupported Dispatch projection schema epoch {actual}; expected at most {expected}"
+                "the store has Dispatch projection schema epoch {actual} and this reader needs \
+                 {expected}; the runtime that owns the store rebuilds its projections at start"
             ),
             DispatchError::JournalLevel { supported, actual } => write!(
                 formatter,
