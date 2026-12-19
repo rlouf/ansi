@@ -121,6 +121,20 @@ a hard link, or a copy when a link is not possible, and ansi checks it against
 its digest before it uses it. The kept executables of an older release are
 removed when no store lists that release. VM files are recorded, not kept.
 
+A release that is not the permanent release of the store starts on trial.
+`ansi runtime restart` says so, and `ansi runtime status` shows the release on
+trial and the time that remains. `ansi runtime restart --check` says whether
+this executable would start on trial. The release on trial does a self-check:
+it answers its status with counters it can read, it has no pending maintenance
+failure, and it reads the head of the journal. When it is healthy at the end of
+the trial period, it becomes the permanent release, and the release it replaces
+becomes the previous release. Until then the permanent release does not change.
+The period is ten minutes; `trial_seconds` in the `[runtime]` section of
+`ansi.toml` sets another one, and zero makes a new release permanent at once.
+Each start of the release on trial starts the period again. The first release
+of a store has no trial, and a restart with the permanent release has none.
+Sessions do the same work during a trial as after it.
+
 `ansi runtime status` reports `degraded` and exits with code 1 when background
 maintenance fails or runtime counters cannot be read. It shows the failure cause
 and the selected retry delay while maintenance retries. With `--json`, `health`

@@ -1,13 +1,23 @@
 //! Acquires the runtime lease before binding any public listener.
 use super::CliError;
 use super::{io_error, session_backend_error};
-use ansi_host::runtime_services::{ReleaseStore, RuntimeOwnerMode, RuntimePaths, record_start};
+use ansi_host::runtime_services::{
+    DEFAULT_TRIAL_PERIOD, ReleaseList, ReleaseStore, RuntimeOwnerMode, RuntimePaths, Trial,
+    make_permanent, record_start,
+};
 use ansi_host::{
     ApplicationState, DaemonStatus, OwnedRuntime, OwnedRuntimeStart, OwnershipError, ProjectConfig,
     RootClient, check_project_models, probe_runtime, wait_for_shutdown,
 };
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a release that is not healthy at the end of its trial waits
+/// before it is looked at again.
+const TRIAL_RECHECK: Duration = Duration::from_secs(30);
+
 /// Owns the runtime for one state directory until a signal or `ansi runtime stop`.
 pub(super) async fn serve(
     workspace: PathBuf,
@@ -18,6 +28,8 @@ pub(super) async fn serve(
     let configured = ProjectConfig::load(&workspace).map_err(session_backend_error)?;
     let address = listen.or(configured.ninep_bind);
     let instance_id = uuid::Uuid::new_v4().to_string();
+    let trial_period = configured.trial_period.unwrap_or(DEFAULT_TRIAL_PERIOD);
+    let mut recorded = None;
     let max_attempts = if mode == RuntimeOwnerMode::Detached {
         10
     } else {
@@ -29,13 +41,10 @@ pub(super) async fn serve(
             RuntimeOwnerMode::Foreground => OwnedRuntimeStart::Foreground,
             RuntimeOwnerMode::Detached => OwnedRuntimeStart::Detached,
         };
-        let bound = OwnedRuntime::bind_with(
-            &workspace,
-            paths.clone(),
-            start,
-            &instance_id,
-            record_release,
-        );
+        let bound =
+            OwnedRuntime::bind_with(&workspace, paths.clone(), start, &instance_id, |paths| {
+                recorded = record_release(paths, trial_period);
+            });
         match bound.await {
             Ok(bound) => {
                 owned = Some(bound);
@@ -89,6 +98,14 @@ pub(super) async fn serve(
         std::process::id()
     );
     io::stdout().flush()?;
+    // A release that is not yet permanent proves itself while it serves.
+    let trial = recorded.and_then(|list| list.trial).map(|trial| {
+        tokio::spawn(prove_release(
+            Arc::clone(owned.state()),
+            paths.clone(),
+            trial,
+        ))
+    });
     let wait = if let Some(mut listener) = remote {
         eprintln!("9P listening on {}", listener.local_addr());
         tokio::select! {
@@ -102,6 +119,9 @@ pub(super) async fn serve(
             .await
             .map_err(session_backend_error)
     };
+    if let Some(trial) = &trial {
+        trial.abort();
+    }
     let stopped = owned.stop().await;
     wait?;
     stopped.map_err(session_backend_error)?;
@@ -113,12 +133,7 @@ pub(super) async fn serve(
 /// keeps its executables, so that the release can start again after an
 /// installer has replaced it. The runtime serves the store also when this
 /// fails: the kept release is a way back, not a condition to run.
-fn record_release(paths: &RuntimePaths) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        });
+fn record_release(paths: &RuntimePaths, trial_period: Duration) -> Option<ReleaseList> {
     let recorded = ReleaseStore::for_user()
         .map_err(|error| error.to_string())
         .and_then(|store| {
@@ -127,21 +142,67 @@ fn record_release(paths: &RuntimePaths) {
                 &store,
                 &ansi_dispatch::Release::current(),
                 ansi_frontend::vm_launch_config().as_ref(),
-                now_ms,
+                trial_period,
+                now_ms(),
             )
             .map_err(|error| error.to_string())
         });
     match recorded {
         Ok(list) => {
-            if let Some(cause) = list
-                .permanent()
-                .and_then(|record| record.keep_error.as_ref())
-            {
+            let own = list.on_trial().or(list.permanent());
+            if let Some(cause) = own.and_then(|record| record.keep_error.as_ref()) {
                 eprintln!("warning: the executables of this release are not kept: {cause}");
             }
+            Some(list)
         }
-        Err(error) => eprintln!("warning: cannot record this release: {error}"),
+        Err(error) => {
+            eprintln!("warning: cannot record this release: {error}");
+            None
+        }
     }
+}
+
+/// Makes the release of this process permanent when it is healthy at the end
+/// of its trial. A release that is not healthy then stays on trial and is
+/// looked at again.
+async fn prove_release(state: Arc<ApplicationState>, paths: RuntimePaths, trial: Trial) {
+    let remaining = u64::try_from(trial.until_ms.saturating_sub(now_ms())).unwrap_or(0);
+    println!(
+        "This release is on trial for {} s. It becomes permanent if it stays healthy.",
+        remaining.div_ceil(1000)
+    );
+    if let Err(cause) = state.self_check() {
+        eprintln!("warning: the self-check of the release on trial failed: {cause}");
+    }
+    let mut wait = Duration::from_millis(remaining);
+    loop {
+        tokio::time::sleep(wait).await;
+        match state.self_check() {
+            Ok(()) => break,
+            Err(cause) => {
+                eprintln!("warning: the release on trial is not healthy: {cause}");
+                wait = TRIAL_RECHECK;
+            }
+        }
+    }
+    let made = ReleaseStore::for_user()
+        .map_err(|error| error.to_string())
+        .and_then(|store| {
+            make_permanent(&paths, &store, &trial.digest).map_err(|error| error.to_string())
+        });
+    match made {
+        Ok(true) => println!("This release is permanent."),
+        Ok(false) => {}
+        Err(error) => eprintln!("warning: cannot make this release permanent: {error}"),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// What `ansi runtime serve` does when another process already holds the lease:

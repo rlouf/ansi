@@ -124,6 +124,9 @@ pub struct ProjectConfig {
     pub vm: Option<VmConfig>,
     /// What a session's shell may not write.
     pub sandbox: SandboxConfig,
+    /// How long a new release stays on trial before it becomes permanent.
+    /// Unset means the default period. Zero means no trial.
+    pub trial_period: Option<std::time::Duration>,
 }
 
 impl ProjectConfig {
@@ -156,6 +159,7 @@ enum Section {
     Ninep,
     Vm,
     Sandbox,
+    Runtime,
 }
 
 #[derive(Default)]
@@ -172,6 +176,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
     let mut ninep_present = false;
     let mut vm: Option<VmConfig> = None;
     let mut read_only: Option<Vec<String>> = None;
+    let mut trial_period = None;
     let mut section = Section::Other;
 
     for (index, source_line) in source.lines().enumerate() {
@@ -196,6 +201,27 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
 
         match section {
             Section::Other => continue,
+            Section::Runtime => {
+                let (key, raw_value) = split_key_value(line, line_number, "[runtime]")?;
+                if key != "trial_seconds" {
+                    return Err(format!(
+                        "line {line_number}: unknown key {key:?} in [runtime]"
+                    ));
+                }
+                if trial_period.is_some() {
+                    return Err(format!(
+                        "line {line_number}: duplicate runtime.trial_seconds"
+                    ));
+                }
+                let seconds = parse_u64(raw_value, line_number, "runtime.trial_seconds")?;
+                if seconds > 86_400 {
+                    return Err(format!(
+                        "line {line_number}: runtime.trial_seconds must be between 0 and 86400"
+                    ));
+                }
+                trial_period = Some(std::time::Duration::from_secs(seconds));
+                continue;
+            }
             Section::Sandbox => {
                 let (key, raw_value) = split_key_value(line, line_number, "[sandbox]")?;
                 if key != "read_only" {
@@ -397,6 +423,7 @@ pub(crate) fn parse_project_config(source: &str) -> Result<ProjectConfig, String
         ninep_bind,
         vm,
         sandbox,
+        trial_period,
     })
 }
 
@@ -426,6 +453,7 @@ fn parse_section_header(line: &str, line_number: usize) -> Result<Option<Section
         TableHeader::Table("ninep") => Section::Ninep,
         TableHeader::Table("vm") => Section::Vm,
         TableHeader::Table("sandbox") => Section::Sandbox,
+        TableHeader::Table("runtime") => Section::Runtime,
         TableHeader::Table(_) => Section::Other,
     }))
 }

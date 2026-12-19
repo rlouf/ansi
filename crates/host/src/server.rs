@@ -252,6 +252,29 @@ impl ApplicationState {
         }))
     }
 
+    /// Checks what a release must do before it becomes permanent: it answers
+    /// its status with counters it can read, no maintenance failure is
+    /// pending, and it reads the head of the journal. A runtime that exists
+    /// has already opened the store, built the projections and recovered
+    /// interrupted work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first cause found.
+    pub fn self_check(&self) -> Result<(), String> {
+        self.status_document().map_err(|error| error.to_string())?;
+        self.runtime
+            .status()
+            .map_err(|error| format!("the runtime counters cannot be read: {error}"))?;
+        if let Some(error) = self.runtime.health().error {
+            return Err(error);
+        }
+        self.runtime
+            .query(|dispatch| dispatch.head().map(drop))
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("the head of the journal cannot be read: {error}"))
+    }
+
     /// Reloads the workspace's declared agents and serves them, as
     /// `ansi runtime serve` beside a running runtime asks.
     ///
@@ -783,6 +806,7 @@ mod tests {
                 Runtime::start_without_agents_for_test(database, revision)
             })
             .unwrap();
+        let healthy = state.self_check();
         let connection = rusqlite::Connection::open(paths.dispatch()).unwrap();
         connection
             .execute(
@@ -792,6 +816,8 @@ mod tests {
             .unwrap();
 
         let status = state.status_document();
+        // A release with counters it cannot read does not pass its self-check.
+        let unhealthy = state.self_check();
         connection
             .execute(
                 "ALTER TABLE unavailable_queue_items RENAME TO queue_items",
@@ -799,6 +825,13 @@ mod tests {
             )
             .unwrap();
         state.runtime().shutdown().unwrap();
+
+        assert_eq!(healthy, Ok(()));
+        assert!(
+            unhealthy
+                .unwrap_err()
+                .contains("the runtime counters cannot be read"),
+        );
 
         let status = status.unwrap();
         assert_eq!(status["pid"], std::process::id());

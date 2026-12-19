@@ -212,6 +212,17 @@ Four things to know:
 - A trailing `/` tells ansi to create a directory rather than a file. `agents`, `skills`, `events` and `plugins` are always directories, with or without it.
 - A path that is a symbolic link, or lies under one, cannot be protected, and a shell refuses to open. Replace the link or remove the path from the list. When the list changes, the next command in a running session opens a fresh shell, and says so.
 
+### Trial of a new release (`[runtime]`)
+
+When a runtime restarts with a release that is not the permanent release of its store, that release starts on trial. It becomes permanent when it is healthy at the end of the trial period. The period is ten minutes. To set another period, add this to `ansi.toml`:
+
+```toml
+[runtime]
+trial_seconds = 1800   # 0 makes a new release permanent at once
+```
+
+The value is a number of seconds from 0 to 86400. The runtime reads it when it starts. See [the CLI reference](cli-reference.md#runtime--tooling) for what `ansi runtime status` shows during a trial.
+
 ### Platform notes
 
 - **macOS (Apple Silicon):** Uses `vfkit` (resolved from `ANSI_VFKIT`, `PATH`, or Homebrew).
