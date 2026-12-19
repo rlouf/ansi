@@ -104,7 +104,9 @@ pub(super) async fn serve(
     );
     io::stdout().flush()?;
     // A release that is not yet permanent proves itself while it serves.
-    let on_trial = recorded.and_then(|started| started.list.trial);
+    // The trial is its own: the permanent release, when it serves in the
+    // place of the release on trial, proves nothing.
+    let on_trial = recorded.and_then(|started| started.trial);
     let trial = on_trial.clone().map(|trial| {
         tokio::spawn(prove_release(
             Arc::clone(owned.state()),
@@ -186,12 +188,13 @@ fn record_release(paths: &RuntimePaths, trial_period: Duration) -> Option<Starte
     }
 }
 
-/// Starts the permanent release in the place of this one, which must not
-/// serve the store. A foreground runtime becomes the permanent release, so
-/// that a service manager keeps the process it watches. A detached runtime
-/// starts the permanent release as a new process and exits: a runtime that
-/// starts detached makes its own session, and a process can do that one
-/// time only.
+/// Starts the release that the store asks for in the place of this one,
+/// which must not serve the store: the serving release of the store, or its
+/// permanent release after a failed start. A foreground runtime becomes that
+/// release, so that a service manager keeps the process it watches. A
+/// detached runtime starts that release as a new process and exits: a
+/// runtime that starts detached makes its own session, and a process can do
+/// that one time only.
 fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<u8, CliError> {
     eprintln!("This release does not serve the store: {cause}");
     let permanent = ReleaseStore::for_user()
@@ -199,7 +202,7 @@ fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<
         .and_then(|store| release_to_serve(paths, &store).map_err(|error| error.to_string()))
         .map_err(|refusal| {
             session_backend_error(format!(
-                "this release does not serve the store ({cause}), and no other release can serve it: {refusal}"
+                "this release does not serve the store ({cause}), and no other release can serve it: {refusal}\n`ansi runtime restart` serves the store with the release of the client that runs it."
             ))
         })?;
     eprintln!(
@@ -218,7 +221,7 @@ fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<
         RuntimeOwnerMode::Foreground => Err(command.exec().into()),
         RuntimeOwnerMode::Detached => {
             let mut permanent = command.stdin(std::process::Stdio::null()).spawn()?;
-            // Stay until the permanent release holds the lease. The client
+            // Stay until the other release holds the lease. The client
             // that started this process starts it again when it exits and
             // no runtime holds the lease.
             loop {
@@ -230,7 +233,7 @@ fn go_back(paths: &RuntimePaths, mode: RuntimeOwnerMode, cause: &str) -> Result<
                         Ok(0)
                     } else {
                         Err(session_backend_error(format!(
-                            "the permanent release did not start ({status})"
+                            "the release that serves the store did not start ({status})"
                         )))
                     };
                 }

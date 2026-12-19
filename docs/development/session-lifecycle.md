@@ -71,11 +71,14 @@ admitted with. No session changes state, and the runtime process is the same.
 | Start | With the lease held and before it opens the store: records its release, decides whether it serves, and saves the journal when its journal level is above the level of the store. Then it opens the store, rebuilds the projections when the epoch differs, and recovers interrupted work | A parked session stays parked on the same wait. Queued work is claimed one time |
 | Trial | Checks its health every two seconds and becomes permanent at the end of the trial period | No difference |
 
-A release that does not serve starts another one in its place: the release a
-person went back to, or else the permanent release. Its start after a failed
-start, three failed starts in ten minutes, and a pin on another release are
-the three causes. The decision reads only the release list, so it needs no
-store that the release can open.
+The store decides which release serves it. The release list names the serving
+release, and only `ansi runtime restart` changes it; the release of the client
+that starts the runtime has no effect. A release that does not serve starts
+another one in its place: the serving release, or the permanent release after
+a failed start of a serving release on trial. There are three causes: it is
+not the serving release, its start before failed, or it had three failed
+starts in ten minutes. The decision reads only the release list, so it needs
+no store that the release can open.
 
 Mail that arrives during the drain wakes a turn that stays in the queue: the
 child of a parent with no running turn is not started. The turn runs one time

@@ -28,6 +28,8 @@ To go back, restore the file and reload again. A revision is only data. There is
 
 A restart replaces the runtime process with the executables of the client that you run. Use it after an upgrade of ansi, or after a change of the VM settings.
 
+The store decides which release serves it, and a restart is the only thing that changes that. An installation alone changes nothing: the release that served the store continues to serve it, from the executables that ansi kept, also after the runtime stops and starts again. The new release serves the store when you restart with it.
+
 Install the new release first. The [install script](../quickstart.md) restarts the runtime for you. After `brew upgrade`, do the restart yourself.
 
 ### Check
@@ -77,7 +79,7 @@ What a session sees:
 
 ### If the new release fails
 
-You do not have to be there. A start of the release on trial fails when the runtime exits before it is ready, when it ends without a clean stop, or when it is not healthy during the trial. The start that follows uses the permanent release, from its kept executables. Three failed starts in ten minutes fail the trial, and the release does not start again until you restart with it.
+You do not have to be there. A start of the release on trial fails when the runtime exits before it is ready, when it ends without a clean stop, or when it is not healthy during the trial. The start that follows uses the permanent release, from its kept executables. Three failed starts in ten minutes fail the trial: the permanent release serves the store from then on, and the failed release does not start again until you restart with it.
 
 `ansi runtime status` shows the failed starts, the failed release and the causes. The runtime log, `runtime.log` in the state directory, has the same causes.
 
@@ -105,7 +107,7 @@ ansi runtime status
 
 The steps are those of a restart: check, wait for a turn boundary, stop, start. The release builds its projections from the journal when it needs to. No journal entry is lost, and the sessions, the waits and the mail are the same.
 
-The status then shows a pinned release. The installed client is from another release than the one you went back to, so ansi pins the store: every client starts the pinned release, from its kept executables. Two commands end the pin:
+The release you went back to is now the serving release of the store. The installed client is from another release, and that changes nothing: every client starts the serving release, from its kept executables. Two commands change the release again:
 
 - `ansi runtime restart --previous` goes forward again. To go back and to go forward is the same operation.
 - `ansi runtime restart` serves the store with the release of the client that you run.
@@ -129,7 +131,7 @@ The store as it is now then moves to one side. ansi does not remove it.
 
 | What | Where |
 | --- | --- |
-| The releases of a store: permanent, previous, on trial, pinned | `releases.json` in the state directory |
+| The releases of a store: serving, permanent, previous, on trial | `releases.json` in the state directory |
 | The executables of those releases | `releases/` in the data directory: `$XDG_DATA_HOME/ansi`, `~/.local/share/ansi`, or `~/Library/Application Support/ansi` on macOS |
 | Snapshots of the journal | `snapshots/` in the state directory |
 | Causes of a failed start | `runtime.log` in the state directory, and `ansi runtime status` |
