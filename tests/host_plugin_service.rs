@@ -1420,15 +1420,21 @@ mod policies {
     impl CallPolicy for Recorder {
         fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial> {
             let query = call.arguments["query"].as_str().unwrap();
-            let caller = call.caller.expect("a call made for a session");
-            self.0.heard.lock().unwrap().push(format!(
-                "ask {} {query} by {} in {} under {} at {}",
-                call.tool,
-                caller.agent.as_deref().unwrap_or("a person"),
-                caller.session_id,
-                caller.root_session_id,
-                caller.revision_id.as_deref().unwrap_or("no revision"),
-            ));
+            let caller = match call.caller {
+                Some(caller) => format!(
+                    "by {} in {} under {} at {}",
+                    caller.agent.as_deref().unwrap_or("a person"),
+                    caller.session_id,
+                    caller.root_session_id,
+                    caller.revision_id.as_deref().unwrap_or("no revision"),
+                ),
+                None => "outside any session".to_owned(),
+            };
+            self.0
+                .heard
+                .lock()
+                .unwrap()
+                .push(format!("ask {} {query} {caller}", call.tool));
             assert!(call.arguments.get("_meta").is_none());
             self.0
                 .stores
@@ -1575,11 +1581,45 @@ mod policies {
     fn the_guard_is_told_which_database_journals_the_callers_session() {
         let mut f = Fixture::new();
         let guard = guarded(&mut f, "allow search_threads;\n", "");
-        call(&f, "pilot", Arc::default());
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let tools = f
+            .service()
+            .filesystem_tools(&request.grants, request.source)
+            .unwrap();
+        let search = &tools[0].operation;
+
+        // One guard and one session name, journaled by two runtimes. The
+        // store is told with each call: a guard that kept the first one it
+        // saw would mix the two sessions.
+        let one = f._root.path().join("one").join("ansi.sqlite");
+        let other = f._root.path().join("other").join("ansi.sqlite");
+        for database in [&one, &other, &one] {
+            let ctx = ansi::host::services::Context::new(
+                "session-1".into(),
+                "run-1".into(),
+                database.clone(),
+            )
+            .with_caller(Some("liaison".into()), Some("rev".into()), None);
+            search
+                .execute_for(&ctx, json!({"query": "pilot"}), Arc::default())
+                .unwrap();
+        }
+        // A call made outside any session has no caller and no database.
+        search
+            .execute(json!({"query": "pilot"}), Arc::default())
+            .unwrap();
+
+        assert_ne!(one, other);
         assert_eq!(
             *guard.0.stores.lock().unwrap(),
-            [Some(f._root.path().join("journal.sqlite"))]
+            [Some(one.clone()), Some(other), Some(one), None]
         );
+        let asked: Vec<String> = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("ask "))
+            .collect();
+        assert_eq!(asked[3], "ask search_threads pilot outside any session");
     }
 
     #[test]
