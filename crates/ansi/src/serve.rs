@@ -179,6 +179,9 @@ fn record_release(paths: &RuntimePaths, trial_period: Duration) -> Option<Starte
             {
                 eprintln!("warning: the executables of this release are not kept: {cause}");
             }
+            if let Some(warning) = &started.warning {
+                eprintln!("warning: {warning}");
+            }
             Some(started)
         }
         Err(error) => {

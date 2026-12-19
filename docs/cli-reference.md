@@ -203,16 +203,18 @@ Sessions do the same work during a trial as after it.
 
 A start of the release on trial fails in three cases: the runtime exits before
 it is ready, its start before did not end with a clean stop, or it was not
-healthy at a check during the trial. The start that follows a failed start uses
-the permanent release: ansi checks its kept executables against their digests
-and starts them. `ansi runtime serve` under a service manager follows the same
-rule, and the process that the service manager watches becomes the permanent
-release. The release on trial is still the serving release: the start after
-that one is a new attempt. A release with three failed starts in ten minutes
-has failed its trial. The permanent release is then the serving release again,
-and the failed release does not start again until a person runs `ansi runtime
-restart` with it. A runtime that is slow to become ready is not a failed start; only an exit
-is.
+healthy at a check during the trial. One failed start ends the trial. The
+permanent release is then the serving release again: ansi checks its kept
+executables against their digests and starts them. The release that failed
+does not start again until a person runs `ansi runtime restart` with it.
+`ansi runtime serve` under a service manager follows the same rule, and the
+process that the service manager watches becomes the permanent release. A
+runtime that is slow to become ready is not a failed start; only an exit is.
+
+When the permanent release cannot serve the store, there is no release to go
+back to. The trial then does not end: the release on trial keeps the store,
+and the runtime log gives the cause. With no runtime, `ansi runtime status`
+shows `Go back: not possible` and the cause.
 
 ### The journal level
 
@@ -224,11 +226,10 @@ level, before anything changes. ansi keeps no copy of the journal from before
 the change; `ansi runtime journal export` writes one. No release raises the
 journal level today.
 
-`ansi runtime status` shows the failed starts of the release on trial, the
-release that failed its trial, the causes, and why the permanent release
-cannot serve the store. The runtime log has the same causes. `ansi runtime
-restart` exits with code 1 when the permanent release serves the store in the
-place of its own release.
+`ansi runtime status` shows the release that failed its trial, the cause,
+and why the permanent release cannot serve the store. The runtime log has the
+same causes. `ansi runtime restart` exits with code 1 when the permanent
+release serves the store in the place of its own release.
 
 ### Health
 

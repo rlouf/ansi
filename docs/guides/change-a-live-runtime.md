@@ -79,9 +79,9 @@ What a session sees:
 
 ### If the new release fails
 
-You do not have to be there. A start of the release on trial fails when the runtime exits before it is ready, when it ends without a clean stop, or when it is not healthy during the trial. The start that follows uses the permanent release, from its kept executables. Three failed starts in ten minutes fail the trial: the permanent release serves the store from then on, and the failed release does not start again until you restart with it.
+You do not have to be there. A start of the release on trial fails when the runtime exits before it is ready, when it ends without a clean stop, or when it is not healthy during the trial. One failed start ends the trial: the permanent release serves the store from then on, from its kept executables, and the failed release does not start again until you restart with it.
 
-`ansi runtime status` shows the failed starts, the failed release and the causes. The runtime log, `runtime.log` in the state directory, has the same causes.
+`ansi runtime status` shows the failed release and the cause. The runtime log, `runtime.log` in the state directory, has the same causes.
 
 ## Try a build without an installation
 
