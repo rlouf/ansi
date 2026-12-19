@@ -349,6 +349,22 @@ a new entry incorrectly: a new `runtime.` type that must feed a projection, or
 a changed meaning of a field that a projection reads. A new type that an older
 release can skip keeps the level.
 
+Two examples show the rule. A release adds `runtime.review.requested`, and only
+a projection that the same release adds reads it. An older release skips the
+type and computes the same queue, sessions and waits as before. The level
+stays. Another release adds a field to `runtime.wait.created` that decides
+which events satisfy the wait. An older release ignores the field and would
+wake a session on an event that the wait does not hear. The level goes up.
+
+A release that raises the level of a store saves the journal first, as the
+verified export of `ansi runtime journal export`, and does not serve the store
+when it cannot. A
+release at the lower level then refuses the store, and the saved journal is the
+only way back: an entry is never written again in an older form. A change of
+projection layout is not a change of level. Projections hold nothing that the
+journal does not, so a release rebuilds them from the journal when their epoch
+differs from its own, whether the epoch is older or newer.
+
 `runtime.wait.created` carries `from_cursor`, the cursor of the input of the
 turn that created the wait. An event satisfies the wait only when the wait
 hears it, as defined under "Own events" below. A wait recorded without

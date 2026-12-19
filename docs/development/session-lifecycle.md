@@ -53,6 +53,40 @@ named-run precedence, retries, nested trees, cutoff and unrelated siblings.
 [children.rs](../../crates/host/src/runtime/tests/children.rs) tests admission
 between durable cancellation and the worker receiving its signal.
 
+## Reload and restart
+
+`ansi runtime reload` replaces the project revision that later ingress uses.
+A turn that runs and work that is already queued keep the revision they were
+admitted with. No session changes state, and the runtime process is the same.
+
+`ansi runtime restart` replaces the runtime process at a turn boundary. The
+[launcher](../../crates/frontend/src/launcher.rs) and the
+[runtime executable](../../crates/ansi/src/serve.rs) share one record, the
+[release list](../../crates/frontend/src/lifecycle/releases.rs).
+
+| Step | The runtime | Sessions |
+| --- | --- | --- |
+| Drain | Starts no new turn, except a delegated turn whose parent turn runs. The drain is a state of the process: it ends at its end time or with the process | Running turns reach their boundaries. Queued work stays queued |
+| Stop | Stops when no turn runs, or at the limit of the wait | A turn that still runs is interrupted. It is not executed again |
+| Start | With the lease held and before it opens the store: records its release, decides whether it serves, and saves the journal when its journal level is above the level of the store. Then it opens the store, rebuilds the projections when the epoch differs, and recovers interrupted work | A parked session stays parked on the same wait. Queued work is claimed one time |
+| Trial | Checks its health every two seconds and becomes permanent at the end of the trial period | No difference |
+
+A release that does not serve starts another one in its place: the release a
+person went back to, or else the permanent release. Its start after a failed
+start, three failed starts in ten minutes, and a pin on another release are
+the three causes. The decision reads only the release list, so it needs no
+store that the release can open.
+
+Mail that arrives during the drain wakes a turn that stays in the queue: the
+child of a parent with no running turn is not started. The turn runs one time
+after the restart. A child whose parent is gone after a restart follows the
+"Parent lost during restart" row above.
+
+To reproduce, run `scripts/dev scenarios`. The `release_change_and_mail` cases
+in [bounded.rs](../../crates/host/src/runtime/tests/script/bounded.rs) change
+the release at four points of one scenario and stop the process at four points
+of the change. See the [verification guide](../../tests/verification/README.md#runtime-regression-schedules).
+
 ## Parking and delivery
 
 The latest queued or running turn is active. When the turn ends, an active

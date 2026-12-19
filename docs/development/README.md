@@ -6,8 +6,9 @@ from the checkout. It parks a session on a real SQLite store with scripted
 workers, cancels it, rebuilds the projections and checks the surviving resources.
 No provider or VM is needed.
 
-Try [five contributor recipes](recipes.md) for focused changes to a provider,
-the CLI, a session action, the namespace or a plugin.
+Try [seven contributor recipes](recipes.md) for focused changes to a provider,
+the CLI, a session action, the namespace, a plugin, a projection or the
+journal vocabulary.
 
 Use [runtime ownership](ownership.md) for the call paths, [the actor loop](actor.md)
 for command ordering and [session lifecycle](session-lifecycle.md) for

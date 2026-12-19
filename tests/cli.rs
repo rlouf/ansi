@@ -2898,6 +2898,91 @@ fn restart_previous_shows_what_a_return_to_a_snapshot_loses_and_starts_from_it()
     releases.stop(release_b);
 }
 
+/// Runs every command of the guide "Change a runtime that has live
+/// sessions", in the order of the guide, against a runtime that serves a
+/// store. The commands are the lines of its `sh` blocks.
+#[test]
+fn the_commands_of_the_guide_to_change_a_live_runtime_run() {
+    let guide = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/guides/change-a-live-runtime.md"
+    ))
+    .unwrap();
+    let mut commands = Vec::new();
+    let mut in_a_shell_block = false;
+    for line in guide.lines() {
+        if line.starts_with("```") {
+            in_a_shell_block = line == "```sh";
+        } else if in_a_shell_block && !line.trim().is_empty() {
+            commands.push(line);
+        }
+    }
+    assert_eq!(
+        commands,
+        [
+            "ansi runtime reload",
+            "ansi runtime status",
+            "ansi runtime restart --check",
+            "ansi runtime restart",
+            "ansi runtime status",
+            "ansi runtime restart --with ./candidate --check",
+            "ansi runtime restart --with ./candidate",
+            "ansi runtime status",
+            "ansi runtime restart --previous --check",
+            "ansi runtime restart --previous",
+            "ansi runtime status",
+        ],
+        "the guide changed: update this list and check that each command still runs"
+    );
+
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let releases = Releases::new(&workspace);
+    // The guide names its candidate build `./candidate`.
+    another_release(&workspace.path().join("candidate"), "candidate");
+    releases.start(Releases::this_build());
+    let first = releases.list().permanent.unwrap();
+
+    let mut printed = Vec::new();
+    for command in &commands {
+        let words = shell_words::split(command).unwrap();
+        assert_eq!(words[0], "ansi", "{command}");
+        let output = workspace.command().args(&words[1..]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{command}\nstdout: {}\nstderr: {}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+        printed.push(stdout_of(&output));
+    }
+
+    // What the guide says at each step is what the commands print.
+    assert!(
+        printed[0].starts_with("Runtime reloaded.\n"),
+        "{}",
+        printed[0]
+    );
+    assert!(
+        printed[2].starts_with("Restart check. Nothing is changed.\n"),
+        "{}",
+        printed[2]
+    );
+    assert!(printed[5].contains("It starts on trial"), "{}", printed[5]);
+    assert!(printed[7].contains("Trial release: "), "{}", printed[7]);
+    assert!(
+        printed[8].contains("No journal entry is lost."),
+        "{}",
+        printed[8]
+    );
+    assert!(printed[10].contains("Pinned release: "), "{}", printed[10]);
+    // The return went to the release that served the store first.
+    let list = releases.list();
+    assert_eq!(list.pinned.as_ref(), Some(&first));
+    assert_eq!((list.permanent, list.trial), (Some(first), None));
+    releases.stop(Releases::this_build());
+}
+
 #[test]
 fn restart_check_reports_the_effect_and_changes_nothing() {
     let workspace = Workspace::without_model();

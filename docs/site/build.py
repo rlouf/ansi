@@ -70,6 +70,8 @@ TASKS = {
                           "Test a weekly cron job, set its timezone and find the result."),
     "coordinate-agents": ("Coordinate agents with a local event",
                           "Follow a manager, three child sessions, a mailbox watch and a deadline."),
+    "change-a-live-runtime": ("Change a runtime that has live sessions",
+                              "Reload the project, restart with a new release, follow its trial and go back."),
 }
 TASK_DIR = ROOT / "docs/guides"
 
