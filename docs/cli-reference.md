@@ -93,6 +93,13 @@ Global flags accepted before subcommands:
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
 
+### Reload and restart
+
+`ansi runtime reload` changes what runs, and `ansi runtime restart` changes what
+runs it. The guide [Change a runtime that has live sessions](guides/change-a-live-runtime.md)
+gives the procedure for each: check, change, examine the status, go back. The
+paragraphs below are the reference for each flag.
+
 `ansi runtime restart` first waits for the turns that run to reach a turn
 boundary. While it waits, the runtime starts no new turn, except a delegated
 turn whose parent turn runs; queued work runs after the restart, one time. A
@@ -110,6 +117,8 @@ level before and after, whether the release that served the store can open it
 again, and the turns a restart waits for. It exits with code 1 when this
 executable cannot open the store, and gives the cause.
 
+### Restart with another executable
+
 `ansi runtime restart --with PATH` restarts with another executable, such as a
 build in a worktree, without an installation. PATH is a directory that contains
 `ansi-runtime`, or the path of `ansi-runtime`. The client of that executable
@@ -119,6 +128,8 @@ the store, or cannot check a restart, ansi refuses and the runtime that runs
 continues. `--with PATH --check` shows the check of that executable and changes
 nothing. A release that starts this way is recorded and starts on trial as any
 other release.
+
+### Go back to the release before
 
 `ansi runtime restart --previous` goes back to the release before the one that
 serves the store: the permanent release while another release is on trial,
@@ -148,19 +159,25 @@ A session cannot restart the runtime that runs it: `ansi runtime restart`
 refuses in the shell of a session. The boundary itself is the VM. A session's
 shell has no ansi executable and no store, and its attachment has no `ctl` file.
 
-`ansi runtime status` also shows the permanent release and the previous release
-of the store. A runtime records its release when it starts to serve a store: the
-version, the path and the digest of `ansi-runtime` and `ansi`, the epochs, the
-journal level and the VM files. The list is `releases.json` in the state
-directory. The permanent release is the release that served the store most
-recently. The previous release is the release it replaced. ansi keeps the
-executables of these two releases by digest in its data directory:
+### The releases of a store
+
+`ansi runtime status` also shows the releases of the store. A runtime records
+its release when it starts on a store: the version, the path and the digest of
+`ansi-runtime` and `ansi`, the epochs, the journal level and the VM files. The
+list is `releases.json` in the state directory. The permanent release is the
+release that is proved on the store: the first release of a store, and after it
+each release that passed its trial. The previous release is the release that
+the permanent release replaced. The list also names the release on trial and
+the release a person went back to. ansi keeps the executables of the releases
+that the list names, by digest, in its data directory:
 `$XDG_DATA_HOME/ansi/releases`, or `~/.local/share/ansi/releases`, or
 `~/Library/Application Support/ansi/releases` on macOS. An installer that
 replaces the executables on the disk does not remove them. A kept executable is
 a hard link, or a copy when a link is not possible, and ansi checks it against
-its digest before it uses it. The kept executables of an older release are
-removed when no store lists that release. VM files are recorded, not kept.
+its digest before it uses it. The kept executables of a release are removed
+when no store lists that release. VM files are recorded, not kept.
+
+### The trial of a new release
 
 A release that is not the permanent release of the store starts on trial.
 `ansi runtime restart` says so, and `ansi runtime status` shows the release on
@@ -187,6 +204,8 @@ trial. It does not start again until a person runs `ansi runtime restart` with
 it. A runtime that is slow to become ready is not a failed start; only an exit
 is.
 
+### Snapshots and the journal level
+
 A release that raises the journal level of a store first saves the journal: a
 verified export, as `ansi runtime journal export` writes it, in `snapshots/` in
 the state directory. The release list records the path, the digest and the
@@ -204,6 +223,8 @@ the failed starts of the release on trial, the release that failed its trial,
 the causes, and why the permanent release cannot serve the store. The runtime
 log has the same causes. `ansi runtime restart` exits with code 1 when the
 permanent release serves the store in the place of its own release.
+
+### Health
 
 `ansi runtime status` reports `degraded` and exits with code 1 when background
 maintenance fails or runtime counters cannot be read. It shows the failure cause

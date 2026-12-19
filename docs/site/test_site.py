@@ -20,7 +20,7 @@ from check_indexing import PUBLIC, ROUTES, check_indexing
 PAGES = Path(__file__).resolve().parents[2] / "target/pages"
 MD = MarkdownIt("commonmark").enable("table")
 TASKS = ("background-sessions", "sandbox-codex", "read-only-mcp", "python-reconnect",
-         "python-backend", "schedule-an-agent", "coordinate-agents")
+         "python-backend", "schedule-an-agent", "coordinate-agents", "change-a-live-runtime")
 
 
 def check_published_routes(routes):

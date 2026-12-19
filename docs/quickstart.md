@@ -17,7 +17,7 @@ ansi --version
 
 If you’re switching from the shell installer, use `type -a ansi` to check that `$(brew --prefix)/bin/ansi` comes before `~/.local/bin/ansi` on your `PATH`.
 
-To upgrade later, finish active work, run `brew update` and `brew upgrade rlouf/tap/ansi`, then run `ansi runtime restart`. To remove all installed versions, run `ansi runtime stop` followed by `brew uninstall --force rlouf/tap/ansi`. Your configuration and session history stay in place.
+To upgrade later, run `brew update` and `brew upgrade rlouf/tap/ansi`, then run `ansi runtime restart`. The restart waits for the turns that run, and the new release starts on trial; see [how to change a runtime that has live sessions](guides/change-a-live-runtime.md). To remove all installed versions, run `ansi runtime stop` followed by `brew uninstall --force rlouf/tap/ansi`. Your configuration and session history stay in place.
 
 ### Linux and the shell installer
 

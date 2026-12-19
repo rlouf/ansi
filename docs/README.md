@@ -20,6 +20,7 @@ Read [The ansi Book](book.md) from start to finish, or visit the
 - [Call an agent from a Python backend](guides/python-backend.md)
 - [Run an agent on a schedule](guides/schedule-an-agent.md)
 - [Coordinate agents with a local event](guides/coordinate-agents.md)
+- [Change a runtime that has live sessions](guides/change-a-live-runtime.md)
 
 ## Reference
 
