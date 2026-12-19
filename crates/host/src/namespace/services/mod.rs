@@ -13,8 +13,8 @@ pub(crate) mod web;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
@@ -31,6 +31,9 @@ pub struct Context {
     pub(crate) sink: Option<AgentEventSink>,
     pub(crate) readers: Option<Arc<crate::journal_read::SharedReaders>>,
     pub(crate) caller: Option<crate::mcp::client::Caller>,
+    /// Where one invocation's operation leaves the policy decision that the
+    /// broker journals with its outcome.
+    pub(crate) decision: Option<Arc<Mutex<Option<Value>>>>,
 }
 
 impl Context {
@@ -44,6 +47,7 @@ impl Context {
             sink: None,
             readers: None,
             caller: None,
+            decision: None,
         }
     }
 
@@ -61,6 +65,7 @@ impl Context {
             sink,
             readers: Some(readers),
             caller: None,
+            decision: None,
         }
     }
 
@@ -82,6 +87,29 @@ impl Context {
             root_session_id: root_session.unwrap_or_else(|| self.session.clone()),
         });
         self
+    }
+
+    /// Gives one invocation its own place for a policy decision. The
+    /// context is otherwise shared by every invocation of a session.
+    pub(crate) fn for_invocation(mut self) -> Self {
+        self.decision = Some(Arc::default());
+        self
+    }
+
+    /// Leaves the policy decision of this invocation for the journal.
+    pub(crate) fn note_decision(&self, decision: Value) {
+        if let Some(slot) = &self.decision {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(decision);
+        }
+    }
+
+    /// Takes the policy decision of this invocation, if one was made.
+    pub(crate) fn take_decision(&self) -> Option<Value> {
+        self.decision
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// The caller the session's tools are called for: the one named with

@@ -60,6 +60,15 @@ fn plugin_server() -> FakeMcpServer {
                 if message["params"]["arguments"]["query"] == "slow" {
                     thread::sleep(Duration::from_millis(500));
                 }
+                if message["params"]["arguments"]["query"] == "held" {
+                    ARRIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while HELD.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::time::Instant::now() < until
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 if message["params"]["arguments"]["query"] == "transport-error" {
                     return Reply::empty(500);
                 }
@@ -89,6 +98,13 @@ fn plugin_server() -> FakeMcpServer {
         }
     })
 }
+
+/// Keeps the call with the query `held` at the server until a test lets
+/// it go, so that the test decides when a call in flight ends.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Whether the call with the query `held` has reached the server. The
+/// server logs a request only once it has answered it.
+static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Default)]
 struct MemoryJournal {
@@ -1442,7 +1458,9 @@ mod policies {
                 .unwrap()
                 .push(call.store.map(std::path::Path::to_path_buf));
             match query {
-                "deny" => Err(Denial::denied("Look the thread up first.")),
+                "deny" => Err(Denial::denied("Look the thread up first.").with_record(
+                    json!({"policy": "v1", "rule": "search_threads.deny", "call": query}),
+                )),
                 "ask" => Err(Denial::approval_required("Search every mailbox?")),
                 "undecided" => Err(Denial::unavailable("An earlier call is unresolved.")),
                 _ => {
@@ -1451,7 +1469,8 @@ mod policies {
                     {
                         cancel.store(true, Ordering::SeqCst);
                     }
-                    Ok(Permit::new(format!("permit-{query}")))
+                    Ok(Permit::new(format!("permit-{query}"))
+                        .with_record(json!({"policy": "v1", "rule": call.tool, "call": query})))
                 }
             }
         }
@@ -1575,6 +1594,153 @@ mod policies {
         assert_eq!(code, 0, "{stderr}");
         assert!(stdout.contains("18c4"), "{stdout}");
         assert_eq!(calls_received(&f), 1);
+    }
+
+    /// Sends a call through the action broker, as a session's shell does,
+    /// and returns the invocation the journal names it by.
+    fn submit(
+        broker: &Arc<ansi::host::services::ActionBroker>,
+        ctx: &ansi::host::services::Context,
+        search: &Arc<dyn ansi::host::services::Operation>,
+        query: &str,
+    ) -> String {
+        let id = ansi_ninep::ActionId::new("gmail", "search_threads").unwrap();
+        let admitted = broker
+            .submit(
+                &id,
+                Some("read"),
+                None,
+                ctx,
+                search,
+                None,
+                json!({"query": query}),
+            )
+            .unwrap();
+        let ansi_ninep::ActionOutcome::Admitted { invocation, .. } = admitted else {
+            panic!("the call was not admitted")
+        };
+        invocation.id().to_string()
+    }
+
+    /// What the journal keeps of how `invocation` ended, once it has.
+    fn ended(fixture: &Fixture, invocation: &str) -> Option<serde_json::Map<String, Value>> {
+        let journal =
+            ansi_dispatch::Dispatch::open(fixture._root.path().join("journal.sqlite")).unwrap();
+        journal
+            .get_event(&format!("ansi.action.finished:{invocation}"))
+            .unwrap()
+            .map(|event| event.payload)
+    }
+
+    /// Waits for `condition`, which must come true within five seconds.
+    fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = condition() {
+                return found;
+            }
+            assert!(std::time::Instant::now() < until, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Makes one call through the action broker and returns what the
+    /// journal keeps of how it ended.
+    fn journaled(fixture: &Fixture, query: &str) -> serde_json::Map<String, Value> {
+        let request = fixture.request(Source::Model, &[Permission::Read]);
+        let tools = fixture
+            .service()
+            .filesystem_tools(&request.grants, request.source)
+            .unwrap();
+        let ctx =
+            request
+                .tool_context
+                .with_caller(Some("liaison".into()), Some("rev".into()), None);
+        let broker = Arc::new(ansi::host::services::ActionBroker::new());
+        let invocation = submit(&broker, &ctx, &tools[0].operation, query);
+        wait_for("the call did not end", || ended(fixture, &invocation))
+    }
+
+    #[test]
+    fn calls_in_flight_from_one_context_each_journal_their_own_decision() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow search_threads;\n", "");
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let tools = f
+            .service()
+            .filesystem_tools(&request.grants, request.source)
+            .unwrap();
+        let ctx =
+            request
+                .tool_context
+                .with_caller(Some("liaison".into()), Some("rev".into()), None);
+        let broker = Arc::new(ansi::host::services::ActionBroker::new());
+        let search = &tools[0].operation;
+
+        // The first call is permitted and stays at the server.
+        let permitted = submit(&broker, &ctx, search, "held");
+        wait_for("the permitted call did not reach the server", || {
+            super::ARRIVED.load(Ordering::SeqCst).then_some(())
+        });
+        // The second, from the same context, is denied and ends first.
+        let denied = submit(&broker, &ctx, search, "deny");
+        let denied = wait_for("the denied call did not end", || ended(&f, &denied));
+        assert!(
+            ended(&f, &permitted).is_none(),
+            "the permitted call is still at the server"
+        );
+        super::HELD.store(false, Ordering::SeqCst);
+        let permitted = wait_for("the permitted call did not end", || ended(&f, &permitted));
+
+        // Each event carries the decision of its own call. A place shared
+        // by the two would give the first call the second's denial, or
+        // nothing at all.
+        assert_eq!(denied["state"], "failed");
+        assert_eq!(
+            denied.get("policy"),
+            Some(&json!({
+                "decision": "policy_denied",
+                "record": {"policy": "v1", "rule": "search_threads.deny", "call": "deny"},
+            }))
+        );
+        assert_eq!(permitted["state"], "succeeded");
+        assert_eq!(
+            permitted.get("policy"),
+            Some(&json!({
+                "decision": "permitted",
+                "record": {"policy": "v1", "rule": "search_threads", "call": "held"},
+            }))
+        );
+        assert_eq!(calls_received(&f), 1);
+    }
+
+    #[test]
+    fn the_journal_names_the_decision_and_the_guards_record_with_each_guarded_call() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow search_threads;\n", "");
+
+        let permitted = journaled(&f, "pilot");
+        assert_eq!(permitted["state"], "succeeded");
+        assert_eq!(
+            permitted["policy"],
+            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "search_threads", "call": "pilot"}})
+        );
+
+        let denied = journaled(&f, "deny");
+        assert_eq!(denied["state"], "failed");
+        assert_eq!(
+            denied["policy"],
+            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "search_threads.deny", "call": "deny"}})
+        );
+
+        // A guard that publishes nothing still has its decision named.
+        let asked = journaled(&f, "ask");
+        assert_eq!(asked["policy"], json!({"decision": "approval_required"}));
+
+        // A call no policy governs says nothing about one.
+        let unguarded = Fixture::new();
+        unguarded.connect("remi@example.test");
+        assert!(journaled(&unguarded, "pilot").get("policy").is_none());
     }
 
     #[test]
