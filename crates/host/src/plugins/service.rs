@@ -78,8 +78,9 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
-    /// The configuration a host process uses: the per-user directories and
-    /// this executable as the shim.
+    /// The configuration a host process uses: the per-user directories,
+    /// this executable as the shim, and the guard named with
+    /// [`crate::configure_call_guard`], if any.
     ///
     /// # Errors
     ///
@@ -102,7 +103,7 @@ impl ServiceConfig {
                     executable
                 }
             },
-            guard: None,
+            guard: crate::services::mcp::configured_call_guard(),
         })
     }
 }

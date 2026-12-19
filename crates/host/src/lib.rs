@@ -57,6 +57,7 @@ pub use server::{
     wait_for_shutdown,
 };
 pub use services::WebSearchConfig;
+pub use services::mcp::configure_call_guard;
 pub use session_control::{SessionControlClient, SessionReply};
 pub use session_facts::{
     ShellCommandRecord, append_session_event, session_name_event, shell_binding_event,

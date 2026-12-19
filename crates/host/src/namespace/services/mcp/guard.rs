@@ -12,7 +12,24 @@ use super::{Caller, Outcome, failure};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+static CONFIGURED: OnceLock<Arc<dyn CallGuard>> = OnceLock::new();
+
+/// Names the policy engine for every runtime this process starts.
+///
+/// A binary that links an engine calls this once, at the process boundary,
+/// before it starts a runtime. The first caller wins; later calls change
+/// nothing. A process that never calls it has no guard, and plugins whose
+/// manifest names a policy are not mounted.
+pub fn configure_call_guard(guard: Arc<dyn CallGuard>) {
+    let _configured = CONFIGURED.set(guard);
+}
+
+/// The engine named at the process boundary, if any.
+pub(crate) fn configured_call_guard() -> Option<Arc<dyn CallGuard>> {
+    CONFIGURED.get().cloned()
+}
 
 /// The policy engine of one runtime.
 ///
