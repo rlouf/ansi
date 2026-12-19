@@ -28,9 +28,11 @@ pub use error::{RuntimeLifecycleError, RuntimeLifecycleErrorKind};
 pub use paths::RuntimePaths;
 pub use paths::{prepare_socket_dir, runtime_dir};
 pub use releases::{
-    CLI_EXECUTABLE, DEFAULT_TRIAL_PERIOD, ExecutableRecord, RUNTIME_EXECUTABLE, ReleaseError,
-    ReleaseList, ReleaseRecord, ReleaseStore, Trial, VmFileRecord, data_dir, make_permanent,
-    record_start, running_release_digest,
+    CLI_EXECUTABLE, DEFAULT_TRIAL_PERIOD, ExecutableRecord, FailedRelease, GoBack, GoBackError,
+    RUNTIME_EXECUTABLE, ReleaseError, ReleaseList, ReleaseRecord, ReleaseStore, StartDecision,
+    Started, TRIAL_FAILURE_LIMIT, TRIAL_FAILURE_WINDOW, Trial, TrialFailure, VmFileRecord,
+    data_dir, forget_failure, make_permanent, permanent_runtime, record_clean_stop,
+    record_failed_start, record_start, record_unhealthy, release_digest_at, running_release_digest,
 };
 pub use socket::{RuntimeSocketDisposition, RuntimeSocketReconciliation};
 use socket::{inspect_runtime_socket, reconcile_runtime_socket};

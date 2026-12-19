@@ -30,6 +30,9 @@ pub enum OwnedRuntimeStart {
 pub enum OwnershipError {
     /// Another process holds the runtime lease for this database.
     LeaseHeld,
+    /// The caller refused the start before the store was opened, with its
+    /// cause. The lease is released.
+    Refused(String),
     /// Anything else, with its detail.
     Failed(String),
 }
@@ -38,7 +41,7 @@ impl std::fmt::Display for OwnershipError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LeaseHeld => formatter.write_str("another runtime holds the lease"),
-            Self::Failed(detail) => formatter.write_str(detail),
+            Self::Refused(detail) | Self::Failed(detail) => formatter.write_str(detail),
         }
     }
 }
@@ -72,23 +75,25 @@ impl OwnedRuntime {
         start: OwnedRuntimeStart,
         instance_id: &str,
     ) -> Result<Self, OwnershipError> {
-        Self::bind_with(workspace, paths, start, instance_id, |_paths| {}).await
+        Self::bind_with(workspace, paths, start, instance_id, |_paths| Ok(())).await
     }
 
-    /// Does what [`OwnedRuntime::bind`] does, and calls `before_ready` when
-    /// the store is open and the lease is held, before a client can find the
-    /// runtime. A durable runtime records its release there.
+    /// Does what [`OwnedRuntime::bind`] does, and calls `before_open` when
+    /// the lease is held, before the store is opened. A durable runtime
+    /// records its release there, and a release that must not serve the
+    /// store refuses the start there.
     ///
     /// # Errors
     ///
     /// Returns [`OwnershipError::LeaseHeld`] when another process serves the
-    /// database, and [`OwnershipError::Failed`] for any other failure.
+    /// database, [`OwnershipError::Refused`] with the cause `before_open`
+    /// gave, and [`OwnershipError::Failed`] for any other failure.
     pub async fn bind_with(
         workspace: &Path,
         paths: RuntimePaths,
         start: OwnedRuntimeStart,
         instance_id: &str,
-        before_ready: impl FnOnce(&RuntimePaths),
+        before_open: impl FnOnce(&RuntimePaths) -> Result<(), String>,
     ) -> Result<Self, OwnershipError> {
         std::fs::create_dir_all(paths.state_dir()).map_err(|error| {
             failed(format!(
@@ -104,6 +109,7 @@ impl OwnedRuntime {
             Err(error) => return Err(failed(error)),
         };
         lease.reconcile_stale_sockets().map_err(failed)?;
+        before_open(&paths).map_err(OwnershipError::Refused)?;
         let mode = match &start {
             OwnedRuntimeStart::Foreground => RuntimeOwnerMode::Foreground,
             OwnedRuntimeStart::Detached | OwnedRuntimeStart::Sessions(_) => {
@@ -119,7 +125,6 @@ impl OwnedRuntime {
         }
         .map_err(failed)?;
         let state = Arc::new(state);
-        before_ready(&paths);
         let start_http = matches!(mode, RuntimeOwnerMode::Foreground);
         let server = Server::bind_with_options(Arc::clone(&state), &paths, instance_id, start_http)
             .await

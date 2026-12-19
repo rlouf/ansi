@@ -135,6 +135,24 @@ Each start of the release on trial starts the period again. The first release
 of a store has no trial, and a restart with the permanent release has none.
 Sessions do the same work during a trial as after it.
 
+A start of the release on trial fails in three cases: the runtime exits before
+it is ready, its start before did not end with a clean stop, or it was not
+healthy at a check during the trial. The start that follows a failed start uses
+the permanent release: ansi checks its kept executables against their digests
+and starts them. `ansi runtime serve` under a service manager follows the same
+rule, and the process that the service manager watches becomes the permanent
+release. A release with three failed starts in ten minutes has failed its
+trial. It does not start again until a person runs `ansi runtime restart` with
+it. A runtime that is slow to become ready is not a failed start; only an exit
+is.
+
+The permanent release does not serve a store that is above its journal level.
+ansi then starts no runtime and gives the cause. `ansi runtime status` shows
+the failed starts of the release on trial, the release that failed its trial,
+the causes, and why the permanent release cannot serve the store. The runtime
+log has the same causes. `ansi runtime restart` exits with code 1 when the
+permanent release serves the store in the place of its own release.
+
 `ansi runtime status` reports `degraded` and exits with code 1 when background
 maintenance fails or runtime counters cannot be read. It shows the failure cause
 and the selected retry delay while maintenance retries. With `--json`, `health`

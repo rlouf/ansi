@@ -11,7 +11,8 @@ use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
-    DEFAULT_TRIAL_PERIOD, ReleaseList, RuntimePaths, running_release_digest,
+    DEFAULT_TRIAL_PERIOD, ReleaseList, ReleaseStore, RuntimePaths, TRIAL_FAILURE_WINDOW,
+    forget_failure, release_digest_at,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -134,17 +135,48 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
             ),
         }
     }
+    // A person who restarts the runtime with a release asks for that
+    // release: a failure of an earlier trial does not keep it out.
+    let own = own_release_digest();
+    if let (Some(own), Ok(store)) = (&own, ReleaseStore::for_user()) {
+        forget_failure(&paths, &store, own).map_err(session_backend_error)?;
+    }
     block_on(async {
         stop_runtime(&paths).await.map_err(session_backend_error)?;
         println!("Runtime is stopped.");
         Ok(())
     })?;
     ensure_runtime(&workspace, paths.dispatch()).map_err(session_backend_error)?;
+    let list = ReleaseList::read(&paths).ok().flatten();
+    if let (Some(own), Some(list)) = (&own, &list)
+        && list.permanent.as_ref() != Some(own)
+        && list.trial.as_ref().map(|trial| &trial.digest) != Some(own)
+        && let Some(permanent) = list.permanent()
+    {
+        println!(
+            "This executable does not serve the store. The permanent release {} ({}) serves it.",
+            permanent.ansi_version,
+            permanent.short_digest()
+        );
+        let failed = list.failed.as_ref().filter(|failed| failed.digest == *own);
+        let last = list
+            .failures
+            .iter()
+            .rev()
+            .find(|failure| failure.digest == *own);
+        if let Some(cause) = failed
+            .map(|failed| &failed.cause)
+            .or(last.map(|last| &last.cause))
+        {
+            println!("Cause: {cause}");
+        }
+        return Ok(1);
+    }
     println!(
         "Runtime restarted with {}.",
         std::env::current_exe()?.display()
     );
-    if let Ok(Some(list)) = ReleaseList::read(&paths)
+    if let Some(list) = &list
         && let (Some(trial), Some(record)) = (&list.trial, list.on_trial())
     {
         let period = trial
@@ -260,7 +292,7 @@ fn checked_release(
     paths: &RuntimePaths,
     served_workspace: Option<&std::path::Path>,
 ) -> Option<CheckedRelease> {
-    let digest = running_release_digest().ok()?;
+    let digest = own_release_digest()?;
     let list = ReleaseList::read(paths).ok()?.unwrap_or_default();
     let workspace = match served_workspace {
         Some(workspace) => workspace.to_path_buf(),
@@ -280,6 +312,12 @@ fn checked_release(
         starts_on_trial: another && !trial_period.is_zero(),
         trial_seconds: trial_period.as_secs(),
     })
+}
+
+/// Returns the digest of the release a start from this executable starts:
+/// the runtime executable beside this executable and the `ansi` beside it.
+fn own_release_digest() -> Option<String> {
+    release_digest_at(&ansi_frontend::runtime_executable().ok()?).ok()
 }
 
 fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
@@ -520,7 +558,9 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
         }
         if let (Some(trial), Some(record)) = (&releases.trial, releases.on_trial()) {
             let remaining = trial.until_ms.saturating_sub(now_ms());
-            let state = if report.status != DaemonStatus::Running {
+            let state = if let Some(cause) = &trial.unhealthy {
+                format!("not healthy: {cause}. Its next start uses the permanent release")
+            } else if report.status != DaemonStatus::Running {
                 "its trial continues at the next start".to_owned()
             } else if remaining > 0 {
                 format!("becomes permanent in {}", span_text(remaining))
@@ -534,6 +574,28 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
                 record.short_digest()
             )?;
         }
+        if let Some(last) = releases.failures.last() {
+            writeln!(
+                stdout,
+                "Failed starts: {} of release {} in the last {} minutes. Last cause: {}",
+                releases.failures.len(),
+                last.digest.get(..12).unwrap_or(&last.digest),
+                TRIAL_FAILURE_WINDOW.as_secs() / 60,
+                last.cause
+            )?;
+        }
+        if let Some(failed) = &releases.failed {
+            writeln!(
+                stdout,
+                "Failed release: {} ({}). It does not start again until a restart with it. Cause: {}",
+                failed.ansi_version,
+                failed.digest.get(..12).unwrap_or(&failed.digest),
+                failed.cause
+            )?;
+        }
+    }
+    if let Some(refusal) = &report.go_back_refusal {
+        writeln!(stdout, "Go back: not possible. {refusal}")?;
     }
     if let Some(detail) = &report.detail {
         writeln!(stdout, "Detail: {detail}")?;
