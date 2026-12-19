@@ -302,11 +302,17 @@ impl ApplicationState {
                 ]),
             );
         }
-        let revision_id = self
-            .revision
-            .lock()
-            .ok()
-            .map(|revision| revision.revision_id().to_owned());
+        let (revision_id, policies) = match self.revision.lock() {
+            Ok(revision) => (
+                Some(revision.revision_id().to_owned()),
+                revision.policy().cloned().into_iter().collect(),
+            ),
+            Err(_) => {
+                return Err(RuntimeError::new(
+                    "cannot read the served revision's policy for a plugin lease",
+                ));
+            }
+        };
         let request = crate::plugins::LeaseRequest {
             session_id: session.to_owned(),
             tool_context: crate::services::Context::with_runtime(
@@ -320,6 +326,7 @@ impl ApplicationState {
             source: ansi_plugin::Source::Human,
             source_label: "user".to_owned(),
             grants,
+            policies,
             web_search: None,
             event_id: None,
             journal: self.runtime.fact_journal(),

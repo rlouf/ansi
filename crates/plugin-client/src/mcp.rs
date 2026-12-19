@@ -156,16 +156,6 @@ impl ConnectionPlan {
                 ),
             ));
         }
-        if manifest.policy.is_some() && !trusted {
-            return Err(PluginError::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "{}: a workspace plugin cannot name a policy, because the agents it governs can edit workspace files; run: ansi plugins install {}",
-                    manifest.name,
-                    plugin_dir.display()
-                ),
-            ));
-        }
         let (Some(mcp), Some(auth)) = (&manifest.mcp, &manifest.auth) else {
             return Err(PluginError::new(
                 ErrorCode::ConnectorUnavailable,

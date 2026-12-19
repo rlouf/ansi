@@ -885,3 +885,45 @@ fn only_mutation_wakes_observers() {
     assert!(*epochs.borrow() > before);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn a_task_carries_the_policies_its_revision_pinned_until_the_runtime_is_reloaded() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let database = temporary.path().join("ansi.sqlite");
+    let policy = temporary.path().join("agents").join("policy.rbr");
+    let pinned = |text: &str| {
+        fs::create_dir_all(policy.parent().unwrap()).expect("agents directory");
+        fs::write(&policy, text).expect("policy");
+        project(temporary.path())
+    };
+    let first = pinned("deny echo.inspect;\n");
+    let (ran, tasks) = mpsc::channel();
+    let runtime = Runtime::start_with_test_agent_runner(
+        &database,
+        first,
+        Arc::new(move |task, _cancellation| {
+            let _sent = ran.send(task.policies);
+            completed_agent_execution()
+        }),
+    )
+    .expect("runtime");
+    let governing = |id: usize| {
+        runtime.ingest(draft(id)).expect("ingress");
+        let policies = tasks.recv_timeout(Duration::from_secs(5)).expect("worker");
+        let texts: Vec<String> = policies
+            .iter()
+            .map(|policy| format!("{}: {}", policy.name, policy.files["policy.rbr"].trim()))
+            .collect();
+        texts
+    };
+    assert_eq!(governing(0), ["agents/policy.rbr: deny echo.inspect;"]);
+
+    // An edit on disk changes nothing for the runtime that is serving.
+    let second = pinned("allow echo.inspect;\n");
+    assert_eq!(governing(1), ["agents/policy.rbr: deny echo.inspect;"]);
+
+    // A reload is what puts the edit in force.
+    runtime.reload(second).expect("reload");
+    assert_eq!(governing(2), ["agents/policy.rbr: allow echo.inspect;"]);
+    runtime.shutdown().expect("shutdown");
+}

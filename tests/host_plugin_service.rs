@@ -10,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use ansi::host::plugins::{
-    CredentialStore, LazyPluginService, LeaseRequest, PluginJournal, PluginService, ProviderKey,
-    Registration, ServiceConfig, StoredCredential,
+    CredentialStore, DiscoveredPlugins, LazyPluginService, LeaseRequest, PluginJournal,
+    PluginService, ProviderKey, Registration, ServiceConfig, StoredCredential,
 };
 use ansi_journal::DraftEvent;
 use ansi_plugin::{Grants, OAuthProvider, Permission, Source};
@@ -128,6 +128,8 @@ struct Fixture {
     config: ServiceConfig,
     store: CredentialStore,
     web_search: Option<ansi_host::WebSearchConfig>,
+    /// The policies that govern this fixture's callers, outermost first.
+    policies: Vec<ansi_host::project_revision::PolicySources>,
 }
 
 impl Fixture {
@@ -160,6 +162,7 @@ impl Fixture {
             config,
             store,
             web_search: None,
+            policies: Vec::new(),
             _root: root,
         }
     }
@@ -216,6 +219,7 @@ impl Fixture {
                 Source::Human => "user".to_owned(),
             },
             grants: granted,
+            policies: self.policies.clone(),
             web_search: self.web_search.clone(),
             event_id: Some("tool_call:bash-1".to_owned()),
             journal: Arc::clone(&self.journal) as Arc<dyn PluginJournal>,
@@ -1173,8 +1177,9 @@ fn search_as_liaison(
     let request = fixture.request(Source::Model, &[Permission::Read]);
     let service = fixture.service();
     let tools = service
-        .filesystem_tools(&request.grants, request.source)
-        .unwrap();
+        .discover_governed_tools(&request.grants, request.source, None, &request.policies)
+        .unwrap()
+        .tools;
     let ctx = request
         .tool_context
         .with_caller(Some("liaison".into()), Some("rev".into()), None);
@@ -1375,6 +1380,7 @@ mod policies {
     use ansi::host::services::mcp::{
         CallGuard, CallOutcome, CallPolicy, Denial, GuardError, GuardedCall, Permit, PolicySource,
     };
+    use ansi_host::project_revision::PolicySources;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A stand-in policy engine. It decides by the `query` argument and
@@ -1398,21 +1404,27 @@ mod policies {
 
     impl CallGuard for Recorder {
         fn load(&self, source: &PolicySource<'_>) -> Result<Arc<dyn CallPolicy>, GuardError> {
-            let text = fs::read_to_string(source.directory.join(source.policy))
-                .map_err(|error| GuardError::new(format!("cannot read it: {error}")))?;
-            if text.contains("send_everything") {
-                return Err(GuardError::new("line 1: unknown tool `send_everything`"));
+            let mut layers = Vec::new();
+            for layer in source.layers {
+                let text = &layer.files[layer.entry];
+                if text.contains("send_everything") {
+                    return Err(GuardError::new(format!(
+                        "{}:1: unknown tool `send_everything`",
+                        layer.name
+                    )));
+                }
+                layers.push(json!({"name": layer.name, "files": layer.files}));
             }
             let tools: Vec<Value> = source
                 .tools
                 .iter()
-                .map(|tool| json!({"name": tool.name, "schema": tool.input_schema}))
+                .map(|tool| json!({"plugin": tool.plugin, "name": tool.name, "schema": tool.input_schema}))
                 .collect();
             self.0
                 .loaded
                 .lock()
                 .unwrap()
-                .push(json!({"plugin": source.plugin, "policy": text, "tools": tools}));
+                .push(json!({"layers": layers, "tools": tools}));
             Ok(Arc::new(self.clone()))
         }
     }
@@ -1422,7 +1434,8 @@ mod policies {
             let query = call.arguments["query"].as_str().unwrap();
             let caller = call.caller.expect("a call made for a session");
             self.0.heard.lock().unwrap().push(format!(
-                "ask {} {query} by {} in {} under {} at {}",
+                "ask {}.{} {query} by {} in {} under {} at {}",
+                call.plugin,
                 call.tool,
                 caller.agent.as_deref().unwrap_or("a person"),
                 caller.session_id,
@@ -1437,7 +1450,7 @@ mod policies {
                 .push(call.store.map(std::path::Path::to_path_buf));
             match query {
                 "deny" => Err(Denial::denied("Look the thread up first.")
-                    .with_record(json!({"policy": "v1", "rule": "search_threads.deny"}))),
+                    .with_record(json!({"policy": "v1", "rule": "gmail.search_threads.deny"}))),
                 "ask" => Err(Denial::approval_required("Search every mailbox?")),
                 "undecided" => Err(Denial::unavailable("An earlier call is unresolved.")),
                 _ => {
@@ -1446,8 +1459,9 @@ mod policies {
                     {
                         cancel.store(true, Ordering::SeqCst);
                     }
-                    Ok(Permit::new(format!("permit-{query}"))
-                        .with_record(json!({"policy": "v1", "rule": call.tool})))
+                    Ok(Permit::new(format!("permit-{query}")).with_record(
+                        json!({"policy": "v1", "rule": format!("{}.{}", call.plugin, call.tool)}),
+                    ))
                 }
             }
         }
@@ -1471,23 +1485,30 @@ mod policies {
         }
     }
 
-    /// Installs the plugin with a policy and gives the runtime the recorder
-    /// as its guard.
-    fn guarded(fixture: &mut Fixture, policy: &str, rest_of_manifest: &str) -> Recorder {
+    /// One policy as a revision pins it.
+    fn policy(name: &str, text: &str) -> PolicySources {
+        PolicySources {
+            name: name.to_owned(),
+            files: BTreeMap::from([("policy.rbr".to_owned(), text.to_owned())]),
+        }
+    }
+
+    /// Puts the fixture's callers under the project's policy and gives the
+    /// runtime the recorder as its guard.
+    fn guarded(fixture: &mut Fixture, text: &str) -> Recorder {
         fixture.connect("remi@example.test");
-        let dir = fixture.config.plugins_dir.as_ref().unwrap().join("gmail");
-        fs::write(dir.join("policy.rbr"), policy).unwrap();
-        fs::write(
-            dir.join("plugin.yaml"),
-            format!(
-                "{}policy: policy.rbr\n{rest_of_manifest}",
-                manifest(&fixture.server.base)
-            ),
-        )
-        .unwrap();
+        fixture.policies = vec![policy("agents/policy.rbr", text)];
         let recorder = Recorder::default();
         fixture.config.guard = Some(Arc::new(recorder.clone()));
         recorder
+    }
+
+    /// What the service mounts for the fixture's agent.
+    fn discovered(fixture: &Fixture, request: &LeaseRequest) -> DiscoveredPlugins {
+        fixture
+            .service()
+            .discover_governed_tools(&request.grants, request.source, None, &request.policies)
+            .unwrap()
     }
 
     fn calls_received(fixture: &Fixture) -> usize {
@@ -1509,7 +1530,7 @@ mod policies {
     #[test]
     fn the_guard_decides_each_call_and_a_denied_call_never_reaches_the_server() {
         let mut f = Fixture::new();
-        let guard = guarded(&mut f, "allow search_threads;\n", "");
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
 
         let Outcome::Succeeded(result) = call(&f, "pilot", Arc::default()) else {
             panic!("the permitted call did not succeed")
@@ -1536,11 +1557,11 @@ mod policies {
         assert_eq!(
             guard.heard(),
             [
-                format!("ask search_threads pilot {asked}"),
+                format!("ask gmail.search_threads pilot {asked}"),
                 "permit-pilot returned \"18c4\"".to_owned(),
-                format!("ask search_threads deny {asked}"),
-                format!("ask search_threads ask {asked}"),
-                format!("ask search_threads undecided {asked}"),
+                format!("ask gmail.search_threads deny {asked}"),
+                format!("ask gmail.search_threads ask {asked}"),
+                format!("ask gmail.search_threads undecided {asked}"),
             ]
         );
     }
@@ -1548,7 +1569,7 @@ mod policies {
     #[test]
     fn a_shell_is_given_the_policys_message_and_the_server_is_not_called() {
         let mut f = Fixture::new();
-        guarded(&mut f, "allow search_threads;\n", "");
+        guarded(&mut f, "allow gmail.search_threads;\n");
         let service = f.service();
         let request = f.request(Source::Model, &[Permission::Read]);
 
@@ -1577,10 +1598,7 @@ mod policies {
     /// and returns what the journal keeps of how it ended.
     fn journaled(fixture: &Fixture, query: &str) -> serde_json::Map<String, Value> {
         let request = fixture.request(Source::Model, &[Permission::Read]);
-        let tools = fixture
-            .service()
-            .filesystem_tools(&request.grants, request.source)
-            .unwrap();
+        let tools = discovered(fixture, &request).tools;
         let ctx =
             request
                 .tool_context
@@ -1617,20 +1635,20 @@ mod policies {
     #[test]
     fn the_journal_names_the_decision_and_the_guards_record_with_each_guarded_call() {
         let mut f = Fixture::new();
-        guarded(&mut f, "allow search_threads;\n", "");
+        guarded(&mut f, "allow gmail.search_threads;\n");
 
         let permitted = journaled(&f, "pilot");
         assert_eq!(permitted["state"], "succeeded");
         assert_eq!(
             permitted["policy"],
-            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "search_threads"}})
+            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "gmail.search_threads"}})
         );
 
         let denied = journaled(&f, "deny");
         assert_eq!(denied["state"], "failed");
         assert_eq!(
             denied["policy"],
-            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "search_threads.deny"}})
+            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "gmail.search_threads.deny"}})
         );
 
         // A guard that publishes nothing still has its decision named.
@@ -1646,7 +1664,7 @@ mod policies {
     #[test]
     fn the_guard_is_told_which_database_journals_the_callers_session() {
         let mut f = Fixture::new();
-        let guard = guarded(&mut f, "allow search_threads;\n", "");
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
         call(&f, "pilot", Arc::default());
         assert_eq!(
             *guard.0.stores.lock().unwrap(),
@@ -1655,26 +1673,71 @@ mod policies {
     }
 
     #[test]
-    fn the_guard_loads_the_named_policy_with_the_tools_the_manifest_authorizes() {
+    fn the_guard_loads_the_callers_policies_once_with_every_tool_the_caller_is_given() {
         let mut f = Fixture::new();
-        let guard = guarded(&mut f, "allow search_threads;\n", "");
-        call(&f, "pilot", Arc::default());
-        let loaded = guard.0.loaded.lock().unwrap();
-        assert_eq!(loaded[0]["plugin"], "gmail");
-        assert_eq!(loaded[0]["policy"], "allow search_threads;\n");
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
+        f.policies.push(policy(
+            "agents/liaison/policy.rbr",
+            "deny notes.search_threads;\n",
+        ));
+        // A second plugin on the same server, granted to the same agent.
+        let notes = f.config.plugins_dir.as_ref().unwrap().join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(
+            notes.join("plugin.yaml"),
+            manifest(&f.server.base).replace("name: gmail", "name: notes"),
+        )
+        .unwrap();
+        let mut request = f.request(Source::Model, &[Permission::Read]);
+        request
+            .grants
+            .insert("notes".to_owned(), Grants::new([Permission::Read]));
+
+        let mounted: Vec<String> = discovered(&f, &request)
+            .tools
+            .iter()
+            .map(|tool| format!("{}.{}", tool.server, tool.tool))
+            .collect();
+        assert_eq!(mounted, ["gmail.search_threads", "notes.search_threads"]);
+
+        // One load for the caller, not one per plugin: the project's policy
+        // first, then the agent's, and only the tools the agent's grants
+        // let it call.
+        let schema = json!({"type": "object", "required": ["query"]});
         assert_eq!(
-            loaded[0]["tools"],
-            json!([
-                {"name": "search_threads", "schema": {"type": "object", "required": ["query"]}},
-                {"name": "send_draft", "schema": {"type": "object"}},
-            ])
+            *guard.0.loaded.lock().unwrap(),
+            [json!({
+                "layers": [
+                    {"name": "agents/policy.rbr", "files": {"policy.rbr": "allow gmail.search_threads;\n"}},
+                    {"name": "agents/liaison/policy.rbr", "files": {"policy.rbr": "deny notes.search_threads;\n"}},
+                ],
+                "tools": [
+                    {"plugin": "gmail", "name": "search_threads", "schema": schema},
+                    {"plugin": "notes", "name": "search_threads", "schema": schema},
+                ],
+            })]
         );
+    }
+
+    #[test]
+    fn a_caller_no_policy_governs_is_not_put_to_the_guard() {
+        let mut f = Fixture::new();
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
+        f.policies.clear();
+
+        assert!(matches!(
+            call(&f, "deny", Arc::default()),
+            Outcome::Succeeded(_)
+        ));
+        assert_eq!(calls_received(&f), 1);
+        assert!(guard.0.loaded.lock().unwrap().is_empty());
+        assert!(guard.heard().is_empty());
     }
 
     #[test]
     fn the_guard_hears_how_every_permitted_call_ended() {
         let mut f = Fixture::new();
-        let guard = guarded(&mut f, "allow search_threads;\n", "");
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
 
         assert!(matches!(
             call(&f, "tool-error", Arc::default()),
@@ -1708,12 +1771,16 @@ mod policies {
     #[test]
     fn hooks_run_before_the_guard_and_cannot_hide_an_outcome_from_it() {
         let mut f = Fixture::new();
-        let guard = guarded(
-            &mut f,
-            "allow search_threads;\n",
-            "hooks:\n  before-call: [python3, hook.py]\n  after-call: [python3, hook.py]\n",
-        );
+        let guard = guarded(&mut f, "allow gmail.search_threads;\n");
         let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!(
+                "{}hooks:\n  before-call: [python3, hook.py]\n  after-call: [python3, hook.py]\n",
+                manifest(&f.server.base)
+            ),
+        )
+        .unwrap();
         fs::write(
             dir.join("hook.py"),
             r#"
@@ -1747,79 +1814,76 @@ else:
     }
 
     #[test]
-    fn a_policy_that_does_not_load_leaves_the_plugin_unmounted() {
-        for (policy, reason) in [
-            (Some("allow send_everything;\n"), "unknown tool"),
-            (None, "cannot read it"),
-        ] {
-            let mut f = Fixture::new();
-            guarded(&mut f, policy.unwrap_or_default(), "");
-            if policy.is_none() {
-                let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
-                fs::remove_file(dir.join("policy.rbr")).unwrap();
-            }
-            let request = f.request(Source::Model, &[Permission::Read]);
-            let discovered = f
-                .service()
-                .discover_filesystem_tools(&request.grants, request.source, None)
-                .unwrap();
-            assert!(discovered.tools.is_empty());
-            let error = &discovered.unavailable[0].error;
-            assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
-            assert!(error.message.contains("could not be loaded"), "{error}");
-            assert!(error.message.contains(reason), "{error}");
-            assert_eq!(calls_received(&f), 0);
-        }
+    fn policies_that_do_not_load_leave_the_caller_without_plugin_tools() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow gmail.search_threads;\n");
+        f.policies.push(policy(
+            "agents/liaison/policy.rbr",
+            "allow gmail.send_everything;\n",
+        ));
+        let request = f.request(Source::Model, &[Permission::Read]);
+        let discovered = discovered(&f, &request);
+        assert!(discovered.tools.is_empty());
+        assert_eq!(discovered.unavailable[0].server, "gmail");
+        let error = &discovered.unavailable[0].error;
+        assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
+        assert!(error.message.contains("could not be loaded"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("agents/liaison/policy.rbr:1: unknown tool"),
+            "{error}"
+        );
+        assert_eq!(calls_received(&f), 0);
     }
 
     #[test]
-    fn a_runtime_without_a_guard_does_not_mount_a_plugin_that_names_a_policy() {
-        let f = Fixture::new();
+    fn a_runtime_without_a_guard_mounts_no_plugin_tools_for_a_governed_caller() {
+        let mut f = Fixture::new();
         f.connect("remi@example.test");
-        let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
-        fs::write(dir.join("policy.rbr"), "allow search_threads;\n").unwrap();
-        fs::write(
-            dir.join("plugin.yaml"),
-            format!("{}policy: policy.rbr\n", manifest(&f.server.base)),
-        )
-        .unwrap();
+        f.policies = vec![policy("agents/policy.rbr", "allow gmail.search_threads;\n")];
         let request = f.request(Source::Model, &[Permission::Read]);
-        let service = f.service();
-        let discovered = service
-            .discover_filesystem_tools(&request.grants, request.source, None)
-            .unwrap();
+        let discovered = discovered(&f, &request);
         assert!(discovered.tools.is_empty());
+        assert_eq!(discovered.unavailable[0].server, "gmail");
         let error = &discovered.unavailable[0].error;
         assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
         assert!(error.message.contains("no policy guard"), "{error}");
-        assert!(
-            service
-                .filesystem_tools(&request.grants, request.source)
-                .is_err()
-        );
         // Refused before connecting: the server never hears of the plugin.
         assert!(f.server.received().is_empty());
+
+        // The same runtime still serves a caller no policy governs.
+        f.policies.clear();
+        assert!(matches!(
+            call(&f, "pilot", Arc::default()),
+            Outcome::Succeeded(_)
+        ));
     }
 
     #[test]
-    fn a_workspace_manifest_cannot_name_a_policy() {
-        let f = Fixture::new();
-        let dir = f.workspace.join("plugins/gmail");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("plugin.yaml"),
-            format!("{}policy: policy.rbr\n", manifest(&f.server.base)),
-        )
-        .unwrap();
-        let request = f.request(Source::Model, &[Permission::Read]);
-        let discovered = f
-            .service()
-            .discover_filesystem_tools(&request.grants, request.source, Some(&f.workspace))
-            .unwrap();
-        assert!(discovered.tools.is_empty());
-        let error = &discovered.unavailable[0].error;
-        assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
-        assert!(error.message.contains("ansi plugins install"), "{error}");
-        assert!(f.server.received().is_empty());
+    fn a_caller_whose_policy_cannot_be_read_is_told_why_nothing_is_mounted() {
+        let withheld = DiscoveredPlugins::withheld(
+            ["notes".to_owned(), "gmail".to_owned()],
+            "policy file is not a regular file or directory: agents/policy.rbr",
+        );
+        assert!(withheld.tools.is_empty());
+        let reported: Vec<(&str, &str)> = withheld
+            .unavailable
+            .iter()
+            .map(|plugin| (plugin.server.as_str(), plugin.error.message.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (
+                    "gmail",
+                    "policy file is not a regular file or directory: agents/policy.rbr"
+                ),
+                (
+                    "notes",
+                    "policy file is not a regular file or directory: agents/policy.rbr"
+                ),
+            ]
+        );
     }
 }

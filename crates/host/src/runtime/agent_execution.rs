@@ -47,6 +47,10 @@ pub(super) struct AgentTask {
     pub event_schemas: BTreeMap<String, Option<Map<String, Value>>>,
     pub event_sink: Option<AgentEventSink>,
     pub plugins: Option<Arc<LazyPluginService>>,
+    /// The policies the task's revision pinned for this agent, outermost
+    /// first: the project's, then the agent's own. Every plugin tool call
+    /// of the task must pass each of them.
+    pub policies: Vec<crate::project_revision::PolicySources>,
     /// The `ansi.toml` the task's revision loaded, which model profiles come
     /// from; `None` for a revision that did not keep it.
     pub project_config: Option<String>,
@@ -319,10 +323,11 @@ impl AgentExecutor {
         let discovered = match &plugins {
             Some(plugins) => plugins
                 .service
-                .discover_filesystem_tools(
+                .discover_governed_tools(
                     &plugins.grants,
                     ansi_plugin::Source::Model,
                     Some(&task.project_root),
+                    &task.policies,
                 )
                 .map_err(|error| execution_failed(format!("cannot mount MCP tools: {error}")))?,
             None => crate::plugins::DiscoveredPlugins::default(),

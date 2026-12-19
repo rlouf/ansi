@@ -387,10 +387,6 @@ pub struct PluginManifest {
     pub tools: BTreeMap<String, Permission>,
     /// Host policies applied to mounted MCP tools.
     pub hooks: Option<CallHooks>,
-    /// A policy file in the installed plugin directory. The runtime's guard
-    /// enforces it on every mounted call; a runtime without a guard refuses
-    /// to mount the plugin.
-    pub policy: Option<String>,
     /// Declarative webhook served at `POST /hooks/<name>`, when declared.
     pub webhook: Option<WebhookSpec>,
     /// Supervised event listener / channel bridge, when declared.
@@ -444,7 +440,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         headers,
         tools,
         hooks,
-        policy,
         webhook,
         listener,
     } = document;
@@ -483,10 +478,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         return Err(ManifestError::new(Some("hooks"), "call hooks require mcp"));
     }
     let hooks = hooks.map(validate_hooks).transpose()?;
-    if policy.is_some() && mcp.is_none() {
-        return Err(ManifestError::new(Some("policy"), "a policy requires mcp"));
-    }
-    let policy = policy.map(validate_policy).transpose()?;
     let webhook = webhook.map(validate_webhook).transpose()?;
     let listener = listener.map(validate_listener).transpose()?;
     if webhook.is_some() && listener.as_ref().is_some_and(|l| l.http) {
@@ -529,7 +520,6 @@ pub fn parse_manifest(source: &[u8]) -> Result<PluginManifest, ManifestError> {
         headers,
         tools,
         hooks,
-        policy,
         webhook,
         listener,
         content_address,
@@ -892,24 +882,6 @@ fn validate_hooks(doc: HooksDocument) -> Result<CallHooks, ManifestError> {
             .transpose()?,
         env: doc.env,
     })
-}
-
-/// The guard reads the policy from the installed plugin directory, which a
-/// governed agent cannot write. A path that leaves it would lose that.
-fn validate_policy(path: String) -> Result<String, ManifestError> {
-    use std::path::{Component, Path};
-    let inside = !path.trim().is_empty()
-        && !path.contains('\0')
-        && Path::new(&path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !inside {
-        return Err(ManifestError::new(
-            Some("policy"),
-            "expected a relative path inside the plugin directory",
-        ));
-    }
-    Ok(path)
 }
 
 fn validate_webhook(doc: WebhookDocument) -> Result<WebhookSpec, ManifestError> {

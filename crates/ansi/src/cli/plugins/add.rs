@@ -554,7 +554,6 @@ pub(super) fn run_add(args: AddArgs) -> Result<u8, CliError> {
         headers: static_headers,
         tools,
         hooks: None,
-        policy: None,
         webhook: None,
         listener: None,
     };

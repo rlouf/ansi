@@ -203,78 +203,9 @@ receives it. The server, agent and journal never see this context.
 
 ## Policies
 
-A manifest can name a policy that governs every call to the plugin's tools.
-
-```yaml
-policy: policy.rbr
-```
-
-The path is relative to the installed plugin directory and cannot leave it.
-Put the policy there yourself. `ansi plugins install` copies only the manifest
-and optional help. Agents run in the VM and cannot write to that directory.
-A workspace manifest cannot name a policy, because the agents it would govern
-can edit workspace files.
-
-ansi does not read the policy. A runtime built with a policy guard loads and
-enforces it. A runtime without a guard, which includes the released binaries,
-refuses to mount the plugin and gives the reason in the session's
-`/tools/help`. Its tools never run unguarded.
-
-With a guard:
-
-* The guard loads the policy each time the plugin is mounted, together with
-  the tools the manifest authorizes and their schemas. A policy that does not
-  load leaves the plugin unmounted.
-* The guard decides each call after grants, schema checks and the
-  `before-call` hook. It sees the same caller fields as a server does, and
-  the database that journals the caller's session, so a guard that keeps
-  state on disk can keep it per runtime. A call it stops never reaches the
-  server. The agent receives the policy's
-  message with one of three codes: `policy_denied`, `approval_required` when
-  a person must approve first, or `policy_unavailable` when the policy could
-  not decide.
-* The guard is told how every call it permitted ended: the result, a tool
-  error, or nothing known when the transport failed or the call was
-  cancelled. An `after-call` hook can withhold a result from the agent, but
-  not from the guard.
-
-* The journal names each decision. The call's `ansi.action.finished` event
-  carries `policy`, with the decision (`permitted` or one of the three codes)
-  and the record the guard chose to publish, such as the policy's digest and
-  the rule that spoke. The agent does not see the record.
-
-The interface is `CallGuard` and `CallPolicy` in
-[`ansi-host`](../crates/host/src/namespace/services/mcp/guard.rs).
-
-### Building a runtime with a guard
-
-ansi depends on no policy engine, so its own build needs nothing beyond this
-repository. To enforce policies, build the runtime from a crate of your own
-that links the engine. Name the binary `ansi-runtime`.
-
-```toml
-[dependencies]
-ansi = { git = "https://github.com/rlouf/ansi", rev = "..." }
-
-[[bin]]
-name = "ansi-runtime"
-path = "src/main.rs"
-```
-
-```rust
-fn main() -> std::process::ExitCode {
-    ansi::host::configure_call_guard(std::sync::Arc::new(my_engine::Guard::new()));
-    ansi::runtime_main()
-}
-```
-
-Install the binary beside `ansi`, in place of the released `ansi-runtime`.
-The `ansi` command starts its sibling for every command that needs the
-workspace, so sessions, scheduled agents and `ansi runtime serve` all run
-with the guard. The engine is compiled with the features ansi sets on
-`serde_json`: `arbitrary_precision` and `preserve_order`. See the
-[allow-list example](../crates/ansi/examples/guarded_runtime.rs) for a
-complete binary.
+A plugin carries no policy, so the same plugin can be granted to any agent.
+What an agent may do with a plugin's tools is written beside the agent, in
+`agents/`. See [Policies](agents-and-automation.md#policies).
 
 ## Web search
 

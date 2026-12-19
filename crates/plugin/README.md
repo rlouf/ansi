@@ -42,8 +42,6 @@ A plugin may declare any non-empty combination of `mcp` + `tools`, `webhook`
 
 Installed MCP plugins can declare [call hooks](../../docs/plugins.md#mcp-call-hooks)
 to check a request before dispatch or withhold its result before journaling.
-They can also name a [policy](../../docs/plugins.md#policies) for the runtime's
-guard. A runtime without a guard does not mount such a plugin.
 
 The crate performs no I/O. Connections, credentials, caller identity, invocation
 IDs, cancellation, journaling, and content storage belong to the host.

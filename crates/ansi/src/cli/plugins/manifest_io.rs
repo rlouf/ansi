@@ -24,7 +24,6 @@ pub(super) struct ManifestDraft {
     pub(super) headers: BTreeMap<String, String>,
     pub(super) tools: BTreeMap<String, Permission>,
     pub(super) hooks: Option<CallHooks>,
-    pub(super) policy: Option<String>,
     pub(super) webhook: Option<WebhookSpec>,
     pub(super) listener: Option<ListenerSpec>,
 }
@@ -40,7 +39,6 @@ impl From<&PluginManifest> for ManifestDraft {
             headers: manifest.headers.clone(),
             tools: manifest.tools.clone(),
             hooks: manifest.hooks.clone(),
-            policy: manifest.policy.clone(),
             webhook: manifest.webhook.clone(),
             listener: manifest.listener.clone(),
         }
@@ -174,10 +172,6 @@ pub(super) fn render_manifest_yaml(manifest: &ManifestDraft) -> String {
                 let _ = writeln!(out, "  {key}: [{}]", items.join(", "));
             }
         }
-    }
-
-    if let Some(policy) = &manifest.policy {
-        let _ = writeln!(out, "policy: {}", yaml_quoted(policy));
     }
 
     if let Some(webhook) = &manifest.webhook {
@@ -426,7 +420,6 @@ mod tests {
                     after_call: Some(vec!["./finish".into()]),
                     env: vec!["TENANT".into()],
                 }),
-                policy: Some("policies/writes: v2.rbr".to_owned()),
                 webhook: None,
                 listener: None,
             },
@@ -452,7 +445,6 @@ mod tests {
                 headers: headers.clone(),
                 tools: tools.clone(),
                 hooks: None,
-                policy: None,
                 webhook: None,
                 listener: None,
             },
@@ -470,7 +462,6 @@ mod tests {
                 headers,
                 tools: tools.clone(),
                 hooks: None,
-                policy: None,
                 webhook: Some(WebhookSpec {
                     verify: WebhookVerify::HmacSha256 {
                         header: "x-hub-signature-256".to_owned(),
@@ -495,7 +486,6 @@ mod tests {
                 headers: BTreeMap::new(),
                 tools: BTreeMap::new(),
                 hooks: None,
-                policy: None,
                 webhook: None,
                 listener: Some(ListenerSpec {
                     command: vec!["node".to_owned(), "proxy.js".to_owned()],
@@ -521,7 +511,6 @@ mod tests {
                 headers: BTreeMap::new(),
                 tools,
                 hooks: None,
-                policy: None,
                 webhook: None,
                 listener: None,
             },
@@ -539,7 +528,6 @@ mod tests {
             assert_eq!(parsed.headers, draft.headers);
             assert_eq!(parsed.tools, draft.tools);
             assert_eq!(parsed.hooks, draft.hooks);
-            assert_eq!(parsed.policy, draft.policy);
             assert_eq!(parsed.webhook, draft.webhook);
             assert_eq!(parsed.listener, draft.listener);
         }
