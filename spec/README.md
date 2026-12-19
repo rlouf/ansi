@@ -19,13 +19,19 @@ The durable database also carries a base epoch and a projection epoch
 layout, not a contract: projections are rebuilt from the journal, and a
 database from another base epoch is refused rather than migrated.
 
+The journal level is part of `journal-v0`
+([journal-v0.md](journal-v0.md), `runtime.release.started`). It tells an older
+build whether it can still read a journal that a newer build has served.
+
 ## Changing a contract
 
 A change is **compatible** when every reader written against the current
 document keeps working: a new optional field, a new event type, a new file
 or directory in the namespace, a new error code a reader can treat as
 failure. A compatible change updates the document and its vectors in the
-same commit and keeps the version.
+same commit and keeps the version. A new `runtime.` event type that an older
+build must index to stay correct is compatible with `journal-v0` only when it
+raises the journal level, so that the older build refuses the journal.
 
 Anything else is **incompatible**: removing or renaming a field, a file, or
 a path; changing a type, an encoding, or what bytes are hashed; changing

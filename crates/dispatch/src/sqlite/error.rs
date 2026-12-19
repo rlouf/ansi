@@ -35,6 +35,13 @@ pub enum DispatchError {
         /// Carries the stored unsupported projection epoch.
         actual: i64,
     },
+    /// A newer release wrote journal entries that this release cannot read.
+    JournalLevel {
+        /// Carries the highest journal level this release reads.
+        supported: i64,
+        /// Carries the journal level recorded in the store.
+        actual: i64,
+    },
     /// External ingress tried to author runtime-owned lifecycle state.
     ReservedRuntimeEvent {
         /// Carries the rejected event type.
@@ -199,6 +206,10 @@ impl DispatchError {
                 expected: _expected,
                 actual: _actual,
             } => "projection_schema_epoch",
+            DispatchError::JournalLevel {
+                supported: _supported,
+                actual: _actual,
+            } => "journal_level",
             DispatchError::ReservedRuntimeEvent {
                 event_type: _event_type,
             } => "reserved_runtime_event",
@@ -305,6 +316,11 @@ impl fmt::Display for DispatchError {
             DispatchError::ProjectionSchemaEpoch { expected, actual } => write!(
                 formatter,
                 "unsupported Dispatch projection schema epoch {actual}; expected at most {expected}"
+            ),
+            DispatchError::JournalLevel { supported, actual } => write!(
+                formatter,
+                "the store is at journal level {actual}; this release reads up to level \
+                 {supported}; use a newer release of ansi"
             ),
             DispatchError::ReservedRuntimeEvent { event_type } => write!(
                 formatter,
@@ -427,6 +443,10 @@ impl std::error::Error for DispatchError {
             } => None,
             DispatchError::ProjectionSchemaEpoch {
                 expected: _expected,
+                actual: _actual,
+            } => None,
+            DispatchError::JournalLevel {
+                supported: _supported,
                 actual: _actual,
             } => None,
             DispatchError::ReservedRuntimeEvent {

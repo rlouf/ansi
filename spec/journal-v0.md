@@ -335,10 +335,19 @@ in queue order; an *attempt* is one execution of that item.
 
 Dispatch also appends `runtime.release.started` when a release starts to serve
 a store that last recorded a different release, or none. Its payload carries
-`ansi_version`, `base_epoch` and `projection_epoch`. A second start of the
-same release appends nothing, so the journal holds one entry for each change
-of release. The entry feeds no projection, and a release that predates it
-skips it like any other `runtime.` type it does not index.
+`ansi_version`, `base_epoch`, `projection_epoch` and `journal_level`. A second
+start of the same release appends nothing, so the journal holds one entry for
+each change of release. The entry feeds no projection, and a release that
+predates it skips it like any other `runtime.` type it does not index.
+
+`journal_level` is the newest journal vocabulary the release reads and writes.
+The level of a store is the highest level in its release entries. A store
+without a release entry is at level 1, and so is an entry without the field.
+A release refuses to open or to import a journal above its own level, and the
+refusal changes nothing. Raise the level only when an older release would read
+a new entry incorrectly: a new `runtime.` type that must feed a projection, or
+a changed meaning of a field that a projection reads. A new type that an older
+release can skip keeps the level.
 
 `runtime.wait.created` carries `from_cursor`, the cursor of the input of the
 turn that created the wait. An event satisfies the wait only when the wait

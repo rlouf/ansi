@@ -8,6 +8,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::projection::rebuild_projections_in_transaction;
+use super::release::check_journal_level;
 use super::{Dispatch, DispatchError, database_error};
 
 /// The layout of the durable base tables. There is no migration path: a
@@ -375,6 +376,9 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), DispatchError> {
             field: "journal_entries",
         });
     }
+    // The projections of a store above this release's level are not safe to
+    // read or to rebuild: the journal holds entries this release misreads.
+    check_journal_level(&transaction)?;
     if projection_epoch > PROJECTION_EPOCH {
         return Err(DispatchError::ProjectionSchemaEpoch {
             expected: PROJECTION_EPOCH,

@@ -15,7 +15,7 @@ pub use resources::{MAX_WATCHES, MailScan};
 mod journal;
 mod projection;
 mod release;
-pub use release::{RELEASE_STARTED_EVENT, Release};
+pub use release::{JOURNAL_LEVEL, RELEASE_STARTED_EVENT, Release};
 mod resources;
 mod routing;
 mod schema;
@@ -109,6 +109,7 @@ impl Dispatch {
                 actual: base_epoch,
             });
         }
+        release::check_journal_level(&connection)?;
         if projection_epoch != PROJECTION_EPOCH {
             return Err(DispatchError::ProjectionSchemaEpoch {
                 expected: PROJECTION_EPOCH,
