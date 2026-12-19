@@ -220,6 +220,25 @@ enforces it. A runtime without a guard, which includes the released binaries,
 refuses to mount the plugin and gives the reason in the session's
 `/tools/help`. Its tools never run unguarded.
 
+With a guard:
+
+* The guard loads the policy each time the plugin is mounted, together with
+  the tools the manifest authorizes and their schemas. A policy that does not
+  load leaves the plugin unmounted.
+* The guard decides each call after grants, schema checks and the
+  `before-call` hook, and sees the same caller fields as a server does. A
+  call it stops never reaches the server. The agent receives the policy's
+  message with one of three codes: `policy_denied`, `approval_required` when
+  a person must approve first, or `policy_unavailable` when the policy could
+  not decide.
+* The guard is told how every call it permitted ended: the result, a tool
+  error, or nothing known when the transport failed or the call was
+  cancelled. An `after-call` hook can withhold a result from the agent, but
+  not from the guard.
+
+The interface is `CallGuard` and `CallPolicy` in
+[`ansi-host`](../crates/host/src/namespace/services/mcp/guard.rs).
+
 ## Web search
 
 When using a `codex-responses` model profile, ansi automatically mounts `/tools/web/search` inside the VM (routed through your host credentials), so agents can search the web without giving the VM general internet access.

@@ -404,6 +404,7 @@ fn an_agent_names_itself_its_revision_and_its_root_to_plugin_servers() {
             credentials: None,
             runtime_dir: temp.path().join("run"),
             shim_executable: std::env::current_exe().expect("this executable"),
+            guard: None,
         },
     )));
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::services::{
     Operation,
-    mcp::{McpTool, Policy},
+    mcp::{CallGuard, CallPolicy, McpTool, Policy, PolicySource, PolicyTool},
 };
 use ansi_plugin::{Decision, ErrorCode, Permission, PluginError, PluginManifest, decide};
 
@@ -226,18 +226,25 @@ async fn discover_one_plugin(
     plugin_help: Option<String>,
     allowed: BTreeMap<String, Permission>,
 ) -> Result<Vec<MountedTool>, PluginError> {
-    // A policy is a promise to check every call. This runtime has no guard
-    // to keep it, so the plugin stays unmounted instead of running unguarded.
-    // An untrusted manifest falls through to the connection plan's refusal.
-    if let Some(policy) = manifest.policy.as_deref().filter(|_| trusted) {
-        return Err(PluginError::new(
-            ErrorCode::PermissionDenied,
-            format!(
-                "{}: the manifest names the policy `{policy}`, but this runtime has no policy guard to enforce it; its tools are not mounted",
-                manifest.name
-            ),
-        ));
-    }
+    // A policy is a promise to check every call. A runtime with no guard
+    // cannot keep it, so the plugin stays unmounted instead of running
+    // unguarded, and nothing is connected. An untrusted manifest falls
+    // through to the connection plan's refusal.
+    let guarded = match manifest.policy.as_deref().filter(|_| trusted) {
+        None => None,
+        Some(policy) => match &service.inner.config.guard {
+            Some(guard) => Some((guard, policy)),
+            None => {
+                return Err(PluginError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "{}: the manifest names the policy `{policy}`, but this runtime has no policy guard to enforce it; its tools are not mounted",
+                        manifest.name
+                    ),
+                ));
+            }
+        },
+    };
     let (connection, connection_key) = service
         .inner
         .connection_for_plugin(manifest, plugin_dir, workspace, trusted)
@@ -263,6 +270,13 @@ async fn discover_one_plugin(
     };
 
     loop {
+        // Loaded against the catalogue the tools are mounted from, so a
+        // refreshed catalogue is checked again.
+        let guard = guarded
+            .map(|(guard, policy)| {
+                load_policy(guard.as_ref(), manifest, plugin_dir, policy, &tools)
+            })
+            .transpose()?;
         let mut remaining = allowed.clone();
         let mut mounted = Vec::new();
         for tool in tools {
@@ -270,8 +284,13 @@ async fn discover_one_plugin(
             let Some(permission) = remaining.remove(&name) else {
                 continue;
             };
-            let operation =
-                McpTool::shared(tool, Arc::clone(&client), handle.clone(), policy.clone());
+            let operation = McpTool::shared(
+                tool,
+                Arc::clone(&client),
+                handle.clone(),
+                policy.clone(),
+                guard.clone(),
+            );
             mounted.push(MountedTool {
                 server: manifest.name.to_string(),
                 server_description: Some(manifest.description.clone()),
@@ -307,4 +326,41 @@ async fn discover_one_plugin(
             ),
         ));
     }
+}
+
+/// Hands the guard the policy the manifest names and the tools the manifest
+/// authorizes, as the server lists them. A policy that does not load leaves
+/// the plugin unmounted.
+fn load_policy(
+    guard: &dyn CallGuard,
+    manifest: &PluginManifest,
+    plugin_dir: &Path,
+    policy: &str,
+    catalogue: &[crate::mcp::client::Tool],
+) -> Result<Arc<dyn CallPolicy>, PluginError> {
+    let tools: Vec<PolicyTool<'_>> = catalogue
+        .iter()
+        .filter(|tool| manifest.tools.contains_key(tool.name.as_ref()))
+        .map(|tool| PolicyTool {
+            name: tool.name.as_ref(),
+            description: tool.description.as_deref(),
+            input_schema: tool.input_schema.as_ref(),
+        })
+        .collect();
+    guard
+        .load(&PolicySource {
+            plugin: manifest.name.as_str(),
+            directory: plugin_dir,
+            policy,
+            tools: &tools,
+        })
+        .map_err(|error| {
+            PluginError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{}: the policy `{policy}` could not be loaded, so its tools are not mounted: {error}",
+                    manifest.name
+                ),
+            )
+        })
 }
