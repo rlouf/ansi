@@ -12,7 +12,7 @@ use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, u
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
     DEFAULT_TRIAL_PERIOD, GoBack, GoBackError, ReleaseList, ReleaseRecord, ReleaseStore,
-    RuntimePaths, TRIAL_FAILURE_WINDOW, kept_release, release_digest_at, select_release,
+    RuntimePaths, kept_release, release_digest_at, select_release,
 };
 use ansi_frontend::{
     DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
@@ -231,17 +231,8 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
             permanent.ansi_version,
             permanent.short_digest()
         );
-        let failed = list.failed.as_ref().filter(|failed| failed.digest == *own);
-        let last = list
-            .failures
-            .iter()
-            .rev()
-            .find(|failure| failure.digest == *own);
-        if let Some(cause) = failed
-            .map(|failed| &failed.cause)
-            .or(last.map(|last| &last.cause))
-        {
-            println!("Cause: {cause}");
+        if let Some(failed) = list.failed.as_ref().filter(|failed| failed.digest == *own) {
+            println!("Cause: {}", failed.cause);
         }
         return Ok(1);
     }
@@ -835,13 +826,8 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             let remaining = trial.until_ms.saturating_sub(ansi_frontend::now_ms());
             let state = if let Some(cause) = &trial.unhealthy {
                 format!("not healthy: {cause}. Its next start uses the permanent release")
-            } else if releases.go_back_due {
-                "its start before failed. The next start uses the permanent release".to_owned()
             } else if report.status != DaemonStatus::Running {
                 "its trial continues at the next start".to_owned()
-            } else if trial.serving_since_ms.is_none() {
-                // The permanent release runs in its place.
-                "its start before failed. The permanent release serves the store now, and the trial continues at the next start".to_owned()
             } else if remaining > 0 {
                 format!("becomes permanent in {}", span_text(remaining))
             } else {
@@ -852,16 +838,6 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
                 "Trial release: {} ({}), {state}",
                 record.ansi_version,
                 record.short_digest()
-            )?;
-        }
-        if let Some(last) = releases.failures.last() {
-            writeln!(
-                stdout,
-                "Failed starts: {} of release {} in the last {} minutes. Last cause: {}",
-                releases.failures.len(),
-                last.digest.get(..12).unwrap_or(&last.digest),
-                TRIAL_FAILURE_WINDOW.as_secs() / 60,
-                last.cause
             )?;
         }
         if let Some(failed) = &releases.failed {

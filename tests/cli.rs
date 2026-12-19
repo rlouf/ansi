@@ -2051,12 +2051,10 @@ impl<'a> Releases<'a> {
 }
 
 #[test]
-fn a_release_that_exits_at_start_goes_back_and_fails_its_trial_at_the_third_start() {
+fn a_release_that_exits_at_start_fails_its_trial_and_does_not_start_again() {
     let server = FakeServer::new(vec![
         assistant_stream("First answer."),
         assistant_stream("Second answer."),
-        assistant_stream("Third answer."),
-        assistant_stream("Fourth answer."),
     ]);
     let workspace = Workspace::new(&server);
     let releases = Releases::new(&workspace);
@@ -2069,17 +2067,17 @@ fn a_release_that_exits_at_start_goes_back_and_fails_its_trial_at_the_third_star
     releases.start(Releases::this_build());
     let permanent = releases.list().permanent().unwrap().clone();
 
-    // A person restarts with the broken release. It exits at start, and the
-    // permanent release serves the store.
+    // A person restarts with the broken release. It exits at start: its
+    // trial ends, and the permanent release serves the store.
     let restart = releases.run(broken, &["runtime", "restart"]);
     assert_eq!(restart.status.code(), Some(1), "{}", stderr_of(&restart));
+    let said = stdout_of(&restart);
     assert!(
-        stdout_of(&restart).contains(&format!(
+        said.contains(&format!(
             "This executable does not serve the store. The permanent release {version} ({}) serves it.\nCause: job runtime startup failed (exit status: 3)",
             permanent.short_digest()
         )),
-        "{}",
-        stdout_of(&restart)
+        "{said}"
     );
     assert!(
         stderr_of(&restart).contains("does not serve the store: job runtime startup failed"),
@@ -2088,74 +2086,44 @@ fn a_release_that_exits_at_start_goes_back_and_fails_its_trial_at_the_third_star
     );
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
-    // The broken release is the serving release, and it never started.
-    assert_eq!((list.failures.len(), list.failed.clone()), (1, None));
-    assert_eq!(list.trial.as_ref().unwrap().until_ms, 0);
-    assert_eq!(list.releases.len(), 1);
-    let broken_digest = list.failures[0].digest.clone();
-    assert_ne!(broken_digest, permanent.digest);
-    assert!(
-        releases.log().contains("The permanent release"),
-        "{}",
-        releases.log()
-    );
-    assert_eq!(refusals(), 1);
-
-    // The sessions continue on the permanent release.
-    assert_eq!(releases.ask(broken, "first question"), "First answer.\n");
-
-    // The runtime stops, and a client of the broken release starts it again:
-    // the second failed start, and the permanent release serves again.
-    releases.stop(broken);
-    assert_eq!(releases.ask(broken, "second question"), "Second answer.\n");
-    assert_eq!(releases.list().failures.len(), 2);
-    let status = releases.status(broken);
-    assert!(
-        status.contains(&format!(
-            "Failed starts: 2 of release {} in the last 10 minutes. Last cause: job runtime startup failed",
-            &broken_digest[..12]
-        )),
-        "{status}"
-    );
-
-    // The third failed start in ten minutes: the release fails its trial.
-    releases.stop(broken);
-    assert_eq!(releases.ask(broken, "third question"), "Third answer.\n");
-    let list = releases.list();
+    assert_eq!((list.trial.clone(), list.releases.len()), (None, 1));
     let failed = list.failed.clone().unwrap();
-    assert_eq!(
-        (failed.digest.as_str(), failed.ansi_version.as_str()),
-        (broken_digest.as_str(), version)
-    );
+    assert_ne!(failed.digest, permanent.digest);
+    assert_eq!(failed.ansi_version, version);
     assert!(
-        failed.cause.starts_with("3 starts failed in 10 minutes"),
+        failed
+            .cause
+            .starts_with("job runtime startup failed (exit status: 3)"),
         "{}",
         failed.cause
     );
-    assert_eq!(list.failures, vec![]);
-    assert_eq!(refusals(), 3);
+    assert_eq!(refusals(), 1);
     let status = releases.status(broken);
     assert!(
         status.contains(&format!(
             "Failed release: {version} ({}). It does not start again until a restart with it.",
-            &broken_digest[..12]
+            &failed.digest[..12]
         )),
         "{status}"
     );
 
-    // The failed release does not start again: its runtime is not run.
+    // The sessions continue on the permanent release. The runtime stops,
+    // and a client of the broken release starts it again: the broken
+    // runtime is not run a second time.
+    assert_eq!(releases.ask(broken, "first question"), "First answer.\n");
     releases.stop(broken);
-    assert_eq!(releases.ask(broken, "fourth question"), "Fourth answer.\n");
-    assert_eq!(refusals(), 3);
-    assert_eq!(releases.list().permanent, Some(permanent.digest.clone()));
-    server.finish(4);
+    assert_eq!(releases.ask(broken, "second question"), "Second answer.\n");
+    assert_eq!(refusals(), 1);
+    let after = releases.list();
+    assert_eq!(after.permanent, Some(permanent.digest.clone()));
+    assert_eq!((after.trial, after.failed), (None, Some(failed.clone())));
+    server.finish(2);
 
     // A person restarts with it again: that is a new attempt.
     let again = releases.run(broken, &["runtime", "restart"]);
     assert_eq!(again.status.code(), Some(1), "{}", stderr_of(&again));
-    assert_eq!(refusals(), 4);
-    let list = releases.list();
-    assert_eq!((list.failures.len(), list.failed), (1, None));
+    assert_eq!(refusals(), 2);
+    assert_eq!(releases.list().failed.unwrap().digest, failed.digest);
     releases.stop(broken);
 }
 
@@ -2180,46 +2148,24 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     // The runtime on trial ends without a clean stop. The start that
     // follows uses the permanent release, and the session gets its answer.
     releases.kill(release_b);
-    // Ten minutes pass before that start: the trial period of B is over.
-    let mut passed: Value =
-        serde_json::from_slice(&fs::read(releases.paths.releases()).unwrap()).unwrap();
-    passed["trial"]["until_ms"] = json!(1);
-    fs::write(
-        releases.paths.releases(),
-        serde_json::to_vec(&passed).unwrap(),
-    )
-    .unwrap();
     assert_eq!(releases.ask(release_b, "a question"), "After the kill.\n");
-    // The permanent release serves, and it does not make B permanent.
-    thread::sleep(Duration::from_millis(1500));
+    // One failed start ended the trial of release B.
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
-    // Release B is still the serving release, and its trial stays: its next
-    // start is a new attempt.
-    assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
+    assert_eq!(list.trial, None);
     assert_eq!(
-        list.trial
+        list.failed
             .as_ref()
-            .map(|trial| (trial.digest.as_str(), trial.serving_since_ms)),
-        Some((digest_b.as_str(), None))
-    );
-    let status = releases.status(release_b);
-    assert!(
-        status.contains(
-            "its start before failed. The permanent release serves the store now, and the trial continues at the next start"
-        ),
-        "{status}"
-    );
-    assert_eq!(list.failures.len(), 1);
-    assert_eq!(
-        (
-            list.failures[0].digest.as_str(),
-            list.failures[0].cause.as_str()
-        ),
-        (
+            .map(|failed| (failed.digest.as_str(), failed.cause.as_str())),
+        Some((
             digest_b.as_str(),
             "the start before did not end with a clean stop"
-        )
+        ))
+    );
+    assert!(
+        releases.status(release_b).contains("Failed release: "),
+        "{}",
+        releases.status(release_b)
     );
     let log = releases.log();
     assert!(
@@ -2234,7 +2180,7 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     // cannot read its counters, and its check records that.
     let restart = releases.run(release_b, &["runtime", "restart"]);
     assert!(restart.status.success(), "{}", stderr_of(&restart));
-    assert_eq!(releases.list().failures, vec![]);
+    assert_eq!(releases.list().failed, None);
     let connection = rusqlite::Connection::open(releases.paths.dispatch()).unwrap();
     connection
         .execute(
@@ -2271,15 +2217,14 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     );
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
-    assert_eq!(list.failures.len(), 1);
-    assert_eq!(list.failures[0].cause, unhealthy);
+    assert_eq!(list.failed.unwrap().cause, unhealthy);
     server.finish(2);
     releases.stop(release_b);
 }
 
 #[test]
-fn a_release_on_trial_has_its_next_attempt_when_the_permanent_release_cannot_start() {
-    let server = FakeServer::new(vec![assistant_stream("After the next attempt.")]);
+fn a_release_on_trial_keeps_the_store_when_the_permanent_release_cannot_serve_it() {
+    let server = FakeServer::new(vec![assistant_stream("After the failure.")]);
     let workspace = Workspace::new(&server);
     let releases = Releases::new(&workspace);
     let directory = tempfile::tempdir().unwrap();
@@ -2297,41 +2242,33 @@ fn a_release_on_trial_has_its_next_attempt_when_the_permanent_release_cannot_sta
     fs::remove_file(record_a.kept.clone().unwrap().join("ansi-runtime")).unwrap();
     releases.kill(release_b);
 
-    // The start that follows is for the permanent release, and it cannot
-    // start. No release starts in its place, and the person is told why.
-    let refused = releases.run(release_b, &["a question"]);
-    assert!(!refused.status.success());
-    let said = stderr_of(&refused);
-    assert!(
-        said.contains(&format!(
-            "release {} does not serve the store: ",
-            &digest_b[..12]
-        )) && said.contains("No other release can serve it: "),
-        "{said}"
+    // The start of B that follows is after a failed start. There is no
+    // release to go back to, so B keeps the store and its trial.
+    assert_eq!(
+        releases.ask(release_b, "a question"),
+        "After the failure.\n"
     );
+    let list = releases.list();
+    assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
+    assert_eq!(list.failed, None);
+    assert!(list.trial.as_ref().unwrap().serving_since_ms.is_some());
+    let log = releases.log();
+    assert!(
+        log.contains(
+            "warning: the start before of this release failed: the start before did not end with a clean stop. The permanent release cannot serve the store: "
+        ),
+        "{log}"
+    );
+    server.finish(1);
+
+    // With no runtime, the status says that there is no way back.
+    releases.stop(release_b);
     let status = releases.status(release_b);
-    assert!(!status.starts_with("Runtime: running"), "{status}");
     assert!(
         status.contains("Go back: not possible. the kept file ")
             && status.contains("ansi-runtime is absent"),
         "{status}"
     );
-    let list = releases.list();
-    assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
-    assert_eq!((list.failures.len(), list.go_back_due), (1, false));
-
-    // That start is given up. Release B has its next attempt, and serves.
-    assert_eq!(
-        releases.ask(release_b, "a question"),
-        "After the next attempt.\n"
-    );
-    let list = releases.list();
-    let trial = list.trial.as_ref().unwrap();
-    assert_eq!(trial.digest, digest_b);
-    assert!(trial.serving_since_ms.is_some());
-    assert_eq!(list.failures.len(), 1);
-    server.finish(1);
-    releases.stop(release_b);
 }
 
 #[test]
@@ -2372,14 +2309,9 @@ fn runtime_serve_becomes_the_permanent_release_when_its_release_goes_back() {
     assert_eq!(status["pid"], served.id());
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
-    // The trial of release B stays for its next start.
-    assert_eq!(
-        (
-            list.trial.as_ref().map(|trial| trial.serving_since_ms),
-            list.failures.len()
-        ),
-        (Some(None), 1)
-    );
+    // One failed start ended the trial of release B.
+    assert_eq!(list.trial, None);
+    assert!(list.failed.is_some());
     let kept = fs::canonicalize(list.permanent().unwrap().kept.clone().unwrap()).unwrap();
     assert_eq!(
         fs::canonicalize(&list.permanent().unwrap().executables[0].path).unwrap(),
@@ -2440,7 +2372,7 @@ fn the_permanent_release_does_not_serve_a_store_above_its_journal_level() {
         ansi_dispatch::JOURNAL_LEVEL
     );
     assert!(
-        stderr_of(&asked).contains(&format!("No other release can serve it: {refusal}")),
+        stderr_of(&asked).contains(&format!("No other release can serve the store: {refusal}")),
         "{}",
         stderr_of(&asked)
     );
@@ -2452,7 +2384,6 @@ fn the_permanent_release_does_not_serve_a_store_above_its_journal_level() {
         status.contains(&format!("Go back: not possible. {refusal}\n")),
         "{status}"
     );
-    assert!(status.contains("Failed starts: "), "{status}");
     let json = releases.run(release_b, &["runtime", "status", "--json"]);
     let json: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(json["go_back_refusal"], refusal.as_str());
@@ -2723,7 +2654,7 @@ fn a_store_changes_its_release_only_when_a_person_restarts() {
     releases.start(release_b);
     let list = releases.list();
     assert_eq!(list.permanent, Some(record_a.digest.clone()));
-    assert_eq!((list.releases.len(), list.failures.len()), (1, 0));
+    assert_eq!((list.releases.len(), list.failed.clone()), (1, None));
     assert_eq!(runs_from(&releases), kept_a);
 
     // A person restarts with release B: release B serves the store.

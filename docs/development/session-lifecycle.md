@@ -74,11 +74,12 @@ admitted with. No session changes state, and the runtime process is the same.
 The store decides which release serves it. The release list names the serving
 release, and only `ansi runtime restart` changes it; the release of the client
 that starts the runtime has no effect. A release that does not serve starts
-another one in its place: the serving release, or the permanent release after
-a failed start of a serving release on trial. There are three causes: it is
-not the serving release, its start before failed, or it had three failed
-starts in ten minutes. The decision reads only the release list, so it needs
-no store that the release can open.
+the serving release in its place. There are three causes: it is not the
+serving release, its start before failed, or it failed its trial at an
+earlier start. One failed start ends the trial of a release, when the
+permanent release can serve the store; when it cannot, the release on trial
+keeps the store. The decision reads the release list, and looks at the store
+only to see if the permanent release can read it.
 
 Mail that arrives during the drain wakes a turn that stays in the queue: the
 child of a parent with no running turn is not started. The turn runs one time

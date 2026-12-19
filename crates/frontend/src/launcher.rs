@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::RuntimeHealth;
 use crate::runtime_services::{
-    GoBack, ReleaseList, ReleaseStore, RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase,
-    kept_release, permanent_release, record_failed_start, release_digest_at, release_to_serve,
+    FailedStart, GoBack, ReleaseList, ReleaseStore, RuntimeLease, RuntimeMetadata, RuntimePaths,
+    RuntimePhase, kept_release, record_failed_start, release_digest_at, release_to_serve,
 };
 use crate::{ActiveProjectStatus, RootClient, RuntimeStatus};
 
@@ -95,9 +95,9 @@ pub struct StatusReport {
     /// The permanent release and the previous release of the store, when a
     /// durable runtime has served it.
     pub releases: Option<ReleaseList>,
-    /// Why the permanent release cannot serve the store in the place of a
-    /// release that failed. Looked at only when no runtime runs and a start
-    /// of a release on trial failed.
+    /// Why the permanent release cannot serve the store in the place of the
+    /// release on trial. Looked at only when no runtime runs, and a release
+    /// is on trial or failed its trial.
     pub go_back_refusal: Option<String>,
 }
 
@@ -278,7 +278,6 @@ pub fn ensure_runtime_with_exe(
     // Set when the permanent release starts after a failed start. There is
     // no release to go back to after that one.
     let mut after_failed_start = false;
-    let mut spawned_at_ms = 0;
     let mut child = None;
     let mut deadline = std::time::Instant::now() + RUNTIME_START_TIMEOUT;
     loop {
@@ -308,7 +307,6 @@ pub fn ensure_runtime_with_exe(
                     command.env(variable, path);
                 }
             }
-            spawned_at_ms = now_ms();
             child = Some(command.spawn().map_err(|error| error.to_string())?);
         }
         if lease_is_held(&paths)?
@@ -340,7 +338,7 @@ pub fn ensure_runtime_with_exe(
                 let permanent = if after_failed_start {
                     None
                 } else {
-                    permanent_after_failed_start(&paths, &executable, &failure, spawned_at_ms)?
+                    permanent_after_failed_start(&paths, &executable, &failure)?
                 };
                 let Some(permanent) = permanent else {
                     // Say which release it was, when it is not the release
@@ -382,7 +380,7 @@ fn release_in_place_of(paths: &RuntimePaths, executable: &Path) -> Result<Option
     let Ok(Some(list)) = ReleaseList::read(paths) else {
         return Ok(None);
     };
-    let Some(wanted) = list.to_start() else {
+    let Some(wanted) = list.serving_digest() else {
         return Ok(None);
     };
     let own = release_digest_at(executable).ok();
@@ -445,41 +443,45 @@ fn log_line(paths: &RuntimePaths, line: &str) {
     }
 }
 
-/// Records that the runtime at `executable` exited before it was ready, and
-/// returns the permanent release when the store has one to go back to.
+/// Records that the runtime at `executable` exited before it was ready.
+/// For the release on trial that ends the trial, and the permanent release
+/// starts in its place. Any other release has no release to go back to.
 fn permanent_after_failed_start(
     paths: &RuntimePaths,
     executable: &Path,
     failure: &str,
-    spawned_at_ms: i64,
 ) -> Result<Option<GoBack>, String> {
     let (Ok(store), Ok(digest)) = (ReleaseStore::for_user(), release_digest_at(executable)) else {
         return Ok(None);
     };
-    let candidate = record_failed_start(
+    let recorded = record_failed_start(
         paths,
         &store,
         &digest,
         env!("CARGO_PKG_VERSION"),
         failure,
-        spawned_at_ms,
         now_ms(),
     );
-    if !matches!(candidate, Ok(true)) {
-        return Ok(None);
+    match recorded {
+        Ok(FailedStart::GoBack) => go_back(paths, &digest, failure).map(Some),
+        // The trial stays: the release has its next attempt at the next
+        // start. The person is told why nothing else started.
+        Ok(FailedStart::NoGoBack(refusal)) => Err(format!(
+            "{failure}\nNo other release can serve the store: {refusal}"
+        )),
+        Ok(FailedStart::NotOnTrial) | Err(_) => Ok(None),
     }
-    go_back(paths, &digest, failure).map(Some)
 }
 
 /// Checks the permanent release and says, on standard error and in the
 /// runtime log, that it serves the store in the place of another release.
 fn go_back(paths: &RuntimePaths, digest: &str, cause: &str) -> Result<GoBack, String> {
     let short = digest.get(..12).unwrap_or(digest);
-    // A release that failed goes back to the permanent release, and to no
-    // other release.
+    // The trial of the release ended, so the permanent release is the
+    // serving release.
     let permanent = ReleaseStore::for_user()
         .map_err(|error| error.to_string())
-        .and_then(|store| permanent_release(paths, &store).map_err(|error| error.to_string()))
+        .and_then(|store| release_to_serve(paths, &store).map_err(|error| error.to_string()))
         .map_err(|refusal| {
             format!(
                 "release {short} does not serve the store: {cause}\nNo other release can serve it: {refusal}"
@@ -631,11 +633,13 @@ async fn probe_runtime_with_status(
 pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
     let (mut report, status) = probe_runtime_with_status(paths).await;
     if report.status != DaemonStatus::Running {
-        let start_failed = report
+        // During a trial, and after a failed one, say when the permanent
+        // release cannot serve the store: there is then no way back.
+        let on_trial_or_failed = report
             .releases
             .as_ref()
-            .is_some_and(|list| list.failed.is_some() || !list.failures.is_empty());
-        if start_failed
+            .is_some_and(|list| list.failed.is_some() || list.trial.is_some());
+        if on_trial_or_failed
             && let Ok(store) = ReleaseStore::for_user()
             && let Some(list) = report.releases.as_ref()
             && let Some(permanent) = list.permanent.as_deref()

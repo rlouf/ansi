@@ -26,10 +26,11 @@
 //! release is not a release to go back to, and the refusal says why.
 //!
 //! A start of the release on trial fails when the runtime exits before it is
-//! ready, ends without a clean stop, or is not healthy. The start that
-//! follows a failed start uses the permanent release. A release with three
-//! failed starts in ten minutes has failed its trial: it does not start again
-//! until a person restarts the runtime with it.
+//! ready, ends without a clean stop, or is not healthy. One failed start
+//! ends the trial: the permanent release is the serving release again, and
+//! the release that failed does not start again until a person restarts the
+//! runtime with it. When the permanent release cannot serve the store, there
+//! is no release to go back to, and the release on trial keeps the store.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -54,12 +55,6 @@ pub const CLI_EXECUTABLE: &str = "ansi";
 /// How long a new release stays on trial, unless the project sets another
 /// period.
 pub const DEFAULT_TRIAL_PERIOD: Duration = Duration::from_secs(600);
-/// How many failed starts in [`TRIAL_FAILURE_WINDOW`] make a release fail its
-/// trial.
-pub const TRIAL_FAILURE_LIMIT: usize = 3;
-/// The time in which [`TRIAL_FAILURE_LIMIT`] failed starts make a release
-/// fail its trial.
-pub const TRIAL_FAILURE_WINDOW: Duration = Duration::from_secs(600);
 const STORE_LOCK_NAME: &str = ".lock";
 const STORE_HOLDERS_NAME: &str = "stores";
 
@@ -214,17 +209,6 @@ impl Trial {
     }
 }
 
-/// Records one failed start of a release on trial.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TrialFailure {
-    /// Carries the digest of the release.
-    pub digest: String,
-    /// Says when the failure was recorded, in Unix milliseconds.
-    pub at_ms: i64,
-    /// Gives the cause.
-    pub cause: String,
-}
-
 /// Describes a release that failed its trial. It does not start again until
 /// a person restarts the runtime with it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -235,7 +219,7 @@ pub struct FailedRelease {
     pub ansi_version: String,
     /// Says when the release failed its trial, in Unix milliseconds.
     pub failed_at_ms: i64,
-    /// Gives the cause of the last failed start.
+    /// Gives the cause of the failed start.
     pub cause: String,
 }
 
@@ -244,11 +228,35 @@ pub struct FailedRelease {
 pub enum StartDecision {
     /// The release serves the store.
     Serve,
-    /// The release does not serve the store. The permanent release serves it.
+    /// The release does not serve the store. The serving release serves it.
     GoBack {
         /// Gives the cause.
         cause: String,
     },
+}
+
+/// What the start rule finds for a release, before the store is looked at.
+enum Admission {
+    /// The release serves the store.
+    Serve,
+    /// The release gives its place to the serving release, for this cause.
+    GoBack(String),
+    /// The start before of the release on trial failed, for this cause. The
+    /// trial ends when the permanent release can serve the store.
+    FailedStart(String),
+}
+
+/// Says what the launcher does after a runtime exited before it was ready.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FailedStart {
+    /// The release is not the release on trial. Nothing is recorded.
+    NotOnTrial,
+    /// The trial of the release ended. The permanent release starts in its
+    /// place.
+    GoBack,
+    /// The permanent release cannot serve the store, for this cause. The
+    /// trial stays, and the release has its next attempt at the next start.
+    NoGoBack(String),
 }
 
 /// Carries the result of [`record_start`].
@@ -259,9 +267,13 @@ pub struct Started {
     /// What the release does.
     pub decision: StartDecision,
     /// The trial of the release that started, when it serves and is on
-    /// trial. The permanent release has none, also when it serves in the
-    /// place of the release on trial: it must not prove that release.
+    /// trial. The permanent release has none: it must not prove another
+    /// release.
     pub trial: Option<Trial>,
+    /// Says that the start before of the release failed, and that the
+    /// release serves the store all the same, because the permanent release
+    /// cannot serve it.
+    pub warning: Option<String>,
 }
 
 /// Names the releases of one store: the permanent release, which is proved
@@ -291,18 +303,9 @@ pub struct ReleaseList {
     /// runtime with the release.
     #[serde(default)]
     pub trial: Option<Trial>,
-    /// Records the failed starts of a release on trial in the last ten
-    /// minutes.
-    #[serde(default)]
-    pub failures: Vec<TrialFailure>,
     /// Describes the release that failed its trial.
     #[serde(default)]
     pub failed: Option<FailedRelease>,
-    /// Says that the start before of the serving release failed, so the
-    /// next start uses the permanent release. The start of the permanent
-    /// release ends it.
-    #[serde(default)]
-    pub go_back_due: bool,
     /// Describes the releases that this list names.
     #[serde(default)]
     pub releases: Vec<ReleaseRecord>,
@@ -362,18 +365,6 @@ impl ReleaseList {
             .or(self.permanent.as_deref())
     }
 
-    /// Returns the digest of the release that the next start uses: the
-    /// serving release, or the permanent release when the start before of
-    /// the serving release failed.
-    #[must_use]
-    pub fn to_start(&self) -> Option<&str> {
-        if self.go_back_due {
-            self.permanent.as_deref()
-        } else {
-            self.serving_digest()
-        }
-    }
-
     /// Returns the release before the serving release: the permanent
     /// release while the serving release is not permanent, otherwise the
     /// previous release.
@@ -394,139 +385,70 @@ impl ReleaseList {
 
     /// Says whether a release may serve the store, before it opens it.
     ///
-    /// The store decides: only the release that the next start uses serves,
-    /// and another release gives its place to that one. The first release
-    /// of a store serves. A release that failed its trial goes back. The
-    /// serving release on trial goes back when its start before did not end
-    /// with a clean stop or was not healthy: that start is recorded as
-    /// failed, and the third failure in ten minutes makes the release fail
-    /// its trial.
-    fn admit(&mut self, digest: &str, ansi_version: &str, now_ms: i64) -> StartDecision {
+    /// The store decides: only the serving release serves, and another
+    /// release gives its place to that one. The first release of a store
+    /// serves. A release that failed its trial goes back. The start of the
+    /// release on trial fails when its start before did not end with a clean
+    /// stop or was not healthy.
+    fn admit(&mut self, digest: &str) -> Admission {
         if self.permanent.is_none() {
-            return StartDecision::Serve;
+            return Admission::Serve;
         }
         if let Some(failed) = self
             .failed
             .as_ref()
             .filter(|failed| failed.digest == digest)
         {
-            return StartDecision::GoBack {
-                cause: format!("this release failed its trial: {}", failed.cause),
-            };
+            return Admission::GoBack(format!("this release failed its trial: {}", failed.cause));
         }
         let is_permanent = self.permanent.as_deref() == Some(digest);
-        let to_start = self.to_start().map(str::to_owned);
-        if to_start.as_deref() != Some(digest) {
+        if self.serving_digest() != Some(digest) {
             // A release that was selected and never started here has no kept
             // executables, so nothing can start it from here. The permanent
             // release serves until its own client starts it.
-            let can_start = to_start
-                .as_deref()
-                .is_some_and(|wanted| self.record(wanted).is_some());
+            let can_start = self
+                .serving_digest()
+                .is_some_and(|serving| self.record(serving).is_some());
             if is_permanent && !can_start {
-                return StartDecision::Serve;
+                return Admission::Serve;
             }
-            let cause = if self.go_back_due && self.serving_digest() == Some(digest) {
-                "the start before of this release failed; the permanent release serves the store until its next start"
-            } else {
-                "another release serves the store; `ansi runtime restart` serves the store with this release"
-            };
-            return StartDecision::GoBack {
-                cause: cause.to_owned(),
-            };
+            return Admission::GoBack(
+                "another release serves the store; `ansi runtime restart` serves the store with this release".to_owned(),
+            );
         }
-        if is_permanent {
-            return StartDecision::Serve;
-        }
-        if let Some(trial) = self.trial.as_mut().filter(|trial| trial.digest == digest) {
+        if let Some(trial) = self.trial.as_mut() {
             let unclean = trial
                 .serving_since_ms
                 .take()
                 .map(|_since| "the start before did not end with a clean stop".to_owned());
             if let Some(cause) = trial.unhealthy.take().or(unclean) {
-                return self.fail_start(digest, ansi_version, cause, now_ms);
+                return Admission::FailedStart(cause);
             }
         }
-        StartDecision::Serve
+        Admission::Serve
     }
 
-    /// Counts the failed starts of a release in the last ten minutes, and
-    /// forgets the others.
-    fn recent_failures(&mut self, digest: &str, now_ms: i64) -> usize {
-        let window = i64::try_from(TRIAL_FAILURE_WINDOW.as_millis()).unwrap_or(i64::MAX);
-        self.failures.retain(|failure| {
-            failure.digest == digest && now_ms.saturating_sub(failure.at_ms) < window
-        });
-        self.failures.len()
-    }
-
-    /// Records one failed start of a release on trial. The release goes back
-    /// for this start. At the limit it fails its trial.
-    fn fail_start(
-        &mut self,
-        digest: &str,
-        ansi_version: &str,
-        cause: String,
-        now_ms: i64,
-    ) -> StartDecision {
-        // The start that follows a failed start uses the permanent release.
-        self.go_back_due = true;
-        self.recent_failures(digest, now_ms);
-        self.failures.push(TrialFailure {
-            digest: digest.to_owned(),
-            at_ms: now_ms,
-            cause: cause.clone(),
-        });
-        if self.failures.len() >= TRIAL_FAILURE_LIMIT {
-            return self.fail_trial(digest, ansi_version, cause, now_ms);
-        }
-        StartDecision::GoBack { cause }
-    }
-
-    /// Marks a release as failed. It does not start again until a person
-    /// restarts the runtime with it.
-    fn fail_trial(
-        &mut self,
-        digest: &str,
-        ansi_version: &str,
-        cause: String,
-        now_ms: i64,
-    ) -> StartDecision {
-        let cause = format!(
-            "{TRIAL_FAILURE_LIMIT} starts failed in {} minutes; the last cause: {cause}",
-            TRIAL_FAILURE_WINDOW.as_secs() / 60
-        );
+    /// Ends the trial of a release with a failed start. The permanent
+    /// release is the serving release again, and the release does not start
+    /// again until a person restarts the runtime with it.
+    fn fail_trial(&mut self, digest: &str, ansi_version: &str, cause: &str, now_ms: i64) {
         self.failed = Some(FailedRelease {
             digest: digest.to_owned(),
             ansi_version: ansi_version.to_owned(),
             failed_at_ms: now_ms,
-            cause: cause.clone(),
+            cause: cause.to_owned(),
         });
-        self.failures.clear();
-        if self
-            .trial
-            .as_ref()
-            .is_some_and(|trial| trial.digest == digest)
-        {
-            self.trial = None;
-        }
-        // With no trial, the permanent release is the serving release.
-        self.go_back_due = false;
+        self.trial = None;
         self.drop_unnamed();
-        StartDecision::GoBack {
-            cause: format!("this release failed its trial: {cause}"),
-        }
     }
 
     /// Records one start of a release that serves the store.
     ///
     /// The first release of a store is permanent at once, and it is the
     /// serving release: there is no release to go back to. The permanent
-    /// release has no trial. When it serves in the place of the serving
-    /// release after a failed start, the trial of that release stays. Any
-    /// other release starts or continues its trial, and each of its starts
-    /// sets the end of the trial again. A trial period of zero makes the
-    /// release permanent at once.
+    /// release has no trial. Any other release starts or continues its
+    /// trial, and each of its starts sets the end of the trial again. A
+    /// trial period of zero makes the release permanent at once.
     fn started(&mut self, record: ReleaseRecord, now_ms: i64, trial_period: Duration) {
         self.schema_version = RELEASE_LIST_SCHEMA_VERSION;
         let digest = record.digest.clone();
@@ -542,10 +464,8 @@ impl ReleaseList {
             self.permanent = Some(digest);
             self.trial = None;
         } else if self.permanent.as_deref() == Some(digest.as_str()) {
-            // The permanent release serves. When it serves in the place of
-            // the release on trial after a failed start, the trial stays,
-            // and the next start of that release is a new attempt.
-            self.go_back_due = false;
+            // The permanent release serves. A release that a person selected
+            // and that did not start here yet keeps its trial.
         } else {
             // Only the serving release starts, so this is the release on
             // trial.
@@ -565,7 +485,6 @@ impl ReleaseList {
     fn make_trial_permanent(&mut self) {
         if let Some(trial) = self.trial.take() {
             self.previous = self.permanent.replace(trial.digest);
-            self.failures.clear();
             self.failed = None;
         }
         self.drop_unnamed();
@@ -1143,13 +1062,8 @@ fn change_trial(
 }
 
 /// Records that a runtime of the release with `digest` exited before it was
-/// ready, when the release is the serving release of the store and is not
-/// yet permanent. Returns whether the permanent release must start in its
-/// place.
-///
-/// A launcher calls this when the runtime it started exits with a failure.
-/// `since_ms` is the time of that start: a failure that the runtime itself
-/// recorded after that time is not recorded again.
+/// ready. For the release on trial that is a failed start: its trial ends
+/// when the permanent release can serve the store.
 ///
 /// # Errors
 ///
@@ -1161,38 +1075,41 @@ pub fn record_failed_start(
     digest: &str,
     ansi_version: &str,
     cause: &str,
-    since_ms: i64,
     now_ms: i64,
-) -> Result<bool, ReleaseError> {
+) -> Result<FailedStart, ReleaseError> {
     let _lock = store.lock()?;
     let Some(mut list) = ReleaseList::read(paths)? else {
-        return Ok(false);
+        return Ok(FailedStart::NotOnTrial);
     };
-    if list.permanent.is_none() || list.permanent.as_deref() == Some(digest) {
-        return Ok(false);
-    }
-    let failed_its_trial = list
+    // The runtime ended its own trial at this start, or at a start before.
+    if list
         .failed
         .as_ref()
-        .is_some_and(|failed| failed.digest == digest);
-    if !failed_its_trial && list.serving_digest() != Some(digest) {
-        return Ok(false);
+        .is_some_and(|failed| failed.digest == digest)
+    {
+        return Ok(FailedStart::GoBack);
     }
-    let recorded_by_the_runtime = failed_its_trial
-        || list
-            .failures
-            .iter()
-            .any(|failure| failure.digest == digest && failure.at_ms >= since_ms);
-    if !recorded_by_the_runtime {
-        if let Some(trial) = list.trial.as_mut().filter(|trial| trial.digest == digest) {
-            trial.serving_since_ms = None;
-            trial.unhealthy = None;
-        }
-        let _go_back = list.fail_start(digest, ansi_version, cause.to_owned(), now_ms);
-        list.write(paths)?;
-        store.remove_unheld(paths.state_dir(), &list.digests())?;
+    if list.trial.as_ref().map(|trial| trial.digest.as_str()) != Some(digest) {
+        return Ok(FailedStart::NotOnTrial);
     }
-    Ok(true)
+    if let Err(refusal) = permanent_can_serve(paths, store, &list) {
+        return Ok(FailedStart::NoGoBack(refusal.to_string()));
+    }
+    list.fail_trial(digest, ansi_version, cause, now_ms);
+    list.write(paths)?;
+    store.remove_unheld(paths.state_dir(), &list.digests())?;
+    Ok(FailedStart::GoBack)
+}
+
+/// Says whether the permanent release can serve the store in the place of
+/// the release on trial.
+fn permanent_can_serve(
+    paths: &RuntimePaths,
+    store: &ReleaseStore,
+    list: &ReleaseList,
+) -> Result<(), GoBackError> {
+    let permanent = list.permanent.as_deref().ok_or(GoBackError::NoRelease)?;
+    kept_release(paths, store, list, permanent).map(|_kept| ())
 }
 
 /// Says why a kept release cannot serve the store.
@@ -1275,86 +1192,30 @@ impl GoBack {
     }
 }
 
-/// Returns the release that the next start uses, and its kept runtime
-/// executable: the serving release, or the permanent release when the start
-/// before of the serving release failed. A serving release that never
-/// started on this store has no kept executables; the permanent release
-/// then takes its place.
-///
-/// When the permanent release cannot take the start after a failed start,
-/// that start is given up: the serving release has its next attempt at the
-/// next start, and its failed starts stay on record.
+/// Returns the serving release of the store and its kept runtime
+/// executable. A serving release that never started on this store has no
+/// kept executables; the permanent release then takes its place.
 ///
 /// # Errors
 ///
 /// Returns [`GoBackError`] when there is no such release, when the release
 /// cannot read the store, or when a kept executable is absent or damaged.
 pub fn release_to_serve(paths: &RuntimePaths, store: &ReleaseStore) -> Result<GoBack, GoBackError> {
-    release_in_place(paths, store, false)
-}
-
-/// Returns the permanent release of the store and its kept runtime
-/// executable, for the start after a failed start of the serving release.
-/// When the permanent release cannot take that start, the start is given
-/// up, as [`release_to_serve`] says.
-///
-/// # Errors
-///
-/// Returns [`GoBackError`] when the store has no permanent release, when
-/// the release cannot read the store, or when a kept executable is absent
-/// or damaged.
-pub fn permanent_release(
-    paths: &RuntimePaths,
-    store: &ReleaseStore,
-) -> Result<GoBack, GoBackError> {
-    release_in_place(paths, store, true)
-}
-
-fn release_in_place(
-    paths: &RuntimePaths,
-    store: &ReleaseStore,
-    only_permanent: bool,
-) -> Result<GoBack, GoBackError> {
     let list = ReleaseList::read(paths)
         .map_err(GoBackError::Release)?
         .ok_or(GoBackError::NoRelease)?;
     let permanent = list.permanent.as_deref().ok_or(GoBackError::NoRelease)?;
     let digest = list
-        .to_start()
-        .filter(|digest| !only_permanent && list.record(digest).is_some())
+        .serving_digest()
+        .filter(|digest| list.record(digest).is_some())
         .unwrap_or(permanent);
-    match kept_release(paths, store, &list, digest) {
-        Ok(mut go_back) => {
-            go_back.role = if digest == permanent {
-                "permanent"
-            } else {
-                "serving"
-            };
-            Ok(go_back)
-        }
-        Err(refusal) => {
-            if list.go_back_due {
-                // The refusal is the answer for the caller. A list that
-                // cannot be written keeps the start for the permanent
-                // release, and the next start gives the same refusal.
-                let _given_up = give_up_the_go_back(paths, store);
-            }
-            Err(refusal)
-        }
-    }
-}
-
-/// Ends the wait for a start of the permanent release after a failed start.
-fn give_up_the_go_back(paths: &RuntimePaths, store: &ReleaseStore) -> Result<(), ReleaseError> {
-    let _lock = store.lock()?;
-    let Some(mut list) = ReleaseList::read(paths)? else {
-        return Ok(());
+    let mut release = kept_release(paths, store, &list, digest)?;
+    release.role = if digest == permanent {
+        "permanent"
+    } else {
+        "serving"
     };
-    if list.go_back_due {
-        list.go_back_due = false;
-        list.write(paths)?;
-    }
-    Ok(())
+    Ok(release)
 }
 
 /// Returns the listed release with `digest` and its kept runtime
@@ -1420,10 +1281,8 @@ pub fn select_release(
         return Ok(false);
     }
     let before = list.clone();
-    list.go_back_due = false;
-    // The failed starts on record are those of the serving release before,
-    // or of this release before the person asked for it again.
-    list.failures.clear();
+    // A failed trial on record is that of this release before the person
+    // asked for it again, or that of a release that the store uses no more.
     list.failed = None;
     if list.permanent.as_deref() == Some(digest) {
         list.trial = None;
@@ -1499,7 +1358,25 @@ fn record_start_of(
             ReleaseList::default()
         }
     };
-    let decision = list.admit(&digest, &release.ansi_version, now_ms);
+    let mut warning = None;
+    let decision = match list.admit(&digest) {
+        Admission::Serve => StartDecision::Serve,
+        Admission::GoBack(cause) => StartDecision::GoBack { cause },
+        // One failed start ends the trial, when there is a release to go
+        // back to. With none, the release on trial keeps the store.
+        Admission::FailedStart(cause) => match permanent_can_serve(paths, store, &list) {
+            Ok(()) => {
+                list.fail_trial(&digest, &release.ansi_version, &cause, now_ms);
+                StartDecision::GoBack { cause }
+            }
+            Err(refusal) => {
+                warning = Some(format!(
+                    "the start before of this release failed: {cause}. The permanent release cannot serve the store: {refusal}. This release continues to serve it."
+                ));
+                StartDecision::Serve
+            }
+        },
+    };
     if decision == StartDecision::Serve {
         let (kept, keep_error) = match store.keep(&digest, sources, paths.state_dir()) {
             Ok(directory) => (Some(directory), None),
@@ -1537,6 +1414,7 @@ fn record_start_of(
         list,
         decision,
         trial,
+        warning,
     })
 }
 
@@ -1892,17 +1770,6 @@ mod tests {
         (fixture, release_a)
     }
 
-    /// The permanent release A serves for one run in the place of B, after a
-    /// failed start of B. B is installed again afterwards.
-    fn permanent_serves_one_run(fixture: &Fixture, now_ms: i64) {
-        fixture.install("A");
-        assert_eq!(
-            fixture.try_start("1.0.0", now_ms).decision,
-            StartDecision::Serve
-        );
-        fixture.install("B");
-    }
-
     fn go_back_cause(started: &Started) -> &str {
         match &started.decision {
             StartDecision::GoBack { cause } => cause,
@@ -1911,59 +1778,66 @@ mod tests {
     }
 
     #[test]
-    fn a_start_after_a_start_without_a_clean_stop_goes_back() {
+    fn one_start_without_a_clean_stop_ends_the_trial() {
         let (fixture, release_a) = with_b_installed();
         let first = fixture.restart("1.1.0", 2_000);
         assert_eq!(first.decision, StartDecision::Serve);
         assert_eq!(first.trial, first.list.trial);
-        let digest_b = first.list.trial.clone().unwrap().digest;
+        let record_b = first.list.on_trial().unwrap().clone();
 
-        // The runtime of B ends without a clean stop. Its next start does
-        // not serve the store.
+        // The runtime of B ends without a clean stop. The next start of B
+        // goes back, and the trial is over.
         let second = fixture.try_start("1.1.0", 3_000);
-
         assert_eq!(
             go_back_cause(&second),
             "the start before did not end with a clean stop"
         );
+        assert_eq!((second.trial.clone(), second.warning.clone()), (None, None));
+        assert_eq!(second.list.trial, None);
         assert_eq!(
-            second.list.failures,
-            vec![TrialFailure {
-                digest: digest_b.clone(),
-                at_ms: 3_000,
+            second.list.failed,
+            Some(FailedRelease {
+                digest: record_b.digest.clone(),
+                ansi_version: "1.1.0".to_owned(),
+                failed_at_ms: 3_000,
                 cause: "the start before did not end with a clean stop".to_owned(),
-            }]
+            })
         );
-        assert_eq!(second.list.trial.as_ref().unwrap().serving_since_ms, None);
-        assert_eq!(second.list.permanent(), Some(&release_a));
-        let go_back = release_to_serve(&fixture.paths, &fixture.store).unwrap();
-        assert_eq!(go_back.record, release_a);
+        // The permanent release is the serving release again, and the
+        // executables of B are kept no more.
         assert_eq!(
-            fs::read_to_string(&go_back.runtime).unwrap(),
-            "ansi-runtime A"
+            second.list.serving_digest(),
+            Some(release_a.digest.as_str())
+        );
+        assert_eq!(second.list.releases.len(), 1);
+        assert!(!fixture.store.directory(&record_b.digest).exists());
+        let to_serve = release_to_serve(&fixture.paths, &fixture.store).unwrap();
+        assert_eq!(
+            (to_serve.record.digest.as_str(), to_serve.role),
+            (release_a.digest.as_str(), "permanent")
         );
 
-        // Until the permanent release has started, a start of B goes back
-        // again, and it is not one more failure.
-        let at_once = fixture.try_start("1.1.0", 3_100);
-        assert!(go_back_cause(&at_once).starts_with("the start before of this release failed"));
-        assert_eq!(at_once.list.failures.len(), 1);
-
-        // The permanent release serves for one run. The store still has B
-        // as its serving release, so the start after that is a new attempt.
+        // B does not start again by itself, at any later time.
+        let later = fixture.try_start("1.1.0", 9_000_000);
+        assert_eq!(
+            go_back_cause(&later),
+            "this release failed its trial: the start before did not end with a clean stop"
+        );
+        assert_eq!(later.list, second.list);
+        // The permanent release serves, and proves no other release.
         fixture.install("A");
-        let fallback = fixture.try_start("1.0.0", 3_500);
-        assert_eq!(fallback.decision, StartDecision::Serve);
-        // The trial of B stays in the list, and it is not the trial of the
-        // release that started: A does not prove B.
-        assert_eq!(fallback.trial, None);
-        assert_eq!(fallback.list.trial.as_ref().unwrap().digest, digest_b);
-        assert_eq!(fallback.list.serving_digest(), Some(digest_b.as_str()));
-        fixture.install("B");
+        let permanent = fixture.try_start("1.0.0", 9_000_100);
         assert_eq!(
-            fixture.try_start("1.1.0", 4_000).decision,
-            StartDecision::Serve
+            (permanent.decision.clone(), permanent.trial.clone()),
+            (StartDecision::Serve, None)
         );
+
+        // A person restarts the runtime with B: a new trial starts.
+        fixture.install("B");
+        let fresh = fixture.restart("1.1.0", 9_000_200);
+        assert_eq!(fresh.decision, StartDecision::Serve);
+        assert_eq!(fresh.list.failed, None);
+        assert_eq!(fresh.list.trial.unwrap().until_ms, 9_600_200);
     }
 
     #[test]
@@ -1976,13 +1850,13 @@ mod tests {
         let second = fixture.try_start("1.1.0", 3_000);
 
         assert_eq!(second.decision, StartDecision::Serve);
-        assert_eq!(second.list.failures, vec![]);
+        assert_eq!(second.list.failed, None);
         assert_eq!(second.list.trial.unwrap().until_ms, 603_000);
     }
 
     #[test]
     fn a_release_that_was_not_healthy_goes_back_and_does_not_become_permanent() {
-        let (fixture, _release_a) = with_b_installed();
+        let (fixture, release_a) = with_b_installed();
         let digest_b = fixture.restart("1.1.0", 2_000).list.trial.unwrap().digest;
 
         assert!(
@@ -1996,152 +1870,48 @@ mod tests {
 
         let second = fixture.try_start("1.1.0", 3_000);
         assert_eq!(go_back_cause(&second), "counters failed");
-        assert_eq!(second.list.failures.len(), 1);
+        assert_eq!(second.list.failed.unwrap().cause, "counters failed");
+        assert_eq!(second.list.permanent, Some(release_a.digest));
     }
 
     #[test]
-    fn three_failed_starts_in_ten_minutes_fail_the_trial() {
-        let (fixture, release_a) = with_b_installed();
-        // A person restarts with B one time. Every later start is a start
-        // that nobody asked for.
-        assert!(fixture.select());
-        let mut now_ms = 2_000;
-        let mut causes = Vec::new();
-        // Each attempt serves, ends without a clean stop, and the start
-        // after it goes back. The permanent release serves in between.
-        for _attempt in 0..3 {
-            assert_eq!(
-                fixture.try_start("1.1.0", now_ms).decision,
-                StartDecision::Serve
-            );
-            let after = fixture.try_start("1.1.0", now_ms + 1_000);
-            causes.push(go_back_cause(&after).to_owned());
-            permanent_serves_one_run(&fixture, now_ms + 2_000);
-            now_ms += 10_000;
-        }
-
-        assert_eq!(
-            causes[..2],
-            ["the start before did not end with a clean stop"; 2]
-        );
-        assert_eq!(
-            causes[2],
-            "this release failed its trial: 3 starts failed in 10 minutes; the last cause: the start before did not end with a clean stop"
-        );
-        let list = fixture.list();
-        let failed = list.failed.clone().unwrap();
-        assert_eq!(failed.ansi_version, "1.1.0");
-        assert_eq!(failed.failed_at_ms, 23_000);
-        assert_eq!(list.failures, vec![]);
-        assert_eq!(list.trial, None);
-        assert_eq!(list.permanent, Some(release_a.digest.clone()));
-        // The permanent release is the serving release again.
-        assert_eq!(list.serving_digest(), Some(release_a.digest.as_str()));
-        assert_eq!(list.releases.len(), 1);
-
-        // The failed release does not start again.
-        let again = fixture.try_start("1.1.0", 40_000);
-        assert!(go_back_cause(&again).starts_with("this release failed its trial"));
-        assert_eq!(again.list.record(&failed.digest), None);
-
-        // A person restarts the runtime with it: a new trial starts.
-        assert!(fixture.select());
-        assert!(!fixture.select());
-        let fresh = fixture.try_start("1.1.0", 50_000);
-        assert_eq!(fresh.decision, StartDecision::Serve);
-        assert_eq!(fresh.list.failed, None);
-        assert_eq!(fresh.list.trial.unwrap().until_ms, 650_000);
-    }
-
-    #[test]
-    fn failed_starts_older_than_ten_minutes_do_not_count() {
-        let (fixture, _release_a) = with_b_installed();
-        assert!(fixture.select());
-        let mut now_ms = 2_000;
-        for _attempt in 0..4 {
-            assert_eq!(
-                fixture.try_start("1.1.0", now_ms).decision,
-                StartDecision::Serve
-            );
-            let after = fixture.try_start("1.1.0", now_ms + 1_000);
-            assert_eq!(
-                go_back_cause(&after),
-                "the start before did not end with a clean stop"
-            );
-            permanent_serves_one_run(&fixture, now_ms + 2_000);
-            // Six minutes pass: at most two failures are in the window.
-            now_ms += 360_000;
-        }
-        assert_eq!(fixture.list().failed, None);
-        assert_eq!(fixture.list().failures.len(), 2);
-    }
-
-    #[test]
-    fn a_launcher_records_a_start_that_exited_and_counts_it_one_time() {
+    fn a_launcher_ends_the_trial_of_a_release_that_exited_before_it_was_ready() {
         let (fixture, release_a) = with_b_installed();
         let digest_b = fixture.digest();
-        let fail = |since_ms, now_ms| {
+        let fail = |digest: &str, now_ms| {
             record_failed_start(
                 &fixture.paths,
                 &fixture.store,
-                &digest_b,
+                digest,
                 "1.1.0",
                 "exit status: 3",
-                since_ms,
                 now_ms,
             )
             .unwrap()
         };
 
-        // The permanent release has no release to go back to.
-        assert!(
-            !record_failed_start(
-                &fixture.paths,
-                &fixture.store,
-                &release_a.digest,
-                "1.0.0",
-                "exit status: 3",
-                0,
-                1_500,
-            )
-            .unwrap()
-        );
+        // The permanent release has no release to go back to, and a release
+        // that is not the serving release has no trial to fail.
+        assert_eq!(fail(&release_a.digest, 1_500), FailedStart::NotOnTrial);
+        assert_eq!(fail(&digest_b, 1_600), FailedStart::NotOnTrial);
+        assert_eq!(fixture.list().failed, None);
 
-        // A release that is not the serving release has no trial to fail.
-        assert!(!fail(1_600, 1_700));
-        assert_eq!(fixture.list().failures, vec![]);
-
-        // A person restarts with B. B exits before it records anything:
-        // the launcher records it, and the permanent release serves one run.
+        // A person restarts with B, and B exits before it records anything.
         assert!(fixture.select());
-        assert!(fail(2_000, 2_100));
-        assert_eq!(fixture.list().failures.len(), 1);
-        assert_eq!(fixture.list().failures[0].cause, "exit status: 3");
-        assert!(fixture.list().go_back_due);
-        permanent_serves_one_run(&fixture, 2_500);
-        assert!(!fixture.list().go_back_due);
-
-        // B records its start, then exits: one failure, not two.
-        assert_eq!(
-            fixture.try_start("1.1.0", 3_000).decision,
-            StartDecision::Serve
-        );
-        assert!(fail(3_000, 3_100));
-        assert_eq!(fixture.list().failures.len(), 2);
-        assert_eq!(fixture.list().trial.unwrap().serving_since_ms, None);
-        permanent_serves_one_run(&fixture, 3_500);
-
-        // B goes back by itself and exits: the launcher adds nothing.
-        assert_eq!(
-            fixture.try_start("1.1.0", 4_000).decision,
-            StartDecision::Serve
-        );
-        let by_itself = fixture.try_start("1.1.0", 5_000);
-        assert!(go_back_cause(&by_itself).starts_with("this release failed its trial"));
-        assert!(fail(5_000, 5_100));
+        assert_eq!(fail(&digest_b, 2_100), FailedStart::GoBack);
         let list = fixture.list();
-        assert_eq!(list.failures, vec![]);
-        assert_eq!(list.failed.unwrap().failed_at_ms, 5_000);
+        assert_eq!(list.trial, None);
+        assert_eq!(
+            list.failed
+                .as_ref()
+                .map(|failed| (failed.digest.as_str(), failed.cause.as_str())),
+            Some((digest_b.as_str(), "exit status: 3"))
+        );
+        assert_eq!(list.serving_digest(), Some(release_a.digest.as_str()));
+
+        // A second report of the same start changes nothing.
+        assert_eq!(fail(&digest_b, 2_200), FailedStart::GoBack);
+        assert_eq!(fixture.list(), list);
     }
 
     #[test]
@@ -2175,25 +1945,35 @@ mod tests {
         );
         assert_eq!(release_a.ansi_version, "1.0.0");
 
-        // A person restarts with release B, and its start fails. The
-        // permanent release cannot take the start after it, so that start
-        // is given up: release B has its next attempt.
+        // A person restarts with release B, and its runtime ends without a
+        // clean stop. The permanent release cannot serve the store, so there
+        // is no release to go back to: B keeps the store, with a warning.
         let digest_b = fixture.restart("1.1.0", 2_000).list.trial.unwrap().digest;
-        let failed = fixture.try_start("1.1.0", 3_000);
-        assert_eq!(
-            go_back_cause(&failed),
-            "the start before did not end with a clean stop"
+        let kept = fixture.try_start("1.1.0", 3_000);
+        assert_eq!(kept.decision, StartDecision::Serve);
+        let warning = kept.warning.clone().unwrap();
+        assert!(
+            warning.starts_with(
+                "the start before of this release failed: the start before did not end with a clean stop. The permanent release cannot serve the store: the store is at journal level "
+            ),
+            "{warning}"
         );
-        assert!(failed.list.go_back_due);
-        assert!(release_to_serve(&fixture.paths, &fixture.store).is_err());
-        let list = fixture.list();
-        assert!(!list.go_back_due);
-        assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
-        assert_eq!(list.failures.len(), 1);
-        assert_eq!(
-            fixture.try_start("1.1.0", 4_000).decision,
-            StartDecision::Serve
-        );
+        assert_eq!(kept.list.failed, None);
+        assert_eq!(kept.list.serving_digest(), Some(digest_b.as_str()));
+        assert_eq!(kept.trial.unwrap().until_ms, 603_000);
+
+        // A launcher that sees B exit before it is ready ends no trial.
+        let exited = record_failed_start(
+            &fixture.paths,
+            &fixture.store,
+            &digest_b,
+            "1.1.0",
+            "exit status: 3",
+            4_000,
+        )
+        .unwrap();
+        assert!(matches!(exited, FailedStart::NoGoBack(_)), "{exited:?}");
+        assert_eq!(fixture.list().serving_digest(), Some(digest_b.as_str()));
     }
 
     #[test]
@@ -2241,8 +2021,8 @@ mod tests {
             Some(release_a.digest.as_str())
         );
         assert_eq!(
-            (unasked.list.trial.clone(), unasked.list.failures.len()),
-            (None, 0)
+            (unasked.list.trial.clone(), unasked.list.failed.clone()),
+            (None, None)
         );
         assert_eq!(unasked.list.releases.len(), 1);
         let to_serve = release_to_serve(&fixture.paths, &fixture.store).unwrap();
@@ -2262,12 +2042,6 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&to_serve.runtime).unwrap(),
             "ansi-runtime B"
-        );
-        // The start after a failed start is for the permanent release only.
-        let permanent = permanent_release(&fixture.paths, &fixture.store).unwrap();
-        assert_eq!(
-            (permanent.record.digest.as_str(), permanent.role),
-            (release_a.digest.as_str(), "permanent")
         );
 
         // A runtime of A that starts by itself gives its place to B.
@@ -2314,12 +2088,6 @@ mod tests {
         assert_eq!(
             (to_serve.record.digest.as_str(), to_serve.role),
             (release_a.digest.as_str(), "permanent")
-        );
-        assert_eq!(
-            permanent_release(&fixture.paths, &fixture.store)
-                .unwrap()
-                .record,
-            release_a
         );
         fixture.install("A");
         assert_eq!(
