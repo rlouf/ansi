@@ -2207,7 +2207,18 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     // The runtime on trial ends without a clean stop. The start that
     // follows uses the permanent release, and the session gets its answer.
     releases.kill(release_b);
+    // Ten minutes pass before that start: the trial period of B is over.
+    let mut passed: Value =
+        serde_json::from_slice(&fs::read(releases.paths.releases()).unwrap()).unwrap();
+    passed["trial"]["until_ms"] = json!(1);
+    fs::write(
+        releases.paths.releases(),
+        serde_json::to_vec(&passed).unwrap(),
+    )
+    .unwrap();
     assert_eq!(releases.ask(release_b, "a question"), "After the kill.\n");
+    // The permanent release serves, and it does not make B permanent.
+    thread::sleep(Duration::from_millis(1500));
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
     // Release B is still the serving release, and its trial stays: its next

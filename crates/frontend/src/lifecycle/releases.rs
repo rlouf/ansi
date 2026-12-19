@@ -320,6 +320,10 @@ pub struct Started {
     pub list: ReleaseList,
     /// What the release does.
     pub decision: StartDecision,
+    /// The trial of the release that started, when it serves and is on
+    /// trial. The permanent release has none, also when it serves in the
+    /// place of the release on trial: it must not prove that release.
+    pub trial: Option<Trial>,
 }
 
 /// Names the releases of one store: the permanent release, which is proved
@@ -1814,7 +1818,7 @@ fn record_start_of(
             Err(error) => (None, Some(error.to_string())),
         };
         let record = ReleaseRecord {
-            digest,
+            digest: digest.clone(),
             ansi_version: release.ansi_version.clone(),
             base_epoch: release.base_epoch,
             projection_epoch: release.projection_epoch,
@@ -1840,7 +1844,15 @@ fn record_start_of(
     list.write(paths)?;
     remove_snapshot_files(&unneeded);
     store.remove_unheld(paths.state_dir(), &list.digests())?;
-    Ok(Started { list, decision })
+    let trial = list
+        .trial
+        .clone()
+        .filter(|trial| decision == StartDecision::Serve && trial.digest == digest);
+    Ok(Started {
+        list,
+        decision,
+        trial,
+    })
 }
 
 #[cfg(test)]
@@ -2262,6 +2274,7 @@ mod tests {
         let (fixture, release_a) = with_b_installed();
         let first = fixture.restart("1.1.0", 2_000);
         assert_eq!(first.decision, StartDecision::Serve);
+        assert_eq!(first.trial, first.list.trial);
         let digest_b = first.list.trial.clone().unwrap().digest;
 
         // The runtime of B ends without a clean stop. Its next start does
@@ -2300,6 +2313,10 @@ mod tests {
         fixture.install("A");
         let fallback = fixture.try_start("1.0.0", 3_500);
         assert_eq!(fallback.decision, StartDecision::Serve);
+        // The trial of B stays in the list, and it is not the trial of the
+        // release that started: A does not prove B.
+        assert_eq!(fallback.trial, None);
+        assert_eq!(fallback.list.trial.as_ref().unwrap().digest, digest_b);
         assert_eq!(fallback.list.serving, Some(digest_b));
         fixture.install("B");
         assert_eq!(

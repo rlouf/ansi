@@ -104,7 +104,9 @@ pub(super) async fn serve(
     );
     io::stdout().flush()?;
     // A release that is not yet permanent proves itself while it serves.
-    let on_trial = recorded.and_then(|started| started.list.trial);
+    // The trial is its own: the permanent release, when it serves in the
+    // place of the release on trial, proves nothing.
+    let on_trial = recorded.and_then(|started| started.trial);
     let trial = on_trial.clone().map(|trial| {
         tokio::spawn(prove_release(
             Arc::clone(owned.state()),
