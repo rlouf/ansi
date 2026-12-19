@@ -161,8 +161,19 @@ trial. It does not start again until a person runs `ansi runtime restart` with
 it. A runtime that is slow to become ready is not a failed start; only an exit
 is.
 
+A release that raises the journal level of a store first saves the journal: a
+verified export, as `ansi runtime journal export` writes it, in `snapshots/` in
+the state directory. The release list records the path, the digest and the
+cursor of the last entry, and `ansi runtime status` lists the snapshots. A
+release that cannot save the journal does not serve the store. `ansi runtime
+restart` finds a journal that does not verify before it stops the runtime, and
+the runtime continues. ansi keeps a snapshot until the release that raised the
+level is permanent and one more release has replaced it. A restart that does
+not raise the journal level saves no snapshot.
+
 The permanent release does not serve a store that is above its journal level.
-ansi then starts no runtime and gives the cause. `ansi runtime status` shows
+ansi then starts no runtime, gives the cause and names the snapshot that the
+permanent release can read. `ansi runtime status` shows
 the failed starts of the release on trial, the release that failed its trial,
 the causes, and why the permanent release cannot serve the store. The runtime
 log has the same causes. `ansi runtime restart` exits with code 1 when the
