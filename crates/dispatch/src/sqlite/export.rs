@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 use super::journal::load_entries;
 use super::projection::rebuild_projections_in_transaction;
+use super::release::check_journal_level;
 use super::schema::PROJECTION_EPOCH;
 use super::{Dispatch, DispatchError, database_error};
 
@@ -154,8 +155,9 @@ impl Dispatch {
     /// non-empty, when reading fails, or when a JSONL record is malformed or
     /// carries an unsupported format; [`DispatchError::Verification`] when
     /// cursor order, uniqueness, payload address, predecessor link, or entry
-    /// address fails verification; or another [`DispatchError`] when insertion
-    /// or projection rebuild fails.
+    /// address fails verification; [`DispatchError::JournalLevel`] when a
+    /// release above this one wrote the journal; or another [`DispatchError`]
+    /// when insertion or projection rebuild fails.
     pub fn import_journal(&mut self, reader: &mut impl BufRead) -> Result<usize, DispatchError> {
         let transaction = self
             .connection
@@ -266,6 +268,9 @@ impl Dispatch {
                 .map_err(|error| database_error("insert imported journal entry", error))?;
         }
 
+        // Refuse the journal of a release above this one before replay reads
+        // it. The transaction rolls back and the target stays empty.
+        check_journal_level(&transaction)?;
         let replayed = rebuild_projections_in_transaction(&transaction)?;
         transaction
             .execute(

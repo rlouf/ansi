@@ -809,6 +809,107 @@ fn sqlite_journal_rejects_legacy_and_unknown_schema_epochs() {
     assert_eq!(error.reason(), "projection_schema_epoch");
 }
 
+fn release_entry(id: &str, journal_level: i64) -> Event {
+    let mut event = journal_event(id, None);
+    event.event_type = ansi_dispatch::RELEASE_STARTED_EVENT.to_owned();
+    event.source = "ansi".to_owned();
+    event.payload = serde_json::from_value(json!({
+        "ansi_version": "9.0.0",
+        "base_epoch": 2,
+        "projection_epoch": 17,
+        "journal_level": journal_level,
+    }))
+    .unwrap();
+    event
+}
+
+#[test]
+fn a_store_above_the_journal_level_of_the_release_is_refused_unchanged() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("newer-level.sqlite3");
+    let head = {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-1", ansi_dispatch::JOURNAL_LEVEL))
+            .unwrap();
+        // The same level opens again.
+        drop(dispatch);
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-2", ansi_dispatch::JOURNAL_LEVEL + 1))
+            .unwrap();
+        dispatch.head().unwrap()
+    };
+    let bytes = fs::read(&path).unwrap();
+
+    for error in [
+        Dispatch::open(&path).err().unwrap(),
+        Dispatch::open_read_only(&path).err().unwrap(),
+    ] {
+        assert_eq!(error.reason(), "journal_level");
+        let message = error.to_string();
+        assert!(
+            message.contains("journal level 2")
+                && message.contains("up to level 1")
+                && message.contains("newer release"),
+            "{message}"
+        );
+    }
+
+    // The refusal wrote nothing: a release that reads the level finds the
+    // same bytes and the same head.
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let cursor: i64 = connection
+        .query_row("SELECT MAX(cursor) FROM journal_entries", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(cursor, 2);
+    assert!(head.is_some());
+}
+
+#[test]
+fn the_import_of_a_journal_above_the_level_is_refused_and_leaves_the_target_empty() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.sqlite3");
+    let mut exported = Vec::new();
+    {
+        let mut dispatch = Dispatch::open(&source).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-1", ansi_dispatch::JOURNAL_LEVEL + 1))
+            .unwrap();
+        dispatch.export_journal(&mut exported).unwrap();
+    }
+
+    let target = directory.path().join("target.sqlite3");
+    let mut dispatch = Dispatch::open(&target).unwrap();
+    let error = dispatch
+        .import_journal(&mut exported.as_slice())
+        .unwrap_err();
+    assert_eq!(error.reason(), "journal_level");
+    assert_eq!(dispatch.journal_cursor().unwrap(), 0);
+
+    // A journal at the level of the release imports as before.
+    let mut same_level = Vec::new();
+    {
+        let level = directory.path().join("level.sqlite3");
+        let mut dispatch = Dispatch::open(&level).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-1", ansi_dispatch::JOURNAL_LEVEL))
+            .unwrap();
+        dispatch.export_journal(&mut same_level).unwrap();
+    }
+    assert_eq!(
+        dispatch.import_journal(&mut same_level.as_slice()).unwrap(),
+        1
+    );
+    assert_eq!(
+        dispatch.journal_level().unwrap(),
+        ansi_dispatch::JOURNAL_LEVEL
+    );
+}
+
 #[test]
 fn older_projection_epochs_drop_scheduler_state_and_rebuild_scheduled_occurrence() {
     let directory = tempdir().unwrap();
