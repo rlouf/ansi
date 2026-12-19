@@ -213,3 +213,234 @@ fn reattach_and_keyed_send() {
         reopened.runtime.shutdown().unwrap();
     }
 }
+
+/// Where in the scenario the release changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChangeAt {
+    BeforeTheDelegation,
+    WhileTheChildRuns,
+    WhileTheChildIsParked,
+    AfterTheMailArrives,
+}
+
+/// Where the process stops during the change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopAt {
+    /// After the runtime stopped: a change with no fault.
+    AfterTheStop,
+    /// After the drain, before the runtime stopped by itself.
+    AfterTheDrain,
+    /// While the release that returns builds its projections.
+    DuringTheProjectionBuild,
+    /// After the start, before the release becomes permanent: the release
+    /// that returned stops at a turn boundary and starts one more time.
+    BeforeTheReleaseIsPermanent,
+}
+
+/// What must be the same before and after a release change.
+#[derive(Debug, Eq, PartialEq)]
+struct Kept {
+    sessions: Vec<(String, String)>,
+    waits: usize,
+}
+
+/// Reads what a release change must keep, and the journal as an export. The
+/// export verifies the whole chain.
+fn kept(s: &mut Script, sessions: &[&str]) -> (Kept, Vec<u8>) {
+    let sessions = sessions
+        .iter()
+        .map(|id| {
+            let shown = s.control(json!({"action":"show","id":id}));
+            (
+                shown["id"].as_str().unwrap().to_owned(),
+                shown["name"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let waits = s.runtime.status().unwrap().active_waits;
+    let journal = s
+        .runtime
+        .query(|db| {
+            let mut lines = Vec::new();
+            db.export_journal(&mut lines).unwrap();
+            lines
+        })
+        .unwrap();
+    (Kept { sessions, waits }, journal)
+}
+
+/// Changes the release two times: a release with a newer projection layout
+/// takes the store, then this release returns and builds its projections
+/// from the journal. The process stops at `stop` on the way.
+fn change_the_release(
+    mut s: Script,
+    root: &Path,
+    stop: StopAt,
+    start_again: bool,
+    sessions: &[&str],
+) -> Script {
+    let (before, journal_before) = kept(&mut s, sessions);
+    if stop == StopAt::AfterTheDrain {
+        // The drain is a state of the process. It is gone with the process.
+        s.runtime.drain(60_000).unwrap();
+    }
+    s.runtime.shutdown().unwrap();
+
+    // Forward: the newer release rebuilt the projections with its layout.
+    let store = rusqlite::Connection::open(&s.db).unwrap();
+    store
+        .execute_batch(
+            "ALTER TABLE waits ADD COLUMN future TEXT;
+             UPDATE dispatch_schema SET projection_epoch = 99;",
+        )
+        .unwrap();
+    if stop == StopAt::DuringTheProjectionBuild {
+        // Back, first try: the process stopped after it dropped a
+        // projection and before it recorded its own epoch.
+        store.execute_batch("DROP TABLE waits").unwrap();
+    }
+    drop(store);
+
+    // Back: this release serves the store again.
+    let mut s = Script::start(root, s.clock);
+    if start_again {
+        s.runtime.shutdown().unwrap();
+        s = Script::start(root, s.clock);
+    }
+    let (after, journal_after) = kept(&mut s, sessions);
+    assert_eq!(after, before, "{:?}", s.trace);
+    // No earlier entry changed, and the chain verifies.
+    assert!(
+        journal_after.starts_with(&journal_before),
+        "the journal from before the change is not the start of the journal after it: {:?}",
+        s.trace
+    );
+    s
+}
+
+/// A parent delegates to a child, the child parks on a wait, and mail
+/// arrives for the child. The release changes at one point, forward and
+/// back, and the process stops at one point of the change.
+#[test]
+fn release_change_and_mail() {
+    use ChangeAt::{
+        AfterTheMailArrives, BeforeTheDelegation, WhileTheChildIsParked, WhileTheChildRuns,
+    };
+    for at in [
+        BeforeTheDelegation,
+        WhileTheChildRuns,
+        WhileTheChildIsParked,
+        AfterTheMailArrives,
+    ] {
+        for stop in [
+            StopAt::AfterTheStop,
+            StopAt::AfterTheDrain,
+            StopAt::DuringTheProjectionBuild,
+            StopAt::BeforeTheReleaseIsPermanent,
+        ] {
+            eprintln!("release_change_and_mail at={at:?} stop={stop:?}");
+            let tmp = TempDir::new().unwrap();
+            let mut s = Script::open(tmp.path());
+            // The second start comes at once when no turn is in the queue.
+            // After the mail arrived, the turn that it woke is in the queue:
+            // the second start then comes at the next turn boundary.
+            let again = stop == StopAt::BeforeTheReleaseIsPermanent;
+            let again_at_the_boundary = again && at == AfterTheMailArrives;
+            let again_at_once = again && !again_at_the_boundary;
+            let first = s.submit("root");
+            s.finish(first, vec![]);
+            if at == BeforeTheDelegation {
+                s = change_the_release(s, tmp.path(), stop, again_at_once, &["root"]);
+            }
+
+            let parent = s.submit("root");
+            let child = s.delegate("root");
+            let id = child.session.clone();
+            if at == WhileTheChildRuns {
+                // A restart waits for the turns that run. They reach their
+                // turn boundaries while the runtime holds new turns back.
+                s.runtime.drain(60_000).unwrap();
+            }
+            s.park(child, None);
+            s.park_on_children(parent);
+            assert_eq!(s.runtime.status().unwrap().active_waits, 2, "{:?}", s.trace);
+            if at == WhileTheChildRuns || at == WhileTheChildIsParked {
+                s = change_the_release(s, tmp.path(), stop, again_at_once, &["root", &id]);
+            }
+
+            if at == AfterTheMailArrives {
+                // The mail arrives while a restart waits: the turn it wakes
+                // stays in the queue, and the change finds it there.
+                s.runtime.drain(60_000).unwrap();
+            }
+            s.runtime.ingest(super::super::parking::approval()).unwrap();
+            if at == AfterTheMailArrives {
+                s.clock.advance(&s.runtime, 0);
+                assert!(s.turns.try_recv().is_err(), "{:?}", s.trace);
+                s = change_the_release(s, tmp.path(), stop, false, &["root", &id]);
+            }
+
+            // The child receives its mail one time.
+            let woken = s.claim(&id);
+            assert_eq!(woken.event, "runtime.wait.matched", "{:?}", s.trace);
+            // A second delivery of the same mail wakes nobody.
+            s.runtime.ingest(super::super::parking::approval()).unwrap();
+            if again_at_the_boundary {
+                // A restart waits for the turn that runs, and the turn that
+                // its result wakes stays in the queue.
+                s.runtime.drain(60_000).unwrap();
+            }
+            s.finish(woken, vec![]);
+            if again_at_the_boundary {
+                s.clock.advance(&s.runtime, 0);
+                assert!(s.turns.try_recv().is_err(), "{:?}", s.trace);
+                s.runtime.shutdown().unwrap();
+                s = Script::start(tmp.path(), s.clock);
+            }
+            // The parent receives the result one time.
+            let joined = s.claim("root");
+            assert_eq!(joined.event, "runtime.wait.matched", "{:?}", s.trace);
+            s.finish(joined, vec![]);
+            s.drain();
+
+            let child_id = id.clone();
+            let (root_turns, child_turns, attempts, matched) = s
+                .runtime
+                .query(move |db| {
+                    let projection = crate::Projection::new(db);
+                    // The mail itself is an item with no session and no
+                    // attempt. Every other item is a turn.
+                    let attempts: Vec<_> = db
+                        .list_queue_items()
+                        .unwrap()
+                        .iter()
+                        .filter(|item| item.session_id().is_some())
+                        .map(ansi_dispatch::QueueItem::attempt_count)
+                        .collect();
+                    let matched = db
+                        .list_events(&EventFilter {
+                            event_type: Some("runtime.wait.matched".to_owned()),
+                            ..EventFilter::default()
+                        })
+                        .unwrap()
+                        .len();
+                    (
+                        projection.turns("root").unwrap().len(),
+                        projection.turns(&child_id).unwrap().len(),
+                        attempts,
+                        matched,
+                    )
+                })
+                .unwrap();
+            // No turn ran two times: each queue item has one attempt, and
+            // each session has the turns of the scenario and no more.
+            assert_eq!((root_turns, child_turns), (3, 2), "{:?}", s.trace);
+            assert_eq!(attempts, vec![1; 5], "{:?}", s.trace);
+            assert_eq!(matched, 2, "{:?}", s.trace);
+            assert_eq!(result_counts(&s.runtime).0, 1, "{:?}", s.trace);
+            assert_eq!(s.runtime.status().unwrap().active_waits, 0, "{:?}", s.trace);
+            let (_kept, _journal) = kept(&mut s, &["root", &id]);
+            s.runtime.shutdown().unwrap();
+        }
+    }
+}

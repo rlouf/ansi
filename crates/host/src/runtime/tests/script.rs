@@ -7,6 +7,8 @@ use serde_json::json;
 struct Turn {
     session: String,
     event: String,
+    /// Where the turn took its input in the journal.
+    cursor: Option<u64>,
     item: QueueItemId,
     cancel: CancellationToken,
     release: mpsc::Sender<AgentExecution>,
@@ -33,6 +35,7 @@ impl Script {
             send.send(Turn {
                 cancel,
                 session: task.session_id,
+                cursor: task.event.cursor,
                 event: task.event.event_type,
                 item: task.queue_item_id.parse().unwrap(),
                 release,
@@ -144,6 +147,31 @@ impl Script {
                     1,
                 ),
             ],
+        );
+    }
+
+    /// Ends a turn of a parent with a wait for the result of each of its
+    /// children, as a manager does.
+    fn park_on_children(&mut self, turn: Turn) {
+        let parent = turn.session.clone();
+        let cursor = turn
+            .cursor
+            .expect("the input of the turn is in the journal");
+        let children = self
+            .runtime
+            .query(move |db| crate::services::events::child_states(db, &parent).unwrap())
+            .unwrap();
+        let arms = crate::services::events::arms_for_children(&children, cursor);
+        let handle = ansi_dispatch::wait_handle(&turn.item, 0);
+        self.finish(
+            turn,
+            vec![AttemptControl::wait_set(
+                handle.to_string(),
+                arms,
+                ansi_dispatch::WaitMode::All,
+                None,
+                0,
+            )],
         );
     }
 
