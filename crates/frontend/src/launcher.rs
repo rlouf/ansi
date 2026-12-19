@@ -26,6 +26,10 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often lease release is checked during stop.
 const STOP_POLL: Duration = Duration::from_millis(50);
+const DRAIN_POLL: Duration = Duration::from_millis(100);
+/// How long a drain outlasts the wait for it, so that no turn starts between
+/// the last look at the runtime and its stop.
+const DRAIN_MARGIN: Duration = Duration::from_secs(60);
 /// What the runtime is doing according to its state directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -492,6 +496,83 @@ pub async fn stop_runtime(paths: &RuntimePaths) -> Result<(), String> {
         DaemonStatus::Degraded => Err(report
             .detail
             .unwrap_or_else(|| "the runtime is degraded".to_owned())),
+    }
+}
+
+/// How a drain before a restart ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrainOutcome {
+    /// No turn runs. The runtime can stop at a turn boundary.
+    Drained,
+    /// The limit passed while turns still ran.
+    TimedOut {
+        /// Counts the turns that a stop now interrupts.
+        turns_running: usize,
+    },
+    /// The runtime that runs predates the drain control.
+    Unsupported,
+}
+
+/// Asks the running runtime to hold new turns back, then waits until no turn
+/// runs or `within` has passed.
+///
+/// The drain outlasts the wait by a margin, so the runtime starts no turn
+/// between the last look and the stop. If the caller never stops the
+/// runtime, the drain ends by itself. A runtime that is not running has
+/// nothing to drain.
+///
+/// # Errors
+///
+/// Returns an error when the runtime refuses the drain for another reason
+/// than not knowing it, or stops answering.
+pub async fn drain_runtime(paths: &RuntimePaths, within: Duration) -> Result<DrainOutcome, String> {
+    let (report, _status) = probe_runtime_with_status(paths).await;
+    if report.status != DaemonStatus::Running {
+        return Ok(DrainOutcome::Drained);
+    }
+    let socket = report
+        .socket
+        .ok_or_else(|| "running metadata has no socket".to_owned())?;
+    let instance_id = report
+        .instance_id
+        .ok_or_else(|| "running metadata has no instance".to_owned())?;
+    let for_ms = i64::try_from((within + DRAIN_MARGIN).as_millis()).unwrap_or(i64::MAX);
+    let drain_socket = socket.clone();
+    let asked = tokio::task::spawn_blocking(move || {
+        let client = RootClient::attach_with_timeout(&drain_socket, HEALTH_TIMEOUT)
+            .map_err(|error| error.to_string())?;
+        client
+            .call("ctl", &serde_json::json!({"op": "drain", "for_ms": for_ms}))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Err(error) = asked {
+        // A runtime from before the drain control names the ops it knows.
+        if error.contains("op must be") {
+            return Ok(DrainOutcome::Unsupported);
+        }
+        return Err(error);
+    }
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let (socket, instance_id) = (socket.clone(), instance_id.clone());
+        let status = tokio::task::spawn_blocking(move || runtime_status(&socket, &instance_id))
+            .await
+            .map_err(|error| error.to_string())??;
+        // Unreadable counters are not a count of zero. Keep waiting.
+        let turns_running = parse_running_runtime(status)?
+            .runtime
+            .map(|runtime| runtime.active_agents);
+        if turns_running == Some(0) {
+            return Ok(DrainOutcome::Drained);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(DrainOutcome::TimedOut {
+                turns_running: turns_running.unwrap_or(0),
+            });
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
     }
 }
 

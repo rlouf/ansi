@@ -130,6 +130,18 @@ pub(super) fn handle_command(
             }
             batch.reply_when_refreshed(reply, result);
         }
+        RuntimeCommand::Drain { for_ms, reply } => {
+            // The end time is on the actor's clock, the one the claim rule
+            // and the deadline read.
+            let result = current_time_ms().map(|now_ms| {
+                state.drain_until_ms = for_ms.map(|for_ms| now_ms.saturating_add(for_ms.max(0)));
+            });
+            // The refresh that follows starts the held turns when a drain ends.
+            if result.is_ok() {
+                batch.changed();
+            }
+            batch.reply_when_refreshed(reply, result);
+        }
         RuntimeCommand::Status { reply } => {
             let _sent = reply.send(status(dispatch, wake, state));
         }

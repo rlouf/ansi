@@ -480,6 +480,105 @@ fn a_parked_session_wakes_once_after_the_projections_change_layout() {
     script.runtime.shutdown().unwrap();
 }
 
+#[test]
+fn a_drain_holds_new_turns_and_ends_at_its_end_time() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    let running = script.submit("first");
+    script.runtime.drain(1000).unwrap();
+    assert!(script.runtime.status().unwrap().draining);
+
+    // Work that arrives during the drain stays queued.
+    script.control(json!({"action":"send","agent":"worker","id":"second","text":"run"}));
+    script.clock.advance(&script.runtime, 0);
+    assert_eq!(script.runtime.status().unwrap().active_agents, 1);
+    assert!(script.turns.try_recv().is_err(), "{:?}", script.trace);
+
+    // The turn that runs reaches its boundary and its result is durable.
+    script.finish(running, vec![]);
+    let status = script.runtime.status().unwrap();
+    assert_eq!((status.active_agents, status.draining), (0, true));
+    assert!(script.turns.try_recv().is_err(), "{:?}", script.trace);
+
+    // No restart comes. The drain ends at its end time, not before, and the
+    // held turn starts once.
+    script.clock.advance(&script.runtime, 999);
+    assert!(script.runtime.status().unwrap().draining);
+    assert!(script.turns.try_recv().is_err(), "{:?}", script.trace);
+    script.clock.advance(&script.runtime, 1);
+    let held = script.claim("second");
+    assert!(!script.runtime.status().unwrap().draining);
+    script.finish(held, vec![]);
+    script.drain();
+    assert_eq!(
+        script
+            .runtime
+            .query(|db| crate::Projection::new(db).turns("second").unwrap().len())
+            .unwrap(),
+        1
+    );
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_drain_starts_only_the_children_of_a_turn_that_runs() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    let parent = script.submit("parent");
+    script.runtime.drain(60_000).unwrap();
+
+    // The parent turn runs and cannot end without its child, so the child
+    // starts during the drain.
+    let child = script.delegate("parent");
+    script.finish(child, vec![]);
+    script.finish(parent, vec![]);
+    assert_eq!(script.runtime.status().unwrap().active_agents, 0);
+
+    // The parent has no turn running now. Nothing that runs waits for a new
+    // child, so its turn stays queued until the drain ends.
+    let revision = script.runtime.revision_id.lock().unwrap().clone();
+    let later = script.control(json!({"origin":"namespace","action":"admit","parent":"parent","agent":"worker","revision_id":revision,"key":"later","objective":"work"}));
+    let later = later["id"].as_str().unwrap().to_owned();
+    script.clock.advance(&script.runtime, 0);
+    assert_eq!(script.runtime.status().unwrap().active_agents, 0);
+    assert!(script.turns.try_recv().is_err(), "{:?}", script.trace);
+
+    script.runtime.resume().unwrap();
+    assert!(!script.runtime.status().unwrap().draining);
+    let held = script.claim(&later);
+    script.finish(held, vec![]);
+    script.drain();
+    script.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_drain_does_not_survive_a_restart_and_held_work_runs_once_after_it() {
+    let temp = TempDir::new().unwrap();
+    let mut script = Script::open(temp.path());
+    script.runtime.drain(60_000).unwrap();
+    script.control(json!({"action":"send","agent":"worker","id":"solo","text":"run"}));
+    script.clock.advance(&script.runtime, 0);
+    assert_eq!(script.runtime.status().unwrap().active_agents, 0);
+    assert!(script.turns.try_recv().is_err(), "{:?}", script.trace);
+    script.runtime.shutdown().unwrap();
+
+    // The runtime that starts is not draining. The work that arrived during
+    // the drain runs in it, one time.
+    let mut script = Script::start(temp.path(), script.clock);
+    assert!(!script.runtime.status().unwrap().draining);
+    let held = script.claim("solo");
+    script.finish(held, vec![]);
+    script.drain();
+    assert_eq!(
+        script
+            .runtime
+            .query(|db| crate::Projection::new(db).turns("solo").unwrap().len())
+            .unwrap(),
+        1
+    );
+    script.runtime.shutdown().unwrap();
+}
+
 fn result_counts(runtime: &Runtime) -> (usize, usize) {
     runtime
         .query(|db| {

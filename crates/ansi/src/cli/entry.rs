@@ -321,7 +321,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             RuntimeCommand::Restart(args) if args.check => {
                 run_restart_check(shared, OutputFormat::from_json_flag(args.json))
             }
-            RuntimeCommand::Restart(_) => run_restart(shared),
+            RuntimeCommand::Restart(args) => run_restart(shared, &args),
             RuntimeCommand::Queue(args) => {
                 run_queue(shared, OutputFormat::from_json_flag(args.json))
             }

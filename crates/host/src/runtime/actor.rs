@@ -54,6 +54,12 @@ pub(super) enum RuntimeCommand {
         revision: ProjectRevision,
         reply: mpsc::Sender<Result<(), RuntimeError>>,
     },
+    /// Starts a drain that lasts `for_ms` on the actor's clock, or ends the
+    /// current one.
+    Drain {
+        for_ms: Option<i64>,
+        reply: mpsc::Sender<Result<(), RuntimeError>>,
+    },
     Status {
         reply: mpsc::Sender<Result<RuntimeStatus, RuntimeError>>,
     },
@@ -121,6 +127,10 @@ pub(super) struct ActorState {
     // Independent of the child index, which may have read past a queued input.
     histories: timeline::ActiveHistories,
     pub(super) stopping: Option<mpsc::Sender<Result<(), RuntimeError>>>,
+    /// The end of the current drain. Until then the actor starts no new
+    /// turn, except a delegated turn whose parent turn runs. A drain is not
+    /// durable: a runtime that starts is not draining.
+    pub(super) drain_until_ms: Option<i64>,
 }
 
 /// The revision the actor serves and what is compiled from it, replaced
@@ -374,6 +384,7 @@ pub(super) fn run_actor(config: ActorConfig) {
         index: std::cell::RefCell::default(),
         histories: timeline::ActiveHistories::default(),
         stopping: None,
+        drain_until_ms: None,
         plugins,
     };
     let mut maintenance = Maintenance {
@@ -559,9 +570,12 @@ fn next_actor_deadline(dispatch: &Dispatch, state: &ActorState) -> Result<i64, R
     }
     let durable = dispatch.next_deadline_ms(now_ms)?;
     let heartbeat = state.workers.next_heartbeat();
+    // The end of a drain is a deadline too: the actor must wake to start the
+    // turns it held back.
     Ok(durable
         .into_iter()
         .chain(heartbeat)
+        .chain(state.drain_until_ms.filter(|until_ms| *until_ms > now_ms))
         .fold(state.project.next_schedule_tick_ms, i64::min))
 }
 

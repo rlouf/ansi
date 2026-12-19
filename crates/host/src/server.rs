@@ -281,6 +281,27 @@ impl ApplicationState {
         Ok(serde_json::to_value(revision.status())?)
     }
 
+    /// Holds new turns back for `for_ms` so that running turns can reach
+    /// their boundary before a restart. The drain ends by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime actor is not running.
+    pub(crate) fn drain(&self, for_ms: i64) -> Result<Value, RuntimeError> {
+        self.runtime.drain(for_ms)?;
+        Ok(serde_json::json!({"draining": true, "for_ms": for_ms.max(0)}))
+    }
+
+    /// Ends a drain and starts the turns it held back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the runtime actor is not running.
+    pub(crate) fn resume(&self) -> Result<Value, RuntimeError> {
+        self.runtime.resume()?;
+        Ok(serde_json::json!({"draining": false}))
+    }
+
     /// Leases the plugin programs for a person's shell `pid` in `session`;
     /// the reply names the lease and the owner-only file holding its secret,
     /// including when no plugins are installed.
