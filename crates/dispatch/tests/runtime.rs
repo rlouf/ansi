@@ -803,10 +803,185 @@ fn sqlite_journal_rejects_legacy_and_unknown_schema_epochs() {
         .unwrap()
         .execute("UPDATE dispatch_schema SET projection_epoch = 99", [])
         .unwrap();
-    let Err(error) = Dispatch::open(&newer_projection_path) else {
-        panic!("newer projection epoch was accepted");
+    // A reader cannot rebuild projections. The owner of the store does it.
+    let Err(error) = Dispatch::open_read_only(&newer_projection_path) else {
+        panic!("a reader accepted projections with another layout");
     };
     assert_eq!(error.reason(), "projection_schema_epoch");
+    drop(Dispatch::open(&newer_projection_path).unwrap());
+    drop(Dispatch::open_read_only(&newer_projection_path).unwrap());
+}
+
+fn projection_epoch(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT projection_epoch FROM dispatch_schema WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn table_exists(path: &std::path::Path, table: &str) -> bool {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+/// Leaves the store as a release with a newer projection layout would: a
+/// changed table, a table that references a projection, a table that
+/// references that one, and a table that references nothing.
+fn apply_newer_projection_layout(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE queue_items ADD COLUMN future_priority INTEGER;
+             CREATE TABLE future_budgets (
+                 queue_item_id TEXT PRIMARY KEY REFERENCES queue_items(queue_item_id),
+                 spent INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE future_budget_lines (
+                 queue_item_id TEXT NOT NULL REFERENCES future_budgets(queue_item_id),
+                 amount INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS future_notes (note TEXT NOT NULL) STRICT;
+             INSERT INTO future_budgets SELECT queue_item_id, 7 FROM queue_items;
+             INSERT INTO future_budget_lines SELECT queue_item_id, 7 FROM queue_items;
+             INSERT INTO future_notes VALUES ('kept');
+             UPDATE dispatch_schema SET projection_epoch = 99;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_release_rebuilds_projections_that_a_newer_release_left() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("newer-projection.sqlite3");
+    let (queue_item_id, head) = {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        let mut event = journal_event("occurrence", None);
+        event.event_type = "agent.digest.scheduled".to_owned();
+        route_available_work(
+            &mut dispatch,
+            event,
+            "digest",
+            SessionRule::PerEvent,
+            vec!["repo:ansi".to_owned()],
+        );
+        let claim = dispatch
+            .claim_next_queue_item(
+                "worker-a",
+                ClaimToken::new("epoch-token").unwrap(),
+                1_000,
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        (claim.queue_item_id().clone(), dispatch.head().unwrap())
+    };
+    apply_newer_projection_layout(&path);
+
+    let dispatch = Dispatch::open(&path).unwrap();
+
+    // The projections are the ones this release builds from the journal. A
+    // claim is coordination state, so the item is available again.
+    let item = dispatch.queue_item(&queue_item_id).unwrap().unwrap();
+    assert_eq!(item.status(), QueueItemStatus::Available);
+    assert_eq!(item.target_agent(), "digest");
+    assert_eq!(item.claimed_by(), None);
+    assert!(dispatch.list_locks().unwrap().is_empty());
+    assert_eq!(projection_epoch(&path), 17);
+    let columns: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('queue_items')
+             WHERE name = 'future_priority'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0);
+
+    // Tables that reference a projection went with it, children first. A
+    // table that references nothing is not this release's to drop.
+    assert!(!table_exists(&path, "future_budgets"));
+    assert!(!table_exists(&path, "future_budget_lines"));
+    assert!(table_exists(&path, "future_notes"));
+
+    // No journal entry changed, and the chain still verifies.
+    assert_eq!(dispatch.head().unwrap(), head);
+    assert_eq!(
+        dispatch
+            .verify_journal(HeadExpectation::Unanchored)
+            .unwrap()
+            .entries_checked,
+        2
+    );
+}
+
+#[test]
+fn a_store_goes_to_a_newer_layout_and_back_with_the_same_projections() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("there-and-back.sqlite3");
+    let queue_item_id = {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        let mut event = journal_event("occurrence", None);
+        event.event_type = "agent.digest.scheduled".to_owned();
+        route_available_work(
+            &mut dispatch,
+            event,
+            "digest",
+            SessionRule::PerEvent,
+            Vec::new(),
+        );
+        dispatch.list_queue_items().unwrap()[0].id().clone()
+    };
+    let snapshot = |dispatch: &Dispatch| {
+        let item = dispatch.queue_item(&queue_item_id).unwrap().unwrap();
+        (
+            item.status(),
+            item.target_agent().to_owned(),
+            dispatch.list_queue_items().unwrap().len(),
+            dispatch.head().unwrap(),
+            dispatch.journal_cursor().unwrap(),
+        )
+    };
+    let before = snapshot(&Dispatch::open(&path).unwrap());
+
+    for _ in 0..2 {
+        apply_newer_projection_layout(&path);
+        let dispatch = Dispatch::open(&path).unwrap();
+        assert_eq!(snapshot(&dispatch), before);
+        assert_eq!(projection_epoch(&path), 17);
+    }
+}
+
+#[test]
+fn newer_projections_do_not_open_a_store_above_the_journal_level() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("newer-both.sqlite3");
+    {
+        let mut dispatch = Dispatch::open(&path).unwrap();
+        dispatch
+            .append_trusted_event(release_entry("release-1", ansi_dispatch::JOURNAL_LEVEL + 1))
+            .unwrap();
+    }
+    apply_newer_projection_layout(&path);
+
+    let Err(error) = Dispatch::open(&path) else {
+        panic!("a store above the journal level was rebuilt");
+    };
+    assert_eq!(error.reason(), "journal_level");
+    // The newer release finds its projections as it left them.
+    assert_eq!(projection_epoch(&path), 99);
+    assert!(table_exists(&path, "future_budgets"));
 }
 
 fn release_entry(id: &str, journal_level: i64) -> Event {

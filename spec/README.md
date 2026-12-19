@@ -17,7 +17,10 @@ may change in any commit.
 The durable database also carries a base epoch and a projection epoch
 (`crates/dispatch/src/sqlite/schema.rs`). They describe one backend's table
 layout, not a contract: projections are rebuilt from the journal, and a
-database from another base epoch is refused rather than migrated.
+database from another base epoch is refused rather than migrated. A build
+rebuilds projections whose epoch is older or newer than its own, so a store
+that a newer build has served opens again in an older one. A table that only
+the newer build knows stays unless it references a projection table.
 
 The journal level is part of `journal-v0`
 ([journal-v0.md](journal-v0.md), `runtime.release.started`). It tells an older
