@@ -201,6 +201,25 @@ receives it. The server, agent and journal never see this context.
   run independently. A transport failure has no result to check, so ansi
   skips the after hook and suppresses remote diagnostics when one is configured.
 
+## Policies
+
+A manifest can name a policy that governs every call to the plugin's tools.
+
+```yaml
+policy: policy.rbr
+```
+
+The path is relative to the installed plugin directory and cannot leave it.
+Put the policy there yourself. `ansi plugins install` copies only the manifest
+and optional help. Agents run in the VM and cannot write to that directory.
+A workspace manifest cannot name a policy, because the agents it would govern
+can edit workspace files.
+
+ansi does not read the policy. A runtime built with a policy guard loads and
+enforces it. A runtime without a guard, which includes the released binaries,
+refuses to mount the plugin and gives the reason in the session's
+`/tools/help`. Its tools never run unguarded.
+
 ## Web search
 
 When using a `codex-responses` model profile, ansi automatically mounts `/tools/web/search` inside the VM (routed through your host credentials), so agents can search the web without giving the VM general internet access.

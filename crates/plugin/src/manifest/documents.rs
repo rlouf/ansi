@@ -22,6 +22,7 @@ pub(super) struct ManifestDocument {
     #[serde(default)]
     pub(super) tools: BTreeMap<String, Permission>,
     pub(super) hooks: Option<HooksDocument>,
+    pub(super) policy: Option<String>,
     pub(super) webhook: Option<WebhookDocument>,
     pub(super) listener: Option<ListenerDocument>,
 }
