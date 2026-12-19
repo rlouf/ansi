@@ -454,6 +454,7 @@ fn spawn_worker(
     input: Value,
 ) {
     let worker_inv = Arc::clone(&invocation);
+    let ctx = ctx.for_invocation();
     let spawned = std::thread::Builder::new()
         .name("ansi-action".into())
         .spawn(move || {
@@ -497,16 +498,21 @@ fn finish_invocation(
 ) -> io::Result<()> {
     if let Ok((res_id, res_obj)) = make_object("result", result_value.clone()) {
         let _ = persist_object(ctx, &res_id, res_obj);
+        let mut finished = json!({
+            "action": action_id,
+            "invocation": invocation.id(),
+            "state": state.as_str(),
+            "result_id": res_id,
+        });
+        // A guarded call says which policy decided it, and how.
+        if let Some(decision) = ctx.take_decision() {
+            finished["policy"] = decision;
+        }
         let _ = record_event(
             ctx,
             ACTION_FINISHED,
             invocation.id(),
-            json!({
-                "action": action_id,
-                "invocation": invocation.id(),
-                "state": state.as_str(),
-                "result_id": res_id,
-            }),
+            finished,
             Some(format!("{ACTION_ADMITTED}:{}", invocation.id())),
         );
     }

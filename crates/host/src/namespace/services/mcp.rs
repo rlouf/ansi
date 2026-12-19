@@ -51,7 +51,6 @@ use super::{Context, Operation, Outcome, failure, poison};
 use crate::mcp::client::{McpClient, Tool};
 use serde_json::Value;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -146,7 +145,7 @@ impl Operation for McpTool {
     }
 
     fn execute(&self, input: Value, cancellation: Arc<AtomicBool>) -> io::Result<Outcome> {
-        self.call(input, cancellation, None, None)
+        self.call(input, cancellation, None)
     }
 
     /// Calls the tool for the session `ctx` is bound to, naming its caller
@@ -157,12 +156,7 @@ impl Operation for McpTool {
         input: Value,
         cancellation: Arc<AtomicBool>,
     ) -> io::Result<Outcome> {
-        self.call(
-            input,
-            cancellation,
-            Some(&ctx.caller()),
-            Some(&ctx.database),
-        )
+        self.call(input, cancellation, Some(ctx))
     }
 }
 
@@ -171,9 +165,9 @@ impl McpTool {
         &self,
         input: Value,
         cancellation: Arc<AtomicBool>,
-        caller: Option<&Caller>,
-        store: Option<&Path>,
+        ctx: Option<&Context>,
     ) -> io::Result<Outcome> {
+        let caller = ctx.map(Context::caller);
         self.runtime.block_on(async {
             let cancelled = async {
                 while !cancellation.load(Ordering::SeqCst) {
@@ -183,7 +177,7 @@ impl McpTool {
             tokio::select! {
                 biased;
                 () = cancelled => Ok(Outcome::Cancelled(failure("cancelled", "Local execution stopped; remote completion is not confirmed. This invocation will not be replayed."))),
-                outcome = self.invoke(input, caller, store) => outcome,
+                outcome = self.invoke(input, caller.as_ref(), ctx) => outcome,
             }
         })
     }
@@ -192,7 +186,7 @@ impl McpTool {
         &self,
         mut input: Value,
         caller: Option<&Caller>,
-        store: Option<&Path>,
+        ctx: Option<&Context>,
     ) -> io::Result<Outcome> {
         // Match McpClient::call_tool_as. Only the host can supply caller metadata.
         if let Some(args) = input.as_object_mut() {
@@ -219,11 +213,27 @@ impl McpTool {
                     tool: call.tool,
                     arguments: call.arguments,
                     caller,
-                    store,
+                    store: ctx.map(|ctx| ctx.database.as_path()),
+                };
+                // The journal names the decision with the action's outcome.
+                let note = |decision: &str, record: Option<&Value>| {
+                    if let Some(ctx) = ctx {
+                        let mut decided = serde_json::json!({"decision": decision});
+                        if let Some(record) = record {
+                            decided["record"] = record.clone();
+                        }
+                        ctx.note_decision(decided);
+                    }
                 };
                 match Permitted::ask(policy.as_ref(), guarded) {
-                    Ok(permitted) => Some(permitted),
-                    Err(denial) => return Ok(denial),
+                    Ok(permitted) => {
+                        note("permitted", permitted.record());
+                        Some(permitted)
+                    }
+                    Err(denial) => {
+                        note(denial.code.name(), denial.record.as_ref());
+                        return Ok(denial.into_outcome());
+                    }
                 }
             }
             None => None,

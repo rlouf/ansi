@@ -132,21 +132,42 @@ pub struct GuardedCall<'a> {
     pub store: Option<&'a Path>,
 }
 
-/// Names one permitted call, so its outcome finds its decision. The value
-/// is the policy's own and never leaves the host.
+/// Names one permitted call, so its outcome finds its decision. The
+/// identifier is the policy's own and never leaves the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Permit(String);
+pub struct Permit {
+    id: String,
+    record: Option<Value>,
+}
 
 impl Permit {
     /// Wraps the policy's identifier for the call.
     pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
+        Self {
+            id: id.into(),
+            record: None,
+        }
+    }
+
+    /// Adds what the journal should say about this decision, such as the
+    /// policy's digest and the rule that allowed the call. The record is
+    /// public: keep the policy's private state out of it.
+    #[must_use]
+    pub fn with_record(mut self, record: Value) -> Self {
+        self.record = Some(record);
+        self
     }
 
     /// The identifier the policy chose.
     #[must_use]
     pub fn id(&self) -> &str {
-        &self.0
+        &self.id
+    }
+
+    /// What the journal says about the decision, if anything.
+    #[must_use]
+    pub fn record(&self) -> Option<&Value> {
+        self.record.as_ref()
     }
 }
 
@@ -169,31 +190,40 @@ pub struct Denial {
     pub code: DenialCode,
     /// What the agent should know or do next.
     pub message: String,
+    /// What the journal should say about this decision, as for a
+    /// [`Permit`]. The agent does not see it.
+    pub record: Option<Value>,
 }
 
 impl Denial {
+    fn new(code: DenialCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            record: None,
+        }
+    }
+
     /// The policy forbids the call.
     pub fn denied(message: impl Into<String>) -> Self {
-        Self {
-            code: DenialCode::Denied,
-            message: message.into(),
-        }
+        Self::new(DenialCode::Denied, message)
     }
 
     /// The policy allows the call only after a person approves it.
     pub fn approval_required(message: impl Into<String>) -> Self {
-        Self {
-            code: DenialCode::ApprovalRequired,
-            message: message.into(),
-        }
+        Self::new(DenialCode::ApprovalRequired, message)
     }
 
     /// The policy could not decide, so the call does not run.
     pub fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            code: DenialCode::Unavailable,
-            message: message.into(),
-        }
+        Self::new(DenialCode::Unavailable, message)
+    }
+
+    /// Adds what the journal should say about this decision.
+    #[must_use]
+    pub fn with_record(mut self, record: Value) -> Self {
+        self.record = Some(record);
+        self
     }
 
     pub(super) fn into_outcome(self) -> Outcome {
@@ -264,16 +294,18 @@ pub(super) struct Permitted<'a> {
 }
 
 impl<'a> Permitted<'a> {
-    /// Asks the policy. A denial is the call's outcome.
-    pub(super) fn ask(policy: &'a dyn CallPolicy, call: GuardedCall<'a>) -> Result<Self, Outcome> {
-        match policy.before_call(&call) {
-            Ok(permit) => Ok(Self {
-                policy,
-                call,
-                permit: Some(permit),
-            }),
-            Err(denial) => Err(denial.into_outcome()),
-        }
+    /// Asks the policy.
+    pub(super) fn ask(policy: &'a dyn CallPolicy, call: GuardedCall<'a>) -> Result<Self, Denial> {
+        policy.before_call(&call).map(|permit| Self {
+            policy,
+            call,
+            permit: Some(permit),
+        })
+    }
+
+    /// What the journal says about the decision, if anything.
+    pub(super) fn record(&self) -> Option<&Value> {
+        self.permit.as_ref().and_then(Permit::record)
     }
 
     /// Tells the policy how the call ended.

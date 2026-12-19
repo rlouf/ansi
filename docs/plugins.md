@@ -238,6 +238,11 @@ With a guard:
   cancelled. An `after-call` hook can withhold a result from the agent, but
   not from the guard.
 
+* The journal names each decision. The call's `ansi.action.finished` event
+  carries `policy`, with the decision (`permitted` or one of the three codes)
+  and the record the guard chose to publish, such as the policy's digest and
+  the rule that spoke. The agent does not see the record.
+
 The interface is `CallGuard` and `CallPolicy` in
 [`ansi-host`](../crates/host/src/namespace/services/mcp/guard.rs).
 

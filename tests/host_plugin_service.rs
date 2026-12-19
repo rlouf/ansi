@@ -1436,7 +1436,8 @@ mod policies {
                 .unwrap()
                 .push(call.store.map(std::path::Path::to_path_buf));
             match query {
-                "deny" => Err(Denial::denied("Look the thread up first.")),
+                "deny" => Err(Denial::denied("Look the thread up first.")
+                    .with_record(json!({"policy": "v1", "rule": "search_threads.deny"}))),
                 "ask" => Err(Denial::approval_required("Search every mailbox?")),
                 "undecided" => Err(Denial::unavailable("An earlier call is unresolved.")),
                 _ => {
@@ -1445,7 +1446,8 @@ mod policies {
                     {
                         cancel.store(true, Ordering::SeqCst);
                     }
-                    Ok(Permit::new(format!("permit-{query}")))
+                    Ok(Permit::new(format!("permit-{query}"))
+                        .with_record(json!({"policy": "v1", "rule": call.tool})))
                 }
             }
         }
@@ -1569,6 +1571,76 @@ mod policies {
         assert_eq!(code, 0, "{stderr}");
         assert!(stdout.contains("18c4"), "{stdout}");
         assert_eq!(calls_received(&f), 1);
+    }
+
+    /// Sends a call through the action broker, as a session's shell does,
+    /// and returns what the journal keeps of how it ended.
+    fn journaled(fixture: &Fixture, query: &str) -> serde_json::Map<String, Value> {
+        let request = fixture.request(Source::Model, &[Permission::Read]);
+        let tools = fixture
+            .service()
+            .filesystem_tools(&request.grants, request.source)
+            .unwrap();
+        let ctx =
+            request
+                .tool_context
+                .with_caller(Some("liaison".into()), Some("rev".into()), None);
+        let broker = Arc::new(ansi::host::services::ActionBroker::new());
+        let id = ansi_ninep::ActionId::new("gmail", "search_threads").unwrap();
+        let admitted = broker
+            .submit(
+                &id,
+                Some("read"),
+                None,
+                &ctx,
+                &tools[0].operation,
+                None,
+                json!({"query": query}),
+            )
+            .unwrap();
+        let ansi_ninep::ActionOutcome::Admitted { invocation, .. } = admitted else {
+            panic!("the call was not admitted")
+        };
+        let journal =
+            ansi_dispatch::Dispatch::open(fixture._root.path().join("journal.sqlite")).unwrap();
+        let finished = format!("ansi.action.finished:{}", invocation.id());
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(event) = journal.get_event(&finished).unwrap() {
+                return event.payload;
+            }
+            assert!(std::time::Instant::now() < until, "the call did not end");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_journal_names_the_decision_and_the_guards_record_with_each_guarded_call() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow search_threads;\n", "");
+
+        let permitted = journaled(&f, "pilot");
+        assert_eq!(permitted["state"], "succeeded");
+        assert_eq!(
+            permitted["policy"],
+            json!({"decision": "permitted", "record": {"policy": "v1", "rule": "search_threads"}})
+        );
+
+        let denied = journaled(&f, "deny");
+        assert_eq!(denied["state"], "failed");
+        assert_eq!(
+            denied["policy"],
+            json!({"decision": "policy_denied", "record": {"policy": "v1", "rule": "search_threads.deny"}})
+        );
+
+        // A guard that publishes nothing still has its decision named.
+        let asked = journaled(&f, "ask");
+        assert_eq!(asked["policy"], json!({"decision": "approval_required"}));
+
+        // A call no policy governs says nothing about one.
+        let unguarded = Fixture::new();
+        unguarded.connect("remi@example.test");
+        assert!(journaled(&unguarded, "pilot").get("policy").is_none());
     }
 
     #[test]
