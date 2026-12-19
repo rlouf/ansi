@@ -1947,6 +1947,454 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
     assert!(stopped.status.success(), "{}", stderr_of(&stopped));
 }
 
+/// Makes a release whose runtime exits at start. Its `ansi` works as a
+/// client: the client runs from the built runtime under another name, and
+/// the runtime executable beside it is a script that refuses to serve.
+fn release_that_exits_at_start(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::create_dir_all(directory).unwrap();
+    let built = Path::new(env!("CARGO_BIN_EXE_ansi")).with_file_name("ansi-runtime");
+    let client = directory.join("ansi-runtime-real");
+    if fs::hard_link(&built, &client).is_err() {
+        fs::copy(&built, &client).unwrap();
+    }
+    let scripts = [
+        (
+            "ansi-runtime",
+            "#!/bin/sh\ncase \"$1\" in\n  __shell-host|serve) echo 'this release cannot start' >&2; exit 3 ;;\nesac\nexec \"$(dirname \"$0\")/ansi-runtime-real\" \"$@\"\n",
+        ),
+        (
+            "ansi",
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/ansi-runtime\" local-cli \"$0\" \"$@\"\n",
+        ),
+    ];
+    for (name, script) in scripts {
+        let path = directory.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    directory.join("ansi")
+}
+
+/// The releases of one workspace, for the tests that start more than one.
+struct Releases<'a> {
+    workspace: &'a Workspace,
+    paths: ansi_host::runtime_services::RuntimePaths,
+}
+
+impl<'a> Releases<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        let database = workspace.home.path().join(".ansi/ansi.sqlite");
+        let paths = ansi_host::runtime_services::RuntimePaths::for_database(database).unwrap();
+        Self { workspace, paths }
+    }
+
+    fn this_build() -> &'static Path {
+        Path::new(env!("CARGO_BIN_EXE_ansi"))
+    }
+
+    fn run(&self, ansi: &Path, arguments: &[&str]) -> std::process::Output {
+        self.workspace
+            .command_of(ansi)
+            .args(arguments)
+            .output()
+            .unwrap()
+    }
+
+    fn list(&self) -> ansi_host::runtime_services::ReleaseList {
+        ansi_host::runtime_services::ReleaseList::read(&self.paths)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn status(&self, ansi: &Path) -> String {
+        stdout_of(&self.run(ansi, &["runtime", "status"]))
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.paths.log()).unwrap_or_default()
+    }
+
+    /// Starts a detached runtime of the release, as a client does.
+    fn start(&self, ansi: &Path) {
+        let mut runtime = self
+            .workspace
+            .command_of(ansi)
+            .arg("__shell-host")
+            .arg(self.workspace.path())
+            .arg(self.paths.dispatch())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::spawn(move || runtime.wait().unwrap());
+        poll_until(
+            Duration::from_secs(10),
+            "the runtime reports running",
+            || {
+                self.run(ansi, &["runtime", "status"])
+                    .status
+                    .success()
+                    .then_some(())
+            },
+        );
+    }
+
+    fn stop(&self, ansi: &Path) {
+        let stopped = self.run(ansi, &["runtime", "stop"]);
+        assert!(stopped.status.success(), "{}", stderr_of(&stopped));
+    }
+
+    /// Ends the runtime that serves the store without a clean stop.
+    fn kill(&self, ansi: &Path) {
+        let status = self.run(ansi, &["runtime", "status", "--json"]);
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let pid = status["pid"].as_u64().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-9", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        poll_until(
+            Duration::from_secs(10),
+            "the killed runtime is gone",
+            || {
+                let status = self.run(ansi, &["runtime", "status", "--json"]);
+                let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+                (status["status"] != "running").then_some(())
+            },
+        );
+    }
+
+    /// Runs one prompt and returns the answer. A client starts a runtime
+    /// when none serves the store.
+    fn ask(&self, ansi: &Path, prompt: &str) -> String {
+        let answer = self.run(ansi, &[prompt]);
+        assert!(answer.status.success(), "{}", stderr_of(&answer));
+        stdout_of(&answer)
+    }
+}
+
+#[test]
+fn a_release_that_exits_at_start_goes_back_and_fails_its_trial_at_the_third_start() {
+    let server = FakeServer::new(vec![
+        assistant_stream("First answer."),
+        assistant_stream("Second answer."),
+        assistant_stream("Third answer."),
+        assistant_stream("Fourth answer."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let broken = release_that_exits_at_start(&directory.path().join("x"));
+    let broken = broken.as_path();
+    let version = env!("CARGO_PKG_VERSION");
+    let refusals = || releases.log().matches("this release cannot start").count();
+
+    releases.start(Releases::this_build());
+    let permanent = releases.list().permanent().unwrap().clone();
+
+    // A person restarts with the broken release. It exits at start, and the
+    // permanent release serves the store.
+    let restart = releases.run(broken, &["runtime", "restart"]);
+    assert_eq!(restart.status.code(), Some(1), "{}", stderr_of(&restart));
+    assert!(
+        stdout_of(&restart).contains(&format!(
+            "This executable does not serve the store. The permanent release {version} ({}) serves it.\nCause: job runtime startup failed (exit status: 3)",
+            permanent.short_digest()
+        )),
+        "{}",
+        stdout_of(&restart)
+    );
+    assert!(
+        stderr_of(&restart).contains("does not serve the store: job runtime startup failed"),
+        "{}",
+        stderr_of(&restart)
+    );
+    let list = releases.list();
+    assert_eq!(list.permanent, Some(permanent.digest.clone()));
+    assert_eq!(
+        (list.failures.len(), list.trial.clone(), list.failed.clone()),
+        (1, None, None)
+    );
+    let broken_digest = list.failures[0].digest.clone();
+    assert_ne!(broken_digest, permanent.digest);
+    assert!(
+        releases.log().contains("The permanent release"),
+        "{}",
+        releases.log()
+    );
+    assert_eq!(refusals(), 1);
+
+    // The sessions continue on the permanent release.
+    assert_eq!(releases.ask(broken, "first question"), "First answer.\n");
+
+    // The runtime stops, and a client of the broken release starts it again:
+    // the second failed start, and the permanent release serves again.
+    releases.stop(broken);
+    assert_eq!(releases.ask(broken, "second question"), "Second answer.\n");
+    assert_eq!(releases.list().failures.len(), 2);
+    let status = releases.status(broken);
+    assert!(
+        status.contains(&format!(
+            "Failed starts: 2 of release {} in the last 10 minutes. Last cause: job runtime startup failed",
+            &broken_digest[..12]
+        )),
+        "{status}"
+    );
+
+    // The third failed start in ten minutes: the release fails its trial.
+    releases.stop(broken);
+    assert_eq!(releases.ask(broken, "third question"), "Third answer.\n");
+    let list = releases.list();
+    let failed = list.failed.clone().unwrap();
+    assert_eq!(
+        (failed.digest.as_str(), failed.ansi_version.as_str()),
+        (broken_digest.as_str(), version)
+    );
+    assert!(
+        failed.cause.starts_with("3 starts failed in 10 minutes"),
+        "{}",
+        failed.cause
+    );
+    assert_eq!(list.failures, vec![]);
+    assert_eq!(refusals(), 3);
+    let status = releases.status(broken);
+    assert!(
+        status.contains(&format!(
+            "Failed release: {version} ({}). It does not start again until a restart with it.",
+            &broken_digest[..12]
+        )),
+        "{status}"
+    );
+
+    // The failed release does not start again: its runtime is not run.
+    releases.stop(broken);
+    assert_eq!(releases.ask(broken, "fourth question"), "Fourth answer.\n");
+    assert_eq!(refusals(), 3);
+    assert_eq!(releases.list().permanent, Some(permanent.digest.clone()));
+    server.finish(4);
+
+    // A person restarts with it again: that is a new attempt.
+    let again = releases.run(broken, &["runtime", "restart"]);
+    assert_eq!(again.status.code(), Some(1), "{}", stderr_of(&again));
+    assert_eq!(refusals(), 4);
+    let list = releases.list();
+    assert_eq!((list.failures.len(), list.failed), (1, None));
+    releases.stop(broken);
+}
+
+#[test]
+fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() {
+    let server = FakeServer::new(vec![
+        assistant_stream("After the kill."),
+        assistant_stream("After the failure."),
+    ]);
+    let workspace = Workspace::new(&server);
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+
+    releases.start(Releases::this_build());
+    let permanent = releases.list().permanent().unwrap().clone();
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    let digest_b = releases.list().trial.unwrap().digest;
+
+    // The runtime on trial ends without a clean stop. The start that
+    // follows uses the permanent release, and the session gets its answer.
+    releases.kill(release_b);
+    assert_eq!(releases.ask(release_b, "a question"), "After the kill.\n");
+    let list = releases.list();
+    assert_eq!(list.permanent, Some(permanent.digest.clone()));
+    assert_eq!(list.trial, None);
+    assert_eq!(list.failures.len(), 1);
+    assert_eq!(
+        (
+            list.failures[0].digest.as_str(),
+            list.failures[0].cause.as_str()
+        ),
+        (
+            digest_b.as_str(),
+            "the start before did not end with a clean stop"
+        )
+    );
+    let log = releases.log();
+    assert!(
+        log.contains(
+            "This release does not serve the store: the start before did not end with a clean stop"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("Starting the permanent release"), "{log}");
+
+    // A person restarts with release B: a new trial. Then the runtime
+    // cannot read its counters, and its check records that.
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    assert_eq!(releases.list().failures, vec![]);
+    let connection = rusqlite::Connection::open(releases.paths.dispatch()).unwrap();
+    connection
+        .execute(
+            "ALTER TABLE queue_items RENAME TO unavailable_queue_items",
+            [],
+        )
+        .unwrap();
+    let unhealthy = poll_until(
+        Duration::from_secs(20),
+        "the release on trial records that it is not healthy",
+        || releases.list().trial.and_then(|trial| trial.unhealthy),
+    );
+    connection
+        .execute(
+            "ALTER TABLE unavailable_queue_items RENAME TO queue_items",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let status = releases.status(release_b);
+    assert!(
+        status.contains(&format!(
+            "not healthy: {unhealthy}. Its next start uses the permanent release"
+        )),
+        "{status}"
+    );
+
+    // A clean stop does not make it healthy. Its next start goes back, and
+    // it did not become permanent.
+    releases.stop(release_b);
+    assert_eq!(
+        releases.ask(release_b, "another question"),
+        "After the failure.\n"
+    );
+    let list = releases.list();
+    assert_eq!(list.permanent, Some(permanent.digest.clone()));
+    assert_eq!(list.failures.len(), 1);
+    assert_eq!(list.failures[0].cause, unhealthy);
+    server.finish(2);
+    releases.stop(release_b);
+}
+
+#[test]
+fn runtime_serve_becomes_the_permanent_release_when_its_release_goes_back() {
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+
+    releases.start(Releases::this_build());
+    let permanent = releases.list().permanent().unwrap().clone();
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    releases.kill(release_b);
+
+    // A service manager starts `runtime serve` of release B again. The
+    // process it watches becomes the permanent release.
+    let served = workspace
+        .command_of(release_b)
+        .args(["runtime", "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = poll_until(
+        Duration::from_secs(10),
+        "the runtime reports running",
+        || {
+            let status = releases.run(release_b, &["runtime", "status", "--json"]);
+            status
+                .status
+                .success()
+                .then(|| serde_json::from_slice::<Value>(&status.stdout).unwrap())
+        },
+    );
+    assert_eq!(status["pid"], served.id());
+    let list = releases.list();
+    assert_eq!(list.permanent, Some(permanent.digest.clone()));
+    assert_eq!((list.trial.clone(), list.failures.len()), (None, 1));
+    let kept = fs::canonicalize(list.permanent().unwrap().kept.clone().unwrap()).unwrap();
+    assert_eq!(
+        fs::canonicalize(&list.permanent().unwrap().executables[0].path).unwrap(),
+        kept.join("ansi-runtime")
+    );
+
+    releases.stop(release_b);
+    let output = served.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("This release does not serve the store"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn the_permanent_release_does_not_serve_a_store_above_its_journal_level() {
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+    let version = env!("CARGO_PKG_VERSION");
+
+    releases.start(Releases::this_build());
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    releases.stop(release_b);
+
+    // The release on trial raised the journal level of the store. Here a
+    // release entry with a higher level stands for that.
+    let level = ansi_dispatch::JOURNAL_LEVEL + 1;
+    {
+        let mut dispatch = ansi_dispatch::Dispatch::open(releases.paths.dispatch()).unwrap();
+        let newer = ansi_dispatch::Release {
+            journal_level: level,
+            ..ansi_dispatch::Release::current()
+        };
+        dispatch.record_release(&newer, 1).unwrap();
+    }
+
+    // The release on trial then fails at start. The permanent release
+    // cannot read the store, so nothing serves it, and the person is told.
+    let started = workspace
+        .command_of(release_b)
+        .arg("__shell-host")
+        .arg(workspace.path())
+        .arg(releases.paths.dispatch())
+        .output()
+        .unwrap();
+    assert!(!started.status.success());
+    let asked = releases.run(release_b, &["a question"]);
+    assert!(!asked.status.success());
+    let refusal = format!(
+        "the store is at journal level {level}; the permanent release {version} reads up to level {}",
+        ansi_dispatch::JOURNAL_LEVEL
+    );
+    assert!(
+        stderr_of(&asked).contains(&format!("The permanent release cannot serve it: {refusal}")),
+        "{}",
+        stderr_of(&asked)
+    );
+    let status = releases.run(release_b, &["runtime", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+    let status = stdout_of(&status);
+    assert!(status.starts_with("Runtime: stopped\n"), "{status}");
+    assert!(
+        status.contains(&format!("Go back: not possible. {refusal}\n")),
+        "{status}"
+    );
+    assert!(status.contains("Failed starts: "), "{status}");
+    let json = releases.run(release_b, &["runtime", "status", "--json"]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["go_back_refusal"], refusal.as_str());
+}
+
 #[test]
 fn restart_check_reports_the_effect_and_changes_nothing() {
     let workspace = Workspace::without_model();

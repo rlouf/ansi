@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::RuntimeHealth;
 use crate::runtime_services::{
-    ReleaseList, RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase,
+    GoBack, ReleaseList, ReleaseStore, RuntimeLease, RuntimeMetadata, RuntimePaths, RuntimePhase,
+    permanent_runtime, record_failed_start, release_digest_at,
 };
 use crate::{ActiveProjectStatus, RootClient, RuntimeStatus};
 
@@ -94,6 +95,10 @@ pub struct StatusReport {
     /// The permanent release and the previous release of the store, when a
     /// durable runtime has served it.
     pub releases: Option<ReleaseList>,
+    /// Why the permanent release cannot serve the store in the place of a
+    /// release that failed. Looked at only when no runtime runs and a start
+    /// of a release on trial failed.
+    pub go_back_refusal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +126,7 @@ impl StatusReport {
             health: None,
             runtime_error: None,
             releases: ReleaseList::read(paths).ok().flatten(),
+            go_back_refusal: None,
         }
     }
 
@@ -145,6 +151,7 @@ impl StatusReport {
             health: None,
             runtime_error: None,
             releases: ReleaseList::read(paths).ok().flatten(),
+            go_back_refusal: None,
         }
     }
 
@@ -263,16 +270,26 @@ pub fn ensure_runtime_with_exe(
 ) -> Result<PathBuf, String> {
     let paths = RuntimePaths::for_database(database).map_err(|error| error.to_string())?;
     fs::create_dir_all(paths.state_dir()).map_err(|error| error.to_string())?;
+    let mut executable = executable.to_path_buf();
+    // Set when the permanent release starts in the place of `executable`.
+    let mut gone_back: Option<GoBack> = None;
+    let mut spawned_at_ms = 0;
     let mut child = None;
-    let deadline = std::time::Instant::now() + RUNTIME_START_TIMEOUT;
+    let mut deadline = std::time::Instant::now() + RUNTIME_START_TIMEOUT;
     loop {
         if child.is_none() && !lease_is_held(&paths)? {
+            if gone_back.is_none()
+                && let Some(permanent) = permanent_in_place_of_failed(&paths, &executable)?
+            {
+                executable.clone_from(&permanent.runtime);
+                gone_back = Some(permanent);
+            }
             let log = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(paths.log())
                 .map_err(|error| error.to_string())?;
-            let mut command = std::process::Command::new(executable);
+            let mut command = std::process::Command::new(&executable);
             command
                 .arg("__shell-host")
                 .arg(workspace)
@@ -281,6 +298,12 @@ pub fn ensure_runtime_with_exe(
                 .stdout(log.try_clone().map_err(|error| error.to_string())?)
                 .stderr(log);
             configure_child(&mut command);
+            if let Some(permanent) = &gone_back {
+                for (variable, path) in permanent.vm_environment() {
+                    command.env(variable, path);
+                }
+            }
+            spawned_at_ms = now_ms();
             child = Some(command.spawn().map_err(|error| error.to_string())?);
         }
         if lease_is_held(&paths)?
@@ -302,10 +325,23 @@ pub fn ensure_runtime_with_exe(
             && let Some(status) = spawned.try_wait().map_err(|error| error.to_string())?
         {
             if !status.success() {
-                return Err(format!(
+                let failure = format!(
                     "job runtime startup failed ({status}); see {}",
                     paths.log().display()
-                ));
+                );
+                // A release that is not the permanent release of the store
+                // has one to go back to. The permanent release has none.
+                if gone_back.is_some() {
+                    return Err(failure);
+                }
+                let Some(permanent) =
+                    permanent_after_failed_start(&paths, &executable, &failure, spawned_at_ms)?
+                else {
+                    return Err(failure);
+                };
+                executable.clone_from(&permanent.runtime);
+                gone_back = Some(permanent);
+                deadline = std::time::Instant::now() + RUNTIME_START_TIMEOUT;
             }
             // The child exited cleanly (e.g., it yielded to a concurrent starter
             // or a transient lease probe); clear the handle so the loop can
@@ -320,6 +356,89 @@ pub fn ensure_runtime_with_exe(
         }
         std::thread::sleep(RUNTIME_START_POLL);
     }
+}
+
+/// Returns the permanent release when the release at `executable` failed its
+/// trial on this store: a failed release does not start again. The digest
+/// of the executables is computed only when the list names a failed release.
+fn permanent_in_place_of_failed(
+    paths: &RuntimePaths,
+    executable: &Path,
+) -> Result<Option<GoBack>, String> {
+    let Ok(Some(list)) = ReleaseList::read(paths) else {
+        return Ok(None);
+    };
+    let Some(failed) = &list.failed else {
+        return Ok(None);
+    };
+    if release_digest_at(executable).ok().as_ref() != Some(&failed.digest) {
+        return Ok(None);
+    }
+    let cause = format!("it failed its trial: {}", failed.cause);
+    go_back(paths, &failed.digest, &cause).map(Some)
+}
+
+/// Records that the runtime at `executable` exited before it was ready, and
+/// returns the permanent release when the store has one to go back to.
+fn permanent_after_failed_start(
+    paths: &RuntimePaths,
+    executable: &Path,
+    failure: &str,
+    spawned_at_ms: i64,
+) -> Result<Option<GoBack>, String> {
+    let (Ok(store), Ok(digest)) = (ReleaseStore::for_user(), release_digest_at(executable)) else {
+        return Ok(None);
+    };
+    let candidate = record_failed_start(
+        paths,
+        &store,
+        &digest,
+        env!("CARGO_PKG_VERSION"),
+        failure,
+        spawned_at_ms,
+        now_ms(),
+    );
+    if !matches!(candidate, Ok(true)) {
+        return Ok(None);
+    }
+    go_back(paths, &digest, failure).map(Some)
+}
+
+/// Checks the permanent release and says, on standard error and in the
+/// runtime log, that it serves the store in the place of another release.
+fn go_back(paths: &RuntimePaths, digest: &str, cause: &str) -> Result<GoBack, String> {
+    let short = digest.get(..12).unwrap_or(digest);
+    let permanent = ReleaseStore::for_user()
+        .map_err(|error| error.to_string())
+        .and_then(|store| permanent_runtime(paths, &store).map_err(|error| error.to_string()))
+        .map_err(|refusal| {
+            format!(
+                "release {short} does not serve the store: {cause}\nThe permanent release cannot serve it: {refusal}"
+            )
+        })?;
+    let message = format!(
+        "release {short} does not serve the store: {cause}\nThe permanent release {} ({}) serves it.",
+        permanent.record.ansi_version,
+        permanent.record.short_digest()
+    );
+    eprintln!("ansi: {message}");
+    if let Ok(mut log) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log())
+    {
+        use std::io::Write as _;
+        let _written = writeln!(log, "{message}");
+    }
+    Ok(permanent)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Reads the `status` file of the runtime serving `socket` and verifies it
@@ -447,6 +566,15 @@ async fn probe_runtime_with_status(
 pub async fn status_report(paths: &RuntimePaths) -> StatusReport {
     let (mut report, status) = probe_runtime_with_status(paths).await;
     if report.status != DaemonStatus::Running {
+        let start_failed = report
+            .releases
+            .as_ref()
+            .is_some_and(|list| list.failed.is_some() || !list.failures.is_empty());
+        if start_failed && let Ok(store) = ReleaseStore::for_user() {
+            report.go_back_refusal = permanent_runtime(paths, &store)
+                .err()
+                .map(|refusal| refusal.to_string());
+        }
         return report;
     }
     let Some(status) = status else {
