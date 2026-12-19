@@ -77,7 +77,7 @@ Global flags accepted before subcommands:
 | `ansi runtime status` | Report whether a runtime is active, its ansi version and what it is running |
 | `ansi runtime reload [--json]` | Hot-reload declared agents, event schemas, and schedules without restarting |
 | `ansi runtime stop` | Stop the active runtime (and its VM) |
-| `ansi runtime restart` | Restart an active runtime (apply upgrades or VM setting changes) |
+| `ansi runtime restart [--within DURATION \| --now]` | Restart an active runtime at a turn boundary (apply upgrades or VM setting changes) |
 | `ansi runtime restart --check [--json]` | Report what a restart with this executable would do, and change nothing |
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
@@ -90,11 +90,21 @@ Global flags accepted before subcommands:
 | `ansi acp` | Serve the Agent Client Protocol (ACP v1) over stdio for editors/TUIs |
 | `ansi completions <SHELL>` | Generate shell completions (`zsh`, `bash`, `fish`, `powershell`, `elvish`) |
 
+`ansi runtime restart` first waits for the turns that run to reach a turn
+boundary. While it waits, the runtime starts no new turn, except a delegated
+turn whose parent turn runs; queued work runs after the restart, one time. A
+parked session does not delay a restart. `--within` sets the limit of the wait
+as a whole number and a unit, such as `30s`, `10m` or `1h`. The default is
+`5m`. After the limit, the turns that still run are interrupted and are not
+run again. `--now` does not wait. `ansi runtime status` shows `Draining` while
+the runtime holds turns back. If the restart never comes, the runtime starts
+turns again by itself.
+
 `ansi runtime restart --check` reads the store and asks the runtime for its
 status. It shows the release that serves the store and the release of this
 executable, whether this executable builds the projections again, the journal
 level before and after, whether the release that served the store can open it
-again, and the turns a restart would interrupt. It exits with code 1 when this
+again, and the turns a restart waits for. It exits with code 1 when this
 executable cannot open the store, and gives the cause.
 
 `ansi runtime status` reports `degraded` and exits with code 1 when background

@@ -42,6 +42,10 @@ pub struct RuntimeStatus {
     /// Reports whether background schedules and event routing are active.
     #[serde(default)]
     pub serving_background: bool,
+    /// Reports whether the runtime is draining: it starts no new turn, except
+    /// a delegated turn whose parent turn runs.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 /// Keeps maintenance failures observable when the database cannot answer status queries.

@@ -763,6 +763,36 @@ impl Runtime {
             .encode()
     }
 
+    /// Holds new turns back for `for_ms`, so that the turns that run can
+    /// reach their boundary before a restart.
+    ///
+    /// During a drain the runtime starts no new turn, except a delegated
+    /// turn whose parent turn runs. Queued work stays queued. The drain ends
+    /// by itself after `for_ms`, so a restart that never comes cannot hold
+    /// the runtime. A drain is not durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn drain(&self, for_ms: i64) -> Result<(), RuntimeError> {
+        self.request(|reply| RuntimeCommand::Drain {
+            for_ms: Some(for_ms),
+            reply,
+        })
+    }
+
+    /// Ends a drain before its end time and starts the held turns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the actor is not running.
+    pub fn resume(&self) -> Result<(), RuntimeError> {
+        self.request(|reply| RuntimeCommand::Drain {
+            for_ms: None,
+            reply,
+        })
+    }
+
     /// Returns durable queue and timer state.
     pub fn status(&self) -> Result<RuntimeStatus, RuntimeError> {
         self.request(|reply| RuntimeCommand::Status { reply })

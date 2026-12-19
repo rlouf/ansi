@@ -55,6 +55,6 @@ ansi show builds --turn 1
 
 The answer should identify **10**. If the agent skipped Bash, run `ansi send builds 'Run cat /workspace/builds in Bash.'` and try the handoff again. To stop active work, use `ansi cancel builds`.
 
-The host does no work while asleep or shut down. After a runtime restart, the journal retains the session, while a live Bash process and its variables can be lost. Check `ansi runtime status`, `ansi ls` and the last turn before repeating any command that changes files.
+The host does no work while asleep or shut down. After a runtime restart, the journal retains the session, while a live Bash process and its variables can be lost. `ansi runtime restart` waits for the turns that run to reach a turn boundary, for five minutes unless `--within` sets another limit, so it cuts a command only when the limit passes or you pass `--now`. Check `ansi runtime status`, `ansi ls` and the last turn before repeating any command that changes files.
 
 See [Close the terminal](../book.md#close-the-terminal), [Borrow the shell](../book.md#borrow-the-shell) and [background sessions and live steering](../sessions-and-workflows.md#background-sessions--live-steering).

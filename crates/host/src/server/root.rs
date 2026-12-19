@@ -209,7 +209,9 @@ impl View for Status {
 
 /// `ctl`: the runtime's own controls, one per line: `{"op":"serve"}` loads
 /// the workspace's agents and serves them, `{"op":"reload"}` loads them for
-/// future ingress, `{"op":"shutdown"}` stops the host once the reply is out.
+/// future ingress, `{"op":"drain","for_ms":N}` holds new turns back for N
+/// milliseconds so running turns can reach their boundary, `{"op":"resume"}`
+/// ends a drain, `{"op":"shutdown"}` stops the host once the reply is out.
 struct Ctl {
     state: Arc<ApplicationState>,
     shutdown: Shutdown,
@@ -221,6 +223,20 @@ impl Control for Ctl {
         let reply = match request.get("op").and_then(Value::as_str) {
             Some("serve") => self.state.serve_workspace().map_err(io::Error::other)?,
             Some("reload") => self.state.reload_project().map_err(io::Error::other)?,
+            Some("drain") => {
+                let for_ms = request
+                    .get("for_ms")
+                    .and_then(Value::as_i64)
+                    .filter(|for_ms| *for_ms >= 0)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "drain needs for_ms, a count of milliseconds",
+                        )
+                    })?;
+                self.state.drain(for_ms).map_err(io::Error::other)?
+            }
+            Some("resume") => self.state.resume().map_err(io::Error::other)?,
             Some("shutdown") => {
                 (self.shutdown)();
                 json!({"stopping": true})
@@ -228,7 +244,7 @@ impl Control for Ctl {
             _other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "op must be serve, reload, or shutdown",
+                    "op must be serve, reload, drain, resume, or shutdown",
                 ));
             }
         };

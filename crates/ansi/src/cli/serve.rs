@@ -11,8 +11,8 @@ use super::args::SharedArgs;
 use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
 use ansi_frontend::runtime_services::RuntimePaths;
 use ansi_frontend::{
-    DaemonStatus, ReloadReport, StatusReport, ensure_runtime, probe_runtime, reload_runtime,
-    runtime_command, status_report, stop_runtime,
+    DaemonStatus, DrainOutcome, ReloadReport, StatusReport, drain_runtime, ensure_runtime,
+    probe_runtime, reload_runtime, runtime_command, status_report, stop_runtime,
 };
 
 pub(super) use ansi_cli::cli::serve::*;
@@ -79,7 +79,7 @@ pub(super) fn run_reload(shared: SharedArgs, format: OutputFormat) -> Result<u8,
     Ok(0)
 }
 
-pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
+pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
     let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(probe_runtime(&paths).await) })?;
     match report.status {
@@ -99,6 +99,38 @@ pub(super) fn run_restart(shared: SharedArgs) -> Result<u8, CliError> {
     let workspace = report
         .project_root
         .ok_or_else(|| session_backend_error("runtime metadata has no workspace".to_owned()))?;
+    if !args.now {
+        // Let the turns that run reach a turn boundary. The runtime holds new
+        // turns back meanwhile, so the wait cannot grow.
+        // The count is only for the message. A runtime whose status this
+        // executable cannot read still restarts, as an upgrade needs.
+        let running = block_on(async { Ok(status_report(&paths).await) })?
+            .runtime
+            .map_or(0, |runtime| runtime.active_agents);
+        if running > 0 {
+            println!(
+                "Waiting for {running} running {} to reach a turn boundary (limit {}).",
+                plural(running),
+                wait_text(args.within)
+            );
+        }
+        let outcome = block_on(async {
+            drain_runtime(&paths, args.within)
+                .await
+                .map_err(session_backend_error)
+        })?;
+        match outcome {
+            DrainOutcome::Drained => {}
+            DrainOutcome::TimedOut { turns_running } => println!(
+                "The limit passed. Interrupting {turns_running} {} that still {}.",
+                plural(turns_running),
+                if turns_running == 1 { "runs" } else { "run" }
+            ),
+            DrainOutcome::Unsupported => println!(
+                "The runtime that runs cannot wait for a turn boundary. Interrupting its turns."
+            ),
+        }
+    }
     block_on(async {
         stop_runtime(&paths).await.map_err(session_backend_error)?;
         println!("Runtime is stopped.");
@@ -260,7 +292,7 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
     if let Some(work) = &check.work {
         writeln!(
             stdout,
-            "Turns that run: {}. A restart interrupts them.",
+            "Turns that run: {}. A restart waits for them, up to its limit.",
             work.turns_running
         )?;
         writeln!(
@@ -274,6 +306,22 @@ fn print_restart_check(check: &RestartCheck) -> Result<(), CliError> {
     }
     writeln!(stdout, "Result: this executable can serve the store.")?;
     Ok(())
+}
+
+fn plural(turns: usize) -> &'static str {
+    if turns == 1 { "turn" } else { "turns" }
+}
+
+/// Prints a wait the way `--within` takes it.
+fn wait_text(wait: std::time::Duration) -> String {
+    let seconds = wait.as_secs();
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn runtime_paths(shared: &SharedArgs) -> Result<RuntimePaths, CliError> {
@@ -326,6 +374,12 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             "Agents running: {} of {}",
             runtime.active_agents, runtime.agent_capacity
         )?;
+        if runtime.draining {
+            writeln!(
+                stdout,
+                "Draining: no new turn starts until a restart or the end of the drain"
+            )?;
+        }
         for (status, count) in &runtime.queue {
             writeln!(stdout, "  queue {status}: {count}")?;
         }

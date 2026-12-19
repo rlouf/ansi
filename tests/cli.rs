@@ -2192,6 +2192,128 @@ fn daemon_restart_marks_unknown_child_effects_interrupted_without_replaying_them
 
 #[test]
 #[cfg(unix)]
+fn a_restart_waits_for_a_running_command_and_a_restart_now_interrupts_it() {
+    for now in [false, true] {
+        // The turn that is cut never asks the model for its last answer.
+        let mut responses = vec![tool_call_stream(
+            "slow-command",
+            "bash",
+            json!({"command": "printf started > started; sleep 3; printf done > finished"}),
+        )];
+        if !now {
+            responses.push(assistant_stream("FINISHED"));
+        }
+        let server = FakeServer::new(responses);
+        let workspace = Workspace::new(&server);
+        workspace.init_git();
+        let mut terminal = terminal_fixture::ScriptTerminal::new(&workspace, "zsh");
+        let offset = terminal.send(b"source \"$HOME/shell-fixture.zsh\"; ansi 'perform this job' & printf '\\nSLOW_JOB_LAUNCHED\\n'\n");
+        terminal.until(b"\r\nSLOW_JOB_LAUNCHED\r\n", offset);
+        server
+            .requests
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let before: Value =
+            serde_json::from_slice(&child_request(&workspace, json!({"action": "list"})).stdout)
+                .unwrap();
+        let before = child_sessions(before);
+        let child = before[0]["id"].as_str().unwrap().to_owned();
+        let directory =
+            Path::new(before[0]["workspace"]["directory"].as_str().unwrap()).to_path_buf();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !directory.join("started").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let arguments: &[&str] = if now {
+            &["runtime", "restart", "--now"]
+        } else {
+            &["runtime", "restart", "--within", "30s"]
+        };
+        let restart = workspace.command().args(arguments).output().unwrap();
+        assert!(restart.status.success(), "{}", stderr_of(&restart));
+        let restarted = stdout_of(&restart);
+        assert!(restarted.contains("Runtime restarted with"), "{restarted}");
+
+        let after: Value =
+            serde_json::from_slice(&child_request(&workspace, json!({"action": "list"})).stdout)
+                .unwrap();
+        let after = child_sessions(after);
+        if now {
+            // The restart did not wait. The command was cut and is not run again.
+            assert!(!restarted.contains("Waiting for"), "{restarted}");
+            assert_ne!(after[0]["status"], "completed");
+            assert_ne!(after[0]["status"], "running");
+            thread::sleep(Duration::from_secs(4));
+            assert!(!directory.join("finished").exists());
+            server.finish(0);
+        } else {
+            // The restart waited for the turn boundary. The command ran to
+            // its end, and the turn finished with its result in the journal.
+            assert!(
+                restarted
+                    .contains("Waiting for 1 running turn to reach a turn boundary (limit 30s)."),
+                "{restarted}"
+            );
+            assert!(!restarted.contains("Interrupting"), "{restarted}");
+            assert_eq!(
+                fs::read_to_string(directory.join("finished")).unwrap(),
+                "done"
+            );
+            assert_eq!(after[0]["status"], "completed");
+            let waited = workspace.command().args(["wait", &child]).output().unwrap();
+            assert!(waited.status.success(), "{}", stderr_of(&waited));
+            assert!(
+                stdout_of(&waited).contains("FINISHED"),
+                "{}",
+                stdout_of(&waited)
+            );
+            server.finish(1);
+        }
+        let stop = workspace
+            .command()
+            .args(["runtime", "stop"])
+            .output()
+            .unwrap();
+        assert!(stop.status.success(), "{}", stderr_of(&stop));
+    }
+}
+
+#[test]
+fn restart_wait_flags_are_checked_before_anything_stops() {
+    let workspace = Workspace::without_model();
+    for refused in [
+        &["runtime", "restart", "--within", "10"][..],
+        &["runtime", "restart", "--within", "5d"],
+        &["runtime", "restart", "--now", "--within", "1m"],
+        &["runtime", "restart", "--check", "--now"],
+        &["runtime", "restart", "--check", "--within", "1m"],
+    ] {
+        let output = workspace.command().args(refused).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{refused:?}: {}",
+            stderr_of(&output)
+        );
+    }
+    for accepted in [
+        &["runtime", "restart", "--within", "0s"][..],
+        &["runtime", "restart", "--now"],
+    ] {
+        let output = workspace.command().args(accepted).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{accepted:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(stdout_of(&output).contains("no restart needed"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn followups_keep_the_same_child_workspace_and_repeated_waits_do_not_duplicate_joins() {
     let server = FakeServer::new(vec![assistant_stream("FIRST"), assistant_stream("SECOND")]);
     let workspace = Workspace::new(&server);

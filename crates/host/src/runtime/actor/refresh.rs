@@ -43,7 +43,15 @@ fn fill_agent_lane(
         return Ok(false);
     };
     let mut claimed = false;
-    let mut lane = QueueLane::Interactive;
+    // A drain holds every new turn back, with one exception: a delegated
+    // turn whose parent turn runs. That parent cannot reach its turn boundary
+    // without its child, so a drain that held the child could never end.
+    let draining = is_draining(state)?;
+    let mut lane = if draining {
+        QueueLane::Delegated
+    } else {
+        QueueLane::Interactive
+    };
     loop {
         let (active, capacity) = match lane {
             QueueLane::Interactive => (
@@ -65,17 +73,20 @@ fn fill_agent_lane(
                 lane = QueueLane::Delegated;
                 continue;
             }
-            if lane == QueueLane::Delegated {
+            if lane == QueueLane::Delegated && !draining {
                 lane = QueueLane::Background;
                 continue;
             }
             break;
         }
-        let excluded_sessions = if lane == QueueLane::Delegated {
+        let mut excluded_sessions = if lane == QueueLane::Delegated {
             saturated_delegated_sessions(dispatch, state)?
         } else {
             BTreeSet::new()
         };
+        if draining {
+            excluded_sessions.extend(children_without_a_running_parent(dispatch, state)?);
+        }
         let now_ms = current_time_ms()?;
         let token = ClaimToken::new(next_event_id("claim")).map_err(|error| {
             RuntimeError::new(format!("cannot create native agent claim: {error}"))
@@ -93,7 +104,7 @@ fn fill_agent_lane(
                 lane = QueueLane::Delegated;
                 continue;
             }
-            if lane == QueueLane::Delegated {
+            if lane == QueueLane::Delegated && !draining {
                 lane = QueueLane::Background;
                 continue;
             }
@@ -181,6 +192,33 @@ fn fill_agent_lane(
         });
     }
     Ok(claimed)
+}
+
+/// Whether a drain is in force. A drain whose end time has passed is over:
+/// the restart it waited for did not come, so the held turns start again.
+pub(super) fn is_draining(state: &mut ActorState) -> Result<bool, RuntimeError> {
+    let Some(until_ms) = state.drain_until_ms else {
+        return Ok(false);
+    };
+    if current_time_ms()? >= until_ms {
+        state.drain_until_ms = None;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The delegated sessions whose parent has no turn running. During a drain
+/// their turns stay queued: nothing that runs is waiting for them.
+fn children_without_a_running_parent(
+    dispatch: &Dispatch,
+    state: &ActorState,
+) -> Result<BTreeSet<String>, RuntimeError> {
+    Ok(state
+        .children(dispatch)?
+        .into_iter()
+        .filter(|child| state.workers.session(&child.parent_session).is_none())
+        .map(|child| child.session_id)
+        .collect())
 }
 
 pub(super) fn saturated_delegated_sessions(
@@ -457,5 +495,8 @@ pub(super) fn status(
         pending_publications,
         next_deadline_ms: dispatch.next_deadline_ms(now_ms)?,
         serving_background: state.lanes.background > 0,
+        draining: state
+            .drain_until_ms
+            .is_some_and(|until_ms| now_ms < until_ms),
     })
 }

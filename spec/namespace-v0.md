@@ -53,7 +53,7 @@ socket.
 | `version` | file | §2 |
 | `now` | file | the host clock, RFC 3339 in UTC, read on each open |
 | `status` | file | a document: which runtime this is (`instance_id`), and what it serves |
-| `ctl` | control | `{"op":"serve"}` loads the workspace's agents and serves them; `{"op":"reload"}` loads them for future ingress; `{"op":"shutdown"}` stops the host after replying |
+| `ctl` | control | `{"op":"serve"}` loads the workspace's agents and serves them; `{"op":"reload"}` loads them for future ingress; `{"op":"drain","for_ms":N}` holds new turns back for N milliseconds, except a delegated turn whose parent turn runs, and ends by itself; `{"op":"resume"}` ends a drain; `{"op":"shutdown"}` stops the host after replying |
 | `journal/publish` | control | one fact per line (untargeted, routed by the project's rules, or targeting `session_id` with `delivery` `queue`, `steer`, or `cancel`); answered with the retained event's identity and cursor |
 | `journal/query` | control | an event filter as one line; answered with the matching events, one per line, in cursor order |
 | `journal/requeue` | control | `{"queue_item_id":ID,"force"?:BOOL}` re-enqueues a terminal failed, cancelled, or dead-lettered queue item |
