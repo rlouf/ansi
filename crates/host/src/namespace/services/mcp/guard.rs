@@ -72,6 +72,15 @@ pub trait CallPolicy: Send + Sync {
     fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial>;
 
     /// Reports how a permitted call ended. Called exactly once per permit.
+    ///
+    /// [`CallOutcome::Unknown`] is reported from a `Drop`: the call was
+    /// cancelled or its transport failed, and the report runs
+    /// synchronously while the call is being torn down. An implementation
+    /// must not block on I/O there and must not panic. A slow step, such
+    /// as saving the outcome, would delay the cancellation that caused the
+    /// report, and a panic in a drop that runs during another panic aborts
+    /// the process. Note in memory that the outcome is unknown, and leave
+    /// anything slower to the next [`CallPolicy::before_call`].
     fn after_call(&self, call: &GuardedCall<'_>, permit: &Permit, outcome: CallOutcome<'_>);
 }
 
@@ -235,7 +244,9 @@ impl std::error::Error for GuardError {}
 
 /// A permitted call whose policy has not heard its outcome. Dropping it,
 /// as a cancelled or failed dispatch does, reports that nothing is known,
-/// so no path out of a call leaves the policy waiting.
+/// so no path out of a call leaves the policy waiting. That report runs
+/// inside the drop, which is why [`CallPolicy::after_call`] must be quick
+/// and must not panic for [`CallOutcome::Unknown`].
 pub(super) struct Permitted<'a> {
     policy: &'a dyn CallPolicy,
     call: GuardedCall<'a>,
