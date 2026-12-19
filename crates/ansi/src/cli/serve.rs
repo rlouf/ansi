@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 use super::args::SharedArgs;
-use super::{CliError, OutputFormat, block_on, io_error, session_backend_error};
+use super::{CliError, OutputFormat, block_on, io_error, session_backend_error, usage_error};
 use ansi_frontend::ProjectConfig;
 use ansi_frontend::runtime_services::{
     DEFAULT_TRIAL_PERIOD, ReleaseList, ReleaseStore, RuntimePaths, TRIAL_FAILURE_WINDOW,
@@ -83,7 +83,102 @@ pub(super) fn run_reload(shared: SharedArgs, format: OutputFormat) -> Result<u8,
     Ok(0)
 }
 
+/// Refuses a restart that a session asks for. A session runs on the runtime,
+/// so it cannot be the one that replaces it. The markers are those of a
+/// session's shell. The boundary itself is the VM: a session's shell has no
+/// ansi executable and no store, and its attachment has no `ctl` file.
+fn refuse_inside_a_session() -> Result<(), CliError> {
+    let inside = ["ANSI_SESSION", ansi_frontend::TOKEN_VARIABLE]
+        .into_iter()
+        .any(|variable| std::env::var_os(variable).is_some_and(|value| !value.is_empty()));
+    if inside {
+        return Err(session_backend_error(
+            "a session cannot restart the runtime that runs it; run this command from a terminal outside a session",
+        ));
+    }
+    Ok(())
+}
+
+/// Restarts with another executable. The client of that executable does the
+/// restart, so that the candidate uses its own checks, its own VM files and
+/// its own rules for a trial. This client first asks it for its check, and
+/// stops there when the candidate cannot open the store.
+pub(super) fn run_restart_with(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
+    let with = args
+        .with
+        .as_deref()
+        .ok_or_else(|| usage_error("pass --with PATH"))?;
+    let runtime = if with.is_dir() {
+        with.join(ansi_frontend::runtime_services::RUNTIME_EXECUTABLE)
+    } else {
+        with.to_path_buf()
+    };
+    let runtime = std::fs::canonicalize(&runtime)
+        .map_err(|error| usage_error(format!("cannot use {}: {error}", runtime.display())))?;
+    let is_runtime = runtime.is_file()
+        && runtime.file_name()
+            == Some(std::ffi::OsStr::new(
+                ansi_frontend::runtime_services::RUNTIME_EXECUTABLE,
+            ));
+    if !is_runtime {
+        return Err(usage_error(format!(
+            "{} is not an ansi-runtime executable; give a directory that contains ansi-runtime, or its path",
+            runtime.display()
+        )));
+    }
+    let database = shared.database()?;
+    let candidate = |flags: &[&str]| {
+        let mut command = std::process::Command::new(&runtime);
+        command
+            .args(["local-cli", "ansi", "--session-store"])
+            .arg(&database);
+        if let Some(workspace) = &shared.workspace {
+            command.arg("-C").arg(workspace);
+        }
+        command.args(["runtime", "restart"]).args(flags);
+        command
+    };
+    if args.check {
+        let flags: &[&str] = if args.json {
+            &["--check", "--json"]
+        } else {
+            &["--check"]
+        };
+        return Err(candidate(flags).exec().into());
+    }
+    refuse_inside_a_session()?;
+    let check = candidate(&["--check", "--json"]).output()?;
+    let Ok(report) = serde_json::from_slice::<serde_json::Value>(&check.stdout) else {
+        let said = String::from_utf8_lossy(&check.stderr);
+        return Err(session_backend_error(format!(
+            "the executable at {} cannot check a restart ({}): {}\nThe runtime continues.",
+            runtime.display(),
+            check.status,
+            said.lines().next().unwrap_or("it printed no report")
+        )));
+    };
+    let version = report["executable"]["ansi_version"]
+        .as_str()
+        .unwrap_or("unknown");
+    if let Some(refusal) = report["effect"]["refusal"].as_str() {
+        return Err(session_backend_error(format!(
+            "the executable at {} (version {version}) cannot open the store: {refusal}\nThe runtime continues.",
+            runtime.display()
+        )));
+    }
+    println!("Restarting with {} (version {version}).", runtime.display());
+    io::stdout().flush()?;
+    let wait = format!("{}s", args.within.as_secs());
+    let flags: &[&str] = if args.now {
+        &["--now"]
+    } else {
+        &["--within", &wait]
+    };
+    Err(candidate(flags).exec().into())
+}
+
 pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, CliError> {
+    refuse_inside_a_session()?;
     let paths = runtime_paths(&shared)?;
     let report = block_on(async { Ok(probe_runtime(&paths).await) })?;
     match report.status {

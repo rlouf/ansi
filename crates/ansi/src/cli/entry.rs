@@ -17,7 +17,8 @@ use super::ops::{EventsCommand, run_agents, run_doctor, run_events, run_models};
 use super::output::EventEncoding;
 use super::plugins::run_plugins;
 use super::serve::{
-    RestartArgs, run_reload, run_restart, run_restart_check, run_serve, run_status, run_stop,
+    RestartArgs, run_reload, run_restart, run_restart_check, run_restart_with, run_serve,
+    run_status, run_stop,
 };
 use super::session::run_session;
 use super::shell::{run_history, run_shell_control};
@@ -52,7 +53,12 @@ pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
             | Command::Rename(_)
             | Command::Runtime(RuntimeArgs {
                 command:
-                    RuntimeCommand::Serve(_) | RuntimeCommand::Restart(RestartArgs { check: false, .. }),
+                    RuntimeCommand::Serve(_)
+                    | RuntimeCommand::Restart(RestartArgs {
+                        check: false,
+                        with: None,
+                        ..
+                    }),
             }),
         ) => true,
         Some(Command::Events(args)) => matches!(
@@ -68,7 +74,9 @@ pub fn run_coding_cli(arguments: Vec<std::ffi::OsString>) -> ExitCode {
                     RuntimeCommand::Status(_)
                     | RuntimeCommand::Stop
                     | RuntimeCommand::Reload(_)
-                    | RuntimeCommand::Restart(RestartArgs { check: true, .. })
+                    | RuntimeCommand::Restart(
+                        RestartArgs { check: true, .. } | RestartArgs { with: Some(_), .. },
+                    )
                     | RuntimeCommand::Queue(_)
                     | RuntimeCommand::Journal(_),
             })
@@ -129,7 +137,12 @@ fn command_needs_vm_launch(cli: &Cli) -> bool {
     match &cli.command {
         Some(Command::Runtime(RuntimeArgs {
             command:
-                RuntimeCommand::Serve(_) | RuntimeCommand::Restart(RestartArgs { check: false, .. }),
+                RuntimeCommand::Serve(_)
+                | RuntimeCommand::Restart(RestartArgs {
+                    check: false,
+                    with: None,
+                    ..
+                }),
         })) => true,
         _ if cli.session.persistence.ephemeral => true,
         Some(Command::Send(args)) => session_store_needs_vm(&cli.shared, &args.session),
@@ -318,6 +331,7 @@ fn execute(cli: Cli, matches: &ArgMatches) -> Result<u8, CliError> {
             RuntimeCommand::Reload(args) => {
                 run_reload(shared, OutputFormat::from_json_flag(args.json))
             }
+            RuntimeCommand::Restart(args) if args.with.is_some() => run_restart_with(shared, &args),
             RuntimeCommand::Restart(args) if args.check => {
                 run_restart_check(shared, OutputFormat::from_json_flag(args.json))
             }

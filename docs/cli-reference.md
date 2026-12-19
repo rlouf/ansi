@@ -79,6 +79,7 @@ Global flags accepted before subcommands:
 | `ansi runtime stop` | Stop the active runtime (and its VM) |
 | `ansi runtime restart [--within DURATION \| --now]` | Restart an active runtime at a turn boundary (apply upgrades or VM setting changes) |
 | `ansi runtime restart --check [--json]` | Report what a restart with this executable would do, and change nothing |
+| `ansi runtime restart --with PATH [--check]` | Restart with another executable: a directory that contains `ansi-runtime`, or the path of `ansi-runtime` |
 | `ansi runtime queue` | List queued items and their status |
 | `ansi runtime journal export [-o FILE]` | Export a verified JSONL backup of the journal |
 | `ansi runtime journal import [FILE]` | Import a verified JSONL journal into an empty database |
@@ -106,6 +107,20 @@ executable, whether this executable builds the projections again, the journal
 level before and after, whether the release that served the store can open it
 again, and the turns a restart waits for. It exits with code 1 when this
 executable cannot open the store, and gives the cause.
+
+`ansi runtime restart --with PATH` restarts with another executable, such as a
+build in a worktree, without an installation. PATH is a directory that contains
+`ansi-runtime`, or the path of `ansi-runtime`. The client of that executable
+does the restart, with its own checks and its own VM files. Before anything
+stops, ansi asks that executable for its check. When the executable cannot open
+the store, or cannot check a restart, ansi refuses and the runtime that runs
+continues. `--with PATH --check` shows the check of that executable and changes
+nothing. A release that starts this way is recorded and starts on trial as any
+other release.
+
+A session cannot restart the runtime that runs it: `ansi runtime restart`
+refuses in the shell of a session. The boundary itself is the VM. A session's
+shell has no ansi executable and no store, and its attachment has no `ctl` file.
 
 `ansi runtime status` also shows the permanent release and the previous release
 of the store. A runtime records its release when it starts to serve a store: the

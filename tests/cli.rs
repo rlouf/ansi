@@ -2396,6 +2396,188 @@ fn the_permanent_release_does_not_serve_a_store_above_its_journal_level() {
 }
 
 #[test]
+fn restart_with_a_path_checks_the_candidate_first_and_then_starts_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let workspace = Workspace::without_model();
+    workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let candidate = another_release(&directory.path().join("b"), "B");
+    let candidate_runtime = fs::canonicalize(candidate.with_file_name("ansi-runtime")).unwrap();
+    let candidate_directory = candidate_runtime.parent().unwrap().to_str().unwrap();
+    let this_build = Releases::this_build();
+    let version = env!("CARGO_PKG_VERSION");
+    let instance = || {
+        let status = releases.run(this_build, &["runtime", "status", "--json"]);
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        status["instance_id"].as_str().unwrap().to_owned()
+    };
+
+    releases.start(this_build);
+    let served = instance();
+
+    // The check of the candidate changes nothing.
+    let check = releases.run(
+        this_build,
+        &[
+            "runtime",
+            "restart",
+            "--with",
+            candidate_directory,
+            "--check",
+        ],
+    );
+    assert!(check.status.success(), "{}", stderr_of(&check));
+    let check = stdout_of(&check);
+    assert!(
+        check.starts_with("Restart check. Nothing is changed.\n"),
+        "{check}"
+    );
+    assert!(
+        check.contains("Release: this executable is not the permanent release of the store. It starts on trial for 10m."),
+        "{check}"
+    );
+    assert_eq!(releases.list().trial, None);
+
+    // A candidate that cannot open the store is refused before anything
+    // stops. Here the store takes another base epoch for the time of the
+    // command.
+    let connection = rusqlite::Connection::open(releases.paths.dispatch()).unwrap();
+    connection
+        .execute(
+            "UPDATE dispatch_schema SET base_epoch = base_epoch + 100",
+            [],
+        )
+        .unwrap();
+    let refused = releases.run(
+        this_build,
+        &["runtime", "restart", "--with", candidate_directory],
+    );
+    connection
+        .execute(
+            "UPDATE dispatch_schema SET base_epoch = base_epoch - 100",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout_of(&refused));
+    let said = stderr_of(&refused);
+    assert!(
+        said.contains(&format!(
+            "the executable at {} (version {version}) cannot open the store: ",
+            candidate_runtime.display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains("The runtime continues."), "{said}");
+    assert_eq!(instance(), served);
+
+    // An executable that cannot check a restart is refused too.
+    let old = directory.path().join("old");
+    fs::create_dir(&old).unwrap();
+    fs::write(
+        old.join("ansi-runtime"),
+        "#!/bin/sh\necho \"error: unexpected argument '--check' found\" >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(old.join("ansi-runtime"), fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = releases.run(
+        this_build,
+        &["runtime", "restart", "--with", old.to_str().unwrap()],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let said = stderr_of(&refused);
+    assert!(said.contains("cannot check a restart"), "{said}");
+    assert!(
+        said.contains("unexpected argument '--check' found"),
+        "{said}"
+    );
+    assert_eq!(instance(), served);
+
+    // A path that is not a runtime executable is a usage error.
+    for not_a_runtime in [directory.path().join("absent"), candidate.clone()] {
+        let refused = releases.run(
+            this_build,
+            &[
+                "runtime",
+                "restart",
+                "--with",
+                not_a_runtime.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
+    }
+
+    // A session cannot restart the runtime that runs it, with or without a
+    // candidate.
+    for arguments in [
+        vec!["runtime", "restart", "--with", candidate_directory],
+        vec!["runtime", "restart", "--now"],
+    ] {
+        let refused = workspace
+            .command()
+            .env("ANSI_SESSION", "a-session")
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{arguments:?}");
+        assert!(
+            stderr_of(&refused).contains("a session cannot restart the runtime that runs it"),
+            "{}",
+            stderr_of(&refused)
+        );
+    }
+    assert_eq!(instance(), served);
+
+    // The restart with the path of the runtime executable starts the
+    // candidate. The status shows its version and its digest.
+    let restart = releases.run(
+        this_build,
+        &[
+            "runtime",
+            "restart",
+            "--with",
+            candidate_runtime.to_str().unwrap(),
+            "--within",
+            "30s",
+        ],
+    );
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    let said = stdout_of(&restart);
+    assert!(
+        said.starts_with(&format!(
+            "Restarting with {} (version {version}).\n",
+            candidate_runtime.display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains("Runtime restarted with "), "{said}");
+    assert_ne!(instance(), served);
+    let list = releases.list();
+    let on_trial = list.on_trial().unwrap();
+    assert_eq!(
+        fs::canonicalize(&on_trial.executables[0].path).unwrap(),
+        candidate_runtime
+    );
+    assert!(
+        said.contains(&format!(
+            "Release {version} ({}) is on trial.",
+            on_trial.short_digest()
+        )),
+        "{said}"
+    );
+    let status = releases.status(this_build);
+    assert!(
+        status.contains(&format!(
+            "Trial release: {version} ({}), becomes permanent in ",
+            on_trial.short_digest()
+        )),
+        "{status}"
+    );
+    releases.stop(this_build);
+}
+
+#[test]
 fn restart_check_reports_the_effect_and_changes_nothing() {
     let workspace = Workspace::without_model();
     workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
