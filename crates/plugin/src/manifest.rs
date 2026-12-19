@@ -903,10 +903,17 @@ fn validate_policy(path: String) -> Result<String, ManifestError> {
         && Path::new(&path)
             .components()
             .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !inside {
+    // `.`, `./` and `policies/` stay inside the directory and name no file.
+    // The last segment is read from the text: `Path` drops a trailing `/`
+    // and a trailing `.`.
+    let names_a_file = path
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last != ".");
+    if !inside || !names_a_file {
         return Err(ManifestError::new(
             Some("policy"),
-            "expected a relative path inside the plugin directory",
+            "expected a relative path to a file inside the plugin directory",
         ));
     }
     Ok(path)

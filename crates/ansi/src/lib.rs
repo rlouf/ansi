@@ -43,9 +43,9 @@ type CliError = Box<dyn std::error::Error>;
 ///
 /// The binary's body lives here so that another crate can build the same
 /// runtime with something configured first. A crate that links a policy
-/// engine calls [`host::configure_call_guard`], then this, from a binary it
-/// names `ansi-runtime` and installs beside `ansi`. Reads the process
-/// arguments and returns the process exit code.
+/// engine calls [`host::configure_call_guard`], stops if that fails, then
+/// calls this, from a binary it names `ansi-runtime` and installs beside
+/// `ansi`. Reads the process arguments and returns the process exit code.
 ///
 /// See `examples/guarded_runtime.rs` for a complete binary.
 pub fn runtime_main() -> ExitCode {

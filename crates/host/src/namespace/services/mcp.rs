@@ -41,8 +41,8 @@ pub use crate::mcp::client::Caller;
 use guard::Permitted;
 pub(crate) use guard::configured_call_guard;
 pub use guard::{
-    CallGuard, CallOutcome, CallPolicy, Denial, DenialCode, GuardError, GuardedCall, Permit,
-    PolicySource, PolicyTool, configure_call_guard,
+    CallGuard, CallOutcome, CallPolicy, Denial, DenialCode, GuardAlreadyConfigured, GuardError,
+    GuardedCall, Permit, PolicySource, PolicyTool, configure_call_guard,
 };
 use hooks::Call;
 pub(crate) use hooks::Policy;
