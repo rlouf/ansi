@@ -87,8 +87,8 @@ after the restart. A child whose parent is gone after a restart follows the
 
 To reproduce, run `scripts/dev scenarios`. The `release_change_and_mail` cases
 in [bounded.rs](../../crates/host/src/runtime/tests/script/bounded.rs) change
-the release at four points of one scenario and stop the process at four points
-of the change. See the [verification guide](../../tests/verification/README.md#runtime-regression-schedules).
+the release at four points of one scenario and stop the process at three
+points of the change. See the [verification guide](../../tests/verification/README.md#runtime-regression-schedules).
 
 ## Parking and delivery
 

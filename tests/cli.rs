@@ -1789,75 +1789,47 @@ fn a_store_keeps_the_previous_release_when_another_release_starts() {
 
 #[test]
 fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
-    use ansi_host::runtime_services::{ReleaseList, RuntimePaths};
     let server = FakeServer::new(vec![assistant_stream("Answer during the trial.")]);
     let workspace = Workspace::new(&server);
     workspace.set_trial_seconds(600);
-    let releases = tempfile::tempdir().unwrap();
-    let release_a = Path::new(env!("CARGO_BIN_EXE_ansi"));
-    let release_b = another_release(&releases.path().join("b"), "B");
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_a = Releases::this_build();
+    let release_b = another_release(&directory.path().join("b"), "B");
     let release_b = release_b.as_path();
-    let paths =
-        RuntimePaths::for_database(workspace.home.path().join(".ansi/ansi.sqlite")).unwrap();
-    let list = || ReleaseList::read(&paths).unwrap().unwrap();
-    let run = |ansi: &Path, arguments: &[&str]| {
-        workspace.command_of(ansi).args(arguments).output().unwrap()
-    };
-    // A detached start, as a client makes it. A foreground `runtime serve`
-    // would ask the scripted model server which models it has.
-    let start = |ansi: &Path| {
-        let mut runtime = workspace
-            .command_of(ansi)
-            .arg("__shell-host")
-            .arg(workspace.path())
-            .arg(paths.dispatch())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        thread::spawn(move || runtime.wait().unwrap());
-        poll_until(
-            Duration::from_secs(10),
-            "the runtime reports running",
-            || {
-                let status = run(ansi, &["runtime", "status"]);
-                status.status.success().then(|| stdout_of(&status))
-            },
-        )
-    };
     let version = env!("CARGO_PKG_VERSION");
 
     // The first release of the store is permanent at once.
-    let running = start(release_a);
+    releases.start(release_a);
+    let running = releases.status(release_a);
     assert!(!running.contains("Trial release"), "{running}");
-    let record_a = list().permanent().unwrap().clone();
-    assert_eq!(list().trial, None);
+    let record_a = releases.list().permanent().unwrap().clone();
+    assert_eq!(releases.list().trial, None);
 
     // The check says which executable starts on trial. It changes nothing.
-    let same = stdout_of(&run(release_a, &["runtime", "restart", "--check"]));
+    let same = stdout_of(&releases.run(release_a, &["runtime", "restart", "--check"]));
     assert!(
         same.contains("Release: this executable is the permanent release of the store. No trial."),
         "{same}"
     );
-    let other = stdout_of(&run(release_b, &["runtime", "restart", "--check"]));
+    let other = stdout_of(&releases.run(release_b, &["runtime", "restart", "--check"]));
     assert!(
         other.contains("Release: this executable is not the permanent release of the store. It starts on trial for 10m."),
         "{other}"
     );
-    let other = run(release_b, &["runtime", "restart", "--check", "--json"]);
+    let other = releases.run(release_b, &["runtime", "restart", "--check", "--json"]);
     let other: Value = serde_json::from_slice(&other.stdout).unwrap();
     assert_eq!(other["release"]["starts_on_trial"], true);
     assert_eq!(other["release"]["trial_seconds"], 600);
-    assert_eq!(list().trial, None);
+    assert_eq!(releases.list().trial, None);
 
     // A restart with release B starts B on trial. A stays permanent.
-    let restart = run(release_b, &["runtime", "restart"]);
+    let restart = releases.run(release_b, &["runtime", "restart"]);
     assert!(restart.status.success(), "{}", stderr_of(&restart));
-    let on_trial = list();
+    let on_trial = releases.list();
     let record_b = on_trial.on_trial().unwrap().clone();
     let trial = on_trial.trial.clone().unwrap();
     assert_eq!(on_trial.permanent(), Some(&record_a));
-    assert_eq!(trial.starts_ms.len(), 1);
     assert!(
         stdout_of(&restart).contains(&format!(
             "Release {version} ({}) is on trial. It becomes permanent in 10m if it stays healthy.\n",
@@ -1866,7 +1838,7 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
         "{}",
         stdout_of(&restart)
     );
-    let status = stdout_of(&run(release_b, &["runtime", "status"]));
+    let status = stdout_of(&releases.run(release_b, &["runtime", "status"]));
     assert!(
         status.contains(&format!(
             "Permanent release: {version} ({}), kept\n",
@@ -1883,7 +1855,7 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
     );
 
     // A session does its work during the trial.
-    let answer = run(release_b, &["answer me"]);
+    let answer = releases.run(release_b, &["answer me"]);
     assert_eq!(
         stdout_of(&answer),
         "Answer during the trial.\n",
@@ -1894,9 +1866,9 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
 
     // The runtime stops during the trial and starts again. The release is
     // still on trial, and its period starts again.
-    let stopped = run(release_b, &["runtime", "stop"]);
+    let stopped = releases.run(release_b, &["runtime", "stop"]);
     assert!(stopped.status.success(), "{}", stderr_of(&stopped));
-    let status = stdout_of(&run(release_b, &["runtime", "status"]));
+    let status = stdout_of(&releases.run(release_b, &["runtime", "status"]));
     assert!(
         status.contains(&format!(
             "Trial release: {version} ({}), its trial continues at the next start\n",
@@ -1905,24 +1877,25 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
         "{status}"
     );
     workspace.set_trial_seconds(2);
-    let running = start(release_b);
+    releases.start(release_b);
+    let running = releases.status(release_b);
     assert!(running.contains("Trial release"), "{running}");
-    let continued = list().trial.unwrap();
+    let continued = releases.list().trial.unwrap();
     assert_eq!(continued.digest, record_b.digest);
-    assert_eq!(continued.started_at_ms, trial.started_at_ms);
-    assert_eq!(continued.starts_ms.len(), 2);
-    assert_eq!(list().permanent(), Some(&record_a));
+    // The period of two seconds starts at this start.
+    assert!(continued.until_ms < trial.until_ms);
+    assert_eq!(releases.list().permanent(), Some(&record_a));
 
     // B stays healthy to the end of its trial: it becomes permanent, and A
     // becomes the previous release.
     let permanent = poll_until(
         Duration::from_secs(20),
         "release B becomes permanent",
-        || Some(list()).filter(|list| list.trial.is_none()),
+        || Some(releases.list()).filter(|list| list.trial.is_none()),
     );
     assert_eq!(permanent.permanent.as_ref(), Some(&record_b.digest));
     assert_eq!(permanent.previous(), Some(&record_a));
-    let status = stdout_of(&run(release_b, &["runtime", "status"]));
+    let status = stdout_of(&releases.run(release_b, &["runtime", "status"]));
     assert!(!status.contains("Trial release"), "{status}");
     assert!(
         status.contains(&format!(
@@ -1934,16 +1907,16 @@ fn a_new_release_is_on_trial_and_becomes_permanent_when_it_stays_healthy() {
     );
 
     // A restart with the same release has no trial.
-    let again = run(release_b, &["runtime", "restart"]);
+    let again = releases.run(release_b, &["runtime", "restart"]);
     assert!(again.status.success(), "{}", stderr_of(&again));
     assert!(
         !stdout_of(&again).contains("on trial"),
         "{}",
         stdout_of(&again)
     );
-    assert_eq!(list().trial, None);
-    assert_eq!(list().permanent, Some(record_b.digest.clone()));
-    let stopped = run(release_b, &["runtime", "stop"]);
+    assert_eq!(releases.list().trial, None);
+    assert_eq!(releases.list().permanent, Some(record_b.digest.clone()));
+    let stopped = releases.run(release_b, &["runtime", "stop"]);
     assert!(stopped.status.success(), "{}", stderr_of(&stopped));
 }
 
@@ -2115,10 +2088,10 @@ fn a_release_that_exits_at_start_goes_back_and_fails_its_trial_at_the_third_star
     );
     let list = releases.list();
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
-    assert_eq!(
-        (list.failures.len(), list.trial.clone(), list.failed.clone()),
-        (1, None, None)
-    );
+    // The broken release is the serving release, and it never started.
+    assert_eq!((list.failures.len(), list.failed.clone()), (1, None));
+    assert_eq!(list.trial.as_ref().unwrap().until_ms, 0);
+    assert_eq!(list.releases.len(), 1);
     let broken_digest = list.failures[0].digest.clone();
     assert_ne!(broken_digest, permanent.digest);
     assert!(
@@ -2223,7 +2196,7 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     assert_eq!(list.permanent, Some(permanent.digest.clone()));
     // Release B is still the serving release, and its trial stays: its next
     // start is a new attempt.
-    assert_eq!(list.serving.as_deref(), Some(digest_b.as_str()));
+    assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
     assert_eq!(
         list.trial
             .as_ref()
@@ -2301,6 +2274,63 @@ fn a_release_on_trial_that_dies_or_is_not_healthy_goes_back_at_its_next_start() 
     assert_eq!(list.failures.len(), 1);
     assert_eq!(list.failures[0].cause, unhealthy);
     server.finish(2);
+    releases.stop(release_b);
+}
+
+#[test]
+fn a_release_on_trial_has_its_next_attempt_when_the_permanent_release_cannot_start() {
+    let server = FakeServer::new(vec![assistant_stream("After the next attempt.")]);
+    let workspace = Workspace::new(&server);
+    let releases = Releases::new(&workspace);
+    let directory = tempfile::tempdir().unwrap();
+    let release_b = another_release(&directory.path().join("b"), "B");
+    let release_b = release_b.as_path();
+
+    releases.start(Releases::this_build());
+    let record_a = releases.list().permanent().unwrap().clone();
+    let restart = releases.run(release_b, &["runtime", "restart"]);
+    assert!(restart.status.success(), "{}", stderr_of(&restart));
+    let digest_b = releases.list().trial.unwrap().digest;
+
+    // The kept runtime of the permanent release is gone, and the runtime on
+    // trial ends without a clean stop.
+    fs::remove_file(record_a.kept.clone().unwrap().join("ansi-runtime")).unwrap();
+    releases.kill(release_b);
+
+    // The start that follows is for the permanent release, and it cannot
+    // start. No release starts in its place, and the person is told why.
+    let refused = releases.run(release_b, &["a question"]);
+    assert!(!refused.status.success());
+    let said = stderr_of(&refused);
+    assert!(
+        said.contains(&format!(
+            "release {} does not serve the store: ",
+            &digest_b[..12]
+        )) && said.contains("No other release can serve it: "),
+        "{said}"
+    );
+    let status = releases.status(release_b);
+    assert!(!status.starts_with("Runtime: running"), "{status}");
+    assert!(
+        status.contains("Go back: not possible. the kept file ")
+            && status.contains("ansi-runtime is absent"),
+        "{status}"
+    );
+    let list = releases.list();
+    assert_eq!(list.serving_digest(), Some(digest_b.as_str()));
+    assert_eq!((list.failures.len(), list.go_back_due), (1, false));
+
+    // That start is given up. Release B has its next attempt, and serves.
+    assert_eq!(
+        releases.ask(release_b, "a question"),
+        "After the next attempt.\n"
+    );
+    let list = releases.list();
+    let trial = list.trial.as_ref().unwrap();
+    assert_eq!(trial.digest, digest_b);
+    assert!(trial.serving_since_ms.is_some());
+    assert_eq!(list.failures.len(), 1);
+    server.finish(1);
     releases.stop(release_b);
 }
 
@@ -2654,7 +2684,10 @@ fn a_store_changes_its_release_only_when_a_person_restarts() {
     // Release A serves the store, and the runtime stops.
     releases.start(release_a);
     let record_a = releases.list().permanent().unwrap().clone();
-    assert_eq!(releases.list().serving, Some(record_a.digest.clone()));
+    assert_eq!(
+        releases.list().serving_digest(),
+        Some(record_a.digest.as_str())
+    );
     let kept_a = fs::canonicalize(record_a.kept.clone().unwrap()).unwrap();
     releases.stop(release_a);
 
@@ -2670,7 +2703,7 @@ fn a_store_changes_its_release_only_when_a_person_restarts() {
         stderr_of(&answer)
     );
     let list = releases.list();
-    assert_eq!(list.serving, Some(record_a.digest.clone()));
+    assert_eq!(list.serving_digest(), Some(record_a.digest.as_str()));
     assert_eq!(list.permanent, Some(record_a.digest.clone()));
     assert_eq!(list.releases.len(), 1);
     assert_eq!(runs_from(&releases), kept_a);
@@ -2699,7 +2732,7 @@ fn a_store_changes_its_release_only_when_a_person_restarts() {
     let list = releases.list();
     let record_b = list.permanent().unwrap().clone();
     assert_ne!(record_b.digest, record_a.digest);
-    assert_eq!(list.serving, Some(record_b.digest.clone()));
+    assert_eq!(list.serving_digest(), Some(record_b.digest.as_str()));
     assert_eq!(list.previous, Some(record_a.digest.clone()));
     let kept_b = fs::canonicalize(record_b.kept.clone().unwrap()).unwrap();
 
@@ -2724,7 +2757,10 @@ fn a_store_changes_its_release_only_when_a_person_restarts() {
         stdout_of(&again),
         "Runtime is stopped; no restart needed.\n"
     );
-    assert_eq!(releases.list().serving, Some(record_a.digest.clone()));
+    assert_eq!(
+        releases.list().serving_digest(),
+        Some(record_a.digest.as_str())
+    );
     assert_eq!(releases.ask(release_b, "a question"), "Third answer.\n");
     let list = releases.list();
     assert_eq!(list.permanent, Some(record_a.digest));
@@ -2805,7 +2841,7 @@ fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
         stdout_of(&back)
     );
     let list = releases.list();
-    assert_eq!(list.serving, Some(record_a.digest.clone()));
+    assert_eq!(list.serving_digest(), Some(record_a.digest.as_str()));
     assert_eq!(list.permanent, Some(record_a.digest.clone()));
     assert_eq!(list.previous, Some(record_b.digest.clone()));
     assert_eq!(
@@ -2834,7 +2870,7 @@ fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
     let forward = releases.run(release_b, &["runtime", "restart", "--previous"]);
     assert!(forward.status.success(), "{}", stderr_of(&forward));
     let list = releases.list();
-    assert_eq!(list.serving, Some(record_b.digest.clone()));
+    assert_eq!(list.serving_digest(), Some(record_b.digest.as_str()));
     assert_eq!(list.permanent, Some(record_b.digest.clone()));
     assert_eq!(list.previous, Some(record_a.digest.clone()));
     assert_eq!(releases.sessions(release_b).len(), 2);
@@ -2849,7 +2885,10 @@ fn restart_previous_goes_back_and_the_same_command_goes_forward_again() {
     // A restart with the serving release changes nothing in the list.
     let restart = releases.run(release_b, &["runtime", "restart"]);
     assert!(restart.status.success(), "{}", stderr_of(&restart));
-    assert_eq!(releases.list().serving, Some(record_b.digest.clone()));
+    assert_eq!(
+        releases.list().serving_digest(),
+        Some(record_b.digest.as_str())
+    );
     assert_eq!(releases.list().permanent, Some(record_b.digest));
     releases.stop(release_b);
 }
@@ -2976,8 +3015,14 @@ fn restart_previous_shows_what_a_return_to_a_snapshot_loses_and_starts_from_it()
         );
     }
     // Nothing changed: release B is still the serving release.
-    assert_eq!(releases.list().serving, releases.list().permanent);
-    assert_ne!(releases.list().serving, Some(record_a.digest.clone()));
+    assert_eq!(
+        releases.list().serving_digest(),
+        releases.list().permanent.as_deref()
+    );
+    assert_ne!(
+        releases.list().serving_digest(),
+        Some(record_a.digest.as_str())
+    );
     assert!(database.exists());
 
     // With --from-snapshot, release A gets a store made from the snapshot,
@@ -3004,7 +3049,7 @@ fn restart_previous_shows_what_a_return_to_a_snapshot_loses_and_starts_from_it()
         "{said}"
     );
     let list = releases.list();
-    assert_eq!(list.serving, Some(record_a.digest.clone()));
+    assert_eq!(list.serving_digest(), Some(record_a.digest.as_str()));
     let [moved] = list.set_aside.as_slice() else {
         panic!("one store set aside: {:?}", list.set_aside);
     };
@@ -3055,24 +3100,6 @@ fn the_commands_of_the_guide_to_change_a_live_runtime_run() {
             commands.push(line);
         }
     }
-    assert_eq!(
-        commands,
-        [
-            "ansi runtime reload",
-            "ansi runtime status",
-            "ansi runtime restart --check",
-            "ansi runtime restart",
-            "ansi runtime status",
-            "ansi runtime restart --with ./candidate --check",
-            "ansi runtime restart --with ./candidate",
-            "ansi runtime status",
-            "ansi runtime restart --previous --check",
-            "ansi runtime restart --previous",
-            "ansi runtime status",
-        ],
-        "the guide changed: update this list and check that each command still runs"
-    );
-
     let workspace = Workspace::without_model();
     workspace.point_model_at("http://127.0.0.1:1/v1/chat/completions");
     let releases = Releases::new(&workspace);
@@ -3095,33 +3122,50 @@ fn the_commands_of_the_guide_to_change_a_live_runtime_run() {
         printed.push(stdout_of(&output));
     }
 
-    // What the guide says at each step is what the commands print.
+    // What the guide says at each step is what the commands print. A
+    // command that the guide has no more fails here by its name.
+    let position = |command: &str| {
+        commands
+            .iter()
+            .position(|line| *line == command)
+            .unwrap_or_else(|| panic!("the guide has no command `{command}`"))
+    };
+    let said = |command: &str| printed[position(command)].as_str();
+    // The status that the guide examines after a command.
+    let status_after = |command: &str| {
+        let next = position(command) + 1;
+        assert_eq!(
+            commands.get(next),
+            Some(&"ansi runtime status"),
+            "after `{command}`"
+        );
+        printed[next].as_str()
+    };
     assert!(
-        printed[0].starts_with("Runtime reloaded.\n"),
+        said("ansi runtime reload").starts_with("Runtime reloaded.\n"),
         "{}",
-        printed[0]
+        said("ansi runtime reload")
     );
+    let check = said("ansi runtime restart --check");
     assert!(
-        printed[2].starts_with("Restart check. Nothing is changed.\n"),
-        "{}",
-        printed[2]
+        check.starts_with("Restart check. Nothing is changed.\n"),
+        "{check}"
     );
-    assert!(printed[5].contains("It starts on trial"), "{}", printed[5]);
-    assert!(printed[7].contains("Trial release: "), "{}", printed[7]);
+    let candidate = said("ansi runtime restart --with ./candidate --check");
+    assert!(candidate.contains("It starts on trial"), "{candidate}");
+    let on_trial = status_after("ansi runtime restart --with ./candidate");
+    assert!(on_trial.contains("Trial release: "), "{on_trial}");
+    let back_check = said("ansi runtime restart --previous --check");
     assert!(
-        printed[8].contains("No journal entry is lost."),
-        "{}",
-        printed[8]
+        back_check.contains("No journal entry is lost."),
+        "{back_check}"
     );
-    assert!(
-        printed[10].contains("Permanent release: "),
-        "{}",
-        printed[10]
-    );
-    assert!(!printed[10].contains("Trial release: "), "{}", printed[10]);
+    let back = status_after("ansi runtime restart --previous");
+    assert!(back.contains("Permanent release: "), "{back}");
+    assert!(!back.contains("Trial release: "), "{back}");
     // The return went to the release that served the store first.
     let list = releases.list();
-    assert_eq!(list.serving.as_ref(), Some(&first));
+    assert_eq!(list.serving_digest(), Some(first.as_str()));
     assert_eq!((list.permanent, list.trial), (Some(first), None));
     releases.stop(Releases::this_build());
 }
@@ -3752,10 +3796,11 @@ fn a_restart_waits_for_a_running_command_and_a_restart_now_interrupts_it() {
                 .unwrap();
         let after = child_sessions(after);
         if now {
-            // The restart did not wait. The command was cut and is not run again.
+            // The restart did not wait. The command was cut and is not run
+            // again. A stop of the runtime reports the turn that it cut as
+            // failed; only a turn that a crash cut reads `interrupted`.
             assert!(!restarted.contains("Waiting for"), "{restarted}");
-            assert_ne!(after[0]["status"], "completed");
-            assert_ne!(after[0]["status"], "running");
+            assert_eq!(after[0]["status"], "failed", "{}", after[0]);
             thread::sleep(Duration::from_secs(4));
             assert!(!directory.join("finished").exists());
             server.finish(0);
@@ -3792,7 +3837,7 @@ fn a_restart_waits_for_a_running_command_and_a_restart_now_interrupts_it() {
 }
 
 #[test]
-fn restart_wait_flags_are_checked_before_anything_stops() {
+fn restart_refuses_wait_flags_that_do_not_combine() {
     let workspace = Workspace::without_model();
     for refused in [
         &["runtime", "restart", "--within", "10"][..],

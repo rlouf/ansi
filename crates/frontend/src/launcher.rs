@@ -496,7 +496,9 @@ fn go_back(paths: &RuntimePaths, digest: &str, cause: &str) -> Result<GoBack, St
     Ok(permanent)
 }
 
-fn now_ms() -> i64 {
+/// Returns the time now, in Unix milliseconds.
+#[must_use]
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {

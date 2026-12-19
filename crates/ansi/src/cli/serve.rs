@@ -222,9 +222,17 @@ pub(super) fn run_restart(shared: SharedArgs, args: &RestartArgs) -> Result<u8, 
     stop(&paths)?;
     ensure_runtime(&workspace, paths.dispatch()).map_err(session_backend_error)?;
     let list = ReleaseList::read(&paths).ok().flatten();
+    // The release of this executable serves the store when it is the
+    // permanent release, or the release on trial with a runtime that runs.
+    let serves = |list: &ReleaseList, own: &String| {
+        list.permanent.as_ref() == Some(own)
+            || list
+                .trial
+                .as_ref()
+                .is_some_and(|trial| trial.digest == *own && trial.serving_since_ms.is_some())
+    };
     if let (Some(own), Some(list)) = (&own, &list)
-        && list.permanent.as_ref() != Some(own)
-        && list.trial.as_ref().map(|trial| &trial.digest) != Some(own)
+        && !serves(list, own)
         && let Some(permanent) = list.permanent()
     {
         println!(
@@ -314,10 +322,9 @@ fn stop(paths: &RuntimePaths) -> Result<(), CliError> {
 /// Says that the release that started is on trial, when it is.
 fn print_trial(list: &ReleaseList) {
     if let (Some(trial), Some(record)) = (&list.trial, list.on_trial()) {
-        let period = trial
-            .starts_ms
-            .last()
-            .map_or(0, |start| trial.until_ms.saturating_sub(*start));
+        // The period counts from the start of the runtime that serves.
+        let start = trial.serving_since_ms.unwrap_or_else(ansi_frontend::now_ms);
+        let period = trial.until_ms.saturating_sub(start);
         println!(
             "Release {} ({}) is on trial. It becomes permanent in {} if it stays healthy.",
             record.ansi_version,
@@ -442,7 +449,7 @@ fn start_from_snapshot(
 ) -> Result<std::path::PathBuf, CliError> {
     let database = paths.dispatch();
     let mut moved = database.as_os_str().to_owned();
-    moved.push(format!(".before-snapshot-{}", now_ms()));
+    moved.push(format!(".before-snapshot-{}", ansi_frontend::now_ms()));
     let moved = std::path::PathBuf::from(moved);
     // SQLite keeps recent writes in files beside the store.
     let beside = |path: &Path, suffix: &str| {
@@ -897,14 +904,6 @@ fn span_text(milliseconds: i64) -> String {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
-
 fn plural(turns: usize) -> &'static str {
     if turns == 1 { "turn" } else { "turns" }
 }
@@ -999,7 +998,7 @@ fn print_status(report: &StatusReport) -> Result<(), CliError> {
             )?;
         }
         if let (Some(trial), Some(record)) = (&releases.trial, releases.on_trial()) {
-            let remaining = trial.until_ms.saturating_sub(now_ms());
+            let remaining = trial.until_ms.saturating_sub(ansi_frontend::now_ms());
             let state = if let Some(cause) = &trial.unhealthy {
                 format!("not healthy: {cause}. Its next start uses the permanent release")
             } else if releases.go_back_due {
