@@ -1538,6 +1538,34 @@ mod policies {
     }
 
     #[test]
+    fn a_shell_is_given_the_policys_message_and_the_server_is_not_called() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow search_threads;\n", "");
+        let service = f.service();
+        let request = f.request(Source::Model, &[Permission::Read]);
+
+        let (code, stdout, stderr) = f.run_shell(
+            &service,
+            request.clone(),
+            r#"printf '{"query":"deny"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
+        );
+        assert_ne!(code, 0);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("policy_denied"), "{stderr}");
+        assert!(stderr.contains("Look the thread up first."), "{stderr}");
+        assert_eq!(calls_received(&f), 0);
+
+        let (code, stdout, stderr) = f.run_shell(
+            &service,
+            request,
+            r#"printf '{"query":"pilot"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("18c4"), "{stdout}");
+        assert_eq!(calls_received(&f), 1);
+    }
+
+    #[test]
     fn the_guard_loads_the_named_policy_with_the_tools_the_manifest_authorizes() {
         let mut f = Fixture::new();
         let guard = guarded(&mut f, "allow search_threads;\n", "");
