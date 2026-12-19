@@ -144,6 +144,39 @@ does not cancel accepted work. Use `turn.cancel()` for an explicitly
 submitted turn. The session can also be forked with `session.fork(turn=2)`.
 `turn.result()` raises `TurnFailed` on a failed or cancelled turn.
 
+## Delegate a task
+
+A session that has run a turn can admit a child. `delegate` returns the
+child's session and does not wait for its answer.
+
+```python
+manager = await runtime.spawn(agent="manager")
+await manager.run("Plan the release.")
+reviewer = await manager.delegate(
+    "Review the attached patch for unsafe SQL.",
+    input={"patch": patch},
+    key="review-patch-42",
+)
+print(await (await reviewer.turn(1)).result())
+```
+
+The child is told the objective, `stdin` and `input`. It is told nothing
+else about the manager: no earlier turns, no commands and no pointer to the
+manager's history. Pass `parent_context="brief"` to also send the manager's
+last three completed turns and the commands a person ran in it. The runtime
+refuses `"brief"` under a session that was itself admitted with explicit
+context, so a delegated worker cannot widen what its own children receive.
+
+The child runs the manager's agent unless you pass `agent=`. Retry an
+ambiguous failure with the same key, objective, `stdin`, `input` and
+`parent_context`. The runtime returns the same child for an identical retry
+and refuses a changed one. The choice is recorded in the journal and appears
+as `parent_context` in `await reviewer.status()`.
+
+Explicit context limits what the runtime hands over. It does not sandbox the
+child. Every TCP client is trusted, and a child whose shell can run the
+host's `ansi` command can read other sessions.
+
 ## Structured inputs
 
 For an event-driven agent, pass its inputs as an event payload rather than

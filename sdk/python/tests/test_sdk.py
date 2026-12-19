@@ -72,7 +72,9 @@ class FakeRuntime:
                     fid, _, n = struct.unpack_from("<IQI", data)
                     record = json.loads(data[16:])
                     self.controls.append((attach, fids[fid], record))
-                    if record["op"] == "send":
+                    if fids[fid] == "sessions/new":
+                        replies[fid] = b"/sessions/child-one\n"
+                    elif record["op"] == "send":
                         turn = next(self.turn_numbers, 1)
                         run_id = "run-one" if turn == 1 else "run-two"
                         replies[fid] = json.dumps({"queued": {"turn": turn, "run_id": run_id}}).encode()
@@ -160,6 +162,23 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                 fields["op"] = fields.pop("action")
                 await session.namespace.call(ops[op]["session"], fields)
                 self.assertEqual(self.peer.controls[-1], ("a", "sessions/self/ctl", fields))
+
+    async def test_delegate_sends_explicit_context_unless_asked_for_the_brief(self):
+        admit, example = EXAMPLES["operations"]["admit"], EXAMPLES["explicit_admit"]
+        async with Runtime.connect(self.address) as rt:
+            session = await rt.session("a")
+            child = await session.delegate(
+                example["objective"], input=example["input"], key=example["key"])
+            self.assertEqual(self.peer.controls[-1], ("a", admit["session"], example))
+            self.assertEqual(child.id, "child-one")
+            await session.delegate("review", stdin="evidence", key="told", parent_context="brief")
+            self.assertEqual(self.peer.controls[-1][2], {
+                "objective": "review", "key": "told", "stdin": "evidence",
+                "parent_context": "brief",
+            })
+            with self.assertRaises(ValueError):
+                await session.delegate("review", parent_context="everything")
+            self.assertEqual(len(self.peer.controls), 2)
 
     async def test_send_reconnect_and_result(self):
         async with Runtime.connect(self.address) as rt:

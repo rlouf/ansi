@@ -719,6 +719,14 @@ async def main():
         assert await turn.input() == example["input"]
         assert (await session.status())["session_id"] == session.id
         assert (await session.fork(1)).id != session.id
+        child = await session.delegate("check", input=example["input"], key="delegated")
+        status = await child.status()
+        assert status["parent_session"] == session.id, status
+        assert status["parent_context"] == "explicit", status
+        told = json.loads(await child.namespace.read("sessions/self/turns/1/input"))
+        assert "parent" not in told and told["instruction"] == "check", told
+        again = await session.delegate("check", input=example["input"], key="delegated")
+        assert again.id == child.id
 asyncio.run(main())
 "#,
             )

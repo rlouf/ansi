@@ -111,6 +111,7 @@ anything is admitted.
 | `ansi 'PROMPT' &` from a shell | `brief`. The job's parent is a shell bound for it, so the brief has no turns or commands | Not selectable |
 | `sessions/spawn` in an agent's namespace | The session's own mode | `--parent-context explicit` |
 | `sessions/new` on either attachment | The admitting session's mode | `"parent_context"` in the record |
+| `Session.delegate()` in the Python SDK | `explicit` | `parent_context="brief"` |
 
 The runtime records the mode in the child's immutable
 `session.message.requested` event at `payload.context.delegation.parent_context`
