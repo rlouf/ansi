@@ -22,9 +22,39 @@ static CONFIGURED: OnceLock<Arc<dyn CallGuard>> = OnceLock::new();
 /// before it starts a runtime. The first caller wins; later calls change
 /// nothing. A process that never calls it has no guard, and plugins whose
 /// manifest names a policy are not mounted.
-pub fn configure_call_guard(guard: Arc<dyn CallGuard>) {
-    let _configured = CONFIGURED.set(guard);
+///
+/// # Errors
+///
+/// [`GuardAlreadyConfigured`] when a guard was named earlier. That guard
+/// stays, and `guard` is dropped. A binary that gets this error should
+/// stop: the runtime it would start enforces another engine than the one
+/// it chose.
+///
+/// # Examples
+///
+/// ```no_run
+/// # use ansi_host::services::mcp::CallGuard;
+/// # fn engine() -> std::sync::Arc<dyn CallGuard> { unimplemented!() }
+/// if let Err(error) = ansi_host::configure_call_guard(engine()) {
+///     eprintln!("error: {error}");
+///     std::process::exit(1);
+/// }
+/// ```
+pub fn configure_call_guard(guard: Arc<dyn CallGuard>) -> Result<(), GuardAlreadyConfigured> {
+    CONFIGURED.set(guard).map_err(|_| GuardAlreadyConfigured)
 }
+
+/// A guard was already named for this process, and it stays in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardAlreadyConfigured;
+
+impl fmt::Display for GuardAlreadyConfigured {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a policy guard is already configured for this process")
+    }
+}
+
+impl std::error::Error for GuardAlreadyConfigured {}
 
 /// The engine named at the process boundary, if any.
 pub(crate) fn configured_call_guard() -> Option<Arc<dyn CallGuard>> {
