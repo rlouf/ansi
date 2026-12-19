@@ -27,18 +27,27 @@
 //! This exposes `/tools/example/TOOL` and `/.actions/example/TOOL` in the actor
 //! view. Schema validation runs once at [`super::ActionBroker`] admission.
 //! Installed plugins may veto dispatch or withhold the result before journaling.
+//! A plugin that names a policy is also checked by the runtime's guard, which
+//! decides last before dispatch and hears how every permitted call ended.
 //! Admitted tool errors retain the complete MCP result with failed status.
 //! Explicit cancellation stops local execution without promising remote cancellation;
 //! retries of that invocation recover its retained outcome instead of replaying.
 //! Dropping a filesystem read alone does not cancel execution.
 
+mod guard;
 mod hooks;
 
+pub use crate::mcp::client::Caller;
+use guard::Permitted;
+pub use guard::{
+    CallGuard, CallOutcome, CallPolicy, Denial, DenialCode, GuardError, GuardedCall, Permit,
+    PolicySource, PolicyTool,
+};
 use hooks::Call;
 pub(crate) use hooks::Policy;
 
 use super::{Context, Operation, Outcome, failure, poison};
-use crate::mcp::client::{Caller, McpClient, Tool};
+use crate::mcp::client::{McpClient, Tool};
 use serde_json::Value;
 use std::io;
 use std::sync::Arc;
@@ -51,6 +60,7 @@ pub struct McpTool {
     client: Arc<McpClient>,
     runtime: tokio::runtime::Handle,
     policy: Option<Arc<Policy>>,
+    guard: Option<Arc<dyn CallPolicy>>,
     _owner: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -81,6 +91,7 @@ impl McpTool {
                 client: Arc::clone(&client),
                 runtime: runtime.handle().clone(),
                 policy: None,
+                guard: None,
                 _owner: Some(runtime.clone()),
             });
         }
@@ -92,12 +103,14 @@ impl McpTool {
         client: Arc<McpClient>,
         runtime: tokio::runtime::Handle,
         policy: Option<Arc<Policy>>,
+        guard: Option<Arc<dyn CallPolicy>>,
     ) -> Self {
         Self {
             tool,
             client,
             runtime,
             policy,
+            guard,
             _owner: None,
         }
     }
@@ -185,6 +198,22 @@ impl McpTool {
         } else {
             Value::Null
         };
+        // The guard decides last: a call it permits is a call that is sent,
+        // so what it remembers of this call matches what the server saw.
+        let permitted = match &self.guard {
+            Some(policy) => {
+                let guarded = GuardedCall {
+                    tool: call.tool,
+                    arguments: call.arguments,
+                    caller,
+                };
+                match Permitted::ask(policy.as_ref(), guarded) {
+                    Ok(permitted) => Some(permitted),
+                    Err(denial) => return Ok(denial),
+                }
+            }
+            None => None,
+        };
         let result = match self
             .client
             .call_tool_as(call.tool, call.arguments, caller)
@@ -192,6 +221,8 @@ impl McpTool {
         {
             Ok(result) => result,
             Err(error) => {
+                // Dropping the permit tells the guard the outcome is unknown.
+                drop(permitted);
                 // Transport failures have no MCP result to inspect. Do not
                 // release remote diagnostics past an after-call policy.
                 let message = if self
@@ -208,6 +239,14 @@ impl McpTool {
         };
         let failed = result.is_error == Some(true);
         let result = serde_json::to_value(result)?;
+        // The guard hears what happened even when a hook withholds it below.
+        if let Some(permitted) = permitted {
+            permitted.report(if failed {
+                CallOutcome::ToolError(&result)
+            } else {
+                CallOutcome::Returned(&result)
+            });
+        }
         if let Some(policy) = &self.policy
             && let Err(denial) = policy.check(&call, &context, Some(&result)).await
         {

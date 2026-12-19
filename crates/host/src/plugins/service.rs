@@ -72,6 +72,9 @@ pub struct ServiceConfig {
     pub runtime_dir: PathBuf,
     /// The executable the shim symlinks point at.
     pub shim_executable: PathBuf,
+    /// The policy engine for plugins whose manifest names a policy. Without
+    /// one, such plugins are not mounted.
+    pub guard: Option<Arc<dyn crate::services::mcp::CallGuard>>,
 }
 
 impl ServiceConfig {
@@ -99,6 +102,7 @@ impl ServiceConfig {
                     executable
                 }
             },
+            guard: None,
         })
     }
 }

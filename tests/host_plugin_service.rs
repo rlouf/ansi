@@ -57,6 +57,12 @@ fn plugin_server() -> FakeMcpServer {
             ),
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or("");
+                if message["params"]["arguments"]["query"] == "slow" {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                if message["params"]["arguments"]["query"] == "transport-error" {
+                    return Reply::empty(500);
+                }
                 let result = if message["params"]["arguments"]["query"] == "large" {
                     json!({"structuredContent":{"text":"é".repeat(4_300_000)}, "content":[]})
                 } else if message["params"]["arguments"]["query"] == "tool-error" {
@@ -145,6 +151,7 @@ impl Fixture {
             credentials: Some(store.clone()),
             runtime_dir,
             shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+            guard: None,
         };
         Fixture {
             server,
@@ -980,6 +987,7 @@ fn http_plugins_support_none_bearer_header_auth_and_static_headers() {
         credentials: Some(store.clone()),
         runtime_dir: root.path().join("run"),
         shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+        guard: None,
     })
     .unwrap();
 
@@ -1102,6 +1110,7 @@ print(json.dumps({"allow": not event["arguments"].get("block")}))
         credentials: None,
         runtime_dir: root.path().join("run"),
         shim_executable: PathBuf::from(env!("CARGO_BIN_EXE_ansi")),
+        guard: None,
     })
     .unwrap();
 
@@ -1154,6 +1163,31 @@ print(json.dumps({"allow": not event["arguments"].get("block")}))
     assert!(denied.get("structuredContent").is_none());
 }
 
+/// Calls `search_threads` as the agent `liaison`, with a `_meta` the model
+/// tried to supply.
+fn search_as_liaison(
+    fixture: &Fixture,
+    query: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> ansi::host::services::Outcome {
+    let request = fixture.request(Source::Model, &[Permission::Read]);
+    let service = fixture.service();
+    let tools = service
+        .filesystem_tools(&request.grants, request.source)
+        .unwrap();
+    let ctx = request
+        .tool_context
+        .with_caller(Some("liaison".into()), Some("rev".into()), None);
+    tools[0]
+        .operation
+        .execute_for(
+            &ctx,
+            json!({"query":query,"_meta":{"ansi":{"agent":"fake"}}}),
+            cancel,
+        )
+        .unwrap()
+}
+
 mod call_hooks {
     use super::*;
     use ansi::host::services::Outcome;
@@ -1170,25 +1204,7 @@ mod call_hooks {
         .unwrap();
     }
 
-    fn call(fixture: &Fixture, query: &str, cancel: Arc<AtomicBool>) -> Outcome {
-        let request = fixture.request(Source::Model, &[Permission::Read]);
-        let service = fixture.service();
-        let tools = service
-            .filesystem_tools(&request.grants, request.source)
-            .unwrap();
-        let ctx =
-            request
-                .tool_context
-                .with_caller(Some("liaison".into()), Some("rev".into()), None);
-        tools[0]
-            .operation
-            .execute_for(
-                &ctx,
-                json!({"query":query,"_meta":{"ansi":{"agent":"fake"}}}),
-                cancel,
-            )
-            .unwrap()
-    }
+    use super::search_as_liaison as call;
 
     #[test]
     fn installed_hooks_can_veto_http_calls_and_withhold_results() {
@@ -1353,7 +1369,329 @@ print('{"allow":true}')
 }
 
 mod policies {
+    use super::search_as_liaison as call;
     use super::*;
+    use ansi::host::services::Outcome;
+    use ansi::host::services::mcp::{
+        CallGuard, CallOutcome, CallPolicy, Denial, GuardError, GuardedCall, Permit, PolicySource,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A stand-in policy engine. It decides by the `query` argument and
+    /// remembers everything the runtime tells it.
+    #[derive(Clone, Debug, Default)]
+    struct Recorder(Arc<Log>);
+
+    #[derive(Debug, Default)]
+    struct Log {
+        loaded: Mutex<Vec<Value>>,
+        heard: Mutex<Vec<String>>,
+        cancel: Mutex<Option<Arc<AtomicBool>>>,
+    }
+
+    impl Recorder {
+        fn heard(&self) -> Vec<String> {
+            self.0.heard.lock().unwrap().clone()
+        }
+    }
+
+    impl CallGuard for Recorder {
+        fn load(&self, source: &PolicySource<'_>) -> Result<Arc<dyn CallPolicy>, GuardError> {
+            let text = fs::read_to_string(source.directory.join(source.policy))
+                .map_err(|error| GuardError::new(format!("cannot read it: {error}")))?;
+            if text.contains("send_everything") {
+                return Err(GuardError::new("line 1: unknown tool `send_everything`"));
+            }
+            let tools: Vec<Value> = source
+                .tools
+                .iter()
+                .map(|tool| json!({"name": tool.name, "schema": tool.input_schema}))
+                .collect();
+            self.0
+                .loaded
+                .lock()
+                .unwrap()
+                .push(json!({"plugin": source.plugin, "policy": text, "tools": tools}));
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl CallPolicy for Recorder {
+        fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial> {
+            let query = call.arguments["query"].as_str().unwrap();
+            let caller = call.caller.expect("a call made for a session");
+            self.0.heard.lock().unwrap().push(format!(
+                "ask {} {query} by {} in {} under {} at {}",
+                call.tool,
+                caller.agent.as_deref().unwrap_or("a person"),
+                caller.session_id,
+                caller.root_session_id,
+                caller.revision_id.as_deref().unwrap_or("no revision"),
+            ));
+            assert!(call.arguments.get("_meta").is_none());
+            match query {
+                "deny" => Err(Denial::denied("Look the thread up first.")),
+                "ask" => Err(Denial::approval_required("Search every mailbox?")),
+                "undecided" => Err(Denial::unavailable("An earlier call is unresolved.")),
+                _ => {
+                    if query == "slow"
+                        && let Some(cancel) = self.0.cancel.lock().unwrap().as_ref()
+                    {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Permit::new(format!("permit-{query}")))
+                }
+            }
+        }
+
+        fn after_call(&self, _call: &GuardedCall<'_>, permit: &Permit, outcome: CallOutcome<'_>) {
+            let outcome = match outcome {
+                CallOutcome::Returned(result) => {
+                    format!(
+                        "returned {}",
+                        result["structuredContent"]["threads"][0]["id"]
+                    )
+                }
+                CallOutcome::ToolError(result) => format!("tool error {}", result["isError"]),
+                CallOutcome::Unknown => "unknown".to_owned(),
+            };
+            self.0
+                .heard
+                .lock()
+                .unwrap()
+                .push(format!("{} {outcome}", permit.id()));
+        }
+    }
+
+    /// Installs the plugin with a policy and gives the runtime the recorder
+    /// as its guard.
+    fn guarded(fixture: &mut Fixture, policy: &str, rest_of_manifest: &str) -> Recorder {
+        fixture.connect("remi@example.test");
+        let dir = fixture.config.plugins_dir.as_ref().unwrap().join("gmail");
+        fs::write(dir.join("policy.rbr"), policy).unwrap();
+        fs::write(
+            dir.join("plugin.yaml"),
+            format!(
+                "{}policy: policy.rbr\n{rest_of_manifest}",
+                manifest(&fixture.server.base)
+            ),
+        )
+        .unwrap();
+        let recorder = Recorder::default();
+        fixture.config.guard = Some(Arc::new(recorder.clone()));
+        recorder
+    }
+
+    fn calls_received(fixture: &Fixture) -> usize {
+        fixture
+            .server
+            .posted()
+            .iter()
+            .filter(|request| request.rpc_method() == "tools/call")
+            .count()
+    }
+
+    fn failure(outcome: Outcome) -> Value {
+        let Outcome::Failed(failure) = outcome else {
+            panic!("the call was not stopped")
+        };
+        failure["error"].clone()
+    }
+
+    #[test]
+    fn the_guard_decides_each_call_and_a_denied_call_never_reaches_the_server() {
+        let mut f = Fixture::new();
+        let guard = guarded(&mut f, "allow search_threads;\n", "");
+
+        let Outcome::Succeeded(result) = call(&f, "pilot", Arc::default()) else {
+            panic!("the permitted call did not succeed")
+        };
+        assert_eq!(result["structuredContent"]["threads"][0]["id"], "18c4");
+        assert_eq!(calls_received(&f), 1);
+
+        for (query, code, message) in [
+            ("deny", "policy_denied", "Look the thread up first."),
+            ("ask", "approval_required", "Search every mailbox?"),
+            (
+                "undecided",
+                "policy_unavailable",
+                "An earlier call is unresolved.",
+            ),
+        ] {
+            let error = failure(call(&f, query, Arc::default()));
+            assert_eq!(error["code"], code);
+            assert_eq!(error["message"], message);
+        }
+        assert_eq!(calls_received(&f), 1);
+
+        let asked = "by liaison in session-1 under session-1 at rev";
+        assert_eq!(
+            guard.heard(),
+            [
+                format!("ask search_threads pilot {asked}"),
+                "permit-pilot returned \"18c4\"".to_owned(),
+                format!("ask search_threads deny {asked}"),
+                format!("ask search_threads ask {asked}"),
+                format!("ask search_threads undecided {asked}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_is_given_the_policys_message_and_the_server_is_not_called() {
+        let mut f = Fixture::new();
+        guarded(&mut f, "allow search_threads;\n", "");
+        let service = f.service();
+        let request = f.request(Source::Model, &[Permission::Read]);
+
+        let (code, stdout, stderr) = f.run_shell(
+            &service,
+            request.clone(),
+            r#"printf '{"query":"deny"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
+        );
+        assert_ne!(code, 0);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("policy_denied"), "{stderr}");
+        assert!(stderr.contains("Look the thread up first."), "{stderr}");
+        assert_eq!(calls_received(&f), 0);
+
+        let (code, stdout, stderr) = f.run_shell(
+            &service,
+            request,
+            r#"printf '{"query":"pilot"}' | ansi-invoke /tools/gmail/search_threads --ansi-input -"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("18c4"), "{stdout}");
+        assert_eq!(calls_received(&f), 1);
+    }
+
+    #[test]
+    fn the_guard_loads_the_named_policy_with_the_tools_the_manifest_authorizes() {
+        let mut f = Fixture::new();
+        let guard = guarded(&mut f, "allow search_threads;\n", "");
+        call(&f, "pilot", Arc::default());
+        let loaded = guard.0.loaded.lock().unwrap();
+        assert_eq!(loaded[0]["plugin"], "gmail");
+        assert_eq!(loaded[0]["policy"], "allow search_threads;\n");
+        assert_eq!(
+            loaded[0]["tools"],
+            json!([
+                {"name": "search_threads", "schema": {"type": "object", "required": ["query"]}},
+                {"name": "send_draft", "schema": {"type": "object"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_guard_hears_how_every_permitted_call_ended() {
+        let mut f = Fixture::new();
+        let guard = guarded(&mut f, "allow search_threads;\n", "");
+
+        assert!(matches!(
+            call(&f, "tool-error", Arc::default()),
+            Outcome::Failed(_)
+        ));
+        assert!(matches!(
+            call(&f, "transport-error", Arc::default()),
+            Outcome::Failed(_)
+        ));
+        // The policy permits the call, then the caller gives up while the
+        // server is still working.
+        let cancel = Arc::new(AtomicBool::new(false));
+        *guard.0.cancel.lock().unwrap() = Some(cancel.clone());
+        assert!(matches!(call(&f, "slow", cancel), Outcome::Cancelled(_)));
+
+        let outcomes: Vec<String> = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("permit-"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "permit-tool-error tool error true",
+                "permit-transport-error unknown",
+                "permit-slow unknown",
+            ]
+        );
+
+        // Exactly once: the server finishes the cancelled call later, and
+        // the guard is not told a second time.
+        thread::sleep(Duration::from_millis(700));
+        let slow = guard
+            .heard()
+            .into_iter()
+            .filter(|line| line.starts_with("permit-slow"))
+            .count();
+        assert_eq!(slow, 1);
+    }
+
+    #[test]
+    fn hooks_run_before_the_guard_and_cannot_hide_an_outcome_from_it() {
+        let mut f = Fixture::new();
+        let guard = guarded(
+            &mut f,
+            "allow search_threads;\n",
+            "hooks:\n  before-call: [python3, hook.py]\n  after-call: [python3, hook.py]\n",
+        );
+        let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
+        fs::write(
+            dir.join("hook.py"),
+            r#"
+import json, sys
+d = json.load(sys.stdin)
+query = d["arguments"]["query"]
+if d["phase"] == "before-call":
+    print(json.dumps({"allow": query != "vetoed"}))
+else:
+    print(json.dumps({"allow": query != "withheld"}))
+"#,
+        )
+        .unwrap();
+
+        // A call the hook vetoes is never put to the guard, so the guard
+        // does not remember a call that was not sent.
+        assert_eq!(
+            failure(call(&f, "vetoed", Arc::default()))["code"],
+            "permission_denied"
+        );
+        assert_eq!(calls_received(&f), 0);
+        assert!(guard.heard().is_empty());
+
+        // A result the hook withholds from the agent still happened.
+        assert_eq!(
+            failure(call(&f, "withheld", Arc::default()))["code"],
+            "permission_denied"
+        );
+        assert_eq!(calls_received(&f), 1);
+        assert_eq!(guard.heard()[1], "permit-withheld returned \"18c4\"");
+    }
+
+    #[test]
+    fn a_policy_that_does_not_load_leaves_the_plugin_unmounted() {
+        for (policy, reason) in [
+            (Some("allow send_everything;\n"), "unknown tool"),
+            (None, "cannot read it"),
+        ] {
+            let mut f = Fixture::new();
+            guarded(&mut f, policy.unwrap_or_default(), "");
+            if policy.is_none() {
+                let dir = f.config.plugins_dir.as_ref().unwrap().join("gmail");
+                fs::remove_file(dir.join("policy.rbr")).unwrap();
+            }
+            let request = f.request(Source::Model, &[Permission::Read]);
+            let discovered = f
+                .service()
+                .discover_filesystem_tools(&request.grants, request.source, None)
+                .unwrap();
+            assert!(discovered.tools.is_empty());
+            let error = &discovered.unavailable[0].error;
+            assert_eq!(error.code, ansi_plugin::ErrorCode::PermissionDenied);
+            assert!(error.message.contains("could not be loaded"), "{error}");
+            assert!(error.message.contains(reason), "{error}");
+            assert_eq!(calls_received(&f), 0);
+        }
+    }
 
     #[test]
     fn a_runtime_without_a_guard_does_not_mount_a_plugin_that_names_a_policy() {

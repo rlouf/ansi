@@ -1,0 +1,284 @@
+//! Where a policy engine plugs into mounted MCP tool calls. The runtime
+//! knows when a call is about to leave the host and who makes it; what the
+//! call is allowed to do is the engine's business. Without this seam the
+//! only check after grants would be a hook program started for every call,
+//! which cannot keep history, explain a denial, or hear how a call ended.
+//!
+//! The runtime holds no policy semantics. It loads a plugin's policy when
+//! it mounts the plugin, asks before each dispatch, and reports every
+//! outcome, including the ones it knows nothing about.
+
+use super::{Caller, Outcome, failure};
+use serde_json::{Map, Value};
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The policy engine of one runtime.
+///
+/// # Examples
+///
+/// ```
+/// use ansi_host::services::mcp::{
+///     CallGuard, CallOutcome, CallPolicy, Denial, GuardError, GuardedCall, Permit, PolicySource,
+/// };
+/// use std::sync::Arc;
+///
+/// /// Allows reads and nothing else.
+/// #[derive(Debug)]
+/// struct ReadOnly;
+///
+/// impl CallGuard for ReadOnly {
+///     fn load(&self, _source: &PolicySource<'_>) -> Result<Arc<dyn CallPolicy>, GuardError> {
+///         Ok(Arc::new(ReadOnly))
+///     }
+/// }
+///
+/// impl CallPolicy for ReadOnly {
+///     fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial> {
+///         if call.tool.starts_with("get_") {
+///             Ok(Permit::new(call.tool))
+///         } else {
+///             Err(Denial::denied("Only reads are allowed here."))
+///         }
+///     }
+///     fn after_call(&self, _call: &GuardedCall<'_>, _permit: &Permit, _outcome: CallOutcome<'_>) {}
+/// }
+/// ```
+pub trait CallGuard: fmt::Debug + Send + Sync {
+    /// Loads the policy an installed plugin names, checked against the tools
+    /// the plugin may call. Called each time the plugin is mounted, so a
+    /// changed policy or catalogue is seen at the next mount.
+    ///
+    /// # Errors
+    ///
+    /// A policy that cannot be loaded leaves the plugin unmounted. The
+    /// message is shown to the person and the agent.
+    fn load(&self, source: &PolicySource<'_>) -> Result<Arc<dyn CallPolicy>, GuardError>;
+}
+
+/// One plugin's loaded policy.
+///
+/// Both methods run on the runtime's I/O threads between the host's checks
+/// and the dispatch. Keep them short and off the network.
+pub trait CallPolicy: Send + Sync {
+    /// Decides a call after grants, schema checks and the before-call hook,
+    /// and before the server sees it. A permitted call is dispatched once,
+    /// and [`CallPolicy::after_call`] hears how it ended.
+    ///
+    /// # Errors
+    ///
+    /// A [`Denial`] stops the call. The server never sees it.
+    fn before_call(&self, call: &GuardedCall<'_>) -> Result<Permit, Denial>;
+
+    /// Reports how a permitted call ended. Called exactly once per permit.
+    ///
+    /// [`CallOutcome::Unknown`] is reported from a `Drop`: the call was
+    /// cancelled or its transport failed, and the report runs
+    /// synchronously while the call is being torn down. An implementation
+    /// must not block on I/O there and must not panic. A slow step, such
+    /// as saving the outcome, would delay the cancellation that caused the
+    /// report, and a panic in a drop that runs during another panic aborts
+    /// the process. Note in memory that the outcome is unknown, and leave
+    /// anything slower to the next [`CallPolicy::before_call`].
+    fn after_call(&self, call: &GuardedCall<'_>, permit: &Permit, outcome: CallOutcome<'_>);
+}
+
+/// What a guard is given to load a plugin's policy.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicySource<'a> {
+    /// The plugin's name, the `<plugin>` of `/tools/<plugin>/<tool>`.
+    pub plugin: &'a str,
+    /// The installed plugin directory. Governed agents cannot write to it.
+    pub directory: &'a Path,
+    /// The manifest's `policy` path, relative to `directory`.
+    pub policy: &'a str,
+    /// The tools the manifest authorizes, as the server lists them now.
+    pub tools: &'a [PolicyTool<'a>],
+}
+
+/// One tool a policy may govern.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyTool<'a> {
+    /// The MCP tool name.
+    pub name: &'a str,
+    /// The server's description, when it gives one.
+    pub description: Option<&'a str>,
+    /// The JSON Schema of the tool's arguments.
+    pub input_schema: &'a Map<String, Value>,
+}
+
+/// One mounted tool call as its policy sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct GuardedCall<'a> {
+    /// The MCP tool name.
+    pub tool: &'a str,
+    /// The arguments that will be sent, without the reserved `_meta`.
+    pub arguments: &'a Value,
+    /// Who calls, as the host established it. The model cannot set it.
+    /// Absent for a call made outside any session.
+    pub caller: Option<&'a Caller>,
+}
+
+/// Names one permitted call, so its outcome finds its decision. The value
+/// is the policy's own and never leaves the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Permit(String);
+
+impl Permit {
+    /// Wraps the policy's identifier for the call.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// The identifier the policy chose.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How a permitted call ended.
+#[derive(Clone, Copy, Debug)]
+pub enum CallOutcome<'a> {
+    /// The server returned this result.
+    Returned(&'a Value),
+    /// The server returned this result and marked it as a tool error.
+    ToolError(&'a Value),
+    /// Nothing is known: the transport failed, the call was cancelled, or
+    /// the runtime stopped waiting. The remote action may have happened.
+    Unknown,
+}
+
+/// Why a policy stopped a call. The agent sees the code and the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Denial {
+    /// What kind of stop this is.
+    pub code: DenialCode,
+    /// What the agent should know or do next.
+    pub message: String,
+}
+
+impl Denial {
+    /// The policy forbids the call.
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self {
+            code: DenialCode::Denied,
+            message: message.into(),
+        }
+    }
+
+    /// The policy allows the call only after a person approves it.
+    pub fn approval_required(message: impl Into<String>) -> Self {
+        Self {
+            code: DenialCode::ApprovalRequired,
+            message: message.into(),
+        }
+    }
+
+    /// The policy could not decide, so the call does not run.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            code: DenialCode::Unavailable,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn into_outcome(self) -> Outcome {
+        Outcome::Failed(failure(self.code.name(), &self.message))
+    }
+}
+
+/// The kinds of stop a policy can report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenialCode {
+    /// The policy forbids the call.
+    Denied,
+    /// A person must approve the call first.
+    ApprovalRequired,
+    /// The policy could not decide.
+    Unavailable,
+}
+
+impl DenialCode {
+    /// The stable name in a failed call's `error.code`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ansi_host::services::mcp::DenialCode;
+    /// assert_eq!(DenialCode::Denied.name(), "policy_denied");
+    /// ```
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            DenialCode::Denied => "policy_denied",
+            DenialCode::ApprovalRequired => "approval_required",
+            DenialCode::Unavailable => "policy_unavailable",
+        }
+    }
+}
+
+/// Why a policy could not be loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardError {
+    message: String,
+}
+
+impl GuardError {
+    /// Describes the failure for the person who installed the policy.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for GuardError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GuardError {}
+
+/// A permitted call whose policy has not heard its outcome. Dropping it,
+/// as a cancelled or failed dispatch does, reports that nothing is known,
+/// so no path out of a call leaves the policy waiting. That report runs
+/// inside the drop, which is why [`CallPolicy::after_call`] must be quick
+/// and must not panic for [`CallOutcome::Unknown`].
+pub(super) struct Permitted<'a> {
+    policy: &'a dyn CallPolicy,
+    call: GuardedCall<'a>,
+    permit: Option<Permit>,
+}
+
+impl<'a> Permitted<'a> {
+    /// Asks the policy. A denial is the call's outcome.
+    pub(super) fn ask(policy: &'a dyn CallPolicy, call: GuardedCall<'a>) -> Result<Self, Outcome> {
+        match policy.before_call(&call) {
+            Ok(permit) => Ok(Self {
+                policy,
+                call,
+                permit: Some(permit),
+            }),
+            Err(denial) => Err(denial.into_outcome()),
+        }
+    }
+
+    /// Tells the policy how the call ended.
+    pub(super) fn report(mut self, outcome: CallOutcome<'_>) {
+        if let Some(permit) = self.permit.take() {
+            self.policy.after_call(&self.call, &permit, outcome);
+        }
+    }
+}
+
+impl Drop for Permitted<'_> {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.policy
+                .after_call(&self.call, &permit, CallOutcome::Unknown);
+        }
+    }
+}

@@ -32,6 +32,7 @@ async fn http_bridge_rejects_oversized_body_and_conflicting_content_length() {
         credentials: None,
         runtime_dir: dir.path().to_path_buf(),
         shim_executable: dir.path().join("ansi"),
+        guard: None,
     }));
     let bridge = HttpBridge::start(
         dir.path().join("missing-9p.sock"),
@@ -106,6 +107,7 @@ async fn hook_proxy_strips_hop_by_hop_and_connection_nominated_headers() {
         credentials: None,
         runtime_dir: dir.path().to_path_buf(),
         shim_executable: dir.path().join("ansi"),
+        guard: None,
     }));
     let mut hooks = BTreeMap::new();
     hooks.insert("demo".to_owned(), hook_socket);

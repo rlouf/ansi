@@ -189,6 +189,7 @@ fn completion_before_reload_routes_with_the_previous_revision() {
         credentials: None,
         runtime_dir: temporary.path().join("run"),
         shim_executable: std::env::current_exe().unwrap(),
+        guard: None,
     }));
     let actor = thread::spawn(move || {
         run_actor(ActorConfig {
@@ -648,6 +649,7 @@ fn a_plugin_store_that_cannot_be_read_fails_the_run() {
             credentials: None,
             runtime_dir: temporary.path().join("run"),
             shim_executable: std::env::current_exe().expect("this executable"),
+            guard: None,
         }))),
         project_config: None,
         read_only: Vec::new(),
