@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 schedules=runtime::tests::script::bounded
 run_bounded_schedules() {
-  echo "12 schedules, two orders per pair, one actor and at most one child"
+  echo "28 schedules: two orders per pair, and a release change at four points with four stops; one actor and at most one child"
   time cargo test --locked "$@" --lib "$schedules" -- --test-threads=1 --nocapture
 }
 
